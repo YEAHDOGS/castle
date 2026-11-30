@@ -386,6 +386,13 @@ pub struct PlayLink {
     pub captions: CaptionsLink,
     /// The other subtitle files.
     pub subtitles: Vec<SubtitleLink>,
+    /// What ffprobe said of the file: its running time, picture height and the formats
+    /// inside. The player uses them to say why a file will not play (a phone's browser has
+    /// no decoder for some) before handing it to another app. Zero and empty when unknown.
+    pub seconds: f64,
+    pub height: u32,
+    pub video: String,
+    pub audio: String,
 }
 
 #[derive(Serialize)]
@@ -794,6 +801,22 @@ impl Theater {
         if fetched.is_file() {
             subtitles.push(("English (OpenSubtitles)".into(), fetched));
         }
+        let probe = self.probe(&item);
+        self.open_ticket(path, media_type(&item.path), subtitles, probe)
+    }
+
+    /// A link that plays any file the caller was allowed to read: one in Storage, which is
+    /// not in a library and has no subtitles of its own.
+    pub fn play_file(&self, path: PathBuf) -> TheaterResult<PlayLink> {
+        let text = path.to_string_lossy().into_owned();
+        let modified = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
+        let kind = if PHOTO.contains(&extension(&path).as_str()) { "photo" } else { "video" };
+        let item = Item { id: short_hash(&text), kind: kind.into(), path: text.clone(), modified, ..Item::default() };
+        let probe = self.probe(&item);
+        self.open_ticket(path, media_type(&text), Vec::new(), probe)
+    }
+
+    fn open_ticket(&self, path: PathBuf, mime: String, mut subtitles: Vec<(String, PathBuf)>, probe: Option<Probe>) -> TheaterResult<PlayLink> {
         let ticket = crate::random_hex(16);
         let mut tickets = self.tickets.lock().map_err(|_| "Theater is unavailable".to_string())?;
         tickets.retain(|_, t| t.made.elapsed() < TICKET_LIFE);
@@ -811,7 +834,17 @@ impl Theater {
         let captions_file = chosen.map(|n| subtitles.remove(n).1);
         let links = subtitles.iter().enumerate().map(|(n, (label, _))| SubtitleLink { label: label.clone(), url: format!("/api/v1/media/{ticket}/sub/{n}") }).collect();
         tickets.insert(ticket.clone(), Ticket { path, subtitles: subtitles.into_iter().map(|(_, p)| p).collect(), captions: captions_file, made: Instant::now() });
-        Ok(PlayLink { url: format!("/api/v1/media/{ticket}"), mime: media_type(&item.path), captions, subtitles: links })
+        let probe = probe.unwrap_or(Probe { modified: 0, seconds: 0.0, width: 0, height: 0, video: String::new(), audio: String::new(), bitrate: 0 });
+        Ok(PlayLink {
+            url: format!("/api/v1/media/{ticket}"),
+            mime,
+            captions,
+            subtitles: links,
+            seconds: probe.seconds,
+            height: probe.height,
+            video: probe.video,
+            audio: probe.audio,
+        })
     }
 
     /// The file a play link opens, if the link is still good.

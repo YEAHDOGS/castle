@@ -934,7 +934,16 @@ export class HttpAdapter extends StorageAdapter {
 
   /** A link a player can open (the box's own address in front), with its captions and subtitle tracks. */
   async theaterPlay(id) {
-    const link = await (await this.post('/theater/play', { id })).json();
+    return this.playLink(await (await this.post('/theater/play', { id })).json());
+  }
+
+  /** The same for any file in Storage: one in the vault, or elsewhere on the computer. */
+  async playFile(node) {
+    const route = isHostId(node.id) ? `/host/play?path=${encodeURIComponent(hostPath(node.id))}` : `/play?path=${encodeURIComponent(toBoxId(node.id))}`;
+    return this.playLink(await (await this.call(route)).json());
+  }
+
+  playLink(link) {
     return {
       ...link,
       url: this.url + link.url,

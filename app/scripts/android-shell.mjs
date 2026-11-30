@@ -12,6 +12,8 @@
 //   2. window.CastleShell.open(url) opens an https address outside the app. The update
 //      notice uses it (app/src/lib/update.svelte.js): the phone's browser downloads the new
 //      build and Android's installer takes it from there.
+//   3. window.CastleShell.openAs(url, type) hands a film or a song to a player app, for a
+//      file the built-in player has no decoder for (app/src/lib/handoff.js).
 
 import { readFileSync, writeFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -45,6 +47,23 @@ class ${MARK}(private val activity: MainActivity) {
         activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
       } catch (e: Exception) {
         // Nothing on the phone opens links: there is nothing to do.
+      }
+    }
+  }
+
+  /**
+   * Hands a file's address to another app, by kind ("video/*"): the phone asks which player
+   * to use, and that app streams it from the box as it is.
+   */
+  @JavascriptInterface
+  fun openAs(url: String, type: String) {
+    if (!url.startsWith("https://")) return
+    activity.runOnUiThread {
+      try {
+        val view = Intent(Intent.ACTION_VIEW).setDataAndType(Uri.parse(url), type)
+        activity.startActivity(Intent.createChooser(view, null))
+      } catch (e: Exception) {
+        // No app on the phone plays that kind of file.
       }
     }
   }

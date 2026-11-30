@@ -1070,6 +1070,26 @@ async fn theater_play(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiRes
     theater_call(st, move |st| st.theater.play(&b.id)).await.map(Json)
 }
 
+/// A play link for a file in the vault, so Storage can show a photo, a film or a song in the
+/// same player Theater uses. The link carries no token (a player cannot send one) and stops
+/// working after a few hours.
+async fn play_file(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Json<theater::PlayLink>> {
+    if q.path.is_empty() {
+        return Err(ApiError::bad("invalid path"));
+    }
+    let path = resolve(&st.root, &q.path)?;
+    if !std::fs::symlink_metadata(&path)?.is_file() {
+        return Err(ApiError::not_found());
+    }
+    theater_call(st, move |st| st.theater.play_file(path)).await.map(Json)
+}
+
+/// The same for a file elsewhere on the computer, under the rules Storage reads it by.
+async fn host_play(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Json<theater::PlayLink>> {
+    let path = host_call(st.clone(), move |_, host| host.readable_file(&host::parse(&q.path)?)).await?;
+    theater_call(st, move |st| st.theater.play_file(path)).await.map(Json)
+}
+
 async fn theater_subtitles(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<Json<serde_json::Value>> {
     theater_call(st, move |st| {
         let key = read_settings(&st.root).get(OPENSUBTITLES_SETTING).and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -2660,6 +2680,8 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/host/list", get(host_list))
         .route("/host/stat", get(host_stat))
         .route("/host/file", get(host_file))
+        .route("/host/play", get(host_play))
+        .route("/play", get(play_file))
         .route("/host/mkdir", post(host_mkdir))
         .route("/host/rename", post(host_rename))
         .route("/host/move", post(host_move))

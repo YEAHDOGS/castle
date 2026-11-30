@@ -1,18 +1,38 @@
-<!-- PreviewModal: file preview in a HUD frame. Images, text, or a deadpan fallback. -->
+<!-- PreviewModal: what opens when a file is opened in Storage. On a box, a photo, a film or a
+     song opens in the same player Theater uses, and the arrows walk the other photos, films
+     and songs of the folder. Anything else, and everything in the demo, shows in a HUD frame:
+     images, text, or a deadpan fallback. -->
 <script>
   import { X, FileQuestion } from '@lucide/svelte';
   import { scale, fade } from 'svelte/transition';
   import { store } from '../lib/store.svelte.js';
   import { fmtSize, fmtDate } from '../lib/format.js';
   import { modalIn, reducedMotion } from '../lib/motion.js';
+  import TheaterPlayer from './TheaterPlayer.svelte';
 
   const node = $derived(store.previewNode);
   const url = $derived(node ? store.adapter.objectUrl(node) : null);
   const isImage = $derived(!!node && (node.mime || '').startsWith('image/'));
   const isText = $derived(!!node && !!node.text);
+
+  // The player's word for a file, from its type; null for one it does not play.
+  const playerKind = (file) => {
+    const type = (file.mime || '').split('/')[0];
+    return type === 'video' ? 'video' : type === 'audio' ? 'track' : type === 'image' ? 'photo' : null;
+  };
+  // Only a box gives play links (the box's adapter has playFile); the demo keeps the frame.
+  const canPlay = $derived(typeof store.adapter.playFile === 'function');
+  const queue = $derived(canPlay ? store.items.filter((i) => i.kind !== 'folder' && playerKind(i)).map((i) => ({ id: i.id, kind: playerKind(i), title: i.name })) : []);
+  const playing = $derived(node ? queue.findIndex((q) => q.id === node.id) : -1);
+  const source = {
+    theaterPlay: (id) => store.adapter.playFile(store.items.find((i) => i.id === id)),
+    theaterArt: async () => null,
+  };
 </script>
 
-{#if node}
+{#if node && playing >= 0}
+  <TheaterPlayer {queue} bind:at={() => playing, (next) => (store.previewId = queue[next]?.id ?? null)} {source} onclose={() => store.closePreview()} />
+{:else if node}
   <div class="fixed inset-0 z-50 grid place-items-center p-4" role="dialog" aria-modal="true" aria-label={node.name}>
     <div
       transition:fade={{ duration: reducedMotion() ? 0 : 200 }}

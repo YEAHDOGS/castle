@@ -10,13 +10,14 @@
      C (X) turns subtitles on and off; F (Y) fills the screen; Shift+P and Shift+N (LB and RB)
      the previous and next item; Escape (B) closes. Media keys work for films and songs. -->
 <script>
-  import { X, SkipBack, SkipForward, ChevronLeft, ChevronRight, LoaderCircle, Play, Pause } from '@lucide/svelte';
+  import { X, SkipBack, SkipForward, ChevronLeft, ChevronRight, LoaderCircle, Play, Pause, ExternalLink } from '@lucide/svelte';
   import { fade, fly, scale } from 'svelte/transition';
   import { store } from '../lib/store.svelte.js';
   import { prefs } from '../lib/prefs.svelte.js';
   import { episodeCode } from '../lib/theater.js';
   import { modalIn, reducedMotion } from '../lib/motion.js';
   import { PAD, setHints, input } from '../lib/input.svelte.js';
+  import { openElsewhere, formatLine } from '../lib/handoff.js';
 
   const SEEK_S = 10;
   const VOLUME_STEP = 0.1;
@@ -34,11 +35,15 @@
   let fallback = $state(null); // a picture to show when there is no file to open (the demo)
   let loading = $state(false);
   let cover = $state(null);
+  // The built-in player gave up on the file: it has no decoder for what is inside.
+  let broken = $state(false);
+  const inside = $derived(formatLine(link));
 
   $effect(() => {
     const current = item;
     if (!current) return;
     link = null;
+    broken = false;
     fallback = null;
     loading = true;
     cover = null;
@@ -225,6 +230,12 @@
   <div bind:this={root} class="fixed inset-0 z-[60] flex flex-col bg-black" role="dialog" aria-modal="true" aria-label={title} transition:fade={{ duration: reducedMotion() ? 0 : 180 }}>
     <div class="flex shrink-0 items-center gap-3 border-b border-white/10 bg-black/80 px-4 py-2.5">
       <p class="min-w-0 flex-1 truncate text-[14px] font-semibold text-white">{title}</p>
+      {#if mode === 'video' && link}
+        {#if inside}<span class="micro hidden shrink-0 text-text-faint sm:inline">{inside}</span>{/if}
+        <button class="expo t-hover p-1.5 text-text-dim hover:text-white" onclick={() => openElsewhere(link.url, link.mime)} aria-label="Open in another app" title="Open in another app">
+          <ExternalLink class="h-4 w-4" />
+        </button>
+      {/if}
       {#if queue.length > 1}
         <span class="micro text-text-faint">{at + 1} OF {queue.length}</span>
         <button class="expo t-hover p-1.5 text-text-dim hover:text-white disabled:opacity-30" onclick={() => step(-1)} disabled={at === 0} aria-label="Previous">
@@ -246,7 +257,7 @@
           <!-- crossorigin lets the subtitles load from the box when the app is served elsewhere -->
           <!-- focused when the player opens, so the keys work at once -->
           <!-- captions first: the box always sends a captions track, empty ("No captions") when the video has none -->
-          <video bind:this={video} tabindex="0" data-autofocus class="h-full max-h-full w-full bg-black outline-none" controls autoplay playsinline crossorigin="anonymous" src={link.url} onended={ended}>
+          <video bind:this={video} tabindex="0" data-autofocus class="h-full max-h-full w-full bg-black outline-none" controls autoplay playsinline crossorigin="anonymous" src={link.url} onerror={() => (broken = true)} onended={ended}>
             <track kind="captions" label={link.captions.label} srclang={langOf(link.captions.label)} src={link.captions.url} default={link.captions.found} />
             {#each link.subtitles as sub (sub.url)}
               <track kind="subtitles" label={sub.label} srclang={langOf(sub.label)} src={sub.url} />
@@ -269,6 +280,22 @@
       {#if flash}
         <p class="micro pointer-events-none absolute left-1/2 top-6 -translate-x-1/2 bg-black/75 px-3 py-2 text-white" role="status">{flash}</p>
       {/if}
+      {#if broken && mode === 'video' && link}
+        <!-- over the dead player: why, and the way to watch it anyway -->
+        <div class="absolute inset-0 grid place-items-center bg-black/90 p-6" role="alert">
+          <div class="flex max-w-sm flex-col items-center gap-4 text-center">
+            <p class="text-[15px] font-semibold text-white">This player cannot open this file</p>
+            <p class="text-[13px] leading-relaxed text-text-dim">
+              {#if inside}It holds {inside}, and this device's built-in player has no decoder for that.{:else}This device's built-in player has no decoder for what is inside it.{/if}
+              A player app such as VLC plays it straight from the box, as it is.
+            </p>
+            <button data-autofocus class="expo t-hover hud-corners flex h-11 items-center gap-2 bg-chiral px-4 font-semibold text-black" onclick={() => openElsewhere(link.url, link.mime)}>
+              <ExternalLink class="h-4 w-4" strokeWidth={2.25} />
+              <span class="micro font-bold">OPEN IN ANOTHER APP</span>
+            </button>
+          </div>
+        </div>
+      {/if}
     </div>
   </div>
 {:else if mode === 'audio'}
@@ -290,7 +317,7 @@
       </button>
       {#if link}
         {#key link.url}
-          <audio bind:this={audio} class="h-9 min-w-0 flex-1" controls autoplay src={link.url} onended={ended} onplay={() => (audioPlaying = true)} onpause={() => (audioPlaying = false)}></audio>
+          <audio bind:this={audio} class="h-9 min-w-0 flex-1" controls autoplay src={link.url} onerror={() => store.toast('This device cannot play that file as it is')} onended={ended} onplay={() => (audioPlaying = true)} onpause={() => (audioPlaying = false)}></audio>
         {/key}
       {:else}
         <div class="flex flex-1 items-center gap-2 text-text-faint">
