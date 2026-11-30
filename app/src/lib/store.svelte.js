@@ -241,7 +241,7 @@ class DriveStore {
     }
   }
 
-  /** Back to the local drive; the token is forgotten on this device. */
+  /** Back to the local drive. The box stays in this device's list until it is forgotten there. */
   async disconnect() {
     forgetBox();
     this.useAdapter(localAdapter());

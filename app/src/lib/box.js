@@ -48,6 +48,114 @@ function writeBox(box) {
   } catch {
     /* storage blocked: the connection lasts for this session only */
   }
+  rememberBox(box);
+}
+
+// ---- the boxes this device has connected to ----
+//
+// Kept on this device so a box can be connected to again with one tap, and so the app can
+// say which of them answers right now. Disconnecting keeps a box in the list; Forget takes
+// it and its token off this device.
+
+const BOXES_KEY = 'castle-boxes-v1';
+const BOX_PORT = 8787;
+const PROBE_MS = 4000;
+// Looking around the home network: how long one address gets to answer, how many are asked
+// at once, and the ranges most home routers hand out.
+const SCAN_PROBE_MS = 1500;
+const SCAN_AT_ONCE = 48;
+const HOME_RANGES = ['192.168.1', '192.168.0', '10.0.0', '192.168.68'];
+const LAST_IN_RANGE = 254;
+
+/** @returns {{ url: string, token: string, name: string, last: number }[]} the newest first */
+export function knownBoxes() {
+  try {
+    const list = JSON.parse(localStorage.getItem(BOXES_KEY)) || [];
+    return list.filter((b) => b?.url && b?.token).sort((a, b) => (b.last || 0) - (a.last || 0));
+  } catch {
+    return [];
+  }
+}
+
+function saveBoxes(list) {
+  try {
+    localStorage.setItem(BOXES_KEY, JSON.stringify(list));
+  } catch {
+    /* storage blocked: the list lasts for this session only */
+  }
+}
+
+function rememberBox(box, name = '') {
+  const rest = knownBoxes().filter((b) => b.url !== box.url);
+  const before = knownBoxes().find((b) => b.url === box.url);
+  saveBoxes([{ url: box.url, token: box.token, name: name || before?.name || '', last: Date.now() }, ...rest]);
+}
+
+/** Takes a box and its token off this device. */
+export function forgetKnownBox(url) {
+  saveBoxes(knownBoxes().filter((b) => b.url !== url));
+  if (readBox()?.url === url) forgetBox();
+}
+
+/**
+ * Asks an address whether a Castle box is there. No token is sent: the box says hello to
+ * anyone. Resolves to { version } or null when nothing answers in time.
+ */
+export async function probeBox(url, ms = PROBE_MS, signal = null) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), ms);
+  const onOuter = () => stop.abort();
+  signal?.addEventListener('abort', onOuter);
+  try {
+    const res = await fetch(`${url}${API_BASE}/hello`, { signal: stop.signal, cache: 'no-store' });
+    const hello = res.ok ? await res.json() : null;
+    return hello?.name === 'castle' ? { version: hello.version || '' } : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onOuter);
+  }
+}
+
+/**
+ * Only the installed apps can look around. A page in a browser cannot: one served by a box
+ * is held to that box by its own rules, and one served over https may not ask the plain
+ * http addresses a home network is made of.
+ */
+export const canScan = () => isDesktopApp();
+
+/**
+ * Looks for Castle boxes on this device and on the home network: asks every address in
+ * the usual home ranges (and the ranges of boxes connected to before) on Castle's port.
+ * A box that listens only on its own computer, the safe default, cannot be found this way.
+ * @param {(checked: number, total: number, found: string[]) => void} onProgress
+ * @param {AbortSignal} signal stops the search
+ * @returns {Promise<string[]>} the addresses that answered
+ */
+export async function scanForBoxes(onProgress, signal) {
+  const ranges = new Set(HOME_RANGES);
+  for (const box of knownBoxes()) {
+    const host = /^https?:\/\/(\d+\.\d+\.\d+)\.\d+(?::\d+)?$/.exec(box.url)?.[1];
+    if (host && /^(10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(`${host}.`)) ranges.add(host);
+  }
+  const asked = [`http://127.0.0.1:${BOX_PORT}`];
+  for (const range of ranges) {
+    for (let n = 1; n <= LAST_IN_RANGE; n++) asked.push(`http://${range}.${n}:${BOX_PORT}`);
+  }
+  const found = [];
+  let next = 0;
+  let checked = 0;
+  const worker = async () => {
+    while (next < asked.length && !signal?.aborted) {
+      const url = asked[next++];
+      if (await probeBox(url, SCAN_PROBE_MS, signal)) found.push(url);
+      checked += 1;
+      onProgress?.(checked, asked.length, [...found]);
+    }
+  };
+  await Promise.all(Array.from({ length: SCAN_AT_ONCE }, worker));
+  return found;
 }
 
 export function forgetBox() {
@@ -1098,6 +1206,11 @@ export async function connectBox(rawUrl, rawToken) {
   const adapter = new HttpAdapter(box);
   await adapter.stats(); // proves both the address and the token
   writeBox(box);
+  // The machine's own name, for the list of boxes; a box too old to say keeps its address.
+  adapter
+    .system()
+    .then((reading) => reading?.host && rememberBox(box, reading.host))
+    .catch(() => {});
   return adapter;
 }
 

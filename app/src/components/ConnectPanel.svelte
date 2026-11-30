@@ -1,0 +1,213 @@
+<!-- ConnectPanel: the way in when no box is connected, or the one that is does not answer.
+     It leads with the boxes this device has connected to before, each with whether it
+     answers right now and one tap to connect again. Under them: connect to another by its
+     address and token, and a look around the home network for a Castle.
+
+     Shown on Home with no box, and in the box dialog (ConnectModal). -->
+<script>
+  import { onMount } from 'svelte';
+  import { Server, Plus, Radar, X, LoaderCircle, RefreshCw } from '@lucide/svelte';
+  import { store } from '../lib/store.svelte.js';
+  import { DEFAULT_BOX_URL, knownBoxes, forgetKnownBox, probeBox, scanForBoxes, canScan } from '../lib/box.js';
+  import { fmtDate } from '../lib/format.js';
+
+  /** down: the connected box has stopped answering (Home says so above the list). */
+  let { down = false } = $props();
+
+  const CHECK_EVERY_MS = 15000;
+  const NOT_ANSWERING = 'Not answering. If it is at home and you are not, check that your tunnel (Tailscale) is on.';
+
+  let boxes = $state(knownBoxes());
+  // url -> 'checking' | 'up' | 'down'
+  let states = $state({});
+  let connecting = $state('');
+  let error = $state('');
+
+  let formOpen = $state(false);
+  let url = $state(DEFAULT_BOX_URL);
+  let token = $state('');
+  let busy = $state(false);
+  let tokenInput = $state(null);
+
+  let scan = $state(null); // { checked, total, found, done } while and after a look around
+  let scanStop = null;
+
+  const nameOf = (box) => box.name || box.url.replace(/^https?:\/\//, '');
+
+  async function check() {
+    boxes = knownBoxes();
+    for (const box of boxes) if (!states[box.url]) states[box.url] = 'checking';
+    await Promise.all(
+      boxes.map(async (box) => {
+        states[box.url] = (await probeBox(box.url)) ? 'up' : 'down';
+      }),
+    );
+  }
+
+  onMount(() => {
+    check();
+    const timer = setInterval(check, CHECK_EVERY_MS);
+    return () => {
+      clearInterval(timer);
+      scanStop?.abort();
+    };
+  });
+
+  async function connectTo(box) {
+    if (connecting) return;
+    connecting = box.url;
+    error = '';
+    try {
+      await store.connect(box.url, box.token);
+    } catch (err) {
+      error = `${nameOf(box)}: ${err?.message || 'could not connect'}`;
+      states[box.url] = 'down';
+    }
+    connecting = '';
+  }
+
+  function forget(box) {
+    forgetKnownBox(box.url);
+    boxes = knownBoxes();
+  }
+
+  async function submit(e) {
+    e.preventDefault();
+    if (busy) return;
+    busy = true;
+    error = '';
+    try {
+      await store.connect(url, token);
+      token = '';
+    } catch (err) {
+      error = err?.message || 'Could not connect';
+    }
+    busy = false;
+  }
+
+  async function look() {
+    scanStop?.abort();
+    const stop = new AbortController();
+    scanStop = stop;
+    scan = { checked: 0, total: 0, found: [], done: false };
+    const found = await scanForBoxes((checked, total, soFar) => {
+      if (!stop.signal.aborted) scan = { checked, total, found: soFar, done: false };
+    }, stop.signal);
+    if (scanStop === stop) scan = { ...scan, found, done: true };
+  }
+
+  function stopLooking() {
+    scanStop?.abort();
+    scan = scan ? { ...scan, done: true } : null;
+  }
+
+  /** A found box needs its token: put its address in the form and wait there. */
+  function use(found) {
+    const known = boxes.find((b) => b.url === found);
+    if (known) return connectTo(known);
+    url = found;
+    formOpen = true;
+    requestAnimationFrame(() => tokenInput?.focus());
+  }
+</script>
+
+<div class="mx-auto w-full max-w-xl space-y-4">
+  {#if down}
+    <p class="micro border border-chiral/40 bg-chiral-dim px-4 py-3 text-chiral" role="alert">THE BOX THIS DEVICE IS CONNECTED TO IS NOT ANSWERING</p>
+  {/if}
+
+  {#if boxes.length}
+    <section aria-label="Your boxes">
+      <div class="mb-2 flex items-center justify-between">
+        <p class="micro text-text-faint">YOUR BOXES</p>
+        <button class="micro expo t-hover flex items-center gap-1.5 text-text-faint hover:text-white" onclick={check} aria-label="Check again"><RefreshCw class="h-3.5 w-3.5" />CHECK AGAIN</button>
+      </div>
+      <ul class="border border-hairline">
+        {#each boxes as box (box.url)}
+          {@const state = states[box.url] || 'checking'}
+          <li class="flex items-center gap-3 border-b border-hairline-faint px-3 py-3 last:border-0">
+            <span class="grid h-9 w-9 shrink-0 place-items-center border border-hairline {state === 'up' ? 'text-live' : 'text-text-faint'}">
+              {#if state === 'checking'}<LoaderCircle class="h-4 w-4 animate-spin" />{:else}<Server class="h-4 w-4" strokeWidth={1.75} />{/if}
+            </span>
+            <div class="min-w-0 flex-1">
+              <p class="truncate text-[14px] font-semibold text-white">{nameOf(box)}</p>
+              <p class="micro truncate {state === 'up' ? 'text-live' : 'text-text-faint'}">{state === 'up' ? 'ANSWERING' : state === 'down' ? 'NOT ANSWERING' : 'CHECKING'}</p>
+              <p class="truncate text-[11px] text-text-faint">{#if box.name}{box.url.replace(/^https?:\/\//, '')}{/if}{#if box.name && box.last}{' · '}{/if}{#if box.last}last connected {fmtDate(box.last).toLowerCase()}{/if}</p>
+            </div>
+            {#if store.boxUrl === box.url && !down}
+              <span class="micro shrink-0 text-bridge">CONNECTED</span>
+            {:else}
+              <button class="micro expo t-hover h-10 shrink-0 bg-chiral px-3.5 font-bold text-black hover:brightness-110 disabled:opacity-40" onclick={() => connectTo(box)} disabled={!!connecting}>
+                {connecting === box.url ? 'CONNECTING' : 'CONNECT'}
+              </button>
+            {/if}
+            <button class="expo t-hover shrink-0 p-2 text-text-faint hover:text-white" onclick={() => forget(box)} aria-label="Forget {nameOf(box)}" title="Forget this box and its token"><X class="h-4 w-4" /></button>
+          </li>
+        {/each}
+      </ul>
+      {#if boxes.some((b) => states[b.url] === 'down')}
+        <p class="mt-2 text-[12px] leading-relaxed text-text-dim">{NOT_ANSWERING}</p>
+      {/if}
+    </section>
+  {/if}
+
+  {#if error}<p class="text-[13px] text-chiral" role="alert">{error}</p>{/if}
+
+  <div class="grid gap-2 sm:grid-cols-2">
+    <button
+      class="expo t-hover flex h-12 items-center justify-center gap-2 font-bold {boxes.length ? 'border border-hairline text-white hover:border-chiral/60' : 'bg-chiral text-black hover:brightness-110'}"
+      onclick={() => (formOpen = !formOpen)}
+      aria-expanded={formOpen}
+    >
+      <Plus class="h-4 w-4" strokeWidth={2.25} /><span class="micro font-bold">{boxes.length ? 'CONNECT TO ANOTHER CASTLE' : 'CONNECT TO A CASTLE'}</span>
+    </button>
+    {#if canScan()}
+      <button class="expo t-hover flex h-12 items-center justify-center gap-2 border border-hairline text-white hover:border-bridge/60 disabled:opacity-40" onclick={look} disabled={!!scan && !scan.done}>
+        <Radar class="h-4 w-4 text-bridge" strokeWidth={1.75} /><span class="micro font-bold">LOOK FOR A CASTLE ON THIS NETWORK</span>
+      </button>
+    {/if}
+  </div>
+
+  {#if formOpen}
+    <form class="space-y-3 border border-hairline p-4" onsubmit={submit}>
+      <label class="block">
+        <span class="micro mb-1.5 block text-text-faint">BOX ADDRESS</span>
+        <input bind:value={url} type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" class="expo t-hover h-11 w-full border border-hairline bg-white/[0.03] px-3 text-[14px] text-white focus:border-chiral/60 focus:outline-none" />
+      </label>
+      <label class="block">
+        <span class="micro mb-1.5 block text-text-faint">BOX TOKEN</span>
+        <input bind:this={tokenInput} bind:value={token} type="password" autocomplete="off" spellcheck="false" placeholder="printed when the box starts" class="expo t-hover h-11 w-full border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
+      </label>
+      <button type="submit" disabled={busy} class="expo t-hover micro h-11 w-full bg-chiral font-bold text-black hover:brightness-110 disabled:opacity-50">{busy ? 'CONNECTING' : 'CONNECT'}</button>
+    </form>
+  {/if}
+
+  {#if scan}
+    <div class="border border-hairline p-4" role="status">
+      {#if !scan.done}
+        <div class="flex items-center gap-3">
+          <LoaderCircle class="h-4 w-4 shrink-0 animate-spin text-bridge" />
+          <p class="micro flex-1 text-text-dim">ASKED {scan.checked} OF {scan.total} ADDRESSES</p>
+          <button class="micro expo t-hover border border-hairline px-2.5 py-1.5 text-text-dim hover:text-white" onclick={stopLooking}>STOP</button>
+        </div>
+        <div class="mt-3 h-0.5 w-full bg-white/[0.08]"><div class="h-full bg-bridge" style:width="{scan.total ? (scan.checked / scan.total) * 100 : 0}%"></div></div>
+      {/if}
+      {#each scan.found as found (found)}
+        <div class="mt-3 flex items-center gap-3">
+          <Server class="h-4 w-4 shrink-0 text-live" strokeWidth={1.75} />
+          <p class="min-w-0 flex-1 truncate text-[13px] text-white">A Castle at {found.replace(/^https?:\/\//, '')}</p>
+          <button class="micro expo t-hover h-9 shrink-0 border border-chiral/60 px-3 font-bold text-chiral hover:bg-chiral hover:text-black" onclick={() => use(found)}>USE</button>
+        </div>
+      {/each}
+      {#if scan.done && !scan.found.length}
+        <p class="text-[13px] leading-relaxed text-text-dim">
+          No Castle answered on this network. A box set up the safe way listens only on its own computer and is reached through a tunnel, so a look around cannot find it: connect with its address.
+        </p>
+      {/if}
+    </div>
+  {/if}
+
+  {#if !store.isDemo}
+    <p class="text-center text-[12px] text-text-faint">No box yet? <button class="text-bridge underline" onclick={() => store.setDemo(true)}>Look around with sample data</button>.</p>
+  {/if}
+</div>

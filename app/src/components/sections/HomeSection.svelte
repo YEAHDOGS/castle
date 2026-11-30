@@ -6,7 +6,7 @@
 <script>
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
-  import { House, IdCard, Tv } from '@lucide/svelte';
+  import { IdCard, Tv } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { tv, setTv } from '../../lib/tv.svelte.js';
@@ -14,7 +14,7 @@
   import { fmtSize } from '../../lib/format.js';
   import { itemIn, reducedMotion } from '../../lib/motion.js';
   import SectionFrame from '../SectionFrame.svelte';
-  import Notice from '../Notice.svelte';
+  import ConnectPanel from '../ConnectPanel.svelte';
   import SpecCard from '../SpecCard.svelte';
 
   const HOME = 'home';
@@ -207,11 +207,13 @@
   tag={store.isDemo ? 'SAMPLE DATA' : ''}
 >
   {#if !source}
-    <Notice icon={House} title="NO BOX CONNECTED">
-      Home shows a Castle box at a glance. Connect to one from Storage, or switch to
-      <span class="text-bridge">Demo</span> at the top to see it with sample data.
-    </Notice>
+    <!-- no box: the way in comes first -->
+    <div class="py-2 md:py-6"><ConnectPanel /></div>
   {:else}
+    {#if problem && !vitals}
+      <!-- the box this device remembers does not answer: say so, with the ways to reach one -->
+      <div class="mb-4"><ConnectPanel down /></div>
+    {/if}
     <div class="mb-3 grid gap-3 md:grid-cols-2">
       {#if up}
         <div class="uptime hud-corners glass flex flex-wrap items-end justify-between gap-x-6 gap-y-2 px-5 py-4">
