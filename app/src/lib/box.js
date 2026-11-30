@@ -69,12 +69,16 @@ const LAST_IN_RANGE = 254;
 
 /** @returns {{ url: string, token: string, name: string, last: number }[]} the newest first */
 export function knownBoxes() {
+  let list = [];
   try {
-    const list = JSON.parse(localStorage.getItem(BOXES_KEY)) || [];
-    return list.filter((b) => b?.url && b?.token).sort((a, b) => (b.last || 0) - (a.last || 0));
+    list = (JSON.parse(localStorage.getItem(BOXES_KEY)) || []).filter((b) => b?.url && b?.token);
   } catch {
-    return [];
+    /* a list that cannot be read is an empty one */
   }
+  // A box connected to before this list existed is in it all the same.
+  const current = readBox();
+  if (current && !list.some((b) => b.url === current.url)) list.push({ ...current, name: '', last: 0 });
+  return list.sort((a, b) => (b.last || 0) - (a.last || 0));
 }
 
 function saveBoxes(list) {

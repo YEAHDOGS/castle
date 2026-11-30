@@ -5,6 +5,9 @@
 // build replaces one file on the `latest` release, so "newer" means that file was uploaded
 // after this build was made. The answer comes from GitHub's public release list; nothing
 // about this device or its box is sent.
+//
+// "Not now" is remembered on the device under DISMISSED_KEY as the time that build was
+// published, so the notice stays away until a build newer than the one turned down is out.
 
 import { isDesktopApp } from './box.js';
 
@@ -21,6 +24,11 @@ const isAndroidApp = () => isDesktopApp() && /Android/i.test(navigator.userAgent
 class Update {
   /** { url, published } when a newer build is out and has not been dismissed. */
   ready = $state(null);
+  /**
+   * How an install that was started is going: { state, got, total, why }. state is
+   * downloading, installing, confirm (Android is asking) or failed. Null when none is.
+   */
+  progress = $state(null);
 
   async check() {
     if (!BUILT || !isAndroidApp()) return;
@@ -37,9 +45,23 @@ class Update {
     }
   }
 
-  /** Starts the download. Android's own installer takes over once it is on the phone. */
+  /**
+   * Installs the newer build without leaving the app: the app's shell downloads it and
+   * hands it to Android's installer (scripts/android-shell.mjs). A shell too old to do
+   * that sends the download to the phone's browser instead.
+   */
   install() {
     if (!this.ready) return;
+    if (!window.CastleShell?.update) return this.installOutside();
+    this.progress = { state: 'downloading', got: 0, total: 0, why: '' };
+    window.__castleUpdate = (said) => (this.progress = said);
+    window.CastleShell.update(this.ready.url);
+  }
+
+  /** The old way, kept for when the in-app install fails: the browser downloads the file. */
+  installOutside() {
+    if (!this.ready) return;
+    this.progress = null;
     if (window.CastleShell?.open) window.CastleShell.open(this.ready.url);
     else window.open(this.ready.url, '_blank', 'noopener');
   }
@@ -53,6 +75,7 @@ class Update {
       /* storage blocked: it will ask again next start */
     }
     this.ready = null;
+    this.progress = null;
   }
 
   /** Checks now and every few hours. Returns the function that stops it. */

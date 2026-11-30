@@ -5,15 +5,22 @@
 // method that script writes) and before the build (.github/workflows/android.yml).
 // By hand, in that order:   node scripts/android-share.mjs && node scripts/android-shell.mjs
 //
-// It changes MainActivity.kt, and running it twice changes nothing:
+// It changes MainActivity.kt and AndroidManifest.xml, and running it twice changes nothing:
 //   1. The page is kept clear of the status bar, the navigation bar and a camera cut-out.
 //      The app draws edge to edge, so without this the top bar sits under the clock. The
 //      space behind the bars is Castle's black, with light icons on it.
-//   2. window.CastleShell.open(url) opens an https address outside the app. The update
-//      notice uses it (app/src/lib/update.svelte.js): the phone's browser downloads the new
-//      build and Android's installer takes it from there.
+//   2. window.CastleShell.open(url) opens an https address outside the app.
 //   3. window.CastleShell.openAs(url, type) hands a film or a song to a player app, for a
 //      file the built-in player has no decoder for (app/src/lib/handoff.js).
+//   4. window.CastleShell.update(url) installs a newer build of the app without leaving it
+//      (app/src/lib/update.svelte.js). The file is downloaded into the app's own cache and
+//      handed to Android's installer. Only this app's own release address is accepted, and
+//      Android installs it only if it is signed with the same key as the app running. The
+//      first time, Android asks (and asks once to let Castle install apps); from Android 12
+//      on, later updates need no answer. The page hears how it goes through
+//      window.__castleUpdate({ state, got, total, why }): downloading, installing, confirm
+//      (Android is asking), failed. The manifest gets the two permissions this needs and
+//      the receiver Android reports to.
 
 import { readFileSync, writeFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -24,20 +31,38 @@ const MARK = 'CastleShell';
 const AFTER = 'webView.addJavascriptInterface(CastleShare(this), "CastleShare")';
 
 const IMPORTS = [
+  'android.app.PendingIntent',
+  'android.content.BroadcastReceiver',
+  'android.content.Context',
   'android.content.Intent',
+  'android.content.pm.PackageInstaller',
   'android.graphics.drawable.ColorDrawable',
   'android.net.Uri',
+  'android.os.Build',
   'android.view.ViewGroup',
   'android.webkit.JavascriptInterface',
   'android.webkit.WebView',
   'androidx.core.view.ViewCompat',
   'androidx.core.view.WindowCompat',
   'androidx.core.view.WindowInsetsCompat',
+  'java.io.File',
+  'java.io.FileInputStream',
+  'java.io.FileOutputStream',
+  'java.io.IOException',
+  'java.net.HttpURLConnection',
+  'java.net.URL',
+  'java.util.concurrent.atomic.AtomicBoolean',
+  'org.json.JSONObject',
 ];
+
+const RECEIVER = 'CastleUpdateResult';
+const PERMISSIONS = ['android.permission.REQUEST_INSTALL_PACKAGES', 'android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION'];
 
 const BRIDGE = `
 /** The page's link to the phone itself. See app/scripts/android-shell.mjs. */
-class ${MARK}(private val activity: MainActivity) {
+class ${MARK}(private val activity: MainActivity, private val webView: WebView) {
+  private val busy = AtomicBoolean(false)
+
   /** Opens an https address outside the app, in whatever the phone uses for links. */
   @JavascriptInterface
   fun open(url: String) {
@@ -68,11 +93,104 @@ class ${MARK}(private val activity: MainActivity) {
     }
   }
 
+  // Downloads a newer build of this app and hands it to Android's installer, in the app.
+  @JavascriptInterface
+  fun update(url: String) {
+    if (!url.startsWith(RELEASES) || !busy.compareAndSet(false, true)) return
+    Thread {
+      try {
+        val file = File(activity.cacheDir, "castle-update.apk")
+        download(url, file)
+        tell("installing", 0L, 0L, "")
+        install(file)
+      } catch (e: Exception) {
+        tell("failed", 0L, 0L, e.message ?: "the download did not finish")
+      } finally {
+        busy.set(false)
+      }
+    }.start()
+  }
+
+  private fun download(url: String, file: File) {
+    val link = URL(url).openConnection() as HttpURLConnection
+    link.connectTimeout = TIMEOUT_MS
+    link.readTimeout = TIMEOUT_MS
+    link.instanceFollowRedirects = true
+    try {
+      if (link.responseCode != HttpURLConnection.HTTP_OK) throw IOException("the download answered " + link.responseCode)
+      val total = link.contentLengthLong
+      var got = 0L
+      var told = 0L
+      link.inputStream.use { input ->
+        FileOutputStream(file).use { output ->
+          val buffer = ByteArray(BUFFER_BYTES)
+          while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            output.write(buffer, 0, read)
+            got += read
+            if (got - told >= TOLD_EVERY_BYTES) {
+              told = got
+              tell("downloading", got, total, "")
+            }
+          }
+        }
+      }
+      tell("downloading", got, total, "")
+    } finally {
+      link.disconnect()
+    }
+  }
+
+  // One install session for the whole file. Android checks the signature against the app
+  // that is running and refuses anything signed by another key.
+  private fun install(file: File) {
+    val installer = activity.packageManager.packageInstaller
+    val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+    params.setAppPackageName(activity.packageName)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+    }
+    val id = installer.createSession(params)
+    val session = installer.openSession(id)
+    try {
+      session.openWrite("castle", 0L, file.length()).use { output ->
+        FileInputStream(file).use { input -> input.copyTo(output) }
+        session.fsync(output)
+      }
+      val result = Intent(activity, ${RECEIVER}::class.java)
+      val mutable = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+      val answer = PendingIntent.getBroadcast(activity, id, result, PendingIntent.FLAG_UPDATE_CURRENT or mutable)
+      session.commit(answer.intentSender)
+    } catch (e: Exception) {
+      session.abandon()
+      throw e
+    } finally {
+      session.close()
+    }
+  }
+
+  private fun tell(state: String, got: Long, total: Long, why: String) {
+    val message = JSONObject().put("state", state).put("got", got).put("total", total).put("why", why).toString()
+    activity.runOnUiThread {
+      webView.evaluateJavascript("window.__castleUpdate && window.__castleUpdate(" + message + ")", null)
+    }
+  }
+
   companion object {
     private val GROUND = 0xFF050508.toInt()
+    private const val RELEASES = "https://github.com/YEAHDOGS/castle/releases/download/"
+    private const val TIMEOUT_MS = 30000
+    private const val BUFFER_BYTES = 65536
+    private const val TOLD_EVERY_BYTES = 262144L
+
+    // How the installer's answer reaches the page: set when the page's shell is attached.
+    var said: ((String, String) -> Unit)? = null
 
     fun attach(activity: MainActivity, webView: WebView) {
-      webView.addJavascriptInterface(${MARK}(activity), "${MARK}")
+      val shell = ${MARK}(activity, webView)
+      said = { state, why -> shell.tell(state, 0L, 0L, why) }
+      webView.addJavascriptInterface(shell, "${MARK}")
       activity.window.setBackgroundDrawable(ColorDrawable(GROUND))
       val bars = WindowCompat.getInsetsController(activity.window, webView)
       bars.isAppearanceLightStatusBars = false
@@ -86,6 +204,21 @@ class ${MARK}(private val activity: MainActivity) {
         }
         insets
       }
+    }
+  }
+}
+
+/** Hears from Android how an update went, and shows Android's question when it has one. */
+class ${RECEIVER} : BroadcastReceiver() {
+  override fun onReceive(context: Context, intent: Intent) {
+    val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+    if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+      @Suppress("DEPRECATION")
+      val confirm = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
+      ${MARK}.said?.invoke("confirm", "")
+      context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    } else if (status != PackageInstaller.STATUS_SUCCESS) {
+      ${MARK}.said?.invoke("failed", intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "Android did not install it")
     }
   }
 }
@@ -125,5 +258,20 @@ if (code.includes(MARK)) {
   const afterPackage = pkg.index + pkg[0].length;
   if (missing) code = `${code.slice(0, afterPackage)}\n\n${missing}${code.slice(afterPackage)}`;
   writeFileSync(file, `${code.trimEnd()}\n${BRIDGE}`);
-  console.log('android-shell: insets and the link opener added');
+  console.log('android-shell: insets, the link opener and the updater added');
+}
+
+// The manifest: leave to ask Android to install a file, and the receiver it answers to.
+const manifestFile = path.join(MAIN, 'AndroidManifest.xml');
+const manifest = readFileSync(manifestFile, 'utf8');
+if (manifest.includes(RECEIVER)) {
+  console.log('android-shell: manifest already there');
+} else {
+  const app = manifest.indexOf('<application');
+  const appEnd = manifest.indexOf('</application>');
+  if (app < 0 || appEnd < 0) fail(`no <application> in ${manifestFile}`);
+  const permissions = PERMISSIONS.filter((name) => !manifest.includes(name)).map((name) => `<uses-permission android:name="${name}" />\n    `).join('');
+  const receiver = `    <receiver android:name=".${RECEIVER}" android:exported="false" />\n    `;
+  writeFileSync(manifestFile, manifest.slice(0, app) + permissions + manifest.slice(app, appEnd) + receiver + manifest.slice(appEnd));
+  console.log('android-shell: manifest permissions and receiver added');
 }
