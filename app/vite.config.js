@@ -22,6 +22,8 @@ export default defineConfig(({ mode }) => ({
   // served at castle.dogs.red/demo/: .env.showcase turns VITE_SHOWCASE on (see
   // src/lib/showcase.js), and every address in it starts with /demo/.
   base: mode === 'showcase' ? '/demo/' : '/',
+  // When this build was made, for the installed app to tell a newer one from itself (src/lib/update.svelte.js).
+  define: { __CASTLE_BUILT__: Date.now() },
   // Tauri expects a fixed dev port; the web build works on any static host.
   server: { port: 1420, strictPort: true, watch: { ignored: notWatched } },
   build: {

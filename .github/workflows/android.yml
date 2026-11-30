@@ -1,5 +1,5 @@
 # Android: builds a debug APK you can sideload straight onto a phone.
-# Trigger: push to main, or the "Run workflow" button in the Actions tab.
+# Trigger: a push to master that touches app/, or the "Run workflow" button in the Actions tab.
 # The gen/android project is generated in CI (src-tauri/gen is gitignored).
 #
 # Runner-disk note (2026-09-11): GitHub-hosted runners (~14 GB free) ran out
@@ -67,6 +67,29 @@ jobs:
       # Puts Castle in Android's Share menu, so a link can be sent to it from any app.
       - name: Accept shared links
         run: node scripts/android-share.mjs
+
+      # Keeps the page clear of the status bar and lets the update notice open its download.
+      # After android-share: it adds to the method that script writes.
+      - name: Fit the phone's chrome
+        run: node scripts/android-shell.mjs
+
+      # The sketch mark from the homepage as the app's icon.
+      - name: App icon
+        run: node scripts/android-icon.mjs
+
+      # One signing key for every build, so a new APK installs over the last one. Without
+      # it each runner signs with a throwaway key and Android refuses the update.
+      - name: Signing key
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            mkdir -p "$HOME/.android"
+            echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+            echo "Signing with the repository's key."
+          else
+            echo "::warning::No ANDROID_KEYSTORE_B64 secret: this build is signed with a throwaway key and will not install over another build."
+          fi
 
       - name: Disk check before build
         run: df -h / | tail -1

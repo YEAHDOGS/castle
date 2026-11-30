@@ -9,6 +9,7 @@
   import Avatar from './Avatar.svelte';
   import ModeSwitch from './ModeSwitch.svelte';
   import { SHOWCASE } from '../lib/showcase.js';
+  import { backStep } from '../lib/back.js';
 
   /**
    * title, subtitle: header text. tag: small label beside the title (e.g. SAMPLE DATA).
@@ -18,6 +19,16 @@
    * bare: the body fills the space edge to edge and does not scroll (for an app shown in a frame).
    */
   let { title, subtitle = '', tag = '', items = [], active = null, onselect = () => {}, actions = null, bare = false, children } = $props();
+
+  // Back from any other view of the section lands on its first one; from there it leaves the section.
+  $effect(() =>
+    backStep(() => {
+      const first = items[0]?.id;
+      if (first == null || active == null || active === first) return false;
+      onselect(first);
+      return true;
+    }),
+  );
 </script>
 
 <div class="flex h-app overflow-hidden bg-void text-white">

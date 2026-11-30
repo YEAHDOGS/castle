@@ -1,7 +1,9 @@
-<!-- StorageSection: the drive. Views in the rail, search and New in the bar, files below. -->
+<!-- StorageSection: the drive. Views in the rail, search and New in the bar, files below.
+     On a phone the rail is one row under the bar: the view in use, which opens the list of
+     all of them, with the box, layout and sort controls beside it. -->
 <script>
   import { onMount } from 'svelte';
-  import { HardDrive, Users, History, Star, Trash2, Monitor, Usb, Disc3, MemoryStick, Cloud } from '@lucide/svelte';
+  import { HardDrive, Users, History, Star, Trash2, Monitor, Usb, Disc3, MemoryStick, Cloud, ChevronDown } from '@lucide/svelte';
   import { attachShortcuts } from '../../lib/keys.js';
   import { store } from '../../lib/store.svelte.js';
   import { fmtSize } from '../../lib/format.js';
@@ -12,6 +14,8 @@
   import ComputerView from '../ComputerView.svelte';
   import BucketDoor from '../BucketDoor.svelte';
   import BucketBar from '../BucketBar.svelte';
+  import DriveControls from '../DriveControls.svelte';
+  import { backStep } from '../../lib/back.js';
   import { hostId } from '../../lib/computer.js';
 
   const VIEWS = [
@@ -54,9 +58,21 @@
   });
 
   function pick(id) {
+    viewsOpen = false;
     if (id.startsWith(DRIVE_ITEM)) store.openHost(id.slice(DRIVE_ITEM.length));
     else store.setView(id);
   }
+
+  // The phone's list of views: closed until its row is tapped, and Back closes it.
+  let viewsOpen = $state(false);
+  const current = $derived(views.find((v) => v.id === active) || views[0]);
+  $effect(() =>
+    backStep(() => {
+      if (!viewsOpen) return false;
+      viewsOpen = false;
+      return true;
+    }),
+  );
 
   let stats = $state({ used: 0, quota: 1 });
   let bucketUsage = $state(null); // { used, objects, quota, complete } while the bucket is open
@@ -100,8 +116,40 @@
     <Sidebar items={views} {active} onselect={pick} footer={meter} />
   </div>
 
-  <div class="flex min-w-0 flex-1 flex-col pb-16 md:pb-0">
+  <div class="flex min-w-0 flex-1 flex-col">
     <TopBar />
+    <!-- phone: the view in use, which opens the list of views; then box, layout and sort -->
+    <div class="flex shrink-0 items-center gap-2 border-b border-hairline-faint px-3 py-2 md:hidden" data-tour="tabs">
+      <button
+        class="expo t-hover flex h-10 min-w-0 flex-1 items-center gap-2 border px-3 transition-colors {viewsOpen ? 'border-chiral/70' : 'border-hairline'}"
+        onclick={() => (viewsOpen = !viewsOpen)}
+        aria-expanded={viewsOpen}
+        aria-controls="drive-views"
+      >
+        {#if current}
+          {@const Icon = current.icon}
+          <Icon class="h-4 w-4 shrink-0 text-chiral" strokeWidth={1.75} />
+          <span class="micro truncate text-white">{current.label.toUpperCase()}</span>
+        {/if}
+        <ChevronDown class="ml-auto h-4 w-4 shrink-0 text-text-faint transition-transform {viewsOpen ? 'rotate-180' : ''}" strokeWidth={1.75} />
+      </button>
+      <DriveControls />
+    </div>
+    {#if viewsOpen}
+      <nav id="drive-views" class="max-h-[60vh] shrink-0 overflow-y-auto border-b border-hairline bg-black/60 md:hidden" aria-label="Drive views">
+        {#each views as item (item.id)}
+          {@const Icon = item.icon}
+          <button
+            class="expo t-hover flex w-full items-center gap-3 py-3.5 pr-4 text-left transition-colors {item.indent ? 'pl-10' : 'pl-4'} {active === item.id ? 'text-chiral' : 'text-text-dim'}"
+            onclick={() => pick(item.id)}
+            aria-current={active === item.id ? 'page' : undefined}
+          >
+            <Icon class="h-4 w-4 shrink-0" strokeWidth={1.75} />
+            <span class="micro truncate">{item.label.toUpperCase()}</span>
+          </button>
+        {/each}
+      </nav>
+    {/if}
     <Breadcrumbs />
     {#if store.atComputerTop}
       <ComputerView />
@@ -113,22 +161,3 @@
     {/if}
   </div>
 </div>
-
-<!-- phone tab rail -->
-<nav class="glass fixed inset-x-0 bottom-[var(--strip)] z-40 flex border-x-0 border-b-0 md:hidden" aria-label="Drive views" data-tour="tabs">
-  {#each offered as item (item.id)}
-    {@const Icon = item.icon}
-    {@const active = store.view === item.id}
-    <button
-      class="expo t-hover relative flex flex-1 flex-col items-center gap-1 py-2.5 transition-colors {active ? 'text-chiral' : 'text-text-faint'}"
-      onclick={() => store.setView(item.id)}
-      aria-current={active ? 'page' : undefined}
-    >
-      <Icon class="h-5 w-5" strokeWidth={1.75} />
-      <span class="micro" style="font-size: 8px">{item.short.toUpperCase()}</span>
-      {#if active}
-        <span class="absolute top-0 h-[2px] w-8 bg-chiral"></span>
-      {/if}
-    </button>
-  {/each}
-</nav>

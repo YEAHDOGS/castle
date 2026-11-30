@@ -34,6 +34,8 @@
   import Tour from './components/tour/Tour.svelte';
   import { SHOWCASE } from './lib/showcase.js';
   import { watchForShares } from './lib/share.js';
+  import { watchBack } from './lib/back.js';
+  import UpdateNotice from './components/UpdateNotice.svelte';
 
   const SECTION_VIEWS = { home: HomeSection, storage: StorageSection, ai: AiSection, arcade: ArcadeSection, theater: TheaterSection, comms: CommsSection, contacts: ContactsSection, links: LinksSection, clones: ClonesSection, phoenix: PhoenixSection, network: NetworkSection, security: SecuritySection, settings: SettingsSection };
   const Section = $derived(SECTION_VIEWS[shell.section] || StorageSection);
@@ -45,7 +47,12 @@
     }
     store.init(); // no login wall: straight into the drive
     fullScreen.listen();
-    return watchForShares();
+    const stopShares = watchForShares();
+    const stopBack = watchBack();
+    return () => {
+      stopShares?.();
+      stopBack();
+    };
   });
 </script>
 
@@ -63,6 +70,7 @@
 <ConnectModal />
 <AskDialog />
 <Toasts />
+<UpdateNotice />
 <PadHints />
 <TvStrip />
 {#if SHOWCASE}<ShowcaseBanner />{/if}
