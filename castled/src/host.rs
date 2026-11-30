@@ -11,9 +11,14 @@
 //!     moved from here.
 //!   * Delete sends things to the Recycle Bin (the bin on Linux); "delete forever" is its
 //!     own call.
+//!   * Every folder has a type (see rules.rs) that says whether things may be added to it
+//!     and whether what is in it may be changed. A sealed folder is view only.
+//!
+//! Favourites are Castle's own note about a file, kept in the vault's private folder, so a
+//! file in a sealed folder can be a favourite: nothing is written beside it.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -23,8 +28,9 @@ use std::{
 use axum::http::StatusCode;
 use serde::Serialize;
 
-use crate::{ApiError, ApiResult, drives::is_within};
+use crate::{ApiError, ApiResult, drives::is_within, rules::Rules};
 
+const STARS_FILE: &str = "host-stars.json";
 /// A listing stops here so one enormous folder cannot stall the box.
 const MAX_LISTED: usize = 50_000;
 const MAX_PATH_LEN: usize = 4096;
@@ -51,6 +57,10 @@ pub struct HostNode {
     /// A link to somewhere else (a symlink, or a Windows junction).
     pub link: bool,
     pub read_only: bool,
+    /// A folder's type: sealed, add or open (rules.rs). On a file, the type of its folder.
+    pub rule: &'static str,
+    /// A favourite.
+    pub starred: bool,
 }
 
 fn refused(msg: &str) -> ApiError {
@@ -148,6 +158,9 @@ pub struct Host {
     keep_out: PathBuf,
     /// One list of names per drive that has been searched (see `search`).
     names: Arc<Mutex<HashMap<PathBuf, Names>>>,
+    rules: Arc<Rules>,
+    /// The favourites, by whole path.
+    stars: Mutex<BTreeSet<String>>,
 }
 
 /// A search looks through this many names at most; a drive with more is searched in part.
@@ -268,9 +281,11 @@ fn matching<'a>(list: &'a [Named], under: &Path, words: &[String]) -> Vec<&'a Na
 }
 
 impl Host {
-    pub fn new(vault: &Path) -> Self {
+    pub fn new(vault: &Path, rules: Arc<Rules>) -> Self {
         let vault = vault.canonicalize().unwrap_or_else(|_| vault.to_path_buf());
-        Self { keep_out: crate::plain_path(&vault.join(crate::META_DIR)), vault: crate::plain_path(&vault), names: Arc::default() }
+        let keep_out = crate::plain_path(&vault.join(crate::META_DIR));
+        let stars = std::fs::read(keep_out.join(STARS_FILE)).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+        Self { keep_out, vault: crate::plain_path(&vault), names: Arc::default(), rules, stars: Mutex::new(stars) }
     }
 
     /// The vault's folder on this computer, so "../" from My Drive lands beside it.
@@ -280,7 +295,7 @@ impl Host {
 
     /// Where a path really leads once links are followed: the path itself when it does not
     /// exist yet, under wherever its nearest existing folder leads.
-    fn real(path: &Path) -> PathBuf {
+    pub fn real(path: &Path) -> PathBuf {
         let mut rest = Vec::new();
         let mut at = path;
         loop {
@@ -321,7 +336,9 @@ impl Host {
         Ok(())
     }
 
-    fn node(&self, path: &Path, meta: &std::fs::Metadata) -> HostNode {
+    /// `around` is the type of the folder the item is in, when the caller has it already
+    /// (a listing asks once for the whole folder).
+    fn node(&self, path: &Path, meta: &std::fs::Metadata, around: Option<crate::rules::Kind>) -> HostNode {
         let link = meta.file_type().is_symlink();
         // A link shows as what it leads to; a broken one as an empty file.
         let target = if link { std::fs::metadata(path).ok() } else { None };
@@ -332,8 +349,12 @@ impl Host {
             None => text_of(path).trim_end_matches(['\\', '/']).to_string(),
         };
         let name = if name.is_empty() { "/".to_string() } else { name };
+        let rule = if is_dir { self.rules.kind_of(path) } else { around.unwrap_or_else(|| self.rules.kind_of(path.parent().unwrap_or(path))) };
+        let id = text_of(path);
         HostNode {
-            id: text_of(path),
+            starred: self.stars.lock().is_ok_and(|stars| stars.contains(&id)),
+            rule: rule.name(),
+            id,
             kind: if is_dir { "folder" } else { "file" },
             parent_id: path.parent().map(text_of).unwrap_or_default(),
             mime: if is_dir { String::new() } else { mime_guess::from_path(path).first_or_octet_stream().to_string() },
@@ -348,12 +369,57 @@ impl Host {
 
     pub fn stat(&self, path: &Path) -> ApiResult<HostNode> {
         self.guard(path)?;
-        Ok(self.node(path, &std::fs::symlink_metadata(path)?))
+        Ok(self.node(path, &std::fs::symlink_metadata(path)?, None))
+    }
+
+    /// The type of a folder: what may be done inside it.
+    pub fn rule(&self, folder: &Path) -> ApiResult<crate::rules::Kind> {
+        self.guard(folder)?;
+        Ok(self.rules.kind_of(folder))
+    }
+
+    /// Makes a file or folder a favourite, or stops it being one.
+    pub fn star(&self, path: &Path) -> ApiResult<HostNode> {
+        self.guard(path)?;
+        std::fs::symlink_metadata(path)?;
+        {
+            let mut stars = self.stars.lock().map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "favourites are unavailable".into()))?;
+            let id = text_of(path);
+            if !stars.remove(&id) {
+                stars.insert(id);
+            }
+            let tmp = self.keep_out.join(format!("{STARS_FILE}.tmp"));
+            std::fs::write(&tmp, serde_json::to_vec(&*stars).unwrap_or_default())?;
+            std::fs::rename(tmp, self.keep_out.join(STARS_FILE))?;
+        }
+        self.stat(path)
+    }
+
+    /// What a copy needs checked before it starts: each item may be read, the folder may be
+    /// added to, and no folder is being copied into itself.
+    pub fn copy_plan(&self, items: &[PathBuf], target: &Path) -> ApiResult<()> {
+        self.guard(target)?;
+        if !std::fs::metadata(target)?.is_dir() {
+            return Err(ApiError::not_found());
+        }
+        self.rules.may_add(target)?;
+        if items.is_empty() {
+            return Err(ApiError::bad("nothing to copy"));
+        }
+        for item in items {
+            self.guard(item)?;
+            std::fs::symlink_metadata(item)?;
+            if is_within(target, item) || is_within(&Self::real(target), &Self::real(item)) {
+                return Err(ApiError::bad("a folder cannot be copied into itself"));
+            }
+        }
+        Ok(())
     }
 
     /// What is in a folder. An entry the system will not describe is left out, not fatal.
     pub fn list(&self, path: &Path) -> ApiResult<Vec<HostNode>> {
         self.guard(path)?;
+        let around = Some(self.rules.kind_of(path));
         let mut out = Vec::new();
         for entry in std::fs::read_dir(path)?.flatten() {
             if out.len() >= MAX_LISTED {
@@ -364,7 +430,7 @@ impl Host {
                 continue;
             }
             let Ok(meta) = entry.metadata() else { continue };
-            out.push(self.node(&child, &meta));
+            out.push(self.node(&child, &meta, around));
         }
         Ok(out)
     }
@@ -404,7 +470,7 @@ impl Host {
             return Ok(Found { ready: true, names: list.len(), more: false, results: Vec::new() });
         }
         let found = matching(&list, under, &words);
-        let results = found.iter().take(MAX_FOUND).filter_map(|n| std::fs::symlink_metadata(&n.path).ok().map(|meta| self.node(&n.path, &meta))).collect();
+        let results = found.iter().take(MAX_FOUND).filter_map(|n| std::fs::symlink_metadata(&n.path).ok().map(|meta| self.node(&n.path, &meta, None))).collect();
         Ok(Found { ready: true, names: list.len(), more: found.len() > MAX_FOUND, results })
     }
 
@@ -426,6 +492,7 @@ impl Host {
         if !std::fs::metadata(parent)?.is_dir() {
             return Err(ApiError::not_found());
         }
+        self.rules.may_add(parent)?;
         Ok(parent.to_path_buf())
     }
 
@@ -441,6 +508,7 @@ impl Host {
             return Err(ApiError::bad("invalid name"));
         }
         self.guard_structure(path)?;
+        self.rules.may_change(path)?;
         std::fs::symlink_metadata(path)?;
         let parent = path.parent().ok_or_else(|| ApiError::bad("invalid path"))?;
         let dst = parent.join(name);
@@ -462,9 +530,11 @@ impl Host {
     pub fn move_to(&self, path: &Path, target: &Path) -> ApiResult<HostNode> {
         self.guard_structure(path)?;
         self.guard(target)?;
+        self.rules.may_change(path)?;
         if !std::fs::metadata(target)?.is_dir() {
             return Err(ApiError::not_found());
         }
+        self.rules.may_add(target)?;
         if is_within(target, path) {
             return Err(ApiError::bad("a folder cannot be moved into itself"));
         }
@@ -491,6 +561,7 @@ impl Host {
     /// To the Recycle Bin, from where it can be put back with the system's own tools.
     pub fn recycle(&self, path: &Path) -> ApiResult<()> {
         self.guard_structure(path)?;
+        self.rules.may_change(path)?;
         std::fs::symlink_metadata(path)?;
         trash::delete(path).map_err(|e| {
             eprintln!("[castled] recycle failed: {e}");
@@ -500,6 +571,7 @@ impl Host {
 
     pub fn delete(&self, path: &Path) -> ApiResult<()> {
         self.guard_structure(path)?;
+        self.rules.may_change(path)?;
         remove(path)?;
         Ok(())
     }
@@ -579,6 +651,65 @@ mod tests {
         dir
     }
 
+    /// A host with no folder types file: everything is open.
+    fn host_at(dir: &Path) -> Host {
+        Host::new(&dir.join("vault"), Arc::new(Rules::open(None, &dir.join("vault"))))
+    }
+
+    #[test]
+    fn a_sealed_folder_can_be_read_and_starred_and_nothing_else() {
+        let dir = scratch().canonicalize().map(|d| crate::plain_path(&d)).unwrap();
+        for sub in ["archive/album", "inbox", "open"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(dir.join("archive/album/photo.jpg"), b"jpg").unwrap();
+        std::fs::write(dir.join("inbox/kept.txt"), b"kept").unwrap();
+        std::fs::write(dir.join("open/loose.txt"), b"loose").unwrap();
+        let file = dir.join("folders.json");
+        let types = serde_json::json!({ "default": "sealed", "folders": [
+            { "path": dir.join("archive"), "type": "sealed" },
+            { "path": dir.join("inbox"), "type": "add" },
+            { "path": dir.join("open"), "type": "open" },
+        ] });
+        std::fs::write(&file, serde_json::to_vec(&types).unwrap()).unwrap();
+        let host = Host::new(&dir.join("vault"), Arc::new(Rules::open(Some(file), &dir.join("vault"))));
+        let photo = dir.join("archive/album/photo.jpg");
+
+        // Sealed: listed, read and starred; never added to, renamed, moved, binned or deleted.
+        let listed = host.list(&dir.join("archive/album")).unwrap();
+        assert_eq!((listed[0].name.as_str(), listed[0].rule, listed[0].starred), ("photo.jpg", "sealed", false));
+        assert!(host.readable_file(&photo).is_ok());
+        assert!(host.star(&photo).unwrap().starred, "a favourite is Castle's note, not a change to the file");
+        assert!(host.list(&dir.join("archive/album")).unwrap()[0].starred);
+        assert!(!host.star(&photo).unwrap().starred);
+        assert!(host.mkdir(&dir.join("archive/album"), "new").is_err());
+        assert!(host.folder_for_new(&dir.join("archive"), "upload.jpg").is_err());
+        assert!(host.rename(&photo, "renamed.jpg").is_err());
+        assert!(host.move_to(&photo, &dir.join("open")).is_err(), "moving out would remove it");
+        assert!(host.recycle(&photo).is_err());
+        assert!(host.delete(&dir.join("archive/album")).is_err());
+        assert_eq!(std::fs::read(&photo).unwrap(), b"jpg");
+
+        // Copying out of it is reading; copying into it is not allowed.
+        assert!(host.copy_plan(&[photo.clone()], &dir.join("open")).is_ok());
+        assert!(host.copy_plan(&[dir.join("open/loose.txt")], &dir.join("archive")).is_err());
+        assert!(host.copy_plan(&[dir.join("open")], &dir.join("open")).is_err(), "into itself");
+
+        // Add only: takes new things, keeps what it has.
+        assert_eq!(host.rule(&dir.join("inbox")).unwrap().name(), "add");
+        assert!(host.mkdir(&dir.join("inbox"), "2026").is_ok());
+        assert!(host.move_to(&dir.join("open/loose.txt"), &dir.join("inbox")).is_ok());
+        assert!(host.rename(&dir.join("inbox/kept.txt"), "changed.txt").is_err());
+        assert!(host.delete(&dir.join("inbox/loose.txt")).is_err());
+        assert!(host.move_to(&dir.join("inbox/kept.txt"), &dir.join("open")).is_err());
+
+        // Open: all hands.
+        std::fs::write(dir.join("open/a.txt"), b"a").unwrap();
+        assert!(host.rename(&dir.join("open/a.txt"), "b.txt").is_ok());
+        assert!(host.delete(&dir.join("open/b.txt")).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn only_whole_plain_paths_are_accepted() {
         let bad: &[&str] = if cfg!(windows) {
@@ -612,7 +743,7 @@ mod tests {
     #[test]
     fn the_vaults_private_folder_stays_out_of_reach() {
         let dir = scratch();
-        let host = Host::new(&dir.join("vault"));
+        let host = host_at(&dir);
         let vault = dir.join("vault");
         // Not listed...
         let names: Vec<String> = host.list(&vault).unwrap().into_iter().map(|n| n.name).collect();
@@ -629,7 +760,7 @@ mod tests {
     #[test]
     fn the_vault_and_drives_cannot_be_pulled_out_from_under_the_box() {
         let dir = scratch();
-        let host = Host::new(&dir.join("vault"));
+        let host = host_at(&dir);
         assert!(host.delete(&dir.join("vault")).is_err());
         assert!(host.delete(&dir).is_err(), "the folder holding the vault");
         assert!(host.rename(&dir.join("vault"), "elsewhere").is_err());
@@ -641,7 +772,7 @@ mod tests {
     #[test]
     fn files_are_made_renamed_moved_and_deleted() {
         let dir = scratch();
-        let host = Host::new(&dir.join("vault"));
+        let host = host_at(&dir);
         let made = host.mkdir(&dir, "Work").unwrap();
         assert_eq!(made.kind, "folder");
         assert_eq!(host.mkdir(&dir, "Work").unwrap().name, "Work (2)", "nothing is overwritten");
@@ -663,7 +794,7 @@ mod tests {
     #[test]
     fn a_case_only_rename_works_where_names_ignore_case() {
         let dir = scratch();
-        let host = Host::new(&dir.join("vault"));
+        let host = host_at(&dir);
         std::fs::write(dir.join("readme.txt"), b"x").unwrap();
         assert_eq!(host.rename(&dir.join("readme.txt"), "README.txt").unwrap().name, "README.txt");
         let _ = std::fs::remove_dir_all(dir);

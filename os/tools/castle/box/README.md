@@ -23,6 +23,7 @@ almost nothing out, and a daily update window that undoes itself when it breaks 
 /var/lib/castle/vault            the vault used when no drive is chosen
 /var/lib/castle/state            which drive holds the vault
 /srv/castle/drives/<name>        one folder per mounted drive; the vault is <drive>/Castle
+/etc/castle/folders.json         what may be done in each folder (below)
 /var/lib/castle-update/incoming  drop castled, web.tgz and SHA256SUMS here for the next window
 /var/log/castle-update/          one log per window
 ```
@@ -32,6 +33,39 @@ Incoming connections are firewalld's job: its `block` zone with only `ssh` allow
 other devices reach it through an SSH tunnel or `tailscale serve --bg 8787`, never a port on
 the home network. The daemon refuses requests that arrive under a name it was not given,
 so the published name goes in `CASTLE_NAMES` in `castle.service`.
+
+## Folder types
+
+Every folder Castle shows has a type that says what may be done inside it:
+
+| Type | New files | Rename, move, delete |
+|---|---|---|
+| `sealed` | no | no |
+| `add` | yes | no |
+| `open` | yes | yes |
+
+A folder takes the type of the nearest folder above it that has one, so naming one folder
+covers everything in it, and a folder deeper down can be given its own. Viewing, playing,
+downloading, starring and copying out work everywhere: a star is Castle's own note, kept in
+the vault, and nothing is written beside the file.
+
+`folders.json` here is the box's list: everything is sealed unless named, the storage drive
+is sealed, and `/srv/castle/drives/data/Open` is the one place where everything goes. The
+vault (My Drive) is open unless the file names it. Install it as root:
+
+```sh
+install -d -m 755 /etc/castle
+install -m 644 -o root -g root folders.json /etc/castle/folders.json
+install -d -o castle -g castledata -m 2775 /srv/castle/drives/data/Open
+```
+
+Castle reads the file and has no call that changes it, and `ProtectSystem=strict` keeps the
+daemon from writing to `/etc`. So a stolen Castle token cannot unseal anything: changing a
+type takes root on the box. An edit is picked up within a couple of seconds, with no
+restart. A file that cannot be read seals everything outside the vault.
+
+A sealed type is Castle's own refusal. The storage drive is also mounted read-only and
+write-protected by udev, which holds even if Castle is wrong.
 
 ## What is tested and what is not
 

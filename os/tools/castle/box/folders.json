@@ -1,0 +1,7 @@
+{
+  "default": "sealed",
+  "folders": [
+    { "path": "/srv/castle/drives/bigship", "type": "sealed" },
+    { "path": "/srv/castle/drives/data/Open", "type": "open" }
+  ]
+}

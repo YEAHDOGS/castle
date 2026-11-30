@@ -13,6 +13,12 @@ import { HOST_ROOT, COMPUTER_NAME, isHostId, hostTrail, hostParent, hostPath } f
 const SEARCH_AGAIN_MS = 2000;
 // A folder that answers faster than this shows no loading line at all.
 const LOADING_SHOWN_AFTER_MS = 300;
+// What may be done in a folder nobody has given a type: everything.
+const OPEN_RULE = { rule: 'open', add: true, change: true };
+const SEALED_SAYS = 'This folder is sealed: it can be viewed, and nothing in it can be changed.';
+const ADD_ONLY_SAYS = 'This folder only takes new files: what is in it cannot be changed or removed.';
+// How often a running copy is asked how far it is.
+const JOBS_EVERY_MS = 1000;
 import { isBucketId, bucketTrail } from './bucket.js';
 import { SHOWCASE, REFUSED, onRefused, refused } from './showcase.js';
 
@@ -31,13 +37,14 @@ const BUCKET_DISCONNECT = 'Disconnect this bucket? Its files stay where they are
 const GUARDED_ACTIONS = [
   'newFolder', 'commitRename', 'trashSelection', 'restoreSelection', 'deleteForeverSelection',
   'toggleStar', 'moveSelection', 'uploadFiles', 'setView', 'openNode', 'goUp', 'goToCrumb', 'setQuery',
-  'climb', 'openHost', 'speedTest',
+  'climb', 'openHost', 'speedTest', 'copySelection', 'starSelection',
 ];
 // The showcase (see showcase.js) refuses these before they start: no rename box opens, no
 // file picker appears, nothing is half done. The adapter refuses the same calls as well.
 const SHOWCASE_REFUSED = [
   'newFolder', 'startRename', 'trashSelection', 'restoreSelection', 'deleteForeverSelection',
   'toggleStar', 'moveSelection', 'uploadFiles', 'speedTest', 'connect', 'disconnect',
+  'copySelection', 'starSelection', 'openPicker',
 ];
 function readPrefs() {
   try {
@@ -75,6 +82,15 @@ class DriveStore {
   /** A line under "Results for": the box is still reading the drive, or there are more results than shown. */
   searchNote = $state('');
   searchAgain = null;
+  /** What may be done in the open folder: its type (sealed, add, open) and what that allows. */
+  rule = $state(OPEN_RULE);
+  /** Picking several things by tapping (a phone has no Ctrl key): on after a long press. */
+  selecting = $state(false);
+  /** The "where to?" list for a move or a copy: { mode: 'move' | 'copy', ids }. */
+  picker = $state(null);
+  /** Copies the box is making or has just finished. */
+  jobs = $state([]);
+  jobsTimer = null;
   /** A view is being read from the box; `loadingSlow` once that has taken long enough to say so. */
   loading = $state(false);
   loadingSlow = $state(false);
@@ -295,6 +311,8 @@ class DriveStore {
 
   compareNodes(a, b) {
     if (this.view === 'recent') return b.modified - a.modified;
+    // Starred things come first in their folder, whatever the sort.
+    if (!!a.starred !== !!b.starred) return a.starred ? -1 : 1;
     const dir = this.sortDir;
     if (this.sortKey === 'name') {
       if (a.kind !== b.kind) return a.kind === 'folder' ? -1 : 1;
@@ -327,8 +345,9 @@ class DriveStore {
       if (run === this.refreshRun && this.loading) this.loadingSlow = true;
     }, LOADING_SHOWN_AFTER_MS);
     let items;
+    let rule = OPEN_RULE;
     try {
-      items = await this.readView();
+      [items, rule] = await Promise.all([this.readView(), this.readRule()]);
     } finally {
       if (run === this.refreshRun) {
         this.loading = false;
@@ -339,6 +358,7 @@ class DriveStore {
     if (run !== this.refreshRun) return;
     items.sort(this.compareNodes.bind(this));
     this.items = items;
+    this.rule = rule;
     this.shown = { view: this.view, path: this.path, query: this.query };
     // drop selection/focus for nodes that vanished
     const ids = new Set(items.map((i) => i.id));
@@ -379,6 +399,31 @@ class DriveStore {
       this.query = this.shown.query;
     }
     return true;
+  }
+
+  /** The open folder's type. A view that is not one folder (Recent, a search) leaves it to the box. */
+  async readRule() {
+    if (!this.browsing || this.query.trim() || typeof this.adapter.folderRule !== 'function') return OPEN_RULE;
+    try {
+      return await this.adapter.folderRule(this.cwd.id);
+    } catch {
+      return OPEN_RULE; // an older box knows no types: it allows what it always did
+    }
+  }
+
+  /** New things may be put in the open folder. */
+  get canAdd() {
+    return this.rule.add;
+  }
+
+  /** What is in the open folder may be renamed, moved or removed. */
+  get canChange() {
+    return this.rule.change;
+  }
+
+  /** Why a change was not started, in the folder's own words. */
+  whyNot() {
+    return this.rule.rule === 'add' ? ADD_ONLY_SAYS : SEALED_SAYS;
   }
 
   async readView() {
@@ -632,6 +677,18 @@ class DriveStore {
     this.selected.clear();
     this.focusId = null;
     this.selAnchor = null;
+    this.selecting = false;
+  }
+
+  /** Starts picking by tapping, with `id` picked first: a long press on a phone. */
+  startSelecting(id) {
+    this.selecting = true;
+    this.menu = null;
+    if (id) {
+      this.selected.add(id);
+      this.focusId = id;
+      this.selAnchor = id;
+    }
   }
 
   /** Moves focus through the files. Returns false at the edge (nothing that way), so
@@ -721,6 +778,7 @@ class DriveStore {
   async newFolder() {
     if (this.atComputerTop) return this.toast('Open a drive first');
     if (this.atBucketDoor) return this.toast(NO_BUCKET);
+    if (!this.canAdd) return this.toast(SEALED_SAYS);
     const node = await this.adapter.createFolder('New folder', this.cwd.id);
     this.query = '';
     await this.refresh();
@@ -731,8 +789,9 @@ class DriveStore {
 
   startRename(id = this.focusId) {
     if (!id) return;
-    this.renamingId = id;
     this.menu = null;
+    if (this.browsing && !this.canChange) return this.toast(this.whyNot());
+    this.renamingId = id;
   }
 
   async commitRename(id, name) {
@@ -761,6 +820,7 @@ class DriveStore {
   async trashSelection() {
     const ids = this.targets();
     if (!ids.length) return;
+    if (this.browsing && !this.canChange) return this.toast(this.whyNot());
     if (isBucketId(ids[0])) return this.deleteForeverSelection(); // a bucket has no trash
     for (const id of ids) await this.adapter.trash(id);
     this.clearSelection();
@@ -803,13 +863,94 @@ class DriveStore {
     if (node) this.toast(node.starred ? 'Starred' : 'Unstarred');
   }
 
+  /** Stars everything picked; when all of it is starred already, unstars it. */
+  async starSelection() {
+    const picked = this.items.filter((i) => this.targets().includes(i.id));
+    if (!picked.length) return;
+    const allStarred = picked.every((i) => i.starred);
+    for (const item of picked) {
+      if (!!item.starred === allStarred) await this.adapter.toggleStar(item.id);
+    }
+    this.menu = null;
+    await this.refresh();
+    this.toast(allStarred ? 'Unstarred' : picked.length > 1 ? `${picked.length} starred` : 'Starred');
+  }
+
   async moveSelection(targetFolderId) {
     const ids = this.targets();
     if (!ids.length) return;
     for (const id of ids) await this.adapter.move(id, targetFolderId);
     this.clearSelection();
     await this.refresh();
-    this.toast('Moved');
+    this.toast(ids.length > 1 ? `${ids.length} moved` : 'Moved');
+  }
+
+  /** Opens the "where to?" list for what is picked. */
+  openPicker(mode) {
+    const ids = this.targets();
+    this.menu = null;
+    if (!ids.length) return;
+    if (mode === 'move' && this.browsing && !this.canChange) return this.toast(this.whyNot());
+    this.picker = { mode, ids };
+  }
+
+  /** The folder chosen in the "where to?" list. */
+  async pickedFolder(targetFolderId) {
+    const mode = this.picker?.mode;
+    this.picker = null;
+    if (mode === 'move') await this.moveSelection(targetFolderId);
+    else if (mode === 'copy') await this.copySelection(targetFolderId);
+  }
+
+  /** Starts a copy on the box and follows it until it ends. */
+  async copySelection(targetFolderId) {
+    const ids = this.targets();
+    if (!ids.length) return;
+    const job = await this.adapter.copy(ids, targetFolderId);
+    this.clearSelection();
+    this.jobs = [job, ...this.jobs.filter((j) => j.id !== job.id)];
+    this.toast(ids.length > 1 ? `Copying ${ids.length} items` : 'Copying');
+    this.followJobs();
+  }
+
+  /** Asks the box about its copies once a second, only while one is running. */
+  followJobs() {
+    clearTimeout(this.jobsTimer);
+    this.jobsTimer = setTimeout(async () => {
+      let jobs;
+      try {
+        jobs = await this.adapter.jobs();
+      } catch {
+        return; // the box went away: its copies are its own business now
+      }
+      const wasRunning = new Set(this.jobs.filter((j) => j.state === 'running').map((j) => j.id));
+      this.jobs = jobs;
+      for (const job of jobs) {
+        if (!wasRunning.has(job.id) || job.state === 'running') continue;
+        if (job.state === 'done') this.toast(`Copied ${job.name} to ${job.to}`);
+        else if (job.state === 'failed') this.toast(job.error || 'The copy failed');
+        else this.toast('Copy stopped');
+        if (this.browsing) this.refresh().catch(() => {});
+      }
+      if (jobs.some((j) => j.state === 'running')) this.followJobs();
+    }, JOBS_EVERY_MS);
+  }
+
+  async stopJob(id) {
+    try {
+      await this.adapter.jobStop(id);
+    } catch (err) {
+      this.toast(err?.message || GENERIC_ERROR);
+    }
+  }
+
+  /** Saves every picked file to this device. Folders are left out: they have no download yet. */
+  downloadSelection() {
+    const files = this.items.filter((i) => this.targets().includes(i.id) && i.kind === 'file');
+    this.menu = null;
+    if (!files.length) return this.toast('Pick files to download: a folder cannot be downloaded yet');
+    for (const file of files) this.adapter.download(file);
+    this.toast(files.length > 1 ? `Downloading ${files.length} files` : 'Downloading');
   }
 
   async uploadFiles(fileList) {
@@ -817,6 +958,7 @@ class DriveStore {
     if (!files.length) return;
     if (this.atComputerTop) return this.toast('Open a drive first');
     if (this.atBucketDoor) return this.toast(NO_BUCKET);
+    if (!this.canAdd) return this.toast(SEALED_SAYS);
     // A song or a film takes a while to reach a provider: the bucket bar counts what is on its way.
     const toBucket = isBucketId(this.cwd.id);
     if (toBucket) this.uploading += files.length;
@@ -855,13 +997,14 @@ class DriveStore {
 
   /** Something of the drive's own is open over the files: Connect, the menu, a preview, a rename, New. */
   get hasOverlay() {
-    return !!(this.connectOpen || this.menu || this.previewId || this.renamingId || this.newMenuOpen);
+    return !!(this.connectOpen || this.menu || this.previewId || this.renamingId || this.newMenuOpen || this.picker);
   }
 
   /** Esc priority: menu → preview → rename → new-menu → selection.
       Returns false when there was nothing to close or clear. */
   escape() {
     if (this.connectOpen) { this.connectOpen = false; return true; }
+    if (this.picker) { this.picker = null; return true; }
     if (this.menu) { this.closeMenu(); return true; }
     if (this.previewId) { this.closePreview(); return true; }
     if (this.renamingId) { this.cancelRename(); return true; }

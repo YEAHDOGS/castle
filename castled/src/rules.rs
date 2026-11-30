@@ -1,0 +1,266 @@
+//! Folder types: what may be done inside each folder.
+//!
+//! Every folder Castle shows has one of three types:
+//!   * sealed: view only. Nothing in it can be added, changed, renamed, moved or removed.
+//!   * add: new files and folders may be put in. What is there cannot be changed or removed.
+//!   * open: everything is allowed.
+//!
+//! A folder has the type of the nearest folder above it that was given one, so naming one
+//! folder covers everything inside it, and a folder deeper down can be given its own.
+//!
+//! The types come from a file the box is pointed at when it starts (--folder-types). Castle
+//! only ever reads that file: there is no call that changes it, so a stolen token cannot
+//! unseal a folder. On a Castle box the file belongs to the administrator and the daemon
+//! cannot write to it; changing a type means being at the box.
+//!
+//! ```json
+//! { "default": "sealed",
+//!   "folders": [ { "path": "/srv/castle/drives/bigship", "type": "sealed" },
+//!                { "path": "/srv/castle/drives/data/Open", "type": "open" } ] }
+//! ```
+//!
+//! With no file, everything is open, as it was before folders had types. The vault is open
+//! unless the file names it. A file that is named and cannot be read seals everything
+//! outside the vault, so a typing mistake never unseals anything.
+//!
+//! A path is judged where it is written and where it really leads (through links), and the
+//! stricter of the two wins: a link inside an open folder does not open what it points at.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{Duration, Instant, SystemTime},
+};
+
+use axum::http::StatusCode;
+use serde::Deserialize;
+
+use crate::{ApiError, ApiResult, drives::is_within};
+
+/// How often the file is looked at again for a change.
+const LOOK_AGAIN: Duration = Duration::from_secs(2);
+const SEALED_SAYS: &str = "This folder is sealed: it can be viewed, and nothing in it can be changed.";
+const ADD_ONLY_SAYS: &str = "This folder only takes new files: what is in it cannot be changed or removed.";
+
+/// Ordered from the strictest: of two answers, the smaller is the one that holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Sealed,
+    Add,
+    Open,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sealed => "sealed",
+            Self::Add => "add",
+            Self::Open => "open",
+        }
+    }
+
+    /// May something new be put in a folder of this type?
+    pub fn adds(self) -> bool {
+        self != Self::Sealed
+    }
+
+    /// May what is in it be renamed, moved away or removed?
+    pub fn changes(self) -> bool {
+        self == Self::Open
+    }
+}
+
+#[derive(Deserialize)]
+struct FileEntry {
+    path: PathBuf,
+    #[serde(rename = "type")]
+    kind: Kind,
+}
+
+#[derive(Deserialize)]
+struct FileShape {
+    #[serde(default = "open")]
+    default: Kind,
+    #[serde(default)]
+    folders: Vec<FileEntry>,
+}
+
+fn open() -> Kind {
+    Kind::Open
+}
+
+struct Table {
+    default: Kind,
+    folders: Vec<(PathBuf, Kind)>,
+}
+
+struct Loaded {
+    table: Table,
+    stamp: Option<SystemTime>,
+    looked: Instant,
+}
+
+pub struct Rules {
+    file: Option<PathBuf>,
+    vault: PathBuf,
+    loaded: Mutex<Loaded>,
+}
+
+impl Rules {
+    /// `file` is the folder types file, if the box was given one; `vault` is always open
+    /// unless the file says otherwise.
+    pub fn open(file: Option<PathBuf>, vault: &Path) -> Self {
+        let vault = crate::plain_path(&vault.canonicalize().unwrap_or_else(|_| vault.to_path_buf()));
+        let (table, stamp) = read(file.as_deref(), &vault);
+        Self { file, vault, loaded: Mutex::new(Loaded { table, stamp, looked: Instant::now() }) }
+    }
+
+    /// The type of the folder at `path`: what may be done inside it.
+    pub fn kind_of(&self, path: &Path) -> Kind {
+        let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        if self.file.is_some() && loaded.looked.elapsed() > LOOK_AGAIN {
+            loaded.looked = Instant::now();
+            let stamp = self.file.as_deref().and_then(|f| std::fs::metadata(f).ok()).and_then(|m| m.modified().ok());
+            if stamp != loaded.stamp {
+                let (table, stamp) = read(self.file.as_deref(), &self.vault);
+                loaded.table = table;
+                loaded.stamp = stamp;
+            }
+        }
+        let written = lookup(&loaded.table, path);
+        let real = crate::host::Host::real(path);
+        if real == path { written } else { written.min(lookup(&loaded.table, &real)) }
+    }
+
+    /// Refuses unless something new may be put in `folder`.
+    pub fn may_add(&self, folder: &Path) -> ApiResult<()> {
+        if self.kind_of(folder).adds() { Ok(()) } else { Err(refused(SEALED_SAYS)) }
+    }
+
+    /// Refuses unless `item` may be renamed, moved away or removed: that is up to the
+    /// folder it is in.
+    pub fn may_change(&self, item: &Path) -> ApiResult<()> {
+        match self.kind_of(item.parent().unwrap_or(item)) {
+            Kind::Open => Ok(()),
+            Kind::Add => Err(refused(ADD_ONLY_SAYS)),
+            Kind::Sealed => Err(refused(SEALED_SAYS)),
+        }
+    }
+}
+
+fn refused(msg: &str) -> ApiError {
+    ApiError(StatusCode::FORBIDDEN, msg.into())
+}
+
+/// The nearest folder above `path` (or `path` itself) that has a type; else the default.
+fn lookup(table: &Table, path: &Path) -> Kind {
+    table
+        .folders
+        .iter()
+        .filter(|(folder, _)| is_within(path, folder))
+        .max_by_key(|(folder, _)| folder.components().count())
+        .map_or(table.default, |(_, kind)| *kind)
+}
+
+fn read(file: Option<&Path>, vault: &Path) -> (Table, Option<SystemTime>) {
+    let Some(file) = file else { return (Table { default: Kind::Open, folders: Vec::new() }, None) };
+    let stamp = std::fs::metadata(file).ok().and_then(|m| m.modified().ok());
+    let shape = std::fs::read(file).ok().and_then(|raw| serde_json::from_slice::<FileShape>(&raw).ok());
+    let mut table = match shape {
+        Some(shape) => Table { default: shape.default, folders: shape.folders.into_iter().map(|e| (crate::plain_path(&e.path), e.kind)).collect() },
+        None => {
+            eprintln!("[castled] the folder types file could not be read ({}): everything outside the vault is sealed until it can", file.display());
+            Table { default: Kind::Sealed, folders: Vec::new() }
+        }
+    };
+    if !table.folders.iter().any(|(folder, _)| folder == vault) {
+        table.folders.push((vault.to_path_buf(), Kind::Open));
+    }
+    (table, stamp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("castled-rules-{}", crate::random_hex(6)));
+        for sub in ["vault", "archive/open-part/deep", "archive/photos", "inbox", "elsewhere"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        dir.canonicalize().map(|d| crate::plain_path(&d)).unwrap()
+    }
+
+    fn write(dir: &Path, json: &serde_json::Value) -> PathBuf {
+        let file = dir.join("folders.json");
+        std::fs::write(&file, serde_json::to_vec(json).unwrap()).unwrap();
+        file
+    }
+
+    #[test]
+    fn with_no_file_everything_is_open() {
+        let dir = scratch();
+        let rules = Rules::open(None, &dir.join("vault"));
+        assert_eq!(rules.kind_of(&dir.join("elsewhere")), Kind::Open);
+        assert!(rules.may_change(&dir.join("elsewhere/a.txt")).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_folder_has_the_type_of_the_nearest_typed_folder_above_it() {
+        let dir = scratch();
+        let file = write(
+            &dir,
+            &serde_json::json!({ "default": "sealed", "folders": [
+                { "path": dir.join("archive"), "type": "sealed" },
+                { "path": dir.join("archive/open-part"), "type": "open" },
+                { "path": dir.join("inbox"), "type": "add" },
+            ] }),
+        );
+        let rules = Rules::open(Some(file), &dir.join("vault"));
+        assert_eq!(rules.kind_of(&dir.join("archive")), Kind::Sealed);
+        assert_eq!(rules.kind_of(&dir.join("archive/photos")), Kind::Sealed);
+        assert_eq!(rules.kind_of(&dir.join("archive/open-part/deep")), Kind::Open, "a folder inside can have its own type");
+        assert_eq!(rules.kind_of(&dir.join("inbox")), Kind::Add);
+        assert_eq!(rules.kind_of(&dir.join("elsewhere")), Kind::Sealed, "the default");
+        assert_eq!(rules.kind_of(&dir.join("vault/Documents")), Kind::Open, "the vault is open unless named");
+
+        assert!(rules.may_add(&dir.join("archive/photos")).is_err());
+        assert!(rules.may_change(&dir.join("archive/photos/a.jpg")).is_err());
+        assert!(rules.may_add(&dir.join("inbox")).is_ok(), "an add-only folder takes new files");
+        assert!(rules.may_change(&dir.join("inbox/new.jpg")).is_err(), "and lets nothing in it change");
+        assert!(rules.may_change(&dir.join("archive/open-part/x.txt")).is_ok());
+        assert!(rules.may_change(&dir.join("archive/open-part")).is_err(), "the open folder itself sits in a sealed one");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_seals_everything_but_the_vault() {
+        let dir = scratch();
+        let file = dir.join("folders.json");
+        std::fs::write(&file, b"{ not json").unwrap();
+        let rules = Rules::open(Some(file), &dir.join("vault"));
+        assert_eq!(rules.kind_of(&dir.join("elsewhere")), Kind::Sealed);
+        assert_eq!(rules.kind_of(&dir.join("vault")), Kind::Open);
+        let missing = Rules::open(Some(dir.join("nothing-here.json")), &dir.join("vault"));
+        assert_eq!(missing.kind_of(&dir.join("inbox")), Kind::Sealed);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_an_open_folder_does_not_open_what_it_leads_to() {
+        let dir = scratch();
+        let file = write(
+            &dir,
+            &serde_json::json!({ "default": "open", "folders": [ { "path": dir.join("archive"), "type": "sealed" } ] }),
+        );
+        std::os::unix::fs::symlink(dir.join("archive/photos"), dir.join("elsewhere/shortcut")).unwrap();
+        let rules = Rules::open(Some(file), &dir.join("vault"));
+        assert_eq!(rules.kind_of(&dir.join("elsewhere")), Kind::Open);
+        assert_eq!(rules.kind_of(&dir.join("elsewhere/shortcut")), Kind::Sealed);
+        assert!(rules.may_add(&dir.join("elsewhere/shortcut")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

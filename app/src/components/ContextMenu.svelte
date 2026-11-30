@@ -1,6 +1,6 @@
 <!-- ContextMenu: right-click actions. Pops at the cursor, expo-out. -->
 <script>
-  import { FolderOpen, PenLine, Star, StarOff, Download, Trash2, RotateCcw, XOctagon, Link2 } from '@lucide/svelte';
+  import { FolderOpen, PenLine, Star, StarOff, Download, Trash2, RotateCcw, XOctagon, Link2, FolderInput, Copy, CheckCheck } from '@lucide/svelte';
   import { scale, fade } from 'svelte/transition';
   import { store } from '../lib/store.svelte.js';
   import { isHostId } from '../lib/computer.js';
@@ -51,27 +51,26 @@
       rows.push({ label: 'Delete forever', hint: 'DEL', icon: XOctagon, danger: true, fn: () => store.deleteForeverSelection() });
       return rows;
     }
-    // A file on the computer: no stars, and a delete goes to the system's bin.
+    // What the folder's type allows: a sealed one offers no rename, move or delete.
+    const canChange = !store.browsing || store.canChange;
+    const canCopy = typeof store.adapter.copy === 'function';
+    const many = store.selected.size > 1 ? ` ${store.selected.size}` : '';
+    const rows = [{ label: node.kind === 'folder' ? 'Open' : 'Preview', icon: FolderOpen, fn: () => store.openNode(node) }];
+    if (canChange) rows.push({ label: 'Rename', hint: 'F2', icon: PenLine, fn: () => store.startRename(node.id) });
+    rows.push(node.starred ? { label: 'Unstar', icon: StarOff, fn: () => store.toggleStar(node.id) } : { label: 'Star', icon: Star, fn: () => store.toggleStar(node.id) });
+    if (canCopy) rows.push({ label: `Copy${many} to…`, icon: Copy, fn: () => store.openPicker('copy') });
+    if (canChange) rows.push({ label: `Move${many} to…`, icon: FolderInput, fn: () => store.openPicker('move') });
+    if (node.kind === 'file') rows.push({ label: 'Download', icon: Download, fn: () => (store.selected.size > 1 ? store.downloadSelection() : store.download(node.id)) });
+    rows.push({ label: 'Pick several', icon: CheckCheck, fn: () => store.startSelecting(node.id) });
+    if (!canChange) return rows;
+    // A file on the computer goes to the system's bin; one in My Drive to Castle's Trash.
     if (isHostId(node.id)) {
-      const rows = [
-        { label: node.kind === 'folder' ? 'Open' : 'Preview', icon: FolderOpen, fn: () => store.openNode(node) },
-        { label: 'Rename', hint: 'F2', icon: PenLine, fn: () => store.startRename(node.id) },
-      ];
-      if (node.kind === 'file') rows.push({ label: 'Download', icon: Download, fn: () => store.download(node.id) });
       rows.push({ label: `Move to ${store.binName.replace(/^the /, '')}`, hint: 'DEL', icon: Trash2, danger: true, fn: () => store.trashSelection() });
       rows.push({ label: 'Delete forever', icon: XOctagon, danger: true, fn: () => store.deleteForeverSelection() });
       return rows;
     }
-    const base = [
-      { label: node.kind === 'folder' ? 'Open' : 'Preview', icon: FolderOpen, fn: () => store.openNode(node) },
-      { label: 'Rename', hint: 'F2', icon: PenLine, fn: () => store.startRename(node.id) },
-      node.starred
-        ? { label: 'Unstar', icon: StarOff, fn: () => store.toggleStar(node.id) }
-        : { label: 'Star', icon: Star, fn: () => store.toggleStar(node.id) },
-    ];
-    if (node.kind === 'file') base.push({ label: 'Download', icon: Download, fn: () => store.download(node.id) });
-    base.push({ label: 'Move to Trash', hint: 'DEL', icon: Trash2, danger: true, fn: () => store.trashSelection() });
-    return base;
+    rows.push({ label: 'Move to Trash', hint: 'DEL', icon: Trash2, danger: true, fn: () => store.trashSelection() });
+    return rows;
   });
 </script>
 

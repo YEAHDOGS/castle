@@ -65,11 +65,16 @@
     if (dy > SWIPE_PX && dy > Math.abs(dx)) music.expanded = false;
   }
 
-  // The controller hints move up over the bar.
+  // The controller hints move up over the bar, and lists leave room for it (--music).
+  const BAR_ROOM = '3.9rem';
   $effect(() => {
     if (!music.active) return;
     input.lift = true;
-    return () => (input.lift = false);
+    document.documentElement.style.setProperty('--music', BAR_ROOM);
+    return () => {
+      input.lift = false;
+      document.documentElement.style.removeProperty('--music');
+    };
   });
 
   // The lock screen's own seek bar follows the song.

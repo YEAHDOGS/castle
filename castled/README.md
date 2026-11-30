@@ -26,6 +26,7 @@ app's Connect screen (the server icon in the top bar).
 | `--places` a folder whose subfolders the vault may be moved to from the app | none | `CASTLE_PLACES` |
 | `--state` a folder outside the vault where that choice is kept (goes with `--places`) | none | `CASTLE_STATE_DIR` |
 | `--names` other names the box answers to while it listens on this computer only, comma separated: the address a tunnel such as `tailscale serve` publishes it at | none | `CASTLE_NAMES` |
+| `--folder-types` a file saying which folders are sealed (view only), add only, or open. Without it every folder is open. Castle only reads it: see `src/rules.rs` | none | `CASTLE_FOLDER_TYPES` |
 
 ## Run it in Docker
 

@@ -15,6 +15,9 @@ Environment=CASTLE_BIND=127.0.0.1:8787
 # The name a tunnel publishes the box at, e.g. box.example.ts.net (from: tailscale status).
 #Environment=CASTLE_NAMES=
 Environment=CASTLE_WEB_DIR=/opt/castle/web
+# What may be done in each folder (sealed, add only, open). Root owns the file and the daemon
+# cannot write to /etc, so a folder's type changes only at the box, never through Castle.
+Environment=CASTLE_FOLDER_TYPES=/etc/castle/folders.json
 ExecStart=/opt/castle/bin/castled
 # always: a desktop app that connects through a tunnel asks the box to stop when it closes.
 Restart=always

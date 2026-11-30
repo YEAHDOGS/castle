@@ -1,7 +1,14 @@
 <!-- FileBrowser: grid/list, selection, inline rename, drag-drop upload.
-     Keyed by view+folder so folder drill-ins play a directional view-swap. -->
+     Keyed by view+folder so folder drill-ins play a directional view-swap.
+
+     With a mouse: a click picks, a double click opens, a right click is the menu.
+     With a finger: a tap opens, and a long press starts picking; after that every tap adds
+     or removes one, and the bar along the bottom (SelectionBar) says what can be done.
+
+     A folder shows its type when it is not open to everything: a lock for sealed, a page
+     with a plus for add only. -->
 <script>
-  import { Folder, File, FileText, Image as ImageIcon, Music, Film, Archive, Star, CloudOff, CornerLeftUp, Link2, Play } from '@lucide/svelte';
+  import { Folder, File, FileText, Image as ImageIcon, Music, Film, Archive, Star, CloudOff, CornerLeftUp, Link2, Play, Lock, FilePlus2, Check } from '@lucide/svelte';
   import { fly } from 'svelte/transition';
   import { flip } from 'svelte/animate';
   import { store } from '../lib/store.svelte.js';
@@ -61,6 +68,58 @@
     store.commitRename(node.id, value);
   }
 
+  // ---- a finger: tap to open, long press to start picking ----
+  const LONG_PRESS_MS = 450;
+  const MOVED_PX = 10;
+  let byTouch = false; // what the last press was made with
+  let press = null; // { timer, x, y, long } while a finger is down on a file
+
+  function pressDown(e, node) {
+    byTouch = e.pointerType === 'touch';
+    endPress();
+    if (!byTouch || store.renamingId) return;
+    const held = { x: e.clientX, y: e.clientY, long: false, timer: 0 };
+    held.timer = setTimeout(() => {
+      held.long = true;
+      if (store.selecting) store.select(node.id, true);
+      else store.startSelecting(node.id);
+      navigator.vibrate?.(12);
+    }, LONG_PRESS_MS);
+    press = held;
+  }
+
+  function pressMove(e) {
+    if (press && !press.long && Math.hypot(e.clientX - press.x, e.clientY - press.y) > MOVED_PX) endPress();
+  }
+
+  function endPress() {
+    if (!press) return;
+    clearTimeout(press.timer);
+    if (!press.long) press = null; // a long press is remembered until its click arrives
+  }
+
+  function tap(e, node) {
+    e.stopPropagation();
+    if (byTouch) {
+      const wasLong = press?.long;
+      press = null;
+      if (wasLong) return; // the long press already picked it
+      if (store.selecting) store.select(node.id, true);
+      else store.openNode(node);
+      return;
+    }
+    e.currentTarget.focus({ preventScroll: true });
+    // With picking on (from the menu), a plain click adds or removes, as a tap does.
+    store.select(node.id, store.selecting || e.ctrlKey || e.metaKey, e.shiftKey);
+  }
+
+  function menuFor(e, node) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (byTouch) return; // a long press is picking, not the menu
+    store.openMenu(e.clientX, e.clientY, node.id);
+  }
+
   function climb(e) {
     e.stopPropagation();
     store.climb();
@@ -111,12 +170,12 @@
   data-kb
   tabindex="-1"
   onkeydown={handleDriveKey}
-  class="relative min-h-0 flex-1 overflow-y-auto px-4 py-4 outline-none md:px-6"
+  class="relative min-h-0 flex-1 overflow-y-auto px-4 pt-4 outline-none md:px-6 {store.selecting ? 'pb-40' : 'pb-[calc(1rem+var(--music,0px))]'}"
   ondragenter={onDragEnter}
   ondragleave={onDragLeave}
   ondragover={(e) => e.preventDefault()}
   ondrop={onDrop}
-  onclick={() => { if (!store.renamingId) store.clearSelection(); }}
+  onclick={() => { if (!store.renamingId && !store.selecting) store.clearSelection(); }}
   role="listbox"
   aria-label="Files"
   aria-multiselectable="true"
@@ -155,9 +214,13 @@
               onkeydown={(e) => { if (handleDriveKey(e)) e.stopPropagation(); }}
               in:fly={itemIn(i)}
               animate:flip={reducedMotion() ? { duration: 0 } : { duration: 320, easing: expoOut }}
-              onclick={(e) => { e.stopPropagation(); e.currentTarget.focus({ preventScroll: true }); store.select(node.id, e.ctrlKey || e.metaKey, e.shiftKey); }}
-              ondblclick={() => store.openNode(node)}
-              oncontextmenu={(e) => { e.preventDefault(); e.stopPropagation(); store.openMenu(e.clientX, e.clientY, node.id); }}
+              onpointerdown={(e) => pressDown(e, node)}
+              onpointermove={pressMove}
+              onpointerup={endPress}
+              onpointercancel={() => { endPress(); press = null; }}
+              onclick={(e) => tap(e, node)}
+              ondblclick={() => { if (!byTouch && !store.selecting) store.openNode(node); }}
+              oncontextmenu={(e) => menuFor(e, node)}
               class="expo t-hover group relative cursor-pointer border bg-white/[0.02] transition-all
                 {selected ? 'border-chiral/70 bg-chiral-dim/40' : 'border-hairline hover:border-white/20 hover:bg-white/[0.04]'}
                 {focused ? 'hud-focus' : ''} {node.hidden ? 'opacity-55' : ''}"
@@ -179,8 +242,16 @@
                     />
                   </div>
                 {/if}
-                {#if node.starred}
+                {#if store.selecting}
+                  <!-- picking: every file shows whether it is in -->
+                  <span class="absolute right-2 top-2 grid h-5 w-5 place-items-center border {selected ? 'border-chiral bg-chiral text-black' : 'border-white/50 bg-black/50'}">{#if selected}<Check class="h-3.5 w-3.5" strokeWidth={3} />{/if}</span>
+                {:else if node.starred}
                   <Star class="absolute right-2 top-2 h-3.5 w-3.5 fill-chiral text-chiral" />
+                {/if}
+                {#if node.kind === 'folder' && node.rule === 'sealed'}
+                  <span class="micro absolute bottom-1.5 right-1.5 flex items-center gap-1 bg-black/70 px-1.5 py-0.5 text-text-dim"><Lock class="h-3 w-3" />SEALED</span>
+                {:else if node.kind === 'folder' && node.rule === 'add'}
+                  <span class="micro absolute bottom-1.5 right-1.5 flex items-center gap-1 bg-black/70 px-1.5 py-0.5 text-text-dim"><FilePlus2 class="h-3 w-3" />ADD ONLY</span>
                 {/if}
                 {#if node.shared}
                   <span class="micro absolute left-2 top-2 bg-black/60 px-1.5 py-0.5 text-bridge">LINKED</span>
@@ -239,14 +310,21 @@
               onkeydown={(e) => { if (handleDriveKey(e)) e.stopPropagation(); }}
               in:fly={itemIn(Math.min(i, 8))}
               animate:flip={reducedMotion() ? { duration: 0 } : { duration: 320, easing: expoOut }}
-              onclick={(e) => { e.stopPropagation(); e.currentTarget.focus({ preventScroll: true }); store.select(node.id, e.ctrlKey || e.metaKey, e.shiftKey); }}
-              ondblclick={() => store.openNode(node)}
-              oncontextmenu={(e) => { e.preventDefault(); e.stopPropagation(); store.openMenu(e.clientX, e.clientY, node.id); }}
+              onpointerdown={(e) => pressDown(e, node)}
+              onpointermove={pressMove}
+              onpointerup={endPress}
+              onpointercancel={() => { endPress(); press = null; }}
+              onclick={(e) => tap(e, node)}
+              ondblclick={() => { if (!byTouch && !store.selecting) store.openNode(node); }}
+              oncontextmenu={(e) => menuFor(e, node)}
               class="expo t-hover flex cursor-pointer items-center gap-3 border-b border-hairline-faint px-3 py-2.5 transition-colors last:border-0
                 {selected ? 'bg-chiral-dim/50' : 'hover:bg-white/[0.03]'}
                 {focused ? 'hud-focus' : ''} {node.hidden ? 'opacity-55' : ''}"
               style={selected ? 'box-shadow: inset 2px 0 0 var(--color-chiral)' : ''}
             >
+              {#if store.selecting}
+                <span class="grid h-5 w-5 shrink-0 place-items-center border {selected ? 'border-chiral bg-chiral text-black' : 'border-white/40'}">{#if selected}<Check class="h-3.5 w-3.5" strokeWidth={3} />{/if}</span>
+              {/if}
               <Icon class="h-[18px] w-[18px] shrink-0 {node.kind === 'folder' ? 'text-chiral' : 'text-text-dim'}" strokeWidth={1.75} />
               <div class="min-w-0 flex-1">
                 {#if renaming}
@@ -269,6 +347,7 @@
                   {#if node.where}<p class="truncate text-[11px] text-bridge" title={node.where}>{node.where}</p>{/if}
                 {/if}
               </div>
+              {#if node.kind === 'folder' && node.rule === 'sealed'}<Lock class="h-3.5 w-3.5 shrink-0 text-text-faint" aria-label="Sealed" />{:else if node.kind === 'folder' && node.rule === 'add'}<FilePlus2 class="h-3.5 w-3.5 shrink-0 text-text-faint" aria-label="Add only" />{/if}
               {#if node.starred}<Star class="h-3.5 w-3.5 shrink-0 fill-chiral text-chiral" />{/if}
               <span class="micro hidden w-24 shrink-0 text-right text-text-faint sm:block">{node.modified ? fmtDate(node.modified) : '—'}</span>
               <span class="micro hidden w-20 shrink-0 text-right text-text-faint md:block">

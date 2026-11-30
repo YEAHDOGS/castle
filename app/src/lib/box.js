@@ -26,7 +26,8 @@ const LOCAL_HOSTS = ['127.0.0.1', 'localhost']; // a connect link may only name 
 const HOST_PREVIEWS_PER_FOLDER = 240;
 // Previews are whole files: a few at a time, so a phone on a slow link still gets them one by one.
 const PREVIEWS_AT_ONCE = 3;
-const NO_STARS = 'Stars are for files in My Drive';
+const NO_STARS = 'A bucket has no stars';
+const NO_BUCKET_COPY = 'Copying to or from a bucket is not here yet';
 const NO_MIXING = 'Moving between My Drive, the computer and a bucket is not here yet';
 const NO_BUCKET_TRASH = 'A bucket has no trash';
 const NOT_FOUND = 'not found'; // what the box says for a file that is not there
@@ -149,7 +150,7 @@ export class HttpAdapter extends StorageAdapter {
       ...raw,
       id: hostId(raw.id),
       parentId: raw.parentId ? hostId(raw.parentId) : HOST_ROOT,
-      starred: false,
+      starred: !!raw.starred,
       trashed: false,
       shared: false,
     };
@@ -274,9 +275,52 @@ export class HttpAdapter extends StorageAdapter {
     return this.toNode(await (await this.post('/rename', { id, name })).json());
   }
 
+  /** A star is Castle's own note about a file, so it works in a sealed folder too. */
   async toggleStar(id) {
-    if (isHostId(id) || isBucketId(id)) throw new Error(NO_STARS);
+    if (isBucketId(id)) throw new Error(NO_STARS);
+    if (isHostId(id)) return this.toHostNode(await (await this.post('/host/star', { path: hostPath(id) })).json());
     return this.toNode(await (await this.post('/star', { id })).json());
+  }
+
+  /**
+   * What may be done in a folder: { rule: 'sealed' | 'add' | 'open', add, change }.
+   * `add`: new things may be put in. `change`: what is in it may be renamed, moved or removed.
+   */
+  async folderRule(folderId) {
+    if (isBucketId(folderId)) return { rule: 'open', add: true, change: true };
+    if (folderId === HOST_ROOT) return { rule: 'sealed', add: false, change: false };
+    const route = isHostId(folderId) ? `/host/rules?path=${encodeURIComponent(hostPath(folderId))}` : `/rules?path=${encodeURIComponent(toBoxId(folderId))}`;
+    return (await this.call(route)).json();
+  }
+
+  /** Where a vault item is on the box's own disk, for a copy between My Drive and the computer. */
+  async diskPath(id) {
+    if (isHostId(id)) return hostPath(id);
+    this.disk ||= await this.hostDrives();
+    const inside = toBoxId(id);
+    return inside ? `${this.disk.vault}${this.disk.separator}${inside.split('/').join(this.disk.separator)}` : this.disk.vault;
+  }
+
+  /**
+   * Starts copying items into a folder. The box does it in the background and answers with
+   * a job to follow (see `jobs`). Nothing is written over: a taken name gets " (2)".
+   */
+  async copy(ids, targetFolderId) {
+    if (isBucketId(targetFolderId) || ids.some(isBucketId)) throw new Error(NO_BUCKET_COPY);
+    if (!isHostId(targetFolderId) && !ids.some(isHostId)) {
+      return (await this.post('/copy', { ids, target: toBoxId(targetFolderId) })).json();
+    }
+    const paths = await Promise.all(ids.map((id) => this.diskPath(id)));
+    return (await this.post('/host/copy', { paths, target: await this.diskPath(targetFolderId) })).json();
+  }
+
+  /** Copies that are running or ended a short while ago, the newest first. */
+  async jobs() {
+    return (await this.call('/jobs')).json();
+  }
+
+  async jobStop(id) {
+    await this.post('/jobs/stop', { id });
   }
 
   /** A vault file goes to Castle's Trash; a computer file to the Recycle Bin. */

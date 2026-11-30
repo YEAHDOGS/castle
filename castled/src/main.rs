@@ -24,6 +24,7 @@ mod dns;
 mod docked;
 mod drives;
 mod host;
+mod jobs;
 mod links;
 mod lookup;
 mod media_tags;
@@ -32,6 +33,7 @@ mod phoenix;
 mod places;
 mod presence;
 mod results;
+mod rules;
 mod saves;
 mod script;
 mod security;
@@ -111,6 +113,10 @@ struct AppState {
     /// The rest of this computer, for Storage's "../". None when it is not allowed: the box
     /// can be reached from other machines and was not started with --host-files.
     host: Option<host::Host>,
+    /// What may be done in each folder: sealed, add only or open (see rules.rs).
+    rules: Arc<rules::Rules>,
+    /// Copies running in the background (see jobs.rs).
+    jobs: jobs::Jobs,
     /// The computer's drives, and when each was plugged in.
     drives: drives::Drives,
     /// Films, shows, music, photos and videos from folders on this computer.
@@ -296,6 +302,8 @@ struct Node {
     starred: bool,
     trashed: bool,
     shared: bool,
+    /// A folder's type: sealed, add or open (rules.rs). On a file, the type of its folder.
+    rule: &'static str,
 }
 
 fn millis(t: SystemTime) -> u64 {
@@ -304,7 +312,11 @@ fn millis(t: SystemTime) -> u64 {
 
 fn node_from(st: &AppState, id: &str, meta: &std::fs::Metadata) -> Node {
     let is_dir = meta.is_dir();
+    // A vault path has no links in it (`resolve` refuses them), so where it is written is
+    // where it is.
+    let folder = st.root.join(if is_dir { id } else { parent_of(id) });
     Node {
+        rule: st.rules.kind_of(&folder).name(),
         id: id.to_string(),
         name: name_of(id).to_string(),
         kind: if is_dir { "folder" } else { "file" },
@@ -532,6 +544,7 @@ async fn mkdir(State(st): State<Shared>, Json(b): Json<MkdirBody>) -> ApiResult<
     if !dir.is_dir() {
         return Err(ApiError::not_found());
     }
+    st.rules.may_add(&dir)?;
     let name = free_name(&dir, &b.name);
     std::fs::create_dir(dir.join(&name))?;
     Ok(Json(stat_node(&st, &join_id(&b.parent, &name))?))
@@ -550,6 +563,10 @@ fn relocate(st: &AppState, from: &str, to: &str) -> ApiResult<Node> {
     }
     let src = resolve(&st.root, from)?;
     let dst = resolve(&st.root, to)?;
+    st.rules.may_change(&src)?;
+    if parent_of(from) != parent_of(to) {
+        st.rules.may_add(dst.parent().unwrap_or(&st.root))?;
+    }
     std::fs::symlink_metadata(&src)?;
     if dst.exists() {
         return Err(ApiError::conflict("that name is already taken"));
@@ -593,6 +610,7 @@ async fn trash(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<Sta
         return Err(ApiError::bad("invalid path"));
     }
     let src = resolve(&st.root, &b.id)?;
+    st.rules.may_change(&src)?;
     std::fs::symlink_metadata(&src)?;
     let key = random_hex(16);
     let slot = trash_dir(&st).join(&key);
@@ -623,6 +641,7 @@ async fn restore(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<J
         parent.clear();
     }
     let dir = resolve(&st.root, &parent)?;
+    st.rules.may_add(&dir)?;
     let final_name = free_name(&dir, name);
     std::fs::rename(trash_dir(&st).join(key).join(name), dir.join(&final_name))?;
     forget_trash(&st, key);
@@ -642,6 +661,7 @@ async fn delete(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<St
         return Err(ApiError::bad("invalid path"));
     }
     let path = resolve(&st.root, &b.id)?;
+    st.rules.may_change(&path)?;
     if std::fs::symlink_metadata(&path)?.is_dir() {
         std::fs::remove_dir_all(&path)?;
     } else {
@@ -683,6 +703,7 @@ async fn upload(
     if !dir.is_dir() {
         return Err(ApiError::not_found());
     }
+    st.rules.may_add(&dir)?;
     let tmp_dir = st.root.join(META_DIR).join("tmp");
     tokio::fs::create_dir_all(&tmp_dir).await?;
     let tmp = tmp_dir.join(random_hex(16));
@@ -706,6 +727,54 @@ async fn file(State(st): State<Shared>, Query(q): Query<PathQuery>, headers: Hea
     }
     let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
     Ok(stream::file(&path, headers.get(header::RANGE), &mime, stream::Offer::Download).await?)
+}
+
+/// What may be done in a folder, for the app to offer only what will work.
+fn rule_answer(kind: rules::Kind) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "rule": kind.name(), "add": kind.adds(), "change": kind.changes() }))
+}
+
+/// The type of a folder in the vault.
+async fn folder_rule(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Json<serde_json::Value>> {
+    Ok(rule_answer(st.rules.kind_of(&resolve(&st.root, &q.path)?)))
+}
+
+#[derive(Deserialize)]
+struct CopyBody {
+    ids: Vec<String>,
+    #[serde(default)]
+    target: String,
+}
+
+/// Starts copying vault items into a vault folder. Answers with the job (see jobs.rs).
+async fn copy_items(State(st): State<Shared>, Json(b): Json<CopyBody>) -> ApiResult<Json<jobs::JobView>> {
+    let target = resolve(&st.root, &b.target)?;
+    if !target.is_dir() {
+        return Err(ApiError::not_found());
+    }
+    st.rules.may_add(&target)?;
+    if b.ids.is_empty() {
+        return Err(ApiError::bad("nothing to copy"));
+    }
+    let mut items = Vec::new();
+    for id in &b.ids {
+        if id.is_empty() || b.target == *id || b.target.starts_with(&format!("{id}/")) {
+            return Err(ApiError::bad("a folder cannot be copied into itself"));
+        }
+        let path = resolve(&st.root, id)?;
+        std::fs::symlink_metadata(&path)?;
+        items.push(path);
+    }
+    Ok(Json(st.jobs.copy(items, target)))
+}
+
+/// Copies that are running or ended a short while ago.
+async fn jobs_list(State(st): State<Shared>) -> Json<Vec<jobs::JobView>> {
+    Json(st.jobs.list())
+}
+
+async fn jobs_stop(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<StatusCode> {
+    if st.jobs.stop(&b.id) { Ok(StatusCode::NO_CONTENT) } else { Err(ApiError::not_found()) }
 }
 
 async fn stats(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
@@ -833,6 +902,31 @@ async fn host_rename(State(st): State<Shared>, Json(b): Json<HostRenameBody>) ->
 
 async fn host_move(State(st): State<Shared>, Json(b): Json<HostMoveBody>) -> ApiResult<Json<host::HostNode>> {
     host_call(st, move |_, host| host.move_to(&host::parse(&b.path)?, &host::parse(&b.target)?).map(Json)).await
+}
+
+async fn host_rule(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Json<serde_json::Value>> {
+    host_call(st, move |_, host| host.rule(&host::parse(&q.path)?).map(rule_answer)).await
+}
+
+async fn host_star(State(st): State<Shared>, Json(b): Json<HostPathBody>) -> ApiResult<Json<host::HostNode>> {
+    host_call(st, move |_, host| host.star(&host::parse(&b.path)?).map(Json)).await
+}
+
+#[derive(Deserialize)]
+struct HostCopyBody {
+    paths: Vec<String>,
+    target: String,
+}
+
+/// Starts copying files and folders on this computer into another of its folders.
+async fn host_copy(State(st): State<Shared>, Json(b): Json<HostCopyBody>) -> ApiResult<Json<jobs::JobView>> {
+    host_call(st, move |st, host| {
+        let target = host::parse(&b.target)?;
+        let items = b.paths.iter().map(|p| host::parse(p)).collect::<ApiResult<Vec<_>>>()?;
+        host.copy_plan(&items, &target)?;
+        Ok(Json(st.jobs.copy(items, target)))
+    })
+    .await
 }
 
 async fn host_trash(State(st): State<Shared>, Json(b): Json<HostPathBody>) -> ApiResult<StatusCode> {
@@ -2651,12 +2745,14 @@ struct Config {
     dns: Option<String>,
     places: Option<PathBuf>,
     state: Option<PathBuf>,
+    /// The file that gives folders their types (see rules.rs).
+    folder_types: Option<PathBuf>,
 }
 
 fn usage() -> ! {
     eprintln!(
         "castled -- the Castle box daemon\n\n\
-         usage: castled [--data DIR] [--bind ADDR:PORT] [--web DIR] [--clonewars DIR] [--arcade DIR] [--host-files]\n                [--steam-cache ADDR:PORT] [--steam-cache-dir DIR] [--dns ADDR:PORT]\n                [--places DIR --state DIR]\n\n\
+         usage: castled [--data DIR] [--bind ADDR:PORT] [--web DIR] [--clonewars DIR] [--arcade DIR] [--host-files]\n                [--steam-cache ADDR:PORT] [--steam-cache-dir DIR] [--dns ADDR:PORT]\n                [--places DIR --state DIR] [--folder-types FILE]\n\n\
          --data  the vault directory            (default {DEFAULT_DATA_DIR}, or CASTLE_DATA_DIR)\n\
          --bind  address to listen on           (default {DEFAULT_BIND}, or CASTLE_BIND)\n\
          --web   built Castle app to serve at / (optional, or CASTLE_WEB_DIR)
@@ -2668,7 +2764,8 @@ fn usage() -> ! {
          --dns              run a DNS server that sends Steam to the cache, e.g. 0.0.0.0:53 (or CASTLE_DNS)
          --places           a folder whose subfolders the vault may be moved to from the app (or CASTLE_PLACES)
          --state            a folder outside the vault where that choice is kept (or CASTLE_STATE_DIR)
-         --names            other names the box answers to, comma separated: the address a tunnel publishes it at (or CASTLE_NAMES)"
+         --names            other names the box answers to, comma separated: the address a tunnel publishes it at (or CASTLE_NAMES)
+         --folder-types     a file saying which folders are sealed, add only or open; without it all are open (or CASTLE_FOLDER_TYPES)"
     );
     std::process::exit(2)
 }
@@ -2687,6 +2784,7 @@ fn config() -> Config {
         dns: std::env::var("CASTLE_DNS").ok(),
         places: std::env::var("CASTLE_PLACES").ok().map(PathBuf::from),
         state: std::env::var("CASTLE_STATE_DIR").ok().map(PathBuf::from),
+        folder_types: std::env::var("CASTLE_FOLDER_TYPES").ok().map(PathBuf::from),
     };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -2707,6 +2805,7 @@ fn config() -> Config {
             "--places" => cfg.places = Some(value.into()),
             "--state" => cfg.state = Some(value.into()),
             "--names" => cfg.names = parse_names(&value),
+            "--folder-types" => cfg.folder_types = Some(value.into()),
             _ => usage(),
         }
     }
@@ -2724,6 +2823,10 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/rename", post(rename))
         .route("/move", post(move_item))
         .route("/star", post(star))
+        .route("/rules", get(folder_rule))
+        .route("/copy", post(copy_items))
+        .route("/jobs", get(jobs_list))
+        .route("/jobs/stop", post(jobs_stop))
         .route("/trash", post(trash))
         .route("/restore", post(restore))
         .route("/delete", post(delete))
@@ -2736,6 +2839,9 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/play", get(play_file))
         .route("/host/thumb", get(host_thumb))
         .route("/thumb", get(thumb_file))
+        .route("/host/rules", get(host_rule))
+        .route("/host/star", post(host_star))
+        .route("/host/copy", post(host_copy))
         .route("/host/mkdir", post(host_mkdir))
         .route("/host/rename", post(host_rename))
         .route("/host/move", post(host_move))
@@ -2940,8 +3046,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let security = security::Security::new(root.join(META_DIR).join("security"))?;
     security.record("box.start", &format!("castled {} on {addr}", env!("CARGO_PKG_VERSION")));
+    let folder_rules = Arc::new(rules::Rules::open(cfg.folder_types.clone(), &root));
     let state = Arc::new(AppState {
         root: root.clone(),
+        rules: folder_rules.clone(),
+        jobs: jobs::Jobs::default(),
         token: RwLock::new(token.clone()),
         security,
         stars: Mutex::new(stars),
@@ -2951,7 +3060,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         system: system::System::new(),
         saves: saves::Saves::new(root.join(META_DIR).join("saves")),
         game_notes: wiki::Shelf::open(root.join(META_DIR).join("arcade").join("about.json")),
-        host: (addr.ip().is_loopback() || cfg.host_files).then(|| host::Host::new(&root)),
+        host: (addr.ip().is_loopback() || cfg.host_files).then(|| host::Host::new(&root, folder_rules)),
         drives: drives::Drives::open(root.join(META_DIR).join("drives.json"), &root),
         theater: theater::Theater::open(root.join(META_DIR).join("theater")),
         contacts: contacts::Contacts::open(root.join(META_DIR).join("contacts")),

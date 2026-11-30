@@ -15,6 +15,8 @@
   import BucketDoor from '../BucketDoor.svelte';
   import BucketBar from '../BucketBar.svelte';
   import DriveControls from '../DriveControls.svelte';
+  import SelectionBar from '../SelectionBar.svelte';
+  import FolderPicker from '../FolderPicker.svelte';
   import { backStep } from '../../lib/back.js';
   import { hostId } from '../../lib/computer.js';
 
@@ -161,3 +163,6 @@
     {/if}
   </div>
 </div>
+
+<SelectionBar />
+<FolderPicker />
