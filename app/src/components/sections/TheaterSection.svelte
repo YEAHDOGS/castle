@@ -30,6 +30,7 @@
 
   const RECENT = '@recent';
   const LIBRARIES = '@libraries';
+  const CARDS_PER_PAGE = 60;
   const RECENT_PER_ROW = 12;
   const ART_MARGIN = '400px';
   const STAGGER_CAP = 24;
@@ -160,6 +161,27 @@
   }
 
   const wantsPoster = (item) => item.kind === 'movie' || item.kind === 'episode' || item.kind === 'track';
+
+  // Cards are drawn a screenful at a time, and more as the end comes into view. A library
+  // of thousands used to be laid out whole on every change of category, which took seconds.
+  let drawn = $state(CARDS_PER_PAGE);
+  $effect(() => {
+    view;
+    query;
+    sort;
+    drawn = CARDS_PER_PAGE;
+  });
+
+  function drawMore(node) {
+    const watcher = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) drawn += CARDS_PER_PAGE;
+      },
+      { rootMargin: ART_MARGIN }
+    );
+    watcher.observe(node);
+    return { destroy: () => watcher.disconnect() };
+  }
 
   function lazyArt(node, card) {
     if (art.has(card.key)) return {};
@@ -732,10 +754,16 @@
       {/if}
       {#if cards.length}
         <ul class="grid gap-3 {SHAPES[kind.shape].grid}">
-          {#each cards as c, i (c.key)}
-            {@render card(c, i, kind.shape)}
+          {#each cards.slice(0, drawn) as c, i (c.key)}
+            {@render card(c, i % CARDS_PER_PAGE, kind.shape)}
           {/each}
         </ul>
+        {#if drawn < cards.length}
+          <!-- made again after each page, so it is asked afresh whether it is still in view -->
+          {#key drawn}
+            <p use:drawMore class="micro py-6 text-center text-text-faint">{drawn} OF {cards.length}</p>
+          {/key}
+        {/if}
       {:else}
         <Notice icon={Search} title={query ? 'NOTHING MATCHES' : 'NOTHING HERE YET'}>{query ? 'Try fewer words.' : 'Scan the library to pick up new files.'}</Notice>
       {/if}

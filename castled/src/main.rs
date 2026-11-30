@@ -1085,6 +1085,36 @@ async fn theater_play(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiRes
     theater_call(st, move |st| st.theater.play(&b.id)).await.map(Json)
 }
 
+/// Sends the small picture Theater keeps for a file: a photo made small, a frame of a
+/// video, a song's cover. 404 when the file has none.
+async fn small_picture(st: Shared, path: PathBuf) -> ApiResult<Response> {
+    if !theater::has_picture(&path) {
+        return Err(ApiError::not_found());
+    }
+    let (picture, mime) = theater_call(st, move |st| st.theater.thumb_file(&path)).await.map_err(|_| ApiError::not_found())?;
+    let mut res = stream::file(&picture, None, &mime, stream::Offer::Inline).await?;
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+    Ok(res)
+}
+
+/// A small picture of a file in the vault, for Storage's grid.
+async fn thumb_file(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Response> {
+    if q.path.is_empty() {
+        return Err(ApiError::bad("invalid path"));
+    }
+    let path = resolve(&st.root, &q.path)?;
+    if !std::fs::symlink_metadata(&path)?.is_file() {
+        return Err(ApiError::not_found());
+    }
+    small_picture(st, path).await
+}
+
+/// The same for a file elsewhere on the computer.
+async fn host_thumb(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Response> {
+    let path = host_call(st.clone(), move |_, host| host.readable_file(&host::parse(&q.path)?)).await?;
+    small_picture(st, path).await
+}
+
 /// A play link for a file in the vault, so Storage can show a photo, a film or a song in the
 /// same player Theater uses. The link carries no token (a player cannot send one) and stops
 /// working after a few hours.
@@ -2704,6 +2734,8 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/host/file", get(host_file))
         .route("/host/play", get(host_play))
         .route("/play", get(play_file))
+        .route("/host/thumb", get(host_thumb))
+        .route("/thumb", get(thumb_file))
         .route("/host/mkdir", post(host_mkdir))
         .route("/host/rename", post(host_rename))
         .route("/host/move", post(host_move))

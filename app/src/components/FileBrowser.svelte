@@ -1,7 +1,7 @@
 <!-- FileBrowser: grid/list, selection, inline rename, drag-drop upload.
      Keyed by view+folder so folder drill-ins play a directional view-swap. -->
 <script>
-  import { Folder, File, FileText, Image as ImageIcon, Music, Film, Archive, Star, CloudOff, CornerLeftUp, Link2 } from '@lucide/svelte';
+  import { Folder, File, FileText, Image as ImageIcon, Music, Film, Archive, Star, CloudOff, CornerLeftUp, Link2, Play } from '@lucide/svelte';
   import { fly } from 'svelte/transition';
   import { flip } from 'svelte/animate';
   import { store } from '../lib/store.svelte.js';
@@ -154,7 +154,7 @@
               onfocus={() => { if (store.focusId !== node.id) store.focusId = node.id; }}
               onkeydown={(e) => { if (handleDriveKey(e)) e.stopPropagation(); }}
               in:fly={itemIn(i)}
-              animate:flip={reducedMotion() ? { duration: 0 } : { duration: 200, easing: expoOut }}
+              animate:flip={reducedMotion() ? { duration: 0 } : { duration: 320, easing: expoOut }}
               onclick={(e) => { e.stopPropagation(); e.currentTarget.focus({ preventScroll: true }); store.select(node.id, e.ctrlKey || e.metaKey, e.shiftKey); }}
               ondblclick={() => store.openNode(node)}
               oncontextmenu={(e) => { e.preventDefault(); e.stopPropagation(); store.openMenu(e.clientX, e.clientY, node.id); }}
@@ -167,6 +167,10 @@
               <div class="relative aspect-[16/10] overflow-hidden border-b border-hairline-faint bg-black/40">
                 {#if node.thumb}
                   <img src={node.thumb} alt="" draggable="false" class="expo t-ui h-full w-full object-cover transition-transform group-hover:scale-[1.03]" loading="lazy" />
+                  {#if (node.mime || '').startsWith('video/')}
+                    <!-- the picture is a frame of the video: say it plays -->
+                    <span class="pointer-events-none absolute bottom-1.5 left-1.5 grid h-6 w-6 place-items-center bg-black/70 text-white"><Play class="ml-px h-3 w-3" fill="currentColor" /></span>
+                  {/if}
                 {:else}
                   <div class="grid h-full w-full place-items-center">
                     <Icon
@@ -234,6 +238,7 @@
               onfocus={() => { if (store.focusId !== node.id) store.focusId = node.id; }}
               onkeydown={(e) => { if (handleDriveKey(e)) e.stopPropagation(); }}
               in:fly={itemIn(Math.min(i, 8))}
+              animate:flip={reducedMotion() ? { duration: 0 } : { duration: 320, easing: expoOut }}
               onclick={(e) => { e.stopPropagation(); e.currentTarget.focus({ preventScroll: true }); store.select(node.id, e.ctrlKey || e.metaKey, e.shiftKey); }}
               ondblclick={() => store.openNode(node)}
               oncontextmenu={(e) => { e.preventDefault(); e.stopPropagation(); store.openMenu(e.clientX, e.clientY, node.id); }}

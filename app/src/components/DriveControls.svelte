@@ -56,7 +56,7 @@
     aria-label={`Sort key: ${SORT_LABELS[store.sortKey]}. Activate to cycle name, size, modified.`}
   >
     <ArrowDownUp class="h-4 w-4" strokeWidth={1.75} />
-    <span class="micro hidden lg:inline">{SORT_LABELS[store.sortKey]}</span>
+    <span class="micro">{SORT_LABELS[store.sortKey]}</span>
   </button>
   <button
     class="expo t-hover border-l border-hairline p-2.5 transition-colors text-chiral hover:brightness-125"

@@ -284,7 +284,9 @@ class DriveStore {
 
   /** Re-run the current item order after a sort/direction change (no fetch). */
   resort() {
-    this.items = [...this.items].sort(this.compareNodes);
+    // bind: sort calls the comparison bare, and without its store it throws on the first pair,
+    // which is why changing the sort used to do nothing until the folder was opened again.
+    this.items = [...this.items].sort(this.compareNodes.bind(this));
     const ids = new Set(this.items.map((i) => i.id));
     for (const id of [...this.selected]) if (!ids.has(id)) this.selected.delete(id);
     if (this.focusId && !ids.has(this.focusId)) this.focusId = null;

@@ -21,8 +21,9 @@ const TEXT_MIMES = ['application/json'];
 const UNREACHABLE = "Can't reach the box";
 const LOCAL_HOSTS = ['127.0.0.1', 'localhost']; // a connect link may only name a box on this computer
 // A folder on the computer can hold thousands of pictures: only this many get a thumbnail.
-// The same goes for a bucket, where every thumbnail is also a download from the provider.
-const HOST_PREVIEWS_PER_FOLDER = 48;
+// The box makes them small (a frame of a video, a photo shrunk), so this can be generous.
+// A bucket has no such maker: there a thumbnail is the whole picture, from the provider.
+const HOST_PREVIEWS_PER_FOLDER = 240;
 // Previews are whole files: a few at a time, so a phone on a slow link still gets them one by one.
 const PREVIEWS_AT_ONCE = 3;
 const NO_STARS = 'Stars are for files in My Drive';
@@ -173,6 +174,12 @@ export class HttpAdapter extends StorageAdapter {
     return isHostId(id) ? `/host/file?path=${encodeURIComponent(hostPath(id))}` : `/file?path=${encodeURIComponent(id)}`;
   }
 
+  /** Where a small picture of a file comes from. A bucket has none: its picture is the file. */
+  thumbUrl(id) {
+    if (isBucketId(id)) return this.fileUrl(id);
+    return isHostId(id) ? `/host/thumb?path=${encodeURIComponent(hostPath(id))}` : `/thumb?path=${encodeURIComponent(id)}`;
+  }
+
   /**
    * A listing as it is, at once. Pictures and text fetched before are already on their
    * files (toNode and its siblings put them there); the rest arrive through loadPreviews
@@ -196,10 +203,14 @@ export class HttpAdapter extends StorageAdapter {
       const key = `${node.id}:${node.modified}`;
       const mime = node.mime || '';
       const isText = mime.startsWith('text/') || TEXT_MIMES.includes(mime);
-      const wantsThumb = mime.startsWith('image/') && node.size <= THUMB_MAX_BYTES && !this.thumbs.has(key);
+      const bucket = isBucketId(node.id);
+      // From the box: any photo, video or song, however large, since the box sends a small
+      // picture of it. From a bucket: only a picture small enough to fetch whole.
+      const pictured = /^(image|video|audio)\//.test(mime);
+      const wantsThumb = !this.thumbs.has(key) && (bucket ? mime.startsWith('image/') && node.size <= THUMB_MAX_BYTES : pictured);
       const wantsText = isText && node.size <= TEXT_MAX_BYTES && !this.texts.has(key);
       if (!wantsThumb && !wantsText) continue;
-      if ((isHostId(node.id) || isBucketId(node.id)) && hostBudget-- <= 0) continue;
+      if ((isHostId(node.id) || bucket) && hostBudget-- <= 0) continue;
       wanted.push({ node, key, wantsThumb, wantsText });
     }
     let next = 0;
@@ -208,7 +219,7 @@ export class HttpAdapter extends StorageAdapter {
         const { node, key, wantsThumb, wantsText } = wanted[next++];
         try {
           if (wantsThumb) {
-            const blob = await (await this.call(this.fileUrl(node.id), { signal })).blob();
+            const blob = await (await this.call(this.thumbUrl(node.id), { signal })).blob();
             this.thumbs.set(key, URL.createObjectURL(blob));
             if (!signal?.aborted) onPreview(node.id, { thumb: this.thumbs.get(key) });
           }

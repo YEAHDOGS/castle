@@ -668,7 +668,17 @@ impl Theater {
     /// A small picture of an item: a frame of a video, a photo made small, a song's cover.
     /// Made once and kept. Returns the file and its type.
     pub fn thumb(&self, id: &str) -> TheaterResult<(PathBuf, String)> {
-        let item = self.item(id)?;
+        self.thumb_of(&self.item(id)?)
+    }
+
+    /// The same for any file the caller was allowed to read: a photo, a video or a song in
+    /// Storage that is in no library. The picture is kept beside the libraries' own, in the
+    /// vault's private folder, never beside the file.
+    pub fn thumb_file(&self, path: &Path) -> TheaterResult<(PathBuf, String)> {
+        self.thumb_of(&file_item(path))
+    }
+
+    fn thumb_of(&self, item: &Item) -> TheaterResult<(PathBuf, String)> {
         let dir = self.dir.join("thumbs");
         let _ = std::fs::create_dir_all(&dir);
         let out = dir.join(format!("{}-{}.jpg", item.id, item.modified));
@@ -695,7 +705,7 @@ impl Theater {
         cmd.args(["-v", "error", "-y"]);
         if item.kind != "photo" {
             // A tenth of the way in, past the opening titles, but no later than two minutes.
-            let at = self.probe(&item).map(|p| (p.seconds * 0.1).min(120.0)).filter(|s| *s > 0.0).unwrap_or(5.0);
+            let at = self.probe(item).map(|p| (p.seconds * 0.1).min(120.0)).filter(|s| *s > 0.0).unwrap_or(5.0);
             cmd.args(["-ss", &format!("{at:.1}")]);
         }
         cmd.arg("-i").arg(&source).args(["-frames:v", "1", "-vf", &format!("scale='min({THUMB_WIDTH},iw)':-2"), "-q:v", "4"]).arg(&out);
@@ -808,12 +818,9 @@ impl Theater {
     /// A link that plays any file the caller was allowed to read: one in Storage, which is
     /// not in a library and has no subtitles of its own.
     pub fn play_file(&self, path: PathBuf) -> TheaterResult<PlayLink> {
-        let text = path.to_string_lossy().into_owned();
-        let modified = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
-        let kind = if PHOTO.contains(&extension(&path).as_str()) { "photo" } else { "video" };
-        let item = Item { id: short_hash(&text), kind: kind.into(), path: text.clone(), modified, ..Item::default() };
+        let item = file_item(&path);
         let probe = self.probe(&item);
-        self.open_ticket(path, media_type(&text), Vec::new(), probe)
+        self.open_ticket(path, media_type(&item.path), Vec::new(), probe)
     }
 
     fn open_ticket(&self, path: PathBuf, mime: String, mut subtitles: Vec<(String, PathBuf)>, probe: Option<Probe>) -> TheaterResult<PlayLink> {
@@ -897,6 +904,29 @@ impl Theater {
         std::fs::write(file, lookup::srt_to_vtt(&srt)).map_err(|_| "The subtitles could not be kept.".to_string())?;
         Ok(true)
     }
+}
+
+/// A file that is in no library, as an item: enough of one to probe it, picture it and play
+/// it. Its id is made from its path, so what is kept for it is found again.
+fn file_item(path: &Path) -> Item {
+    let text = path.to_string_lossy().into_owned();
+    let modified = std::fs::metadata(path).ok().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
+    let ext = extension(path);
+    let kind = if PHOTO.contains(&ext.as_str()) {
+        "photo"
+    } else if AUDIO.contains(&ext.as_str()) {
+        "track"
+    } else {
+        "video"
+    };
+    Item { id: short_hash(&text), kind: kind.into(), path: text, modified, ..Item::default() }
+}
+
+/// Whether Storage can show a small picture for a file with this name: a photo, a video
+/// (a frame of it) or a song (its cover).
+pub fn has_picture(path: &Path) -> bool {
+    let ext = extension(path);
+    PHOTO.contains(&ext.as_str()) || VIDEO.contains(&ext.as_str()) || AUDIO.contains(&ext.as_str())
 }
 
 /// The type a player is told. Matroska is sent as WebM, which browsers play when the
