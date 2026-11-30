@@ -7,6 +7,7 @@ Before=network-online.target castle.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/bin/nft -f /etc/castle/castle-egress.nft
+ExecStartPost=-/opt/castle/bin/castle-egress-tunnel
 ExecStop=/usr/bin/nft delete table inet castle_egress
 
 [Install]

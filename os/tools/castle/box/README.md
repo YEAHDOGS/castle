@@ -8,6 +8,8 @@ almost nothing out, and a daily update window that undoes itself when it breaks 
 |---|---|---|
 | `castle.service` | `/etc/systemd/system/` | Runs `castled` as the `castle` account on `127.0.0.1:8787`, able to write only `/var/lib/castle` and `/srv/castle/drives`. |
 | `castle-egress.nft`, `castle-egress.service` | `/etc/castle/`, `/etc/systemd/system/` | Refuses every outgoing connection except those of the `castle` and `money24` accounts, Tailscale, name lookups and the clock. |
+| `castle-egress-tunnel`, `tailscaled-castle-egress.conf` | `/opt/castle/bin/`, `/etc/systemd/system/tailscaled.service.d/castle-egress.conf` | Lets the Tailscale service itself connect out (sign-in, relays, its HTTPS certificate). Rewritten each time tailscaled starts, because the rule names the service's control group. |
+| `castle-checksums` | `/opt/castle/bin/` | Lists every file in a folder with its SHA-256, resumes after a stop, and tells added, removed, moved and changed files apart between two lists. Read-only; lists are kept off the drive they describe. |
 | `castle-update`, `castle-update.service`, `castle-update.timer` | `/opt/castle/bin/`, `/etc/systemd/system/` | The 06:20 update window: system packages, a waiting Castle build, Money24's signed release. Rolls back when sshd, Castle or Money24 stops answering. |
 | `castle-update-verify.service` | `/etc/systemd/system/` | After an update restarted the box for a new kernel: checks again, rolls back and restarts once if it fails. |
 
@@ -23,9 +25,11 @@ almost nothing out, and a daily update window that undoes itself when it breaks 
 /var/log/castle-update/          one log per window
 ```
 
-Incoming connections are firewalld's job: its `block` zone with only `ssh` allowed. Castle
-listens on the box itself only, so other devices reach it through an SSH tunnel or a
-Tailscale link, never a port on the home network.
+Incoming connections are firewalld's job: its `block` zone with only `ssh` allowed, and a
+`tailnet` zone on `tailscale0` with only `https`. Castle listens on the box itself only, so
+other devices reach it through an SSH tunnel or `tailscale serve --bg 8787`, never a port on
+the home network. The daemon refuses requests that arrive under a name it was not given,
+so the published name goes in `CASTLE_NAMES` in `castle.service`.
 
 ## What is tested and what is not
 

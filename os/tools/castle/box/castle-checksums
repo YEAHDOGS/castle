@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# castle-checksums: a list of every file in a folder with its SHA-256, and what changed since.
+#
+#   castle-checksums build  <folder> <name>     make (or finish) the list for a folder
+#   castle-checksums verify <folder> <name>     read every file again and compare with the list
+#   castle-checksums diff   <old.sha256> <new.sha256>
+#
+# Lists live in /var/lib/castle/checksums, never on the drive they describe:
+#
+#   <name>.sha256      "hash  ./path" per file, the format `sha256sum -c` reads anywhere
+#   <name>.files       every file found when the build started
+#   <name>.complete    written when the list covers all of them, with counts and the time
+#
+# build only reads. It can be stopped at any point (a restart, a power cut) and run again:
+# files already in the list are not read twice. It skips Windows' own bookkeeping folders
+# ($RECYCLE.BIN, System Volume Information).
+#
+# What a list gives you: proof that a file is what it was, and which files were added,
+# removed, moved or changed between two lists. What it does not give you: the old contents.
+# A hash names a file's contents without holding them, so undoing a change needs a kept
+# copy of the old file as well.
+
+set -u
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+STORE=${CASTLE_CHECKSUMS_DIR:-/var/lib/castle/checksums}
+
+usage() { sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'; exit 64; }
+
+list_files() {  # every regular file under the current folder, sorted, one per line
+  find . -xdev \( -path './$RECYCLE.BIN' -o -path './System Volume Information' \) -prune -o -type f -print 2>/dev/null | sort
+}
+
+case "${1:-}" in
+  build)
+    [ $# -eq 3 ] || usage
+    root=$2; name=$3; out="$STORE/$name.sha256"; files="$STORE/$name.files"
+    mkdir -p "$STORE"; cd "$root" || { echo "cannot open $root" >&2; exit 66; }
+    rm -f "$STORE/$name.complete"
+    [ -s "$files" ] || { list_files > "$files.part" && mv "$files.part" "$files"; }
+    touch "$out"
+    # A line cut short by a stop is dropped: every kept line is "<64 hex>  ./path".
+    grep -aE '^[0-9a-f]{64} [ *]./' "$out" > "$out.clean"; mv "$out.clean" "$out"
+    cut -c67- "$out" | sort > "$STORE/$name.done"
+    total=$(wc -l < "$files"); had=$(wc -l < "$STORE/$name.done")
+    echo "$(date '+%F %T') $name: $total files, $had already listed"
+    comm -23 "$files" "$STORE/$name.done" | tr '\n' '\0' | xargs -0 -r -n 32 sha256sum -- >> "$out" 2>> "$STORE/$name.errors"
+    rm -f "$STORE/$name.done"
+    listed=$(grep -caE '^[0-9a-f]{64} [ *]./' "$out")
+    if [ "$listed" -ge "$total" ]; then
+      printf 'finished\t%s\nfiles\t%s\nfolder\t%s\n' "$(date '+%F %T')" "$listed" "$root" > "$STORE/$name.complete"
+      echo "$(date '+%F %T') $name: complete, $listed files"
+    else
+      echo "$(date '+%F %T') $name: $listed of $total listed; the rest could not be read (see $name.errors)"
+      exit 1
+    fi ;;
+  verify)
+    [ $# -eq 3 ] || usage
+    cd "$2" || exit 66
+    sha256sum -c --quiet "$STORE/$3.sha256" ;;
+  diff)
+    [ $# -eq 3 ] || usage
+    # Lines are "hash  ./path". Joined on the path, then on the hash, to tell a changed file
+    # from a moved one.
+    awk '
+      { hash = substr($0, 1, 64); path = substr($0, 67) }
+      FNR == NR { old[path] = hash; oldpath[hash] = path; next }
+      { new[path] = hash
+        if (!(path in old)) { if (hash in oldpath) moved[path] = oldpath[hash]; else print "added\t" path }
+        else if (old[path] != hash) print "changed\t" path }
+      END {
+        for (p in moved) { if (!(moved[p] in new)) { print "moved\t" moved[p] " -> " p; gone[moved[p]] = 1 } else print "added\t" p }
+        for (p in old) if (!(p in new) && !(p in gone)) print "removed\t" p
+      }' "$2" "$3" | sort ;;
+  *) usage ;;
+esac

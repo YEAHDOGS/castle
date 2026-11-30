@@ -137,6 +137,8 @@ struct AppState {
     /// What the daemon was started with, for the app's Settings screen.
     listen: String,
     loopback: bool,
+    /// Other names the box answers to while it listens on this computer only (--names).
+    names: Vec<String>,
     /// Serialises writes to settings.json.
     settings: Mutex<()>,
     /// Where the vault may be moved to, when the box was started with --places and --state.
@@ -2495,8 +2497,7 @@ async fn harden(State(st): State<Shared>, req: Request, next: Next) -> Response 
     // gives a page nothing to read, so rebinding a name to it gains nothing.
     if st.loopback && req.uri().path() != CLONES_REPORT_PATH {
         let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
-        let name = host.rsplit_once(':').map_or(host, |(name, _port)| name);
-        if !matches!(name, "127.0.0.1" | "localhost" | "[::1]") {
+        if !answers_to(host, &st.names) {
             return ApiError(StatusCode::FORBIDDEN, "this box answers only to this computer".into()).into_response();
         }
     }
@@ -2507,6 +2508,26 @@ async fn harden(State(st): State<Shared>, req: Request, next: Next) -> Response 
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     res
+}
+
+/// "a.example, B.example:443" -> ["a.example", "b.example"]: names only, lower case.
+fn parse_names(list: &str) -> Vec<String> {
+    list.split(',').map(|n| strip_port(n.trim()).to_ascii_lowercase()).filter(|n| !n.is_empty()).collect()
+}
+
+fn strip_port(host: &str) -> &str {
+    match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    }
+}
+
+/// Whether a box that listens on this computer only answers a request sent to `host` (a
+/// Host header, with or without a port): this computer's own names, plus the ones it was
+/// told a tunnel publishes it at. Those must be names nobody else can point at 127.0.0.1.
+fn answers_to(host: &str, names: &[String]) -> bool {
+    let name = strip_port(host);
+    matches!(name, "127.0.0.1" | "localhost" | "[::1]") || names.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 fn write_token(root: &Path, token: &str) -> std::io::Result<()> {
@@ -2549,6 +2570,9 @@ struct Config {
     /// Let Storage open the rest of this computer even when the box can be reached from
     /// other machines. It always can when the box listens on this computer only.
     host_files: bool,
+    /// Names besides this computer's own that requests may arrive under: the address a
+    /// tunnel such as `tailscale serve` publishes the box at.
+    names: Vec<String>,
     /// Where the Steam cache listens for Steam clients in the home, and where it keeps games.
     steam_cache: Option<String>,
     steam_cache_dir: Option<PathBuf>,
@@ -2572,7 +2596,8 @@ fn usage() -> ! {
          --steam-cache-dir  where it keeps games (default: the vault's private folder, or CASTLE_STEAM_CACHE_DIR)
          --dns              run a DNS server that sends Steam to the cache, e.g. 0.0.0.0:53 (or CASTLE_DNS)
          --places           a folder whose subfolders the vault may be moved to from the app (or CASTLE_PLACES)
-         --state            a folder outside the vault where that choice is kept (or CASTLE_STATE_DIR)"
+         --state            a folder outside the vault where that choice is kept (or CASTLE_STATE_DIR)
+         --names            other names the box answers to, comma separated: the address a tunnel publishes it at (or CASTLE_NAMES)"
     );
     std::process::exit(2)
 }
@@ -2585,6 +2610,7 @@ fn config() -> Config {
         clonewars: std::env::var("CASTLE_CLONEWARS_DIR").ok().map(PathBuf::from),
         arcade: std::env::var("CASTLE_ARCADE_DIR").ok().map(PathBuf::from),
         host_files: std::env::var("CASTLE_HOST_FILES").is_ok_and(|v| v == "1"),
+        names: std::env::var("CASTLE_NAMES").map(|v| parse_names(&v)).unwrap_or_default(),
         steam_cache: std::env::var("CASTLE_STEAM_CACHE").ok(),
         steam_cache_dir: std::env::var("CASTLE_STEAM_CACHE_DIR").ok().map(PathBuf::from),
         dns: std::env::var("CASTLE_DNS").ok(),
@@ -2609,6 +2635,7 @@ fn config() -> Config {
             "--dns" => cfg.dns = Some(value),
             "--places" => cfg.places = Some(value.into()),
             "--state" => cfg.state = Some(value.into()),
+            "--names" => cfg.names = parse_names(&value),
             _ => usage(),
         }
     }
@@ -2862,6 +2889,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         policy: content_policy(addr),
         listen: addr.to_string(),
         loopback: addr.ip().is_loopback(),
+        names: cfg.names.clone(),
         settings: Mutex::new(()),
         places,
         missing_place,
@@ -3000,6 +3028,19 @@ fn stop_everything(st: &AppState) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_local_box_answers_only_to_its_own_names_and_the_ones_it_was_given() {
+        let names = super::parse_names("Box.Example.ts.net, other.example:443 ,");
+        assert_eq!(names, ["box.example.ts.net", "other.example"]);
+        for host in ["127.0.0.1", "127.0.0.1:8787", "localhost:8787", "[::1]:8787", "box.example.ts.net", "BOX.example.ts.net:443"] {
+            assert!(super::answers_to(host, &names), "{host} should be answered");
+        }
+        for host in ["", "evil.example", "box.example.ts.net.evil.example", "127.0.0.1.evil.example:8787"] {
+            assert!(!super::answers_to(host, &names), "{host} should be refused");
+        }
+        assert!(!super::answers_to("box.example.ts.net", &[]));
+    }
+
     use super::*;
 
     #[test]

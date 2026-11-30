@@ -6,7 +6,10 @@
 #
 #   who may connect out        why
 #   castle, money24            the two services this box exists for, each under its own account
-#   tailscaled                 the private link (it marks its own packets 0x80000)
+#   tailscaled                 the private link: its marked packets (0x80000), and everything
+#                              else its service sends (sign-in, relays, its HTTPS certificate),
+#                              matched by its control group in the "tailscale_out" chain, which
+#                              castle-egress-tunnel fills whenever tailscaled starts
 #   anyone, port 53 and 123    name lookups and the clock, without which the above break
 #   update_users               filled by castle-update for the update window, empty otherwise
 #
@@ -20,6 +23,9 @@ table inet castle_egress {
         typeof meta skuid
     }
 
+    chain tailscale_out {
+    }
+
     chain output {
         type filter hook output priority filter + 10; policy drop;
 
@@ -28,6 +34,7 @@ table inet castle_egress {
 
         meta skuid { "castle", "money24" } counter accept
         meta mark & 0x00ff0000 == 0x00080000 counter accept
+        jump tailscale_out
 
         meta l4proto { tcp, udp } th dport 53 accept
         udp dport 123 accept

@@ -12,6 +12,8 @@ Environment=CASTLE_STATE_DIR=/var/lib/castle/state
 Environment=CASTLE_PLACES=/srv/castle/drives
 Environment=CASTLE_ARCADE_DIR=/srv/castle/drives/bigship/Games
 Environment=CASTLE_BIND=127.0.0.1:8787
+# The name a tunnel publishes the box at, e.g. box.example.ts.net (from: tailscale status).
+#Environment=CASTLE_NAMES=
 Environment=CASTLE_WEB_DIR=/opt/castle/web
 ExecStart=/opt/castle/bin/castled
 # always: a desktop app that connects through a tunnel asks the box to stop when it closes.

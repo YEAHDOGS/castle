@@ -1,4 +1,4 @@
-[![Download Android APK](https://img.shields.io/badge/Download-Android_APK-3DDC84?style=for-the-badge&logo=android)](https://github.com/YEAHDOGS/castle/releases/latest/download/castle-android-latest.apk)
+[![Download Android APK](https://img.shields.io/badge/Download-Android_APK-3DDC84?style=for-the-badge&logo=android)](https://github.com/YEAHDOGS/castle/releases/download/latest/castle-android-latest.apk)
 
 # Castle — Personal Cloud
 

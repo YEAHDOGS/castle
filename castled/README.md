@@ -25,6 +25,7 @@ app's Connect screen (the server icon in the top bar).
 | `--arcade` a games folder (`Consoles/` + `Roms/`) to show in Arcade | none | `CASTLE_ARCADE_DIR` |
 | `--places` a folder whose subfolders the vault may be moved to from the app | none | `CASTLE_PLACES` |
 | `--state` a folder outside the vault where that choice is kept (goes with `--places`) | none | `CASTLE_STATE_DIR` |
+| `--names` other names the box answers to while it listens on this computer only, comma separated: the address a tunnel such as `tailscale serve` publishes it at | none | `CASTLE_NAMES` |
 
 ## Run it in Docker
 

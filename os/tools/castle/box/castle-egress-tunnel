@@ -1,0 +1,10 @@
+#!/bin/sh
+# castle-egress-tunnel: lets the Tailscale service connect out through castle-egress.
+#
+# A firewall rule can only name a service's control group while that group exists, and the
+# group is new each time the service starts. So this runs after tailscaled starts (a
+# drop-in on tailscaled.service) and after the firewall table is loaded, and rewrites the
+# one rule. If it cannot, Tailscale loses its own outgoing connections and nothing else
+# changes: the table never falls open.
+nft flush chain inet castle_egress tailscale_out 2>/dev/null || exit 0
+nft add rule inet castle_egress tailscale_out socket cgroupv2 level 2 "system.slice/tailscaled.service" counter accept 2>/dev/null || exit 0
