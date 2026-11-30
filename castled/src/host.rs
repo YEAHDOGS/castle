@@ -13,9 +13,11 @@
 //!     own call.
 
 use std::{
+    collections::HashMap,
     io::ErrorKind,
     path::{Path, PathBuf},
-    time::SystemTime,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime},
 };
 
 use axum::http::StatusCode;
@@ -144,12 +146,131 @@ pub struct Host {
     /// The vault, and its private folder, as the system resolves them.
     vault: PathBuf,
     keep_out: PathBuf,
+    /// One list of names per drive that has been searched (see `search`).
+    names: Arc<Mutex<HashMap<PathBuf, Names>>>,
+}
+
+/// A search looks through this many names at most; a drive with more is searched in part.
+const MAX_NAMES: usize = 4_000_000;
+/// A search answers with this many results at most, the best first.
+const MAX_FOUND: usize = 300;
+/// A list this old is made again, in the background, the next time its drive is searched.
+const NAMES_LIFE: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Every file and folder on one drive, by name, so a search does not walk the drive again.
+/// It lives in memory only: nothing is written to the drive it describes.
+struct Names {
+    /// None while the first walk is still running.
+    list: Option<Arc<Vec<Named>>>,
+    made: Instant,
+    walking: bool,
+}
+
+struct Named {
+    /// The whole path, and the name in lower case to match against.
+    path: PathBuf,
+    name: String,
+    folder: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Found {
+    /// False while the drive's names are being read for the first time: ask again shortly.
+    pub ready: bool,
+    /// How many names the drive's list holds.
+    pub names: usize,
+    /// More matched than are shown.
+    pub more: bool,
+    pub results: Vec<HostNode>,
+}
+
+/// The top of the drive a path is on: on Linux the folder its filesystem is mounted at, on
+/// Windows the drive letter. One list of names is kept per drive, whichever folder asks.
+fn drive_of(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(dev) = std::fs::metadata(path).map(|m| m.dev()) else { return path.to_path_buf() };
+        let mut top = path;
+        while let Some(parent) = top.parent() {
+            if std::fs::metadata(parent).map(|m| m.dev()).ok() != Some(dev) {
+                break;
+            }
+            top = parent;
+        }
+        top.to_path_buf()
+    }
+    #[cfg(not(unix))]
+    {
+        path.ancestors().last().unwrap_or(path).to_path_buf()
+    }
+}
+
+/// Reads every name on a drive, staying on it (another drive mounted inside is its own
+/// search) and out of `keep_out`. Links are listed and not followed.
+fn walk_names(top: &Path, keep_out: &Path) -> Vec<Named> {
+    #[cfg(unix)]
+    let dev = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(top).map(|m| m.dev()).ok()
+    };
+    let mut out = Vec::new();
+    let mut pending = vec![top.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            if out.len() >= MAX_NAMES {
+                return out;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_lowercase) else { continue };
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else { continue };
+            if is_within(&path, keep_out) {
+                continue;
+            }
+            let folder = kind.is_dir();
+            if folder {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if entry.metadata().map(|m| m.dev()).ok() != dev {
+                        continue;
+                    }
+                }
+                pending.push(path.clone());
+            }
+            out.push(Named { path, name, folder });
+        }
+    }
+    out
+}
+
+/// How good a match is, lower first: folders before files, then a name that is the words,
+/// then one that starts with them, then the shorter path.
+fn rank(named: &Named, whole: &str) -> (u8, u8, usize) {
+    let how = if named.name == whole {
+        0
+    } else if named.name.starts_with(whole) {
+        1
+    } else {
+        2
+    };
+    (u8::from(!named.folder), how, named.path.as_os_str().len())
+}
+
+/// The names under `under` that hold every word of `words`, best first.
+fn matching<'a>(list: &'a [Named], under: &Path, words: &[String]) -> Vec<&'a Named> {
+    let whole = words.join(" ");
+    let mut found: Vec<&Named> = list.iter().filter(|n| words.iter().all(|w| n.name.contains(w.as_str())) && is_within(&n.path, under)).collect();
+    found.sort_by_key(|n| rank(n, &whole));
+    found
 }
 
 impl Host {
     pub fn new(vault: &Path) -> Self {
         let vault = vault.canonicalize().unwrap_or_else(|_| vault.to_path_buf());
-        Self { keep_out: crate::plain_path(&vault.join(crate::META_DIR)), vault: crate::plain_path(&vault) }
+        Self { keep_out: crate::plain_path(&vault.join(crate::META_DIR)), vault: crate::plain_path(&vault), names: Arc::default() }
     }
 
     /// The vault's folder on this computer, so "../" from My Drive lands beside it.
@@ -246,6 +367,45 @@ impl Host {
             out.push(self.node(&child, &meta));
         }
         Ok(out)
+    }
+
+    /// Finds files and folders under `under` whose names hold every word of `query`, on
+    /// the whole drive that folder is on, however deep.
+    ///
+    /// The first search of a drive reads all its names, which takes a while on a large one,
+    /// so it answers at once with `ready: false` and reads in the background; later searches
+    /// answer from memory. A list older than `NAMES_LIFE` is read again the same way while
+    /// the old one keeps answering.
+    pub fn search(&self, under: &Path, query: &str) -> ApiResult<Found> {
+        self.guard(under)?;
+        if !std::fs::metadata(under)?.is_dir() {
+            return Err(ApiError::not_found());
+        }
+        let words: Vec<String> = query.to_lowercase().split_whitespace().map(str::to_string).collect();
+        let drive = drive_of(under);
+        let list = {
+            let mut all = self.names.lock().map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "search is unavailable".into()))?;
+            let entry = all.entry(drive.clone()).or_insert(Names { list: None, made: Instant::now(), walking: false });
+            let stale = entry.list.is_none() || entry.made.elapsed() > NAMES_LIFE;
+            if stale && !entry.walking {
+                entry.walking = true;
+                let (names, keep_out, top) = (self.names.clone(), self.keep_out.clone(), drive.clone());
+                std::thread::spawn(move || {
+                    let list = Arc::new(walk_names(&top, &keep_out));
+                    if let Ok(mut all) = names.lock() {
+                        all.insert(top, Names { list: Some(list), made: Instant::now(), walking: false });
+                    }
+                });
+            }
+            entry.list.clone()
+        };
+        let Some(list) = list else { return Ok(Found { ready: false, names: 0, more: false, results: Vec::new() }) };
+        if words.is_empty() {
+            return Ok(Found { ready: true, names: list.len(), more: false, results: Vec::new() });
+        }
+        let found = matching(&list, under, &words);
+        let results = found.iter().take(MAX_FOUND).filter_map(|n| std::fs::symlink_metadata(&n.path).ok().map(|meta| self.node(&n.path, &meta))).collect();
+        Ok(Found { ready: true, names: list.len(), more: found.len() > MAX_FOUND, results })
     }
 
     /// A file to send, after the checks. Links are followed: it is the user's own computer.
@@ -389,6 +549,27 @@ fn is_plain(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_search_finds_names_anywhere_under_a_folder_and_puts_folders_first() {
+        let top = std::env::temp_dir().join(format!("castle-search-{}", crate::random_hex(6)));
+        std::fs::create_dir_all(top.join("vault")).unwrap();
+        std::fs::create_dir_all(top.join("Projects/2024/Holiday Tracy")).unwrap();
+        std::fs::create_dir_all(top.join("Games")).unwrap();
+        std::fs::write(top.join("Projects/2024/Holiday Tracy/tracy at the beach.jpg"), b"x").unwrap();
+        std::fs::write(top.join("Games/Dick Tracy (USA).zip"), b"x").unwrap();
+        std::fs::write(top.join("Games/other.zip"), b"x").unwrap();
+        let top = top.canonicalize().unwrap();
+        let list = super::walk_names(&top, &top.join("vault/.castle"));
+
+        let words = |q: &str| q.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        let names = |under: &std::path::Path, q: &str| super::matching(&list, under, &words(q)).iter().map(|n| n.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&top, "tracy"), ["holiday tracy", "tracy at the beach.jpg", "dick tracy (usa).zip"]);
+        assert_eq!(names(&top, "tracy beach"), ["tracy at the beach.jpg"], "every word has to be in the name");
+        assert_eq!(names(&top.join("Games"), "tracy"), ["dick tracy (usa).zip"], "only under the folder asked for");
+        assert!(names(&top, "nothing like this").is_empty());
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
     use super::*;
 
     fn scratch() -> PathBuf {

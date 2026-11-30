@@ -23,7 +23,8 @@
   </nav>
 {:else if store.query}
   <div class="micro shrink-0 border-b border-hairline-faint px-4 py-2.5 text-text-dim md:px-6">
-    RESULTS FOR “{store.query.toUpperCase()}”
+    RESULTS FOR “{store.query.toUpperCase()}”{#if store.view === 'computer' && store.path.length > 1}{' '}IN {store.cwd.name.toUpperCase()} AND EVERY FOLDER INSIDE IT{/if}
+    {#if store.searchNote}<p class="mt-1 normal-case tracking-normal text-text-faint">{store.searchNote}</p>{/if}
   </div>
 {:else}
   <div class="micro shrink-0 border-b border-hairline-faint px-4 py-2.5 text-text-dim md:px-6">

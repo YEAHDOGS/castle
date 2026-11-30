@@ -798,6 +798,20 @@ async fn host_list(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiR
     host_call(st, move |_, host| host.list(&host::parse(&q.path)?).map(Json)).await
 }
 
+#[derive(Deserialize)]
+struct HostSearchQuery {
+    /// The folder to look under; the whole drive it is on is what gets read.
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    q: String,
+}
+
+/// Finds files and folders by name anywhere under a folder (see `host::Host::search`).
+async fn host_search(State(st): State<Shared>, Query(q): Query<HostSearchQuery>) -> ApiResult<Json<host::Found>> {
+    host_call(st, move |_, host| host.search(&host::parse(&q.path)?, &q.q).map(Json)).await
+}
+
 async fn host_stat(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Json<host::HostNode>> {
     host_call(st, move |_, host| host.stat(&host::parse(&q.path)?).map(Json)).await
 }
@@ -2679,6 +2693,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/host/drives", get(host_drives))
         .route("/host/list", get(host_list))
         .route("/host/stat", get(host_stat))
+        .route("/host/search", get(host_search))
         .route("/host/file", get(host_file))
         .route("/host/play", get(host_play))
         .route("/play", get(play_file))

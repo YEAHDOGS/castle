@@ -943,6 +943,18 @@ export class HttpAdapter extends StorageAdapter {
     return this.playLink(await (await this.call(route)).json());
   }
 
+  /**
+   * Files and folders anywhere under a computer folder whose names hold every word of `q`.
+   * `ready` is false while the box reads a drive's names for the first time: ask again.
+   */
+  async hostSearch(folderId, q) {
+    const under = hostPath(folderId);
+    const found = await (await this.call(`/host/search?path=${encodeURIComponent(under)}&q=${encodeURIComponent(q)}`)).json();
+    const cut = under.replace(/[\\/]+$/, '').length + 1;
+    // `where`: the folder a result is in, from the folder searched, shown under its name.
+    return { ...found, results: found.results.map((raw) => ({ ...this.toHostNode(raw), where: raw.parentId.slice(cut) })) };
+  }
+
   playLink(link) {
     return {
       ...link,

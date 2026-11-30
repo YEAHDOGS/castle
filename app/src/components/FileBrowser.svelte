@@ -207,6 +207,8 @@
                   <p class="micro mt-1 text-text-faint">
                     {node.kind === 'folder' ? 'FOLDER' : fmtSize(node.size)}{#if node.modified}{' · '}{fmtDate(node.modified)}{/if}
                   </p>
+                  <!-- a search result: the folder it was found in -->
+                  {#if node.where}<p class="mt-1 truncate text-[11px] text-bridge" title={node.where}>{node.where}</p>{/if}
                 {/if}
               </div>
             </div>
@@ -259,6 +261,7 @@
                   />
                 {:else}
                   <p class="truncate text-[13px] text-white">{node.name}</p>
+                  {#if node.where}<p class="truncate text-[11px] text-bridge" title={node.where}>{node.where}</p>{/if}
                 {/if}
               </div>
               {#if node.starred}<Star class="h-3.5 w-3.5 shrink-0 fill-chiral text-chiral" />{/if}

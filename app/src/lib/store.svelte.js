@@ -7,7 +7,10 @@ import { SvelteSet } from 'svelte/reactivity';
 import { uid } from './format.js';
 import { ask } from './ask.svelte.js';
 import { prefs as devicePrefs } from './prefs.svelte.js';
-import { HOST_ROOT, COMPUTER_NAME, isHostId, hostTrail, hostParent } from './computer.js';
+import { HOST_ROOT, COMPUTER_NAME, isHostId, hostTrail, hostParent, hostPath } from './computer.js';
+
+// How long before asking the box again while it reads a drive's names for a first search.
+const SEARCH_AGAIN_MS = 2000;
 import { isBucketId, bucketTrail } from './bucket.js';
 import { SHOWCASE, REFUSED, onRefused, refused } from './showcase.js';
 
@@ -67,6 +70,9 @@ class DriveStore {
   query = $state('');
   renamingId = $state(null);
   previewId = $state(null);
+  /** A line under "Results for": the box is still reading the drive, or there are more results than shown. */
+  searchNote = $state('');
+  searchAgain = null;
   menu = $state(null); // { x, y, id } — context menu
   newMenuOpen = $state(false);
   toasts = $state([]);
@@ -328,10 +334,33 @@ class DriveStore {
       await this.loadComputer();
       return [];
     }
+    const asked = this.query.trim();
+    if (asked && typeof this.adapter.hostSearch === 'function') return this.searchComputer(asked);
+    this.searchNote = '';
     let items = await this.adapter.listChildren(this.cwd.id);
     if (!devicePrefs.get('storage.showHidden')) items = items.filter((n) => !n.hidden);
-    const q = this.query.trim().toLowerCase();
+    const q = asked.toLowerCase();
     return q ? items.filter((n) => n.name.toLowerCase().includes(q)) : items;
+  }
+
+  /**
+   * The search box on a box's computer files looks through everything under the open folder,
+   * however deep, not only the folder itself. The first search of a drive waits while the
+   * box reads the drive's names; it is asked again every couple of seconds until it is ready.
+   */
+  async searchComputer(q) {
+    const at = this.cwd.id;
+    const found = await this.adapter.hostSearch(at, q);
+    if (!found.ready) {
+      this.searchNote = 'The box is reading every name on this drive. The first search of a drive takes a minute or two.';
+      clearTimeout(this.searchAgain);
+      this.searchAgain = setTimeout(() => {
+        if (this.view === 'computer' && this.cwd.id === at && this.query.trim() === q) this.refresh();
+      }, SEARCH_AGAIN_MS);
+      return [];
+    }
+    this.searchNote = found.more ? 'Showing the closest 300. Add a word to narrow it down.' : '';
+    return devicePrefs.get('storage.showHidden') ? found.results : found.results.filter((n) => !n.hidden);
   }
 
   /** The open bucket folder, filtered by the search box. Nothing while no bucket is connected. */
@@ -459,6 +488,12 @@ class DriveStore {
 
   async openNode(node) {
     if (!node) return;
+    // A folder found by a search can be many levels down: open it by its whole path, so the
+    // trail above the files shows where it is.
+    if (node.kind === 'folder' && isHostId(node.id) && this.query.trim()) {
+      await this.openHost(hostPath(node.id));
+      return;
+    }
     if (node.kind === 'folder') {
       this.view = isHostId(node.id) ? 'computer' : isBucketId(node.id) ? 'bucket' : 'drive';
       this.query = '';

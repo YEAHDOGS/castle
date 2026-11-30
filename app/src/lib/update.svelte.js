@@ -11,7 +11,7 @@ import { isDesktopApp } from './box.js';
 const RELEASE = 'https://api.github.com/repos/YEAHDOGS/castle/releases/tags/latest';
 const ANDROID_FILE = 'castle-android-latest.apk';
 // A build is uploaded some minutes after it is made, so its own upload looks newer than it.
-const OWN_UPLOAD_MS = 2 * 60 * 60 * 1000;
+const OWN_UPLOAD_MS = 40 * 60 * 1000;
 const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
 const DISMISSED_KEY = 'castle-update-dismissed';
 const BUILT = typeof __CASTLE_BUILT__ === 'number' ? __CASTLE_BUILT__ : 0;
