@@ -7,7 +7,8 @@
 //
 // "Up a level" is tried in this order, and the first that applies is the whole step:
 //   1. a shell menu that is open (the wheel, the people menu)
-//   2. whatever Escape closes: a dialog, a preview, a menu, a rename, a selection
+//   2. a folder that is still loading: it is abandoned
+//   2b. whatever Escape closes: a dialog, a preview, a menu, a rename, a selection
 //   3. a step a part of the interface registered (SectionFrame: back to a section's first view)
 //   4. in Storage: a search, then the folder above, then back to My Drive
 //   5. any other section: Home
@@ -59,6 +60,7 @@ export function goBack() {
     shell.userMenuOpen = false;
     return true;
   }
+  if (store.cancelLoad()) return true;
   if (escapeTook()) return true;
   for (let i = steps.length - 1; i >= 0; i--) {
     if (steps[i]()) return true;

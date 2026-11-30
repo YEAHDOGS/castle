@@ -22,7 +22,7 @@
   };
   // Only a box gives play links (the box's adapter has playFile); the demo keeps the frame.
   const canPlay = $derived(typeof store.adapter.playFile === 'function');
-  const queue = $derived(canPlay ? store.items.filter((i) => i.kind !== 'folder' && playerKind(i)).map((i) => ({ id: i.id, kind: playerKind(i), title: i.name })) : []);
+  const queue = $derived(canPlay ? store.items.filter((i) => i.kind !== 'folder' && playerKind(i)).map((i) => ({ id: i.id, kind: playerKind(i), title: i.name, mime: i.mime, size: i.size, modified: i.modified, where: i.where || store.cwd?.name || '' })) : []);
   const playing = $derived(node ? queue.findIndex((q) => q.id === node.id) : -1);
   const source = {
     theaterPlay: (id) => store.adapter.playFile(store.items.find((i) => i.id === id)),

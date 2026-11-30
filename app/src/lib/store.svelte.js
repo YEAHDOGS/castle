@@ -11,6 +11,8 @@ import { HOST_ROOT, COMPUTER_NAME, isHostId, hostTrail, hostParent, hostPath } f
 
 // How long before asking the box again while it reads a drive's names for a first search.
 const SEARCH_AGAIN_MS = 2000;
+// A folder that answers faster than this shows no loading line at all.
+const LOADING_SHOWN_AFTER_MS = 300;
 import { isBucketId, bucketTrail } from './bucket.js';
 import { SHOWCASE, REFUSED, onRefused, refused } from './showcase.js';
 
@@ -73,6 +75,14 @@ class DriveStore {
   /** A line under "Results for": the box is still reading the drive, or there are more results than shown. */
   searchNote = $state('');
   searchAgain = null;
+  /** A view is being read from the box; `loadingSlow` once that has taken long enough to say so. */
+  loading = $state(false);
+  loadingSlow = $state(false);
+  loadingTimer = null;
+  refreshRun = 0;
+  /** What is on screen now ({ view, path, query }), to return to when a load is cancelled. */
+  shown = null;
+  previewsStop = null;
   menu = $state(null); // { x, y, id } — context menu
   newMenuOpen = $state(false);
   toasts = $state([]);
@@ -300,7 +310,76 @@ class DriveStore {
     return 0;
   }
 
+  /**
+   * Reads what the open view should show. Only the newest call counts: opening another
+   * folder, going back or cancelling abandons one that is still waiting on the box, so a
+   * slow folder never holds the screen. Pictures are fetched after the files are shown.
+   */
   async refresh() {
+    const run = ++this.refreshRun;
+    this.previewsStop?.abort();
+    this.loading = true;
+    // Shown only for a wait a person would notice, so a fast folder does not flash it.
+    clearTimeout(this.loadingTimer);
+    this.loadingTimer = setTimeout(() => {
+      if (run === this.refreshRun && this.loading) this.loadingSlow = true;
+    }, LOADING_SHOWN_AFTER_MS);
+    let items;
+    try {
+      items = await this.readView();
+    } finally {
+      if (run === this.refreshRun) {
+        this.loading = false;
+        this.loadingSlow = false;
+        clearTimeout(this.loadingTimer);
+      }
+    }
+    if (run !== this.refreshRun) return;
+    items.sort(this.compareNodes.bind(this));
+    this.items = items;
+    this.shown = { view: this.view, path: this.path, query: this.query };
+    // drop selection/focus for nodes that vanished
+    const ids = new Set(items.map((i) => i.id));
+    for (const id of [...this.selected]) if (!ids.has(id)) this.selected.delete(id);
+    if (this.focusId && !ids.has(this.focusId)) this.focusId = null;
+    if (this.renamingId && !ids.has(this.renamingId)) this.renamingId = null;
+    this.startPreviews();
+  }
+
+  /** Fills in thumbnails and text previews one by one, until the view changes. */
+  startPreviews() {
+    if (typeof this.adapter.loadPreviews !== 'function') return;
+    const stop = new AbortController();
+    this.previewsStop = stop;
+    this.adapter.loadPreviews(
+      this.items,
+      (id, preview) => {
+        const file = this.items.find((i) => i.id === id);
+        if (file) Object.assign(file, preview);
+      },
+      stop.signal,
+    );
+  }
+
+  /**
+   * Gives up on a view that is still loading and goes back to what is on screen: the
+   * Cancel beside the loading line, and Back while something is loading.
+   */
+  cancelLoad() {
+    if (!this.loading) return false;
+    this.refreshRun += 1;
+    this.loading = false;
+    this.loadingSlow = false;
+    clearTimeout(this.loadingTimer);
+    if (this.shown) {
+      this.view = this.shown.view;
+      this.path = this.shown.path;
+      this.query = this.shown.query;
+    }
+    return true;
+  }
+
+  async readView() {
     let items;
     if (this.view === 'computer') {
       items = await this.listComputer();
@@ -319,13 +398,7 @@ class DriveStore {
     } else if (this.view === 'trash') {
       items = (await this.adapter.all()).filter((n) => n.trashed);
     }
-    items.sort(this.compareNodes.bind(this));
-    this.items = items;
-    // drop selection/focus for nodes that vanished
-    const ids = new Set(items.map((i) => i.id));
-    for (const id of [...this.selected]) if (!ids.has(id)) this.selected.delete(id);
-    if (this.focusId && !ids.has(this.focusId)) this.focusId = null;
-    if (this.renamingId && !ids.has(this.renamingId)) this.renamingId = null;
+    return items;
   }
 
   /** The open computer folder, filtered by the search box and the hidden-files setting. */

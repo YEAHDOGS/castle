@@ -34,7 +34,7 @@ export const WARNING = "test development, don't hurt yourself.";
 const READS = new Set([
   // Storage (the demo drive and its pretend computer)
   'listChildren', 'get', 'all', 'search', 'recent', 'stats', 'objectUrl', 'download', 'hostDrives',
-  'attachPreviews', 'fileUrl', 'toNode', 'toHostNode', 'dispose',
+  'attachPreviews', 'loadPreviews', 'fileUrl', 'toNode', 'toHostNode', 'dispose',
   // Arcade and the Steam cache
   'arcadeSystems', 'arcadeGames', 'arcadeArt', 'arcadeAbout', 'arcadeSaves', 'arcadeSaveHistory', 'demoSaves',
   'steamCache', 'steamArt', 'steamSearch', 'steamLocal', 'steamRefresh',

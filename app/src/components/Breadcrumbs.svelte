@@ -1,6 +1,6 @@
 <!-- Breadcrumbs: drill path. Backspace goes up; so does clicking. -->
 <script>
-  import { ChevronRight } from '@lucide/svelte';
+  import { ChevronRight, LoaderCircle } from '@lucide/svelte';
   import { store } from '../lib/store.svelte.js';
 </script>
 
@@ -29,5 +29,15 @@
 {:else}
   <div class="micro shrink-0 border-b border-hairline-faint px-4 py-2.5 text-text-dim md:px-6">
     {{ drive: 'MY DRIVE', computer: 'THIS COMPUTER', shared: 'SHARED', recent: 'RECENT', starred: 'STARRED', trash: 'TRASH' }[store.view]}
+  </div>
+{/if}
+
+<!-- A view that is taking a while to arrive from the box: it says so, and can be given up on.
+     The rest of the screen stays usable meanwhile. -->
+{#if store.loadingSlow}
+  <div class="flex shrink-0 items-center gap-3 border-b border-hairline-faint bg-black/40 px-4 py-2 md:px-6" role="status">
+    <LoaderCircle class="h-4 w-4 shrink-0 animate-spin text-chiral" strokeWidth={2} />
+    <span class="micro min-w-0 flex-1 truncate text-text-dim">OPENING {(store.cwd?.name || '').toUpperCase()}</span>
+    <button class="micro expo t-hover shrink-0 border border-hairline px-2.5 py-1.5 text-text-dim transition-colors hover:text-white" onclick={() => store.cancelLoad()}>CANCEL</button>
   </div>
 {/if}

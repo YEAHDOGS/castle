@@ -5,12 +5,15 @@
      The box gives each item a play link that works without the box token (a video player
      cannot send one), so the browser streams it straight from the box, seeking as it goes.
 
+     On a touch screen: swipe left and right for the next and the previous, swipe down to
+     close. The top bar has the file's properties and full screen.
+
      Keys while a film plays (a controller in brackets): Space, Enter or K (A) play and pause;
      left and right (D-pad) jump 10 seconds back and on; up and down change the volume; M mutes;
      C (X) turns subtitles on and off; F (Y) fills the screen; Shift+P and Shift+N (LB and RB)
      the previous and next item; Escape (B) closes. Media keys work for films and songs. -->
 <script>
-  import { X, SkipBack, SkipForward, ChevronLeft, ChevronRight, LoaderCircle, Play, Pause, ExternalLink } from '@lucide/svelte';
+  import { X, SkipBack, SkipForward, ChevronLeft, ChevronRight, LoaderCircle, Play, Pause, ExternalLink, Info, Maximize, Minimize } from '@lucide/svelte';
   import { fade, fly, scale } from 'svelte/transition';
   import { store } from '../lib/store.svelte.js';
   import { prefs } from '../lib/prefs.svelte.js';
@@ -18,6 +21,7 @@
   import { modalIn, reducedMotion } from '../lib/motion.js';
   import { PAD, setHints, input } from '../lib/input.svelte.js';
   import { openElsewhere, formatLine } from '../lib/handoff.js';
+  import { fmtSize, fmtDate } from '../lib/format.js';
 
   const SEEK_S = 10;
   const VOLUME_STEP = 0.1;
@@ -39,11 +43,60 @@
   let broken = $state(false);
   const inside = $derived(formatLine(link));
 
+  // ---- properties: what is known about the file showing ----
+  let infoOpen = $state(false);
+  let pixels = $state(''); // a photo's own size, read when it loads
+  let isFull = $state(false);
+  const facts = $derived.by(() => {
+    if (!item) return [];
+    const rows = [['NAME', item.title]];
+    if (item.where || item.path || item.folder) rows.push(['IN', item.where || item.path || item.folder]);
+    if (item.mime) rows.push(['TYPE', item.mime]);
+    if (item.size) rows.push(['SIZE', fmtSize(item.size)]);
+    if (item.modified) rows.push(['CHANGED', fmtDate(item.modified)]);
+    if (mode === 'photo' && pixels) rows.push(['PICTURE', pixels]);
+    if (link?.seconds) rows.push(['LENGTH', clock(link.seconds)]);
+    if (link?.height) rows.push(['PICTURE', `${link.height}p`]);
+    if (link?.video) rows.push(['VIDEO FORMAT', link.video.toUpperCase()]);
+    if (link?.audio) rows.push(['SOUND FORMAT', link.audio.toUpperCase()]);
+    if (queue.length > 1) rows.push(['POSITION', `${at + 1} of ${queue.length}`]);
+    return rows;
+  });
+
+  // ---- touch: swipe sideways for the next and previous, down to close ----
+  const SWIPE_PX = 70;
+  // A video's own controls sit along its bottom edge: a drag that starts there is a seek.
+  const VIDEO_CONTROLS_PX = 96;
+  let touch = null;
+
+  function touchStart(e) {
+    touch = null;
+    if (e.touches.length !== 1) return; // two fingers are a pinch
+    const { clientX: x, clientY: y } = e.touches[0];
+    if (mode === 'video' && video && y > video.getBoundingClientRect().bottom - VIDEO_CONTROLS_PX) return;
+    if (e.target?.closest?.('button, [data-no-swipe]')) return;
+    touch = { x, y };
+  }
+
+  function touchEnd(e) {
+    if (!touch) return;
+    const { clientX, clientY } = e.changedTouches[0];
+    const [dx, dy] = [clientX - touch.x, clientY - touch.y];
+    touch = null;
+    if (Math.max(Math.abs(dx), Math.abs(dy)) < SWIPE_PX) return;
+    if (Math.abs(dx) > Math.abs(dy)) step(dx < 0 ? 1 : -1);
+    else if (dy > 0) {
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      else onclose();
+    }
+  }
+
   $effect(() => {
     const current = item;
     if (!current) return;
     link = null;
     broken = false;
+    pixels = '';
     fallback = null;
     loading = true;
     cover = null;
@@ -153,6 +206,12 @@
     else root?.requestFullscreen?.().catch(() => show('FULL SCREEN IS NOT AVAILABLE HERE'));
   }
 
+  $effect(() => {
+    const onChange = () => (isFull = !!document.fullscreenElement);
+    document.addEventListener('fullscreenchange', onChange);
+    return () => document.removeEventListener('fullscreenchange', onChange);
+  });
+
   function onKey(e) {
     if (e.defaultPrevented || !item || e.ctrlKey || e.metaKey || e.altKey) return;
     const k = e.key;
@@ -245,11 +304,17 @@
           <SkipForward class="h-4 w-4" />
         </button>
       {/if}
+      <button class="expo t-hover p-1.5 hover:text-white {infoOpen ? 'text-chiral' : 'text-text-dim'}" onclick={() => (infoOpen = !infoOpen)} aria-label="Properties" aria-pressed={infoOpen} title="Properties">
+        <Info class="h-4 w-4" />
+      </button>
+      <button class="expo t-hover p-1.5 text-text-dim hover:text-white" onclick={toggleFullscreen} aria-label={isFull ? 'Leave full screen' : 'Full screen'} title={isFull ? 'Leave full screen' : 'Full screen'}>
+        {#if isFull}<Minimize class="h-4 w-4" />{:else}<Maximize class="h-4 w-4" />{/if}
+      </button>
       <button class="expo t-hover p-1.5 text-text-dim hover:text-white" onclick={onclose} aria-label="Close player">
         <X class="h-5 w-5" />
       </button>
     </div>
-    <div class="relative grid min-h-0 flex-1 place-items-center">
+    <div class="relative grid min-h-0 flex-1 place-items-center" ontouchstart={touchStart} ontouchend={touchEnd}>
       {#if loading}
         <LoaderCircle class="h-8 w-8 animate-spin text-text-faint" />
       {:else if mode === 'video' && link}
@@ -266,7 +331,7 @@
         {/key}
       {:else if mode === 'photo' && (link || fallback)}
         {#key item.id}
-          <img in:scale={modalIn()} src={link ? link.url : fallback} alt={item.title} class="max-h-full max-w-full object-contain" draggable="false" />
+          <img in:scale={modalIn()} src={link ? link.url : fallback} alt={item.title} onload={(e) => (pixels = `${e.currentTarget.naturalWidth} × ${e.currentTarget.naturalHeight}`)} class="max-h-full max-w-full object-contain" draggable="false" />
         {/key}
         {#if queue.length > 1}
           <button class="nav-arrow expo t-hover absolute left-3 top-1/2 -translate-y-1/2 border border-white/15 bg-black/60 p-3 text-white hover:border-white/40 disabled:opacity-20" onclick={() => step(-1)} disabled={at === 0} aria-label="Previous photo">
@@ -279,6 +344,15 @@
       {/if}
       {#if flash}
         <p class="micro pointer-events-none absolute left-1/2 top-6 -translate-x-1/2 bg-black/75 px-3 py-2 text-white" role="status">{flash}</p>
+      {/if}
+      {#if infoOpen}
+        <!-- the file's properties, over the corner of the picture -->
+        <dl data-no-swipe class="glass absolute right-3 top-3 z-10 max-h-[70%] w-[min(22rem,calc(100%-1.5rem))] overflow-y-auto border-hairline p-4">
+          {#each facts as [label, value] (label + value)}
+            <dt class="micro text-text-faint">{label}</dt>
+            <dd class="mb-2.5 break-words text-[13px] text-white last:mb-0">{value}</dd>
+          {/each}
+        </dl>
       {/if}
       {#if broken && mode === 'video' && link}
         <!-- over the dead player: why, and the way to watch it anyway -->

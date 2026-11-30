@@ -23,6 +23,8 @@ const LOCAL_HOSTS = ['127.0.0.1', 'localhost']; // a connect link may only name 
 // A folder on the computer can hold thousands of pictures: only this many get a thumbnail.
 // The same goes for a bucket, where every thumbnail is also a download from the provider.
 const HOST_PREVIEWS_PER_FOLDER = 48;
+// Previews are whole files: a few at a time, so a phone on a slow link still gets them one by one.
+const PREVIEWS_AT_ONCE = 3;
 const NO_STARS = 'Stars are for files in My Drive';
 const NO_MIXING = 'Moving between My Drive, the computer and a bucket is not here yet';
 const NO_BUCKET_TRASH = 'A bucket has no trash';
@@ -171,34 +173,55 @@ export class HttpAdapter extends StorageAdapter {
     return isHostId(id) ? `/host/file?path=${encodeURIComponent(hostPath(id))}` : `/file?path=${encodeURIComponent(id)}`;
   }
 
-  /** Fetches thumbnails and text previews for small files, so the grid and preview work. */
-  async attachPreviews(nodes) {
+  /**
+   * A listing as it is, at once. Pictures and text fetched before are already on their
+   * files (toNode and its siblings put them there); the rest arrive through loadPreviews
+   * after the folder is on screen.
+   */
+  attachPreviews(nodes) {
+    return nodes;
+  }
+
+  /**
+   * Fetches thumbnails and text previews for small files, a few at a time, handing each to
+   * `onPreview(id, { thumb })` or `onPreview(id, { text })` as it arrives. A folder is shown
+   * before any of this starts, and `signal` stops it when the folder is left: a folder of
+   * photos used to hold its own listing back until dozens of them had been downloaded.
+   */
+  async loadPreviews(nodes, onPreview, signal) {
     let hostBudget = HOST_PREVIEWS_PER_FOLDER;
-    await Promise.all(
-      nodes.map(async (node) => {
-        if (node.kind !== 'file' || node.trashed) return;
-        const key = `${node.id}:${node.modified}`;
-        const mime = node.mime || '';
-        const isText = mime.startsWith('text/') || TEXT_MIMES.includes(mime);
-        const wantsThumb = mime.startsWith('image/') && node.size <= THUMB_MAX_BYTES && !this.thumbs.has(key);
-        const wantsText = isText && node.size <= TEXT_MAX_BYTES && !this.texts.has(key);
-        if ((isHostId(node.id) || isBucketId(node.id)) && (wantsThumb || wantsText) && hostBudget-- <= 0) return;
+    const wanted = [];
+    for (const node of nodes) {
+      if (node.kind !== 'file' || node.trashed) continue;
+      const key = `${node.id}:${node.modified}`;
+      const mime = node.mime || '';
+      const isText = mime.startsWith('text/') || TEXT_MIMES.includes(mime);
+      const wantsThumb = mime.startsWith('image/') && node.size <= THUMB_MAX_BYTES && !this.thumbs.has(key);
+      const wantsText = isText && node.size <= TEXT_MAX_BYTES && !this.texts.has(key);
+      if (!wantsThumb && !wantsText) continue;
+      if ((isHostId(node.id) || isBucketId(node.id)) && hostBudget-- <= 0) continue;
+      wanted.push({ node, key, wantsThumb, wantsText });
+    }
+    let next = 0;
+    const worker = async () => {
+      while (next < wanted.length && !signal?.aborted) {
+        const { node, key, wantsThumb, wantsText } = wanted[next++];
         try {
           if (wantsThumb) {
-            const blob = await (await this.call(this.fileUrl(node.id))).blob();
+            const blob = await (await this.call(this.fileUrl(node.id), { signal })).blob();
             this.thumbs.set(key, URL.createObjectURL(blob));
+            if (!signal?.aborted) onPreview(node.id, { thumb: this.thumbs.get(key) });
           }
           if (wantsText) {
-            this.texts.set(key, await (await this.call(this.fileUrl(node.id))).text());
+            this.texts.set(key, await (await this.call(this.fileUrl(node.id), { signal })).text());
+            if (!signal?.aborted) onPreview(node.id, { text: this.texts.get(key) });
           }
         } catch {
-          return; // a missing preview is not worth failing the whole listing
+          // A missing preview is not worth a message, and a stopped one is what was asked for.
         }
-        if (this.thumbs.has(key)) node.thumb = this.thumbs.get(key);
-        if (this.texts.has(key)) node.text = this.texts.get(key);
-      })
-    );
-    return nodes;
+      }
+    };
+    await Promise.all(Array.from({ length: PREVIEWS_AT_ONCE }, worker));
   }
 
   async listChildren(parentId) {
