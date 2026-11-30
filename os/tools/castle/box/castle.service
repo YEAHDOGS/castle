@@ -1,0 +1,34 @@
+[Unit]
+Description=Castle box daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=castle
+Group=castle
+SupplementaryGroups=castledata
+Environment=CASTLE_DATA_DIR=/var/lib/castle/vault
+Environment=CASTLE_STATE_DIR=/var/lib/castle/state
+Environment=CASTLE_PLACES=/srv/castle/drives
+Environment=CASTLE_ARCADE_DIR=/srv/castle/drives/bigship/Games
+Environment=CASTLE_BIND=127.0.0.1:8787
+Environment=CASTLE_WEB_DIR=/opt/castle/web
+ExecStart=/opt/castle/bin/castled
+# always: a desktop app that connects through a tunnel asks the box to stop when it closes.
+Restart=always
+RestartSec=3
+# The daemon may write only its own folder and the drives; the rest of the system is read-only to it.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/castle /srv/castle/drives
+
+[Install]
+WantedBy=multi-user.target

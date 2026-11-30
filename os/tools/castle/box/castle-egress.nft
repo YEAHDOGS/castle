@@ -1,0 +1,43 @@
+#!/usr/bin/nft -f
+# Castle box: what may leave this machine.
+#
+# Loaded by castle-egress.service. firewalld keeps deciding what may come in; this table
+# only decides what goes out, and everything not named here is refused and logged.
+#
+#   who may connect out        why
+#   castle, money24            the two services this box exists for, each under its own account
+#   tailscaled                 the private link (it marks its own packets 0x80000)
+#   anyone, port 53 and 123    name lookups and the clock, without which the above break
+#   update_users               filled by castle-update for the update window, empty otherwise
+#
+# A person logged in on the box has no internet from it. That is intended.
+
+table inet castle_egress
+delete table inet castle_egress
+
+table inet castle_egress {
+    set update_users {
+        typeof meta skuid
+    }
+
+    chain output {
+        type filter hook output priority filter + 10; policy drop;
+
+        oifname "lo" accept
+        ct state established,related accept
+
+        meta skuid { "castle", "money24" } counter accept
+        meta mark & 0x00ff0000 == 0x00080000 counter accept
+
+        meta l4proto { tcp, udp } th dport 53 accept
+        udp dport 123 accept
+        udp sport 68 udp dport 67 accept
+        meta l4proto ipv6-icmp accept
+        icmp type echo-request accept
+
+        meta skuid @update_users counter accept
+
+        limit rate 6/minute log prefix "castle-egress refused: "
+        counter reject
+    }
+}

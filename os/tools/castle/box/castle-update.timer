@@ -1,0 +1,11 @@
+[Unit]
+Description=Castle box: update window, every day at 06:20
+
+[Timer]
+OnCalendar=*-*-* 06:20:00
+# A window that was missed (the box was off) is skipped, not run late in the day.
+Persistent=false
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

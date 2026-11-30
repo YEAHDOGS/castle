@@ -1,0 +1,11 @@
+[Unit]
+Description=Castle box: daily update of the system, Castle and Money24, with rollback
+After=network-online.target castle-egress.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/castle/bin/castle-update
+# pacman must never be killed half way, so there is no timeout here: the script itself
+# stops starting new steps 35 minutes in.
+TimeoutStartSec=infinity

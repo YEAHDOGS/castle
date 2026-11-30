@@ -1,0 +1,12 @@
+[Unit]
+Description=Castle box: check everything answers after an update restarted the box
+After=multi-user.target castle.service network-online.target
+ConditionPathExists=/var/lib/castle-update/pending-verify
+
+[Service]
+Type=oneshot
+ExecStart=/opt/castle/bin/castle-update --verify
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

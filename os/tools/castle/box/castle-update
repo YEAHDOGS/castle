@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# castle-update: the Castle box's daily update window.
+#
+# Started by castle-update.timer at 06:20 and allowed to begin new steps until 06:55, so it
+# is done by 07:00. It updates, in this order:
+#
+#   1. the operating system          pacman, signing keys first
+#   2. Castle                        a new build waiting in /var/lib/castle-update/incoming
+#   3. Money24                       its own signed-release updater, which rolls itself back
+#
+# Before it changes anything it writes down every package version. Afterwards it asks
+# sshd, Castle and Money24 whether they still answer. If one does not, it puts back the
+# package versions from before (from pacman's own cache) and the previous Castle build,
+# records the failure, and tries again in the next window, by when a newer fix may be out.
+#
+# A new kernel needs a restart. The box restarts inside the window and checks itself once
+# it is back up (castle-update-verify.service); if that check fails it rolls back and
+# restarts once more.
+#
+# Outgoing connections are closed to everything but Castle, Money24 and Tailscale
+# (castle-egress.nft). This script opens them to the package manager for the window and
+# closes them again when it ends, however it ends.
+#
+#   castle-update            run the window now
+#   castle-update --check    only ask whether everything answers
+#   castle-update --verify   the check after a restart (run by the verify unit)
+#
+# It needs root. It never touches the storage drive.
+
+set -u
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+STATE=/var/lib/castle-update
+INCOMING=$STATE/incoming
+LOGS=/var/log/castle-update
+WINDOW_MINUTES=35          # no new step starts later than this many minutes after the start
+HEALTH_WAIT_SECONDS=120
+CASTLE_BIN=/opt/castle/bin/castled
+CASTLE_WEB=/opt/castle/web
+MONEY24_USER=money24
+
+started=$(date +%s)
+say() { printf '%s  %s\n' "$(date '+%H:%M:%S')" "$*"; }
+in_window() { [ $(( ($(date +%s) - started) / 60 )) -lt "$WINDOW_MINUTES" ]; }
+
+open_egress() {
+  nft list set inet castle_egress update_users >/dev/null 2>&1 || return 0
+  nft add element inet castle_egress update_users "{ 0, $(id -u alpm 2>/dev/null || echo 0) }"
+}
+close_egress() {
+  nft list set inet castle_egress update_users >/dev/null 2>&1 || return 0
+  nft flush set inet castle_egress update_users
+}
+
+answers() { curl -fsS -m 10 -o /dev/null "$1" 2>/dev/null; }
+
+# What must answer for the box to count as working. Prints what does not.
+unhealthy() {
+  local bad=""
+  systemctl is-active --quiet sshd || bad+="sshd "
+  systemctl is-active --quiet castle || bad+="castle.service "
+  answers http://127.0.0.1:8787/api/v1/hello || bad+="castle-api "
+  if id "$MONEY24_USER" >/dev/null 2>&1; then
+    answers http://127.0.0.1:8025/healthz || bad+="money24-runner "
+    answers http://127.0.0.1:8024/healthz || bad+="money24-news "
+  fi
+  printf '%s' "$bad"
+}
+
+# Waits for everything to answer. Returns 1, having printed what is still down, if it does not.
+wait_healthy() {
+  local deadline=$(( $(date +%s) + HEALTH_WAIT_SECONDS )) bad
+  while :; do
+    bad=$(unhealthy)
+    [ -z "$bad" ] && return 0
+    [ "$(date +%s)" -ge "$deadline" ] && { say "still not answering: $bad"; return 1; }
+    read -r -t 5 _ < <(:) || true
+  done
+}
+
+result() {  # result ok|failed|rolled-back "text"
+  printf '%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M')" "$1" "$2" >> "$STATE/history.tsv"
+  printf '%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M')" "$1" "$2" > "$STATE/last-result"
+  say "result: $1 ($2)"
+}
+
+# Puts back every package whose version changed since packages.before, from pacman's cache.
+rollback_packages() {
+  [ -s "$STATE/packages.before" ] || { say "no package list from before; nothing to put back"; return 1; }
+  local files=() missing=0 name old now f
+  while read -r name old; do
+    now=$(pacman -Q "$name" 2>/dev/null | awk '{print $2}')
+    [ "$now" = "$old" ] && continue
+    [ -z "$now" ] && continue
+    f=$(ls /var/cache/pacman/pkg/"$name-$old"-*.pkg.tar.* 2>/dev/null | grep -v '\.sig$' | head -n 1)
+    if [ -n "$f" ]; then files+=("$f"); else missing=$((missing + 1)); say "no cached copy of $name $old"; fi
+  done < "$STATE/packages.before"
+  [ ${#files[@]} -eq 0 ] && { say "no package changed"; return 0; }
+  say "putting back ${#files[@]} package(s), $missing without a cached copy"
+  pacman -U --noconfirm "${files[@]}"
+}
+
+rollback_castle() {
+  [ -f "$CASTLE_BIN.prev" ] || return 0
+  say "putting back the previous Castle build"
+  install -m 755 "$CASTLE_BIN.prev" "$CASTLE_BIN"
+  if [ -d "$CASTLE_WEB.prev" ]; then rm -rf "$CASTLE_WEB"; mv "$CASTLE_WEB.prev" "$CASTLE_WEB"; fi
+  systemctl restart castle
+}
+
+rollback_all() {
+  open_egress
+  rollback_packages
+  rollback_castle
+}
+
+update_os() {
+  say "operating system: signing keys"
+  pacman -Sy --noconfirm --needed archlinux-keyring endeavouros-keyring || return 1
+  say "operating system: packages"
+  pacman -Su --noconfirm
+}
+
+# A new Castle build is three files dropped into $INCOMING: castled, web.tgz, SHA256SUMS.
+update_castle() {
+  [ -f "$INCOMING/castled" ] && [ -f "$INCOMING/web.tgz" ] && [ -f "$INCOMING/SHA256SUMS" ] || { say "Castle: no new build waiting"; return 0; }
+  ( cd "$INCOMING" && sha256sum -c --quiet SHA256SUMS ) || { say "Castle: the waiting build does not match its checksums, left alone"; return 1; }
+  say "Castle: installing the waiting build"
+  cp -p "$CASTLE_BIN" "$CASTLE_BIN.prev"
+  rm -rf "$CASTLE_WEB.prev"; cp -a "$CASTLE_WEB" "$CASTLE_WEB.prev"
+  install -o root -g root -m 755 "$INCOMING/castled" "$CASTLE_BIN"
+  rm -rf "${CASTLE_WEB:?}"/*; tar -xzf "$INCOMING/web.tgz" -C "$CASTLE_WEB"; chown -R root:root "$CASTLE_WEB"; chmod -R a+rX "$CASTLE_WEB"
+  mkdir -p "$STATE/installed"; mv "$INCOMING"/castled "$INCOMING"/web.tgz "$INCOMING"/SHA256SUMS "$STATE/installed/"
+  systemctl restart castle
+}
+
+update_money24() {
+  id "$MONEY24_USER" >/dev/null 2>&1 || return 0
+  local uid home; uid=$(id -u "$MONEY24_USER"); home=$(getent passwd "$MONEY24_USER" | cut -d: -f6)
+  [ -f "$home/money24/scripts/server.js" ] || return 0
+  say "Money24: asking for the newest signed release"
+  sudo -u "$MONEY24_USER" -H env XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+    bash -lc 'cd ~/money24 && node scripts/server.js update'
+}
+
+needs_restart() { [ ! -d "/usr/lib/modules/$(uname -r)" ]; }
+
+case "${1:-}" in
+  --check)
+    bad=$(unhealthy); [ -z "$bad" ] && { echo "everything answers"; exit 0; }
+    echo "not answering: $bad"; exit 1 ;;
+  --verify)
+    mkdir -p "$STATE" "$LOGS"; exec >> "$LOGS/$(date +%Y%m%d)-verify.log" 2>&1
+    [ -f "$STATE/pending-verify" ] || exit 0
+    rm -f "$STATE/pending-verify"
+    if wait_healthy; then result ok "updated and restarted"; exit 0; fi
+    if [ -f "$STATE/rolled-back-once" ]; then rm -f "$STATE/rolled-back-once"; result failed "still not answering after a rollback and restart; left as it is"; exit 1; fi
+    trap close_egress EXIT
+    rollback_all; touch "$STATE/rolled-back-once" "$STATE/pending-verify"
+    result rolled-back "did not answer after the restart"
+    systemctl reboot; exit 1 ;;
+  "") ;;
+  *) echo "usage: castle-update [--check|--verify]" >&2; exit 64 ;;
+esac
+
+[ "$(id -u)" = 0 ] || { echo "castle-update needs root" >&2; exit 77; }
+mkdir -p "$STATE" "$INCOMING" "$LOGS"
+exec > >(tee -a "$LOGS/$(date +%Y%m%d-%H%M).log") 2>&1
+trap close_egress EXIT
+rm -f "$STATE/rolled-back-once"
+
+before=$(unhealthy)
+[ -n "$before" ] && say "not answering before the update: $before"
+pacman -Q > "$STATE/packages.before"
+open_egress
+
+failed=""
+update_os || failed+="os "
+if in_window; then update_castle || failed+="castle "; else say "out of time: Castle left for the next window"; fi
+if in_window; then update_money24 || failed+="money24 "; else say "out of time: Money24 left for the next window"; fi
+
+if needs_restart; then
+  say "a new kernel is installed: restarting, and checking again once the box is back"
+  touch "$STATE/pending-verify"
+  close_egress
+  systemctl reboot
+  exit 0
+fi
+
+if wait_healthy; then
+  [ -z "$failed" ] && result ok "updated" || result failed "everything answers, but a step failed: $failed"
+  [ -z "$failed" ]; exit $?
+fi
+
+rollback_all
+if wait_healthy; then result rolled-back "an update broke something; the versions from before are back"; else result failed "not answering even after the rollback"; fi
+exit 1

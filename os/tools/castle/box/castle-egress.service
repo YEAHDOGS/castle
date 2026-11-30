@@ -1,0 +1,13 @@
+[Unit]
+Description=Castle box: refuse outgoing connections except Castle, Money24 and Tailscale
+After=network-pre.target firewalld.service
+Before=network-online.target castle.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/nft -f /etc/castle/castle-egress.nft
+ExecStop=/usr/bin/nft delete table inet castle_egress
+
+[Install]
+WantedBy=multi-user.target
