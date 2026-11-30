@@ -14,6 +14,7 @@
   import { STATE_LABEL, STATE_TONE, INPUT, BTN, BTN_PRIMARY, BTN_STOP, FAMILIES, fmtSeconds } from '../../lib/clones-ui.js';
   import SectionFrame from '../SectionFrame.svelte';
   import Notice from '../Notice.svelte';
+  import DockedPhones from '../clones/DockedPhones.svelte';
   import VmScreen from '../VmScreen.svelte';
   import BotPanel from '../clones/BotPanel.svelte';
   import LaunchDialog from '../clones/LaunchDialog.svelte';
@@ -28,6 +29,7 @@
   const ADMIN = 'Admin';
   const VIEWS = [
     { id: 'boxes', label: 'Boxes', icon: Container },
+    { id: 'docked', label: 'Docked phones', icon: Smartphone },
     { id: 'automations', label: 'Automations', icon: Bot },
     { id: 'systems', label: 'Systems', icon: LayoutGrid },
     { id: 'guide', label: 'Castle script', icon: BookOpen },
@@ -222,7 +224,7 @@
 
 <SectionFrame
   title="Automation Stable"
-  subtitle="Virtual machines and automations"
+  subtitle="Machines, docked phones and automations"
   tag={store.isDemo ? 'SAMPLE DATA' : ''}
   items={VIEWS}
   active={view}
@@ -243,6 +245,9 @@
       Automation Stable runs on a Castle box. Connect to one from Storage, or open the
       <a class="text-bridge underline" href="/demo">demo</a> to try it with a pretend launch.
     </Notice>
+  {:else if view === 'docked'}
+    <!-- before the checks below: phones are read on their own, with or without the clonewars folder -->
+    <DockedPhones {source} />
   {:else if !loaded}
     <p class="micro text-text-faint">CHECKING THE BOX</p>
   {:else if problem.includes(NO_CLONES)}

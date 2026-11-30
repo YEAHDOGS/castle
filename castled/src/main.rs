@@ -21,6 +21,7 @@ mod clones;
 mod comms;
 mod contacts;
 mod dns;
+mod docked;
 mod drives;
 mod host;
 mod links;
@@ -1973,6 +1974,12 @@ async fn clones_report(State(st): State<Shared>, headers: HeaderMap, body: axum:
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
 }
 
+/// The Android phones plugged into the box. Not under /clones: it reads phones through
+/// adb and works on a box that has no clonewars folder.
+async fn docked_list() -> ApiResult<Json<docked::Docked>> {
+    tokio::task::spawn_blocking(docked::list).await.map(Json).map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "the phones could not be read".into()))
+}
+
 async fn clones_list(State(st): State<Shared>) -> ApiResult<Json<Vec<serde_json::Value>>> {
     clones_call(st, |c| Ok(c.list())).await
 }
@@ -2756,6 +2763,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/phoenix/choco", get(phoenix_choco))
         .route("/phoenix/script", post(phoenix_script))
         .route("/phoenix/answerfile", post(phoenix_answer_file))
+        .route("/docked", get(docked_list))
         .route("/clones", get(clones_list))
         .route("/clones/enable", post(clones_enable))
         .route("/clones/screen", get(clones_screen))

@@ -382,6 +382,11 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/clones')).json();
   }
 
+  /** The Android phones plugged into the box, with what each says of itself. */
+  async docked() {
+    return (await this.call('/docked')).json();
+  }
+
   /** Turns Automation Stable on in a running box. The box finds its own clonewars folder. */
   async clonesEnable() {
     return (await this.call('/clones/enable', { method: 'POST' })).json();

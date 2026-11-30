@@ -10,6 +10,8 @@
 #                              else its service sends (sign-in, relays, its HTTPS certificate),
 #                              matched by its control group in the "tailscale_out" chain, which
 #                              castle-egress-tunnel fills whenever tailscaled starts
+#   castle-tether              the relay that carries docked phones' traffic (castle-tether.service):
+#                              what a docked phone reaches, it reaches as this account
 #   anyone, port 53 and 123    name lookups and the clock, without which the above break
 #   update_users               filled by castle-update for the update window, empty otherwise
 #
@@ -29,10 +31,13 @@ table inet castle_egress {
     chain output {
         type filter hook output priority filter + 10; policy drop;
 
+        # The adb server controls every docked phone. Only the accounts that need it reach it.
+        oifname "lo" tcp dport 5037 meta skuid != { 0, "castle", "castle-tether" } counter reject
         oifname "lo" accept
         ct state established,related accept
 
         meta skuid { "castle", "money24" } counter accept
+        meta skuid "castle-tether" counter accept
         meta mark & 0x00ff0000 == 0x00080000 counter accept
         jump tailscale_out
 
