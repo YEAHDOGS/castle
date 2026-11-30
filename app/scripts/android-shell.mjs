@@ -51,10 +51,10 @@ class ${MARK}(private val activity: MainActivity) {
     }
   }
 
-  /**
-   * Hands a file's address to another app, by kind ("video/*"): the phone asks which player
-   * to use, and that app streams it from the box as it is.
-   */
+  // Hands a file's address to another app by kind (any video, or any audio): the phone asks
+  // which player to use, and that app streams it from the box as it is.
+  // Line comments on purpose: Kotlin nests block comments, and the kind is written with a
+  // slash and a star, which would open one that never closes.
   @JavascriptInterface
   fun openAs(url: String, type: String) {
     if (!url.startsWith("https://")) return
