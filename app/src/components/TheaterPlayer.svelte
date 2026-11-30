@@ -1,6 +1,7 @@
 <!-- TheaterPlayer: plays what Theater opens. A film or an episode fills the screen with its
-     subtitles; a song plays in a bar along the bottom while you keep browsing; a photo opens
-     large, with the arrows (on screen or on the keyboard) walking the album.
+     subtitles; a photo opens large, with the arrows (on screen or on the keyboard) walking
+     the album. A song is handed to the music player (MusicBar), which belongs to the whole
+     app, so it keeps playing after this closes.
 
      The box gives each item a play link that works without the box token (a video player
      cannot send one), so the browser streams it straight from the box, seeking as it goes.
@@ -11,15 +12,17 @@
      Keys while a film plays (a controller in brackets): Space, Enter or K (A) play and pause;
      left and right (D-pad) jump 10 seconds back and on; up and down change the volume; M mutes;
      C (X) turns subtitles on and off; F (Y) fills the screen; Shift+P and Shift+N (LB and RB)
-     the previous and next item; Escape (B) closes. Media keys work for films and songs. -->
+     the previous and next item; Escape (B) closes. Media keys work for films. -->
 <script>
-  import { X, SkipBack, SkipForward, ChevronLeft, ChevronRight, LoaderCircle, Play, Pause, ExternalLink, Info, Maximize, Minimize } from '@lucide/svelte';
-  import { fade, fly, scale } from 'svelte/transition';
+  import { X, SkipBack, SkipForward, ChevronLeft, ChevronRight, LoaderCircle, ExternalLink, Info, Maximize, Minimize } from '@lucide/svelte';
+  import { fade, scale } from 'svelte/transition';
+  import { untrack } from 'svelte';
   import { store } from '../lib/store.svelte.js';
   import { prefs } from '../lib/prefs.svelte.js';
   import { episodeCode } from '../lib/theater.js';
   import { modalIn, reducedMotion } from '../lib/motion.js';
-  import { PAD, setHints, input } from '../lib/input.svelte.js';
+  import { PAD, setHints } from '../lib/input.svelte.js';
+  import { music } from '../lib/music.svelte.js';
   import { openElsewhere, formatLine } from '../lib/handoff.js';
   import { fmtSize, fmtDate } from '../lib/format.js';
 
@@ -38,7 +41,6 @@
   let link = $state(null); // { url, mime, subtitles } for the item playing
   let fallback = $state(null); // a picture to show when there is no file to open (the demo)
   let loading = $state(false);
-  let cover = $state(null);
   // The built-in player gave up on the file: it has no decoder for what is inside.
   let broken = $state(false);
   const inside = $derived(formatLine(link));
@@ -91,22 +93,27 @@
     }
   }
 
+  // A song: the music player takes the songs of this list from here, and this closes.
   $effect(() => {
     const current = item;
-    if (!current) return;
+    if (current?.kind !== 'track') return;
+    const songs = queue.filter((q) => q.kind === 'track');
+    const from = source;
+    untrack(() => {
+      music.play(songs, songs.indexOf(current), from);
+      onclose();
+    });
+  });
+
+  $effect(() => {
+    const current = item;
+    if (!current || current.kind === 'track') return;
     link = null;
     broken = false;
     pixels = '';
     fallback = null;
     loading = true;
-    cover = null;
     const from = source;
-    if (current.kind === 'track') {
-      from.theaterArt(current.id, 'poster').then(async (url) => {
-        const art = url || (await from.theaterArt(current.id, 'thumb'));
-        if (item === current) cover = art;
-      });
-    }
     from
       .theaterPlay(current.id)
       .then((next) => {
@@ -118,7 +125,7 @@
           fallback = await from.theaterArt(current.id, 'thumb');
         } else {
           store.toast(err?.message || 'That could not be played');
-          if (current.kind !== 'track') onclose();
+          onclose();
         }
       })
       .finally(() => {
@@ -143,8 +150,6 @@
 
   let root = $state(null);
   let video = $state(null);
-  let audio = $state(null);
-  let audioPlaying = $state(false);
   let flash = $state(''); // a word or two over the picture after a key: "+10 S", "VOLUME 60%"
   let flashTimer = null;
 
@@ -215,15 +220,7 @@
   function onKey(e) {
     if (e.defaultPrevented || !item || e.ctrlKey || e.metaKey || e.altKey) return;
     const k = e.key;
-    if (mode === 'audio') {
-      // The song plays under Theater, which keeps the keyboard; only media keys are the bar's.
-      if (k === 'MediaPlayPause') togglePlay(audio);
-      else if (k === 'MediaTrackPrevious') step(-1);
-      else if (k === 'MediaTrackNext') step(1);
-      else return;
-      e.preventDefault();
-      return;
-    }
+    if (mode === 'audio') return; // a song is the music player's
     const prev = k === PAD.PREV || k === 'MediaTrackPrevious' || (e.shiftKey && k === 'P') || (mode === 'photo' && k === 'ArrowLeft');
     const next = k === PAD.NEXT || k === 'MediaTrackNext' || (e.shiftKey && k === 'N') || (mode === 'photo' && k === 'ArrowRight');
     if (k === 'Escape') {
@@ -272,13 +269,6 @@
     if (loading || !root || mode === 'audio') return;
     const frame = requestAnimationFrame(() => root?.querySelector('[data-autofocus]:not(:disabled)')?.focus({ preventScroll: true }));
     return () => cancelAnimationFrame(frame);
-  });
-
-  // The music bar sits along the bottom, so the hints move up over it.
-  $effect(() => {
-    if (mode !== 'audio') return;
-    input.lift = true;
-    return () => (input.lift = false);
   });
 </script>
 
@@ -370,41 +360,6 @@
           </div>
         </div>
       {/if}
-    </div>
-  </div>
-{:else if mode === 'audio'}
-  <div class="glass fixed inset-x-0 bottom-[var(--strip)] z-[55] border-x-0 border-b-0" role="region" aria-label="Now playing" transition:fly={{ y: 40, duration: reducedMotion() ? 0 : 220 }}>
-    <div class="mx-auto flex max-w-5xl items-center gap-3 px-4 py-2.5">
-      <div class="h-12 w-12 shrink-0 overflow-hidden border border-hairline bg-black/40">
-        {#if cover}<img src={cover} alt="" class="h-full w-full object-cover" />{/if}
-      </div>
-      <div class="min-w-0 w-48 shrink-0">
-        <p class="truncate text-[13px] font-semibold text-white">{item.title}</p>
-        <p class="micro truncate text-text-faint">{[item.artist, item.album].filter(Boolean).join(' · ').toUpperCase()}</p>
-      </div>
-      <button class="expo t-hover p-1.5 text-text-dim hover:text-white disabled:opacity-30" onclick={() => step(-1)} disabled={at === 0} aria-label="Previous song">
-        <SkipBack class="h-4 w-4" />
-      </button>
-      <!-- the browser's own audio controls cannot be reached with a controller; this can -->
-      <button class="expo t-hover grid h-9 w-9 shrink-0 place-items-center border border-hairline text-white hover:border-chiral/60 disabled:opacity-30" onclick={() => togglePlay(audio)} disabled={!link} aria-label={audioPlaying ? 'Pause' : 'Play'}>
-        {#if audioPlaying}<Pause class="h-4 w-4" />{:else}<Play class="ml-0.5 h-4 w-4" />{/if}
-      </button>
-      {#if link}
-        {#key link.url}
-          <audio bind:this={audio} class="h-9 min-w-0 flex-1" controls autoplay src={link.url} onerror={() => store.toast('This device cannot play that file as it is')} onended={ended} onplay={() => (audioPlaying = true)} onpause={() => (audioPlaying = false)}></audio>
-        {/key}
-      {:else}
-        <div class="flex flex-1 items-center gap-2 text-text-faint">
-          {#if loading}<LoaderCircle class="h-4 w-4 animate-spin" />{/if}
-          <span class="micro">{loading ? 'OPENING…' : 'NOTHING TO PLAY'}</span>
-        </div>
-      {/if}
-      <button class="expo t-hover p-1.5 text-text-dim hover:text-white disabled:opacity-30" onclick={() => step(1)} disabled={at >= queue.length - 1} aria-label="Next song">
-        <SkipForward class="h-4 w-4" />
-      </button>
-      <button class="expo t-hover p-1.5 text-text-dim hover:text-white" onclick={onclose} aria-label="Stop and close">
-        <X class="h-4 w-4" />
-      </button>
     </div>
   </div>
 {/if}

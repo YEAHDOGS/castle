@@ -27,6 +27,7 @@
   import PreviewModal from './components/PreviewModal.svelte';
   import ConnectModal from './components/ConnectModal.svelte';
   import Toasts from './components/Toasts.svelte';
+  import MusicBar from './components/MusicBar.svelte';
   import AskDialog from './components/AskDialog.svelte';
   import PadHints from './components/PadHints.svelte';
   import TvStrip from './components/TvStrip.svelte';
@@ -67,6 +68,7 @@
 <UserMenu />
 <ContextMenu />
 <PreviewModal />
+<MusicBar />
 <ConnectModal />
 <AskDialog />
 <Toasts />

@@ -27,6 +27,7 @@
   import SectionFrame from '../SectionFrame.svelte';
   import Notice from '../Notice.svelte';
   import TheaterPlayer from '../TheaterPlayer.svelte';
+  import { music } from '../../lib/music.svelte.js';
 
   const RECENT = '@recent';
   const LIBRARIES = '@libraries';
@@ -706,7 +707,7 @@
               <span class="micro w-6 shrink-0 text-right text-text-faint">{it.track || i + 1}</span>
             {/if}
             <button class="min-w-0 flex-1 text-left" onclick={() => show(it)}>
-              <p class="truncate text-[13px] text-white">{it.kind === 'episode' ? `${episodeCode(it)} · ${it.title}` : it.title}</p>
+              <p class="truncate text-[13px] {music.current?.id === it.id ? 'font-semibold text-chiral' : 'text-white'}">{it.kind === 'episode' ? `${episodeCode(it)} · ${it.title}` : it.title}</p>
               {#if it.kind === 'track' && it.artist !== lead.artist}<p class="micro truncate text-text-faint">{it.artist}</p>{/if}
             </button>
             {#if it.subtitles?.length}<Languages class="h-3.5 w-3.5 shrink-0 text-text-faint" aria-label="Has subtitles" />{/if}
