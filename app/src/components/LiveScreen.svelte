@@ -6,7 +6,7 @@
   import { onMount } from 'svelte';
   import { X, MousePointer2 } from '@lucide/svelte';
 
-  /** source: where Clones reads from. id: the machine's key. name: what to call it. */
+  /** source: where Automation Stable reads from. id: the machine's key. name: what to call it. */
   let { source, id, name = 'the machine', onclose } = $props();
 
   let url = $state('');

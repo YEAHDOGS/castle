@@ -1,4 +1,4 @@
-<!-- SectionFrame: the layout AI, Arcade and Clones share. Left rail with the section's
+<!-- SectionFrame: the layout AI, Arcade and Automation Stable share. Left rail with the section's
      views (a row of chips on phones, where the rail is hidden), a header that leaves room
      for the section wheel, and a scrolling body. -->
 <script>

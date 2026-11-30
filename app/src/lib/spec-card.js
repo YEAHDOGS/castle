@@ -144,7 +144,7 @@ export function specTiles(s) {
     tiles.push({ label: 'OLDEST DISK', value: count(s.drives.oldestHours), unit: 'HRS', note: `${fmtYearsOn(s.drives.oldestHours).toUpperCase()} POWERED ON`, accent: s.drives.oldestHours >= VETERAN_HOURS });
   }
   if (s.uptime != null) tiles.push({ label: 'UPTIME', value: fmtUptime(s.uptime) });
-  if (s.clones != null) tiles.push({ label: 'CLONES', value: count(s.clones) });
+  if (s.clones != null) tiles.push({ label: 'STABLE', value: count(s.clones) });
   if (s.theater) tiles.push({ label: 'THEATER', value: count(s.theater), unit: 'ITEMS' });
   if (s.games) tiles.push({ label: 'ARCADE', value: count(s.games), unit: 'GAMES' });
   return tiles;

@@ -177,7 +177,7 @@ class Shell {
     return store.boxUrl ? store.adapter : null;
   }
 
-  /** Where Clones reads from, by the same rule. */
+  /** Where Automation Stable reads from, by the same rule. */
   get clonesSource() {
     if (store.isDemo) return this.demoClones;
     return store.boxUrl ? store.adapter : null; // boxUrl is reactive; the adapter object is not

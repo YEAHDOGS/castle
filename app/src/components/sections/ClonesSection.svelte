@@ -102,15 +102,15 @@
   });
   const targetName = (id) => lab.targets.find((t) => t.id === id)?.name || id;
 
-  /** Clones is off on this box: ask the box to find its clonewars folder and turn it on. */
+  /** Automation Stable is off on this box: ask the box to find its clonewars folder and turn it on. */
   async function turnOn() {
     turningOn = true;
     try {
       await source.clonesEnable();
       await refresh();
-      store.toast('Clones is on');
+      store.toast('Automation Stable is on');
     } catch (err) {
-      store.toast(err?.message || 'Clones could not be turned on');
+      store.toast(err?.message || 'Automation Stable could not be turned on');
     } finally {
       turningOn = false;
     }
@@ -128,7 +128,7 @@
       lab = machines;
       problem = '';
     } catch (err) {
-      problem = err?.message || 'Clones could not be read';
+      problem = err?.message || 'Automation Stable could not be read';
     }
     loaded = true;
   }
@@ -211,7 +211,7 @@
     });
   });
 
-  // Re-read states and logs on the interval chosen in Settings > Clones.
+  // Re-read states and logs on the interval chosen in Settings > Automation Stable.
   $effect(() => {
     const timer = setInterval(() => {
       if (!busy) refresh();
@@ -221,7 +221,7 @@
 </script>
 
 <SectionFrame
-  title="Clones"
+  title="Automation Stable"
   subtitle="Virtual machines and automations"
   tag={store.isDemo ? 'SAMPLE DATA' : ''}
   items={VIEWS}
@@ -236,25 +236,25 @@
     {/await}
   {:else if !allowed}
     <Notice icon={Boxes} title="ADMINS ONLY">
-      Clones start virtual machines on the box, so only an admin can use this section. Switch person from the Castle mark, top left.
+      Automation Stable starts virtual machines on the box, so only an admin can use this section. Switch person from the Castle mark, top left.
     </Notice>
   {:else if !source}
     <Notice icon={Boxes} title="NO BOX CONNECTED">
-      Clones run on a Castle box. Connect to one from Storage, or open the
+      Automation Stable runs on a Castle box. Connect to one from Storage, or open the
       <a class="text-bridge underline" href="/demo">demo</a> to try it with a pretend launch.
     </Notice>
   {:else if !loaded}
     <p class="micro text-text-faint">CHECKING THE BOX</p>
   {:else if problem.includes(NO_CLONES)}
-    <Notice icon={Boxes} title="CLONES ARE OFF ON THIS BOX">
+    <Notice icon={Boxes} title="AUTOMATION STABLE IS OFF ON THIS BOX">
       This box was started without its <span class="text-white">clonewars</span> folder, so it cannot run machines yet. Turn it
       on here and the box finds the folder itself. No restart needed.
       <button disabled={turningOn} onclick={turnOn} class="{BTN_PRIMARY} mx-auto mt-4">
-        <Power class="h-4 w-4" strokeWidth={2} /> {turningOn ? 'TURNING ON' : 'TURN ON CLONES'}
+        <Power class="h-4 w-4" strokeWidth={2} /> {turningOn ? 'TURNING ON' : 'TURN ON AUTOMATION STABLE'}
       </button>
     </Notice>
   {:else if problem}
-    <Notice icon={Boxes} title="CLONES UNAVAILABLE">{problem}</Notice>
+    <Notice icon={Boxes} title="AUTOMATION STABLE UNAVAILABLE">{problem}</Notice>
   {:else if view === 'boxes'}
     <section class="hud-corners glass mb-5 p-4">
       <div class="mb-3 flex flex-wrap items-center gap-3">

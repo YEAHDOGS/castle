@@ -1,5 +1,5 @@
 // Device settings: the ones that belong to this browser or app, not to the box. They are
-// kept in localStorage and read wherever they apply (the wheel, Arcade, Clones, motion).
+// kept in localStorage and read wherever they apply (the wheel, Arcade, Automation Stable, motion).
 
 import { defaultsFor } from './settings.js';
 

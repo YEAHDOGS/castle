@@ -434,7 +434,7 @@
     {/if}
   {:else if view === 'phone'}
     {#if !status.android && !store.isDemo}
-      <Notice icon={Usb} title="THE BOX HAS NO ANDROID TOOLS YET">Start an Android machine once in Clones and Castle installs them, or put adb on the box's PATH.</Notice>
+      <Notice icon={Usb} title="THE BOX HAS NO ANDROID TOOLS YET">Start an Android machine once in Automation Stable and Castle installs them, or put adb on the box's PATH.</Notice>
     {:else if scanProblem && !scan}
       <Notice icon={CircleAlert} title="NO PHONE TO CLEAN">{scanProblem}</Notice>
     {:else if !devices}

@@ -303,7 +303,7 @@ export class DemoArcade {
 }
 
 // ---------------------------------------------------------------------------------------
-// Clones
+// Automation Stable
 // ---------------------------------------------------------------------------------------
 
 const DEMO_LAUNCH_LOG = [
@@ -388,7 +388,7 @@ const DEMO_FIELDS = [
   { env: 'PENGUIN_PASSWORD', label: 'Password', secret: true },
 ];
 
-/** A pretend box for Clones: one example automation whose bots walk through a launch, a
+/** A pretend box for Automation Stable: one example automation whose bots walk through a launch, a
     small catalogue, and machines that start and stop at once. Nothing real is started. */
 export class DemoClones {
   isDemo = true;

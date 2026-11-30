@@ -38,7 +38,7 @@ const READS = new Set([
   // Arcade and the Steam cache
   'arcadeSystems', 'arcadeGames', 'arcadeArt', 'arcadeAbout', 'arcadeSaves', 'arcadeSaveHistory', 'demoSaves',
   'steamCache', 'steamArt', 'steamSearch', 'steamLocal', 'steamRefresh',
-  // Clones
+  // Automation Stable
   'clones', 'cloneMachines', 'cloneScreen', 'botView', 'view', 'find',
   // Theater (a demo "play" opens the sample picture; nothing is streamed)
   'theater', 'theaterItems', 'theaterArt', 'theaterDetails', 'theaterPlay', 'theaterFolders',

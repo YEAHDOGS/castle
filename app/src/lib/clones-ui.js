@@ -1,4 +1,4 @@
-// Shared looks and labels for the Clones screens.
+// Shared looks and labels for the Automation Stable screens.
 
 export const STATE_LABEL = { stopped: 'STOPPED', launching: 'STARTING', running: 'RUNNING', failed: 'FAILED' };
 export const STATE_TONE = { stopped: 'text-text-faint', launching: 'text-chiral', running: 'text-live', failed: 'text-chiral' };

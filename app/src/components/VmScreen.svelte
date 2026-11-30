@@ -6,7 +6,7 @@
   import { Monitor, Maximize2, Minimize2, MousePointer2 } from '@lucide/svelte';
   import LiveScreen from './LiveScreen.svelte';
 
-  /** source: where Clones reads from. id: the machine to show. controllable: it runs in a
+  /** source: where Automation Stable reads from. id: the machine to show. controllable: it runs in a
       container, so Take control can open a live viewer on it. name: what to call it. */
   let { source, id, controllable = false, name = 'the machine' } = $props();
   let controlling = $state(false);

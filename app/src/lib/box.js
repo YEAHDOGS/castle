@@ -376,13 +376,13 @@ export class HttpAdapter extends StorageAdapter {
     return this.toBucketNode(await (await this.call(`/bucket/write?path=${encodeURIComponent(key)}`, { method: 'PUT', body: text })).json());
   }
 
-  // ---- Clones: automations in Clonewars VMs (box started with --clonewars) ----
+  // ---- Automation Stable: automations in Clonewars VMs (box started with --clonewars) ----
 
   async clones() {
     return (await this.call('/clones')).json();
   }
 
-  /** Turns Clones on in a running box. The box finds its own clonewars folder. */
+  /** Turns Automation Stable on in a running box. The box finds its own clonewars folder. */
   async clonesEnable() {
     return (await this.call('/clones/enable', { method: 'POST' })).json();
   }

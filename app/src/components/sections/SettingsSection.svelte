@@ -214,7 +214,7 @@
         </ol>
         <p class="mt-4 flex gap-2 text-[12px] leading-relaxed text-text-dim">
           <Info class="mt-0.5 h-3.5 w-3.5 shrink-0 text-text-faint" strokeWidth={1.75} />
-          <span>Castle does not run these for you yet. Once shared, any of your Tailscale devices that has the box token can use everything, including Clones and Arcade's Play.</span>
+          <span>Castle does not run these for you yet. Once shared, any of your Tailscale devices that has the box token can use everything, including Automation Stable and Arcade's Play.</span>
         </p>
       </section>
 
@@ -237,7 +237,7 @@
         <dl class="mt-3 grid gap-3 sm:grid-cols-2">
           {@render fact('VERSION', info.version)}
           {@render fact('ANSWERS ON', info.listen)}
-          {@render fact('CLONES', info.clones ? 'On: a Clonewars folder was given' : 'Off: start with --clonewars')}
+          {@render fact('AUTOMATION STABLE', info.clones ? 'On: a Clonewars folder was given' : 'Off: start with --clonewars')}
           {@render fact('ARCADE', info.arcade ? 'On: a games folder was given' : 'Off: start with --arcade')}
         </dl>
         <p class="mt-3 text-[12px] leading-relaxed text-text-dim">
