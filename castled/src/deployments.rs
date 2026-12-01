@@ -37,9 +37,10 @@
 //!     `android.restore` (or a factory reset) brings them back, but a phone without its
 //!     keyboard or launcher can be awkward to reach until then.
 //!   * what F-Droid (or any app installed later) does. The box downloads F-Droid over HTTPS
-//!     from its fixed address and records the size and SHA-256 in the run so they can be
-//!     compared with F-Droid's published ones; it does not check a signature itself (Android
-//!     checks the signature of every later update against the first install).
+//!     from its fixed address, records the size and SHA-256 in the run, and installs it only
+//!     when its signing certificate is F-Droid's (`signing_certs`). The box reads which
+//!     certificate signed it; the phone checks that the signature is good when it installs,
+//!     and checks every later update against the first install.
 //!   * a phone that lies about itself. Bootloader state and the like are what `getprop` says.
 //!   * anyone with the box's admin rights: they can run deployments, which is the point.
 //!
@@ -253,7 +254,10 @@ const REBOOT_TO: &[(&str, &str)] = &[("system", "Android"), ("bootloader", "The 
 const ON_OFF: &[(&str, &str)] = &[("on", "On"), ("off", "Off")];
 
 /// Things the box can download and put on a phone. Nothing else is ever fetched.
-const INSTALLABLE: [(&str, &str, &str); 1] = [("fdroid", "F-Droid", "https://f-droid.org/F-Droid.apk")];
+/// What the box can install: id, name, its fixed address, and the SHA-256 of the certificate
+/// it must be signed with (F-Droid's, as F-Droid publishes it; read from F-Droid.apk on
+/// 2026-12-01 too).
+const INSTALLABLE: [(&str, &str, &str, &str); 1] = [("fdroid", "F-Droid", "https://f-droid.org/F-Droid.apk", "43238d512c1e5eb2d6569f4a3afbf5523418b82e0a3ed1552770abb9a9c9ccab")];
 const INSTALL_WHAT: &[(&str, &str)] = &[("fdroid", "F-Droid")];
 
 /// Settings a check may read: (id, words, namespace, key). Reading only.
@@ -291,7 +295,7 @@ pub const CATALOG: [Action; 14] = [
     },
     Action { id: "android.restore", label: "Bring apps back", about: "Puts back packages that were removed for this user, from the copy the phone keeps.", target: "android", check: false, careful: "never", params: &[PACKAGES] },
     Action { id: "android.disable", label: "Turn apps off", about: "Turns these packages off for this user, skipping any that are not there.", target: "android", check: false, careful: "always", params: &[PACKAGES] },
-    Action { id: "android.install", label: "Install an app", about: "The box downloads it over HTTPS from its fixed address, records its size and SHA-256, and installs it.", target: "android", check: false, careful: "never", params: &[choice("what", "App", INSTALL_WHAT)] },
+    Action { id: "android.install", label: "Install an app", about: "The box downloads it over HTTPS from its fixed address, records its size and SHA-256, and installs it only when the certificate it is signed with is its maker's.", target: "android", check: false, careful: "never", params: &[choice("what", "App", INSTALL_WHAT)] },
     Action { id: "android.reboot", label: "Restart the phone", about: "Restarts it into Android, its bootloader or recovery.", target: "android", check: false, careful: "sometimes", params: &[choice("to", "Into", REBOOT_TO)] },
     Action { id: "android.setting", label: "A setting is on or off", about: "Reads one setting and passes when it is as expected. Changes nothing.", target: "android", check: true, careful: "never", params: &[choice("name", "Setting", SETTING_NAMES), choice("expect", "It should be", ON_OFF)] },
     Action { id: "android.unlock-data", label: "Read the unlock data", about: "With the phone in its bootloader, reads Motorola's unlock data for their unlock page. Unlocks nothing.", target: "android", check: false, careful: "never", params: &[] },
@@ -1379,15 +1383,91 @@ fn download(url: &str, dir: &Path) -> Result<(PathBuf, u64, String), String> {
     Ok((file, bytes.len() as u64, hash))
 }
 
+/// APK Signature Scheme v3 and v2: the blocks in an APK's signing block that name who signed it.
+const APK_V3: u32 = 0xf053_68c0;
+const APK_V2: u32 = 0x7109_871a;
+
+/// The SHA-256 of each signer's certificate in an APK, from its signing block (scheme v3 when
+/// it has one, as Android reads it, else v2), in hex. Only reads: whether the signature is good
+/// is for the phone to check when it installs. An APK signed only the old way (v1, inside the
+/// zip) has no block and is refused.
+fn signing_certs(apk: &[u8]) -> Result<Vec<String>, String> {
+    use sha2::Digest;
+    const BAD: &str = "It is not a signed Android app.";
+    let u32_at = |b: &[u8], at: usize| b.get(at..at.checked_add(4)?).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
+    let u64_at = |b: &[u8], at: usize| b.get(at..at.checked_add(8)?).map(|x| u64::from_le_bytes(x.try_into().unwrap()));
+    // A part that starts with its own length (four bytes), and what follows it.
+    fn part(b: &[u8]) -> Option<(&[u8], &[u8])> {
+        let n = u32::from_le_bytes(b.get(..4)?.try_into().ok()?) as usize;
+        let body = b.get(4..4usize.checked_add(n)?)?;
+        Some((body, &b[4 + n..]))
+    }
+    // The end of the zip's central directory: the last one, within the 64 KiB a comment may take.
+    let from = apk.len().saturating_sub(22 + 0xffff);
+    let end = (from..apk.len().saturating_sub(21)).rev().find(|&i| apk[i..].starts_with(b"PK\x05\x06")).ok_or(BAD)?;
+    let cd = u32_at(apk, end + 16).ok_or(BAD)? as usize;
+    if cd < 24 || cd > end || &apk[cd - 16..cd] != b"APK Sig Block 42" {
+        return Err("It has no signing block (APK signature v2 or v3).".into());
+    }
+    let size = u64_at(apk, cd - 24).ok_or(BAD)? as usize;
+    let start = cd.checked_sub(size).and_then(|x| x.checked_sub(8)).ok_or(BAD)?;
+    if u64_at(apk, start) != Some(size as u64) {
+        return Err(BAD.into());
+    }
+    let mut blocks: HashMap<u32, &[u8]> = HashMap::new();
+    let mut at = start + 8;
+    while at < cd - 24 {
+        let len = u64_at(apk, at).ok_or(BAD)? as usize;
+        let id = u32_at(apk, at + 8).ok_or(BAD)?;
+        let value = apk.get(at + 12..at.checked_add(8).and_then(|x| x.checked_add(len)).ok_or(BAD)?).filter(|_| len >= 4).ok_or(BAD)?;
+        blocks.entry(id).or_insert(value);
+        at += 8 + len;
+    }
+    let block = blocks.get(&APK_V3).or_else(|| blocks.get(&APK_V2)).ok_or("It has no signing block (APK signature v2 or v3).")?;
+    let (mut signers, _) = part(block).ok_or(BAD)?;
+    let mut out = Vec::new();
+    while !signers.is_empty() {
+        let (signer, rest) = part(signers).ok_or(BAD)?;
+        signers = rest;
+        // signer: signed data first; in it the digests, then the certificates, the first of
+        // which is the signer's own.
+        let (signed, _) = part(signer).ok_or(BAD)?;
+        let (_, after_digests) = part(signed).ok_or(BAD)?;
+        let (certs, _) = part(after_digests).ok_or(BAD)?;
+        let (cert, _) = part(certs).ok_or(BAD)?;
+        out.push(sha2::Sha256::digest(cert).iter().map(|b| format!("{b:02x}")).collect());
+    }
+    if out.is_empty() {
+        return Err(BAD.into());
+    }
+    Ok(out)
+}
+
+/// Whether an APK is signed by the certificate `want` and nobody else.
+fn signed_by(apk: &[u8], want: &str) -> Result<(), String> {
+    let certs = signing_certs(apk)?;
+    if certs.iter().all(|c| c == want) {
+        Ok(())
+    } else {
+        Err(format!("It is not signed by the expected certificate (it has {}), so it was not installed.", certs.join(", ")))
+    }
+}
+
 fn install(ctx: &Ctx, serial: &str, what: &str) -> Result<Outcome, String> {
-    let (_, label, url) = INSTALLABLE.iter().find(|i| i.0 == what).ok_or("The box does not know that app.")?;
+    let (_, label, url, cert) = INSTALLABLE.iter().find(|i| i.0 == what).ok_or("The box does not know that app.")?;
     (ctx.say)(&format!("Downloading {label} from {url}"));
     let (file, size, hash) = download(url, &ctx.dir.join("downloads"))?;
     (ctx.say)(&format!("Downloaded {:.1} MB, SHA-256 {hash}", size as f64 / 1_048_576.0));
+    let checked = std::fs::read(&file).map_err(|_| "storage error".to_string()).and_then(|apk| signed_by(&apk, cert));
+    if let Err(why) = checked {
+        let _ = std::fs::remove_file(&file);
+        return Ok(Outcome { ok: false, output: format!("{label}: {why}"), data: json!({ "what": what, "url": url, "bytes": size, "sha256": hash }) });
+    }
+    (ctx.say)(&format!("Signed by {label}'s certificate {cert}"));
     let ran = adb(ctx, &install_args(serial, &file), INSTALL_TIMEOUT);
     let _ = std::fs::remove_file(&file);
     let ran = ran?;
-    let data = json!({ "what": what, "url": url, "bytes": size, "sha256": hash });
+    let data = json!({ "what": what, "url": url, "bytes": size, "sha256": hash, "certificate": cert });
     Ok(if ran.out.contains("Success") {
         Outcome::pass(format!("{label} is installed."), data)
     } else {
@@ -1641,6 +1721,92 @@ mod tests {
 
     fn phone() -> Target {
         Target { kind: "android".into(), id: "FAKE123".into(), name: "test phone".into() }
+    }
+
+    // ---- an APK's signer ----
+
+    /// A pretend APK: some zip bytes, a signing block holding `blocks`, a central directory and
+    /// its end record.
+    fn apk_with(blocks: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        let mut apk = b"PK\x03\x04 pretend entries ".to_vec();
+        let mut pairs = Vec::new();
+        for (id, value) in blocks {
+            pairs.extend_from_slice(&((value.len() + 4) as u64).to_le_bytes());
+            pairs.extend_from_slice(&id.to_le_bytes());
+            pairs.extend_from_slice(value);
+        }
+        let size = (pairs.len() + 8 + 16) as u64;
+        apk.extend_from_slice(&size.to_le_bytes());
+        apk.extend_from_slice(&pairs);
+        apk.extend_from_slice(&size.to_le_bytes());
+        apk.extend_from_slice(b"APK Sig Block 42");
+        let cd = apk.len() as u32;
+        apk.extend_from_slice(b"PK\x01\x02 pretend directory");
+        let mut end = b"PK\x05\x06".to_vec();
+        end.extend_from_slice(&[0; 12]);
+        end.extend_from_slice(&cd.to_le_bytes());
+        end.extend_from_slice(&[0, 0]);
+        apk.extend_from_slice(&end);
+        apk
+    }
+
+    fn lp(b: &[u8]) -> Vec<u8> {
+        let mut out = (b.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(b);
+        out
+    }
+
+    /// A v2 or v3 block with one signer per certificate.
+    fn signers(certs: &[&[u8]]) -> Vec<u8> {
+        let mut all = Vec::new();
+        for cert in certs {
+            let signed = [lp(&lp(b"digest")), lp(&lp(cert)), lp(b"")].concat();
+            all.extend(lp(&[lp(&signed), lp(b"signatures"), lp(b"public key")].concat()));
+        }
+        lp(&all)
+    }
+
+    fn hex_sha(b: &[u8]) -> String {
+        use sha2::Digest;
+        sha2::Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn an_apk_is_installed_only_when_its_signer_is_the_expected_one() {
+        let ours: &[u8] = b"pretend F-Droid certificate";
+        let theirs: &[u8] = b"someone else's certificate";
+        let want = hex_sha(ours);
+        assert_eq!(signing_certs(&apk_with(&[(APK_V2, signers(&[ours]))])).unwrap(), vec![want.clone()]);
+        assert!(signed_by(&apk_with(&[(APK_V2, signers(&[ours]))]), &want).is_ok());
+        assert!(signed_by(&apk_with(&[(APK_V3, signers(&[theirs]))]), &want).is_err());
+        // v3 is what Android reads when there is one, so v3 decides.
+        assert!(signed_by(&apk_with(&[(APK_V2, signers(&[ours])), (APK_V3, signers(&[theirs]))]), &want).is_err());
+        assert!(signed_by(&apk_with(&[(0x4272_6577, vec![0; 8]), (APK_V3, signers(&[ours]))]), &want).is_ok(), "other blocks are passed over");
+        // Every signer must be the expected one.
+        assert!(signed_by(&apk_with(&[(APK_V2, signers(&[ours, theirs]))]), &want).is_err());
+        // No block, no signers, or not an APK at all: refused, never a panic.
+        let none = apk_with(&[(0x4272_6577, vec![0; 8])]);
+        assert!(signing_certs(&none).unwrap_err().contains("no signing block"));
+        assert!(signing_certs(&apk_with(&[(APK_V2, lp(b""))])).is_err());
+        assert!(signing_certs(b"PK\x03\x04 just a zip PK\x05\x06").is_err());
+        assert!(signing_certs(b"").is_err());
+        let whole = apk_with(&[(APK_V3, signers(&[ours]))]);
+        for cut in 0..whole.len() {
+            let _ = signing_certs(&whole[..cut]);
+            let mut bent = whole.clone();
+            bent[cut] ^= 0xff;
+            let _ = signing_certs(&bent);
+        }
+        // The address and the certificate the box installs from.
+        assert_eq!(INSTALLABLE[0].3.len(), 64);
+    }
+
+    /// The real F-Droid.apk, when one is at CASTLE_TEST_FDROID_APK.
+    #[test]
+    #[ignore]
+    fn the_real_f_droid_is_signed_by_f_droid() {
+        let apk = std::fs::read(std::env::var("CASTLE_TEST_FDROID_APK").unwrap()).unwrap();
+        signed_by(&apk, INSTALLABLE[0].3).unwrap();
     }
 
     // ---- checking a deployment ----
