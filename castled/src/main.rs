@@ -1250,6 +1250,22 @@ fn valid_ticket(ticket: &str) -> bool {
 
 /// What a play link opens, for a video or audio player. Needs no token: the ticket is the
 /// permission, for one file, for a few hours.
+/// Play links carry their own permission, but no more than the session that asked for them:
+/// a link whose session has ended (signed out, unused too long) opens nothing. What they send
+/// is not kept by any cache either.
+async fn media_guard(State(st): State<Shared>, req: Request, next: Next) -> Response {
+    let ticket = req.uri().path().trim_start_matches("/api/v1/media/").split('/').next().unwrap_or("").to_string();
+    let owner = st.theater.ticket_owner(&ticket);
+    let allowed = match owner.as_deref() {
+        None => true, // not a link: the handler answers 404
+        Some("") => true, // asked for with the box token, which rotating ends
+        Some(id) => st.sessions.alive_id(id),
+    };
+    let mut res = if allowed { next.run(req).await } else { ApiError::not_found().into_response() };
+    private_answer(res.headers_mut());
+    res
+}
+
 async fn media(State(st): State<Shared>, UrlPath(ticket): UrlPath<String>, headers: HeaderMap) -> ApiResult<Response> {
     if !valid_ticket(&ticket) {
         return Err(ApiError::not_found());
@@ -2497,9 +2513,27 @@ async fn security_verify(State(st): State<Shared>) -> ApiResult<Json<security::V
     security_call(st, |st| Ok(st.security.verify())).await
 }
 
+#[derive(Deserialize, Default)]
+struct RotateBody {
+    /// The box token in use now, from a device signed in with a session.
+    #[serde(default)]
+    token: String,
+}
+
 /// Replaces the box token. Every device holding the old one is locked out at once, and
 /// every device signed in is signed out, but the one asking.
-async fn security_rotate(State(st): State<Shared>, Extension(caller): Extension<Caller>) -> ApiResult<Json<serde_json::Value>> {
+///
+/// It takes the box token itself: the token in use now, as the credential or in the body.
+/// A session alone is refused, because the answer is the new token, and a session that could
+/// get it could sign itself in again after being signed out.
+async fn security_rotate(State(st): State<Shared>, Extension(caller): Extension<Caller>, body: axum::body::Bytes) -> ApiResult<Json<serde_json::Value>> {
+    let given: RotateBody = if body.is_empty() { RotateBody::default() } else { serde_json::from_slice(&body).map_err(|_| ApiError::bad("bad request"))? };
+    let proven = matches!(caller, Caller::Owner)
+        || (!given.token.is_empty() && st.token.read().is_ok_and(|token| given.token.as_bytes().ct_eq(token.as_bytes()).into()));
+    if !proven {
+        st.security.note_denied("/security/token/rotate");
+        return Err(ApiError(StatusCode::FORBIDDEN, "replacing the token takes the box token in use now".into()));
+    }
     security_call(st, move |st| {
         let token = random_hex(32);
         write_token(&st.root, &token).map_err(|_| "could not save the new token".to_string())?;
@@ -2507,6 +2541,7 @@ async fn security_rotate(State(st): State<Shared>, Extension(caller): Extension<
         for gone in st.sessions.end_all_but(caller.kept())? {
             st.theater.end_links_of(&gone);
         }
+        st.theater.end_links_of(""); // the links the old token asked for
         Ok(serde_json::json!({ "token": token }))
     })
     .await
@@ -3129,9 +3164,13 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/hello", get(hello))
         .route("/presence/report", post(presence_report).layer(DefaultBodyLimit::max(presence::MAX_REPORT_BYTES)))
         .route("/clones/report", post(clones_report).layer(DefaultBodyLimit::max(CLONES_REPORT_MAX)))
-        .route("/media/{ticket}", get(media))
-        .route("/media/{ticket}/sub/{n}", get(media_subtitle))
-        .route("/media/{ticket}/captions", get(media_captions))
+        .merge(
+            Router::new()
+                .route("/media/{ticket}", get(media))
+                .route("/media/{ticket}/sub/{n}", get(media_subtitle))
+                .route("/media/{ticket}/captions", get(media_captions))
+                .route_layer(middleware::from_fn_with_state(state.clone(), media_guard)),
+        )
         .merge(protected);
 
     let cors = CorsLayer::new()

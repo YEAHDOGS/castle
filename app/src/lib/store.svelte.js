@@ -2,7 +2,7 @@
 // The UI is a thin skin over this. Keyboard shortcuts call these directly,
 // so everything here must feel instant: no awaits that block the first paint.
 
-import { startingAdapter, fixedDemoAdapter, connectBox, takeConnectLink, isDesktopApp, localBox, whenSignedOut, dropSession } from './box.js';
+import { startingAdapter, fixedDemoAdapter, connectBox, takeConnectLink, isDesktopApp, localBox, whenSignedOut, dropSession, upgradeKnownBoxes } from './box.js';
 import { SvelteSet } from 'svelte/reactivity';
 import { uid } from './format.js';
 import { ask } from './ask.svelte.js';
@@ -49,6 +49,7 @@ const SHOWCASE_REFUSED = [
 // Said after the page starts again clean, when it was signed out (see wipe).
 const NOTICE_KEY = 'castle-notice';
 const SIGNED_OUT_HERE = 'Signed out. This device no longer opens the box.';
+const SIGNED_OUT_UNHEARD = 'Signed out here, but the box did not answer: sign this device out from Security on another one, or the box does after 30 days unused.';
 // How often coming back to the app asks the box whether this device is still signed in.
 const RECHECK_MS = 30_000;
 // The desktop app signs in to the box on its own computer by itself. After Sign out it does
@@ -177,6 +178,7 @@ class DriveStore {
   async init() {
     whenSignedOut((message) => this.lostSession(message));
     this.sayNotice();
+    if (!this.isDemo) upgradeKnownBoxes();
     const prefs = readPrefs();
     if (SORT_KEYS.includes(prefs.sortKey)) this.sortKey = prefs.sortKey;
     if (prefs.sortDir === 1 || prefs.sortDir === -1) this.sortDir = prefs.sortDir;
@@ -308,13 +310,18 @@ class DriveStore {
   async signOut() {
     if (!this.adapter.isBox) return;
     const url = this.adapter.url;
-    await this.adapter.signOut();
+    const heard = await this.adapter.signOut();
+    this.stayOut(url);
+    this.wipe(heard ? SIGNED_OUT_HERE : SIGNED_OUT_UNHEARD);
+  }
+
+  /** The desktop app does not sign in to its own box by itself after this (see STAY_OUT_KEY). */
+  stayOut(url) {
     try {
       if (isDesktopApp()) localStorage.setItem(STAY_OUT_KEY, url);
     } catch {
       /* storage blocked: the app signs in to its own box again at the next start */
     }
-    this.wipe(SIGNED_OUT_HERE);
   }
 
   /**
@@ -323,7 +330,10 @@ class DriveStore {
    */
   lostSession(message) {
     if (this.wiping) return;
-    if (this.adapter.isBox) dropSession(this.adapter.url);
+    if (this.adapter.isBox) {
+      dropSession(this.adapter.url);
+      this.stayOut(this.adapter.url); // signed out from elsewhere stays signed out
+    }
     this.wipe(message);
   }
 

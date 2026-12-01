@@ -122,17 +122,41 @@ async function signIn(url, token) {
   throw new Error(message);
 }
 
-/** Tells a box to end a session. Best effort: a box that does not answer ends it later by itself (IDLE in sessions.rs). */
+/**
+ * Tells a box to end a session. Resolves to whether the box heard it: one that does not
+ * answer ends it by itself after IDLE unused (sessions.rs), or from Security elsewhere.
+ */
 async function endSession(box) {
-  if (!box?.session) return;
+  if (!box?.session) return true;
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(), SIGN_OUT_MS);
   try {
-    await fetch(box.url + API_BASE + SESSION_END, { method: 'POST', headers: { Authorization: `Bearer ${box.session}` }, signal: stop.signal, cache: 'no-store' });
+    const res = await fetch(box.url + API_BASE + SESSION_END, { method: 'POST', headers: { Authorization: `Bearer ${box.session}` }, signal: stop.signal, cache: 'no-store' });
+    return res.ok || res.status === 401; // 401: it had already ended
   } catch {
-    /* unreachable: the session ends on the box once it has gone unused long enough */
+    return false;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+/**
+ * Boxes remembered by an older version of the app keep the box token itself. Each one that
+ * answers trades it for a session now, so the token is not left in this device's storage.
+ * A box too old for sessions keeps its token. Runs in the background; nothing waits on it.
+ */
+export async function upgradeKnownBoxes() {
+  for (const box of knownBoxes()) {
+    if (box.session || !box.token || readBox()?.url === box.url) continue;
+    try {
+      if (!(await probeBox(box.url))) continue;
+      const signed = await signIn(box.url, box.token);
+      if (!signed.session) continue;
+      saveBoxes(knownBoxes().map((b) => (b.url === box.url ? { url: b.url, session: signed.session, name: b.name, last: b.last } : b)));
+    } catch (err) {
+      // The token no longer opens that box: nothing worth keeping.
+      if (/not this box/.test(err?.message || '')) dropSession(box.url);
+    }
   }
 }
 
@@ -852,10 +876,12 @@ export class HttpAdapter extends StorageAdapter {
   /**
    * Replaces the box token. Every other device is signed out; this one keeps its session.
    * A box without sessions is kept with its new token, as before. Returns the new token, to
-   * show once: it is how another device connects from now on.
+   * show once: it is how another device connects from now on. A device signed in with a
+   * session gives the token in use now as `current`.
    */
-  async securityRotate() {
-    const { token } = await (await this.call('/security/token/rotate', { method: 'POST' })).json();
+  async securityRotate(current = '') {
+    // A device signed in with a session proves it has the token in use now (see main.rs).
+    const { token } = await (await this.post('/security/token/rotate', { token: current })).json();
     if (!this.session) {
       this.token = token;
       writeBox({ url: this.url, token });
@@ -885,8 +911,9 @@ export class HttpAdapter extends StorageAdapter {
     const box = { url: this.url, session: this.session };
     this.token = '';
     this.guarded = false;
-    await endSession(box);
+    const heard = await endSession(box);
     dropSession(this.url);
+    return heard;
   }
 
   async securityAudits() {

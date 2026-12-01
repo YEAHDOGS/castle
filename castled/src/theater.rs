@@ -864,6 +864,12 @@ impl Theater {
         }
     }
 
+    /// Who asked for a play link (see `Ticket::owner`), if the link is still good.
+    pub fn ticket_owner(&self, ticket: &str) -> Option<String> {
+        let tickets = self.tickets.lock().ok()?;
+        tickets.get(ticket).filter(|t| t.made.elapsed() < TICKET_LIFE).map(|t| t.owner.clone())
+    }
+
     /// The file a play link opens, if the link is still good.
     pub fn ticket_file(&self, ticket: &str) -> Option<PathBuf> {
         let tickets = self.tickets.lock().ok()?;

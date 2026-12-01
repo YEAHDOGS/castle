@@ -184,6 +184,12 @@ impl Sessions {
         inner.by_hash.values().find(|s| s.id == id && alive(s, now)).map(|s| view(s, Some(id)))
     }
 
+    /// Whether the session with this id is still good. Not a use.
+    pub fn alive_id(&self, id: &str) -> bool {
+        let now = now_ms();
+        self.inner.lock().is_ok_and(|inner| inner.by_hash.values().any(|s| s.id == id && alive(s, now)))
+    }
+
     /// Every device signed in, the one used most recently first.
     pub fn list(&self, current: Option<&str>) -> Vec<SessionView> {
         let now = now_ms();

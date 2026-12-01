@@ -77,6 +77,7 @@
   let devices = $state(null); // the devices signed in to the box, or null until read (or a box without sessions)
   let newToken = $state(''); // the token just made, shown once so another device can connect with it
   let signingOut = $state(''); // id of the device being signed out, or 'others'
+  let currentToken = $state(''); // the box token in use now: a device with a session needs it to replace it
 
   const source = $derived(shell.securitySource);
   const allowed = $derived(shell.user.role === ADMIN);
@@ -138,7 +139,8 @@
     if (!(await ask(question, { yes: 'Replace the token', danger: true }))) return;
     rotating = true;
     try {
-      newToken = (await source.securityRotate()) || '';
+      newToken = (await source.securityRotate(currentToken.trim())) || '';
+      currentToken = '';
       store.toast('Token replaced. Every other device is signed out; this one stays.');
       await load(source);
     } catch (err) {
@@ -308,8 +310,14 @@
               The token is the one key to this box: any device that has it can read and change everything. Replace it if a device that
               held it is lost or you no longer trust it. Every other device is signed out at once; this one stays connected.
             </p>
+            {#if store.adapter.session}
+              <label class="mt-4 block max-w-md">
+                <span class="micro mb-1.5 block text-text-faint">THE BOX TOKEN IN USE NOW</span>
+                <input bind:value={currentToken} type="password" autocomplete="off" spellcheck="false" placeholder="this device keeps only its session" class="expo t-hover h-11 w-full border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
+              </label>
+            {/if}
             <button
-              disabled={rotating}
+              disabled={rotating || (!!store.adapter.session && !currentToken.trim())}
               onclick={rotateToken}
               class="expo t-hover hud-corners micro mt-4 flex h-11 items-center gap-2 bg-chiral px-5 font-bold text-black transition-all hover:brightness-110 active:scale-[0.98] disabled:opacity-50"
             >
