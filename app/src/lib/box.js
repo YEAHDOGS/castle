@@ -1076,6 +1076,40 @@ export class HttpAdapter extends StorageAdapter {
     await this.post('/people/remove', { id });
   }
 
+  // ---- Shared spaces and share links (castled/src/spaces.rs) ----
+
+  /** The shared spaces this person is in: [{ id, name, members, madeBy, created }]. */
+  async spaces() {
+    return (await this.call('/spaces')).json();
+  }
+
+  async spacesAdd(name, members) {
+    return (await this.post('/spaces/add', { name, members })).json();
+  }
+
+  async spacesMembers(id, members) {
+    return (await this.post('/spaces/members', { id, members })).json();
+  }
+
+  async spacesRemove(id) {
+    await this.post('/spaces/remove', { id });
+  }
+
+  /** A share link for one vault file: resolves to the whole address, to copy. */
+  async shareLink(id, days = 0) {
+    const { url } = await (await this.post('/share', { id, days })).json();
+    return this.url + url;
+  }
+
+  /** This person's share links: [{ hint, id, created, ends }]. */
+  async shares() {
+    return (await this.call('/shares')).json();
+  }
+
+  async shareEnd(hint) {
+    return (await this.post('/share/end', { hint })).json();
+  }
+
   // ---- Sessions: the devices signed in to this box (castled/src/sessions.rs) ----
 
   /** [{ id, device, created, lastSeen, ends, current }], the one used most recently first. */

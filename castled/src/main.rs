@@ -42,6 +42,7 @@ mod script;
 mod security;
 mod sessions;
 mod space;
+mod spaces;
 mod steam;
 mod stream;
 mod system;
@@ -109,6 +110,8 @@ struct AppState {
     sessions: sessions::Sessions,
     /// The people on this box and their passwords (see people.rs).
     people: people::People,
+    /// Shared spaces with chosen members, and share links (see spaces.rs).
+    spaces: spaces::Spaces,
     /// Download links: files and zips a browser saves by itself (see download.rs).
     downloads: download::Downloads,
     /// What changed in the watched folders, day by day (see changes.rs).
@@ -601,6 +604,9 @@ async fn mkdir(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b)
     if (b.parent.is_empty() || b.parent == PEOPLE_DIR) && !who.admin {
         return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
     }
+    if b.parent == SPACES_DIR {
+        return Err(ApiError(StatusCode::FORBIDDEN, "a shared space is made from Settings > People, with its members".into()));
+    }
     let dir = resolve_for(&st, &who, &b.parent)?;
     if !dir.is_dir() {
         return Err(ApiError::not_found());
@@ -625,7 +631,7 @@ fn relocate(st: &AppState, who: &Who, from: &str, to: &str) -> ApiResult<Node> {
     let src = resolve_for(st, who, from)?;
     let dst = resolve_for(st, who, to)?;
     // A person's own folder, People and Shared themselves stay where they are.
-    if from == PEOPLE_DIR || from == SHARED_DIR || parent_of(from) == PEOPLE_DIR {
+    if [PEOPLE_DIR, SHARED_DIR, SPACES_DIR].contains(&from) || parent_of(from) == PEOPLE_DIR || parent_of(from) == SPACES_DIR {
         return Err(ApiError(StatusCode::FORBIDDEN, "that folder stays where it is".into()));
     }
     // Into or out of an encrypted space, a file must be sealed or opened on the way: a copy
@@ -676,7 +682,7 @@ async fn star(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b):
 }
 
 async fn trash(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<IdBody>) -> ApiResult<StatusCode> {
-    if b.id.is_empty() || b.id == PEOPLE_DIR || b.id == SHARED_DIR || parent_of(&b.id) == PEOPLE_DIR {
+    if b.id.is_empty() || [PEOPLE_DIR, SHARED_DIR, SPACES_DIR].contains(&b.id.as_str()) || parent_of(&b.id) == PEOPLE_DIR || parent_of(&b.id) == SPACES_DIR {
         return Err(ApiError::bad("that folder stays where it is"));
     }
     let src = resolve_for(&st, &who, &b.id)?;
@@ -733,7 +739,7 @@ async fn delete(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b
         forget_trash(&st, key);
         return Ok(StatusCode::NO_CONTENT);
     }
-    if b.id.is_empty() || b.id == PEOPLE_DIR || b.id == SHARED_DIR || parent_of(&b.id) == PEOPLE_DIR {
+    if b.id.is_empty() || [PEOPLE_DIR, SHARED_DIR, SPACES_DIR].contains(&b.id.as_str()) || parent_of(&b.id) == PEOPLE_DIR || parent_of(&b.id) == SPACES_DIR {
         return Err(ApiError::bad("that folder stays where it is"));
     }
     let path = resolve_for(&st, &who, &b.id)?;
@@ -3054,6 +3060,8 @@ struct Who {
     /// Still on the password an admin gave them: nothing goes into their space until they
     /// choose their own (that is when it is made, encrypted).
     first: bool,
+    /// The shared spaces they are in (spaces.rs).
+    spaces: Vec<String>,
 }
 
 const LOCKED: &str = "your private space is locked: sign in on this device with your name and password to open it";
@@ -3085,6 +3093,8 @@ fn in_sealed_space(who: &Who, id: &str) -> bool {
 const PEOPLE_DIR: &str = "People";
 /// Everyone signed in may open this.
 const SHARED_DIR: &str = "Shared";
+/// Shared spaces with chosen members: `Spaces/<id>/` opens for its members alone.
+const SPACES_DIR: &str = "Spaces";
 const NOT_YOURS: &str = "that is someone else's private space";
 const ADMINS_ONLY: &str = "only an admin can do that";
 
@@ -3099,6 +3109,8 @@ fn may_open(who: &Who, id: &str) -> bool {
         (PEOPLE_DIR, None) => true,
         (PEOPLE_DIR, Some(person)) => person.eq_ignore_ascii_case(&who.person),
         (SHARED_DIR, _) => true,
+        (SPACES_DIR, None) => true,
+        (SPACES_DIR, Some(space)) => who.spaces.iter().any(|s| s.eq_ignore_ascii_case(space)),
         _ => who.admin,
     }
 }
@@ -3107,7 +3119,7 @@ fn may_open(who: &Who, id: &str) -> bool {
 /// open); at the top a member sees only People and Shared.
 fn may_see(who: &Who, id: &str) -> bool {
     match id.split_once('/') {
-        None => who.admin || id == PEOPLE_DIR || id == SHARED_DIR,
+        None => who.admin || id == PEOPLE_DIR || id == SHARED_DIR || id == SPACES_DIR,
         Some((PEOPLE_DIR, rest)) if !rest.contains('/') => true,
         _ => may_open(who, id),
     }
@@ -3124,10 +3136,11 @@ fn resolve_for(st: &AppState, who: &Who, id: &str) -> ApiResult<PathBuf> {
 /// Calls a member may make: their own files, their account, their downloads and copies.
 /// Everything else (this computer's drives, the bucket, Security, settings, the other
 /// sections) is an admin's.
-const MEMBER_CALLS: [&str; 29] = [
+const MEMBER_CALLS: [&str; 36] = [
     "/list", "/tree", "/stat", "/stats", "/file", "/thumb", "/play", "/mkdir", "/rename", "/move", "/star", "/rules", "/copy",
     "/jobs", "/jobs/stop", "/trash", "/restore", "/delete", "/upload", "/download", "/convert", "/link/down", "/link/up",
     "/session", "/session/end", "/people", "/people/password", "/people/rename", "/hello",
+    "/spaces", "/spaces/add", "/spaces/members", "/spaces/remove", "/share", "/shares", "/share/end",
 ];
 
 fn member_may_call(path: &str) -> bool {
@@ -3200,6 +3213,117 @@ async fn people_recover(State(st): State<Shared>, Json(b): Json<RecoverBody>) ->
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Shared spaces and share links (see spaces.rs)
+// ---------------------------------------------------------------------------------------
+
+async fn spaces_list(State(st): State<Shared>, Extension(who): Extension<Who>) -> Json<Vec<spaces::Space>> {
+    Json(st.spaces.of(&who.person))
+}
+
+#[derive(Deserialize)]
+struct SpaceBody {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    members: Vec<String>,
+}
+
+/// Anyone signed in makes a shared space and picks its members; its folder is made with it.
+async fn spaces_add(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<SpaceBody>) -> ApiResult<Json<spaces::Space>> {
+    security_call(st, move |st| {
+        let known = |p: &str| st.people.get(p).is_some();
+        let space = st.spaces.add(&b.name, &who.person, &b.members, &known)?;
+        std::fs::create_dir_all(st.root.join(SPACES_DIR).join(&space.id)).map_err(|_| "its folder could not be made".to_string())?;
+        Ok(space)
+    })
+    .await
+}
+
+async fn spaces_members(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<SpaceBody>) -> ApiResult<Json<spaces::Space>> {
+    security_call(st, move |st| {
+        let known = |p: &str| st.people.get(p).is_some();
+        st.spaces.set_members(&b.id, &who.person, &b.members, &known)
+    })
+    .await
+}
+
+/// Its maker deletes a space once its folder is empty: nothing in it is lost this way.
+async fn spaces_remove(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<SpaceBody>) -> ApiResult<StatusCode> {
+    let _ = security_call(st, move |st| {
+        let dir = st.root.join(SPACES_DIR).join(crate::people::slug(&b.id));
+        if std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
+            return Err("empty the space first: deleting it never deletes what is in it".to_string());
+        }
+        st.spaces.remove(&b.id, &who.person)?;
+        let _ = std::fs::remove_dir(&dir);
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ShareBody {
+    id: String,
+    /// How many days the link works; 0 until it is ended.
+    #[serde(default)]
+    days: u64,
+}
+
+/// A link that opens one file for anyone who has it and can reach the box.
+async fn share_add(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<ShareBody>) -> ApiResult<Json<serde_json::Value>> {
+    if in_sealed_space(&who, &b.id) {
+        return Err(ApiError(StatusCode::CONFLICT, "a file in your encrypted private space cannot be shared by link: the link would have to carry your key. Copy it to a shared space first.".into()));
+    }
+    let path = resolve_for(&st, &who, &b.id)?;
+    if !std::fs::symlink_metadata(&path)?.is_file() {
+        return Err(ApiError::bad("a share link opens one file"));
+    }
+    let id = b.id.clone();
+    security_call(st, move |st| {
+        let token = st.spaces.share(&id, &who.person, b.days.min(365))?;
+        Ok(serde_json::json!({ "url": format!("/api/v1/share/{token}"), "token": token }))
+    })
+    .await
+}
+
+async fn shares_list(State(st): State<Shared>, Extension(who): Extension<Who>) -> Json<Vec<spaces::LinkView>> {
+    Json(st.spaces.links_of(&who.person))
+}
+
+#[derive(Deserialize)]
+struct ShareEndBody {
+    hint: String,
+}
+
+async fn share_end(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<ShareEndBody>) -> ApiResult<Json<serde_json::Value>> {
+    security_call(st, move |st| Ok(serde_json::json!({ "ended": st.spaces.unshare(&b.hint, &who.person)? }))).await
+}
+
+/// What a share link opens, for anyone with it. The maker must still be able to open the
+/// file themselves, and it must still be a file kept as it is (never a sealed one).
+async fn share_open(State(st): State<Shared>, UrlPath(token): UrlPath<String>, headers: HeaderMap) -> ApiResult<Response> {
+    let (id, maker) = st.spaces.opens(&token).ok_or_else(ApiError::not_found)?;
+    let person = st.people.get(&maker).ok_or_else(ApiError::not_found)?;
+    let who = Who { admin: person.is_admin(), sealed: person.sealed, first: false, space: None, spaces: st.spaces.of(&maker).into_iter().map(|s| s.id).collect(), person: person.id };
+    if !may_open(&who, &id) || in_sealed_space(&who, &id) {
+        return Err(ApiError::not_found());
+    }
+    let path = resolve(&st.root, &id).map_err(|_| ApiError::not_found())?;
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) || space::is_sealed_file(&path) {
+        return Err(ApiError::not_found());
+    }
+    let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
+    // Photos, films and songs open in the browser; anything else is saved, never shown as a page.
+    let shown = mime.starts_with("image/") || mime.starts_with("video/") || mime.starts_with("audio/");
+    let mut res = stream::file(&path, headers.get(header::RANGE), &mime, if shown { stream::Offer::Inline } else { stream::Offer::Download }).await?;
+    private_answer(res.headers_mut());
+    Ok(res)
+}
+
 /// Who is asking, and everyone on the box (names and roles only).
 async fn people_list(State(st): State<Shared>, Extension(who): Extension<Who>) -> Json<serde_json::Value> {
     // "unlocked": this device can open the person's encrypted space.
@@ -3269,6 +3393,7 @@ async fn people_remove(State(st): State<Shared>, Extension(who): Extension<Who>,
     }
     let _ = security_call(st, move |st| {
         st.people.remove(&b.id)?;
+        st.spaces.unshare_all_of(&b.id);
         for gone in st.sessions.end_person(&b.id)? {
             st.end_links_of(&gone);
         }
@@ -3455,7 +3580,8 @@ fn who_of(st: &AppState, caller: &Caller, space: Option<space::Key>) -> Option<W
         Caller::Session(session) => st.sessions.get(session)?.person,
     };
     let person = st.people.get(&id)?;
-    Some(Who { admin: person.is_admin(), sealed: person.sealed, first: person.first_password, space, person: person.id })
+    let spaces = st.spaces.of(&person.id).into_iter().map(|s| s.id).collect();
+    Some(Who { admin: person.is_admin(), sealed: person.sealed, first: person.first_password, space, spaces, person: person.id })
 }
 
 /// What the box says to a device whose session has ended, or that never had one.
@@ -3873,6 +3999,13 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/people/password", post(people_password))
         .route("/people/rename", post(people_rename))
         .route("/people/remove", post(people_remove))
+        .route("/spaces", get(spaces_list))
+        .route("/spaces/add", post(spaces_add))
+        .route("/spaces/members", post(spaces_members))
+        .route("/spaces/remove", post(spaces_remove))
+        .route("/share", post(share_add))
+        .route("/shares", get(shares_list))
+        .route("/share/end", post(share_end))
         .route("/download", post(download_link))
         .route("/convert", post(convert_start))
         .route("/changes", get(changes_overview))
@@ -3903,6 +4036,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/download/{ticket}", get(download_get))
         .route("/session/signin", post(session_signin))
         .route("/people/recover", post(people_recover))
+        .route("/share/{token}", get(share_open))
         .merge(
             Router::new()
                 .route("/media/{ticket}", get(media))
@@ -3948,7 +4082,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(cfg.data.join(META_DIR).join("trash"))?;
     let root = cfg.data.canonicalize()?;
     let token = load_or_create_token(&root)?;
-    for dir in [PEOPLE_DIR, SHARED_DIR] {
+    for dir in [PEOPLE_DIR, SHARED_DIR, SPACES_DIR] {
         std::fs::create_dir_all(root.join(dir))?;
     }
     let stars: BTreeSet<String> = std::fs::read(stars_file(&root))
@@ -3989,6 +4123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         security,
         sessions: sessions::Sessions::open(root.join(META_DIR).join("sessions.json")),
         people: people::People::open(root.join(META_DIR).join("people.json")),
+        spaces: spaces::Spaces::open(root.join(META_DIR).join("spaces.json")),
         downloads: download::Downloads::default(),
         changes: changes::Changes::open(root.join(META_DIR).join("changes")),
         stars: Mutex::new(stars),
@@ -4183,8 +4318,12 @@ mod tests {
 
     #[test]
     fn a_private_space_opens_for_its_person_alone_an_admin_included() {
-        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false };
-        let mom = Who { person: "mom".into(), admin: false, sealed: true, space: None, first: false };
+        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: vec![] };
+        let mom = Who { person: "mom".into(), admin: false, sealed: true, space: None, first: false, spaces: vec!["mom-and-me".into()] };
+        // A shared space opens for its members alone; an admin who is not one is refused.
+        assert!(may_open(&mom, "Spaces/mom-and-me/beach.jpg"));
+        assert!(!may_open(&owner, "Spaces/mom-and-me/beach.jpg"));
+        assert!(may_see(&owner, "Spaces") && !may_see(&owner, "Spaces/mom-and-me"));
         // Her sealed space on a device that did not sign in with her password is locked.
         assert!(space_key_for(&mom, "People/mom/a.jpg").is_err());
         assert!(space_key_for(&mom, "Shared/a.jpg").unwrap().is_none());

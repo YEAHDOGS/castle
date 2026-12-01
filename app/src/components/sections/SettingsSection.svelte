@@ -34,6 +34,75 @@
   let oldPassword = $state('');
   let nextPassword = $state('');
   let changing = $state(false);
+  // Shared spaces (spaces.rs) and this person's share links.
+  let spaces = $state([]);
+  let links = $state([]);
+  let spaceName = $state('');
+  let spaceMembers = $state({});
+  let makingSpace = $state(false);
+
+  async function loadSpaces() {
+    if (!accounts) return;
+    try {
+      [spaces, links] = await Promise.all([store.adapter.spaces(), store.adapter.shares()]);
+    } catch {
+      spaces = [];
+      links = [];
+    }
+  }
+
+  $effect(() => {
+    if (group === 'people' && accounts && shell.peopleKnown) untrack(loadSpaces);
+  });
+
+  async function makeSpace(e) {
+    e.preventDefault();
+    if (makingSpace) return;
+    makingSpace = true;
+    try {
+      const members = Object.keys(spaceMembers).filter((id) => spaceMembers[id]);
+      const space = await store.adapter.spacesAdd(spaceName.trim(), members);
+      store.toast(`${space.name} is ready: Spaces/${space.id} in My Drive, for ${space.members.length} ${space.members.length === 1 ? 'person' : 'people'}`);
+      spaceName = '';
+      spaceMembers = {};
+      await loadSpaces();
+    } catch (err) {
+      store.toast(err?.message || 'That space could not be made');
+    }
+    makingSpace = false;
+  }
+
+  async function toggleMember(space, id) {
+    const members = space.members.includes(id) ? space.members.filter((m) => m !== id) : [...space.members, id];
+    try {
+      await store.adapter.spacesMembers(space.id, members);
+      await loadSpaces();
+    } catch (err) {
+      store.toast(err?.message || 'The members could not be changed');
+    }
+  }
+
+  async function deleteSpace(space) {
+    if (!(await ask(`Delete the shared space ${space.name}? It must be empty: deleting it never deletes what is in it.`, { yes: 'Delete it', danger: true }))) return;
+    try {
+      await store.adapter.spacesRemove(space.id);
+      await loadSpaces();
+    } catch (err) {
+      store.toast(err?.message || 'It could not be deleted');
+    }
+  }
+
+  async function endLink(link) {
+    try {
+      await store.adapter.shareEnd(link.hint);
+      await loadSpaces();
+      store.toast('That link no longer opens anything');
+    } catch (err) {
+      store.toast(err?.message || 'It could not be ended');
+    }
+  }
+
+  const nameOfPerson = (id) => shell.people.find((p) => p.id === id)?.name || id;
   // Once the box says this is a member, Settings opens on their account.
   $effect(() => {
     if (!groups.some((g) => g.id === group)) group = groups[0]?.id || 'look';
@@ -256,6 +325,68 @@
             <button type="submit" disabled={adding || !newName.trim() || newPassword.length < 8} class="micro expo t-hover h-10 bg-chiral px-4 font-bold text-black disabled:opacity-40">{adding ? 'ADDING' : 'ADD'}</button>
           </form>
           <p class="mt-2 text-[12px] text-text-dim">Give them the name and this temporary password. When they first sign in they choose their own, which encrypts their folder with a key only they hold, and they get a recovery key to write down. Nobody, an admin included, can change someone else's password or open their folder.</p>
+        {/if}
+      </section>
+      <section class="glass mb-4 p-5" aria-label="Shared spaces">
+        <h2 class="text-[15px] font-bold text-white">Shared spaces</h2>
+        <p class="mt-1 text-[13px] leading-relaxed text-text-dim">
+          A folder for the people you choose, in My Drive under Spaces. Only its members can open it; an admin who is not one cannot.
+        </p>
+        {#if spaces.length}
+          <ul class="mt-3 border border-hairline">
+            {#each spaces as space (space.id)}
+              <li class="border-b border-hairline-faint px-3 py-2.5 last:border-0">
+                <div class="flex items-center gap-3">
+                  <p class="min-w-0 flex-1 truncate text-[14px] font-semibold text-white">{space.name} <span class="micro text-text-faint">SPACES/{space.id.toUpperCase()}</span></p>
+                  {#if space.madeBy === shell.me?.id}
+                    <button class="micro expo t-hover h-8 shrink-0 border border-hairline px-3 text-text-dim hover:border-red-400/60 hover:text-red-400" onclick={() => deleteSpace(space)}>DELETE</button>
+                  {/if}
+                </div>
+                <div class="mt-2 flex flex-wrap gap-1.5">
+                  {#each shell.people as person (person.id)}
+                    {@const inIt = space.members.includes(person.id)}
+                    <button
+                      class="micro h-7 border px-2 {inIt ? 'border-chiral/60 text-chiral' : 'border-hairline text-text-faint'} disabled:opacity-60"
+                      disabled={person.id === space.madeBy}
+                      onclick={() => toggleMember(space, person.id)}
+                      aria-pressed={inIt}
+                      title={person.id === space.madeBy ? 'Made it: always a member' : inIt ? `Take ${person.name} out` : `Add ${person.name}`}
+                    >{person.name.toUpperCase()}</button>
+                  {/each}
+                </div>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+        <form class="mt-3 space-y-2" onsubmit={makeSpace}>
+          <input bind:value={spaceName} placeholder="A name, such as Mom and me" class="expo h-10 w-full border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
+          <div class="flex flex-wrap gap-1.5">
+            {#each shell.people.filter((p) => p.id !== shell.me?.id) as person (person.id)}
+              <label class="micro flex h-8 cursor-pointer items-center gap-1.5 border px-2 {spaceMembers[person.id] ? 'border-chiral/60 text-chiral' : 'border-hairline text-text-dim'}">
+                <input type="checkbox" class="hidden" bind:checked={spaceMembers[person.id]} />{person.name.toUpperCase()}
+              </label>
+            {/each}
+          </div>
+          <button type="submit" disabled={makingSpace || !spaceName.trim()} class="micro expo t-hover h-10 border border-chiral/60 px-4 font-bold text-chiral hover:bg-chiral hover:text-black disabled:opacity-40">{makingSpace ? 'MAKING' : 'MAKE A SHARED SPACE'}</button>
+        </form>
+      </section>
+      <section class="glass mb-4 p-5" aria-label="Your share links">
+        <h2 class="text-[15px] font-bold text-white">Your share links</h2>
+        <p class="mt-1 text-[13px] leading-relaxed text-text-dim">
+          A share link opens one file for anyone who has it and can reach this box. Make one from a file's menu in Storage (right-click or
+          long-press). Files in your encrypted private space cannot be shared this way.
+        </p>
+        {#if links.length}
+          <ul class="mt-3 border border-hairline">
+            {#each links as link (link.hint + link.id)}
+              <li class="flex items-center gap-3 border-b border-hairline-faint px-3 py-2 last:border-0">
+                <p class="min-w-0 flex-1 truncate text-[13px] text-white">{link.id}</p>
+                <button class="micro expo t-hover h-8 shrink-0 border border-hairline px-3 text-text-dim hover:text-white" onclick={() => endLink(link)}>END</button>
+              </li>
+            {/each}
+          </ul>
+        {:else}
+          <p class="micro mt-3 text-text-faint">NONE</p>
         {/if}
       </section>
       <section class="glass mb-4 p-5" aria-label="Your password">

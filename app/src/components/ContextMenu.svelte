@@ -23,6 +23,16 @@
     }
   });
 
+  /** A link that opens this file for anyone who has it and can reach the box. */
+  async function shareLink(id) {
+    try {
+      const url = await store.adapter.shareLink(id);
+      await copyLink(url);
+    } catch (err) {
+      store.toast(err?.message || 'That file could not be shared');
+    }
+  }
+
   async function copyLink(url) {
     try {
       await navigator.clipboard.writeText(url);
@@ -66,6 +76,9 @@
     if (node.kind === 'file' && typeof store.adapter.convert === 'function' && /\.(mkv|avi|wmv|flv|mov|m4v|mpg|mpeg|ts|m2ts|webm|vob|divx|3gp|ogv|mp4)$/i.test(node.name)) {
       rows.push({ label: 'Convert to MP4 (720p)', icon: Clapperboard, fn: () => store.convert(node.id, '720') });
       rows.push({ label: 'Convert to MP4 (full size)', icon: Clapperboard, fn: () => store.convert(node.id, '') });
+    }
+    if (node.kind === 'file' && typeof store.adapter.shareLink === 'function' && !isHostId(node.id)) {
+      rows.push({ label: 'Copy a share link', icon: Link2, fn: () => shareLink(node.id) });
     }
     rows.push({ label: 'Pick several', icon: CheckCheck, fn: () => store.startSelecting(node.id) });
     if (!canChange) return rows;
