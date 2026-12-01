@@ -423,12 +423,7 @@ impl SteamCache {
     }
 
     fn save(&self, book: &Book) {
-        let file = self.dir.join("book.json");
-        let _ = std::fs::create_dir_all(&self.dir);
-        let tmp = file.with_extension("json.tmp");
-        if std::fs::write(&tmp, serde_json::to_vec(book).unwrap_or_default()).is_ok() {
-            let _ = std::fs::rename(tmp, file);
-        }
+        crate::write_if_changed(&self.dir.join("book.json"), &serde_json::to_vec(book).unwrap_or_default());
         self.dirty.store(false, Ordering::Relaxed);
         if let Ok(mut at) = self.saved_at.lock() {
             *at = Instant::now();

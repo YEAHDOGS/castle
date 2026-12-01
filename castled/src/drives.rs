@@ -28,8 +28,6 @@ use serde::{Deserialize, Serialize};
 /// A full look at every drive at least this often, even when nothing seems to have changed
 /// (a disc put in a drive does not change the list of drive letters).
 const RESCAN_EVERY: Duration = Duration::from_secs(30);
-/// How often last-seen times are written to the vault while nothing else changes.
-const SAVE_EVERY: Duration = Duration::from_secs(60);
 /// Drives that have gone, shown under "seen before".
 const MAX_GONE: usize = 12;
 
@@ -581,13 +579,7 @@ impl Drives {
     }
 
     fn save(&self, book: &mut Book) {
-        let tmp = self.file.with_extension("json.tmp");
-        if let Some(dir) = self.file.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if std::fs::write(&tmp, serde_json::to_vec_pretty(&book.seen).unwrap_or_default()).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.file);
-        }
+        crate::write_if_changed(&self.file, &serde_json::to_vec_pretty(&book.seen).unwrap_or_default());
         book.saved = Some(Instant::now());
     }
 
@@ -663,7 +655,9 @@ impl Drives {
         book.present = present;
         book.fingerprint = Some(fingerprint());
         book.scanned = Some(Instant::now());
-        if changed || book.saved.is_none_or(|at| at.elapsed() >= SAVE_EVERY) {
+        // Only when a drive came, went or is new: "last seen" alone is kept in memory, and is
+        // written with the next change, so an idle box does not write to its disks.
+        if changed || book.saved.is_none() {
             self.save(book);
         }
     }

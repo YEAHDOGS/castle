@@ -320,14 +320,9 @@ impl<T: Clone + Serialize + DeserializeOwned> Kept<T> {
     }
 }
 
+/// Only when it changed: the hourly rescan of an unchanged library writes nothing.
 fn save_json<T: Serialize + ?Sized>(file: &Path, value: &T) {
-    if let Some(dir) = file.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let tmp = file.with_extension("json.tmp");
-    if std::fs::write(&tmp, serde_json::to_vec(value).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(tmp, file);
-    }
+    crate::write_if_changed(file, &serde_json::to_vec(value).unwrap_or_default());
 }
 
 /// Lets a few ffmpeg runs go at once and makes the rest wait their turn.

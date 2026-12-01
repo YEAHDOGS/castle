@@ -282,6 +282,27 @@ fn free_name(dir: &Path, name: &str) -> String {
         .expect("an unused name exists")
 }
 
+/// Writes a file the box keeps for itself, through a temporary file, but only when what is
+/// in it would change. The vault is often on a drive with an activity light, and a box that
+/// rewrites the same bytes on a timer keeps that light blinking and the disk from resting.
+/// True when the file holds `bytes` afterwards.
+pub(crate) fn write_if_changed(file: &Path, bytes: &[u8]) -> bool {
+    if std::fs::read(file).is_ok_and(|now| now == bytes) {
+        return true;
+    }
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = file.with_extension(format!("tmp-{}", random_hex(4)));
+    if std::fs::write(&tmp, bytes).is_err() {
+        return false;
+    }
+    std::fs::rename(&tmp, file).is_ok() || {
+        let _ = std::fs::remove_file(&tmp);
+        false
+    }
+}
+
 fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     getrandom::fill(&mut buf).expect("the operating system provides randomness");
