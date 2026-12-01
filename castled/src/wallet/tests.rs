@@ -183,6 +183,7 @@ pub(crate) fn test_box(root: &Path) -> Shared {
         drives: crate::drives::Drives::open(meta.join("drives.json"), &root),
         theater: crate::theater::Theater::open(meta.join("theater")),
         contacts: crate::contacts::Contacts::open(meta.join("contacts")),
+        calendar: crate::calendar::Calendar::open(meta.join("calendar")),
         comms: crate::comms::Comms::open(meta.join("comms")),
         links: crate::links::Links::open(meta.join("links")),
         bucket: crate::bucket::Bucket::open(&meta),

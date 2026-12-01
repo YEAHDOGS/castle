@@ -19,6 +19,7 @@ mod activity;
 mod ai;
 mod arcade;
 mod bucket;
+mod calendar;
 mod changes;
 mod clones;
 mod comms;
@@ -154,6 +155,8 @@ struct AppState {
     theater: theater::Theater,
     /// Each person's address book.
     contacts: contacts::Contacts,
+    /// Each person's events.
+    calendar: calendar::Calendar,
     /// Each person's texts, calls, email and chats.
     comms: comms::Comms,
     /// A cloud bucket shown in Storage beside the vault (see bucket.rs).
@@ -3065,6 +3068,93 @@ async fn box_info(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>
 }
 
 // ---------------------------------------------------------------------------------------
+// Calendar: each person's events (see calendar.rs)
+// ---------------------------------------------------------------------------------------
+
+/// A calendar file is at most this big; a phone's whole calendar is far smaller.
+const CALENDAR_UPLOAD_MAX: usize = 16 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct CalendarRangeQuery {
+    #[serde(default = "owner")]
+    person: String,
+    from: String,
+    to: String,
+}
+
+#[derive(Deserialize)]
+struct CalendarUpcomingQuery {
+    #[serde(default = "owner")]
+    person: String,
+    #[serde(default)]
+    days: Option<u32>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct CalendarSaveBody {
+    #[serde(default = "owner")]
+    person: String,
+    event: calendar::Event,
+}
+
+#[derive(Deserialize)]
+struct CalendarSkipBody {
+    #[serde(default = "owner")]
+    person: String,
+    id: String,
+    start: String,
+}
+
+/// Every time something happens from one day to another, repeats worked out.
+async fn calendar_between(State(st): State<Shared>, Query(q): Query<CalendarRangeQuery>) -> ApiResult<Json<Vec<calendar::Occurrence>>> {
+    blocking(st, move |st| st.calendar.between(&q.person, &q.from, &q.to)).await.map(Json)
+}
+
+async fn calendar_events(State(st): State<Shared>, Query(q): Query<PersonQuery>) -> ApiResult<Json<Vec<calendar::Event>>> {
+    blocking(st, move |st| st.calendar.events(&q.person)).await.map(Json)
+}
+
+/// What is on next, for the Home screen.
+async fn calendar_upcoming(State(st): State<Shared>, Query(q): Query<CalendarUpcomingQuery>) -> ApiResult<Json<Vec<calendar::Occurrence>>> {
+    let now = chrono::Local::now().naive_local();
+    blocking(st, move |st| st.calendar.upcoming(&q.person, now, q.days.unwrap_or(7), q.limit.unwrap_or(5))).await.map(Json)
+}
+
+async fn calendar_save(State(st): State<Shared>, Json(b): Json<CalendarSaveBody>) -> ApiResult<Json<calendar::Event>> {
+    blocking(st, move |st| st.calendar.save(&b.person, b.event)).await.map(Json)
+}
+
+async fn calendar_delete(State(st): State<Shared>, Json(b): Json<PersonIdsBody>) -> ApiResult<Json<serde_json::Value>> {
+    blocking(st, move |st| st.calendar.delete(&b.person, &b.ids)).await.map(|n| Json(serde_json::json!({ "deleted": n })))
+}
+
+/// Takes one time out of a repeating event.
+async fn calendar_skip(State(st): State<Shared>, Json(b): Json<CalendarSkipBody>) -> ApiResult<Json<calendar::Event>> {
+    blocking(st, move |st| st.calendar.skip(&b.person, &b.id, &b.start)).await.map(Json)
+}
+
+/// An .ics file from a phone or another calendar: new events added, known ones updated.
+async fn calendar_import(State(st): State<Shared>, Query(q): Query<PersonItemQuery>, body: Body) -> ApiResult<Json<calendar::ImportReport>> {
+    let bytes = small_body(body, CALENDAR_UPLOAD_MAX).await?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let source = if q.name.is_empty() { "a calendar file".to_string() } else { q.name };
+    blocking(st, move |st| st.calendar.import(&q.person, &text, &source)).await.map(Json)
+}
+
+/// The calendar as an .ics file, which a phone or any calendar app opens.
+async fn calendar_export(State(st): State<Shared>, Query(q): Query<PersonItemQuery>) -> ApiResult<Response> {
+    let ids: Option<Vec<String>> = q.ids.map(|ids| ids.split(',').map(str::to_string).filter(|s| !s.is_empty()).collect());
+    let text = blocking(st, move |st| st.calendar.export(&q.person, ids.as_deref())).await?;
+    let mut res = Response::new(Body::from(text));
+    let headers = res.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/calendar; charset=utf-8"));
+    headers.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment; filename=\"calendar.ics\""));
+    Ok(res)
+}
+
+// ---------------------------------------------------------------------------------------
 // Security: the activity record, posture checks, the token, audits
 // ---------------------------------------------------------------------------------------
 
@@ -3073,7 +3163,7 @@ const MAX_LOG_ENTRIES: usize = 2000;
 /// A call's JSON body is read to record what it acted on; anything larger is refused.
 const MAX_RECORDED_BODY: usize = 1024 * 1024;
 /// Calls whose body is a file: passed on untouched, not read into the record.
-const STREAMED_BODIES: [&str; 7] = ["/upload", "/host/upload", "/bucket/upload", "/comms/import", "/contacts/import", "/contacts/photo", "/link/up"];
+const STREAMED_BODIES: [&str; 8] = ["/upload", "/host/upload", "/bucket/upload", "/comms/import", "/contacts/import", "/contacts/photo", "/calendar/import", "/link/up"];
 /// Body fields worth recording. Never the whole body: a login's password must not land in the record.
 const RECORDED_FIELDS: [&str; 8] = ["id", "name", "parent", "to", "system", "hash", "path", "target"];
 
@@ -4087,6 +4177,14 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/contacts/restore", post(contacts_restore))
         .route("/contacts/photo", get(contacts_photo).put(contacts_photo_set).layer(DefaultBodyLimit::max(contacts::MAX_PHOTO + 1024)))
         .route("/contacts/import", put(contacts_import).layer(DefaultBodyLimit::max(CONTACTS_UPLOAD_MAX)))
+        .route("/calendar", get(calendar_between))
+        .route("/calendar/events", get(calendar_events))
+        .route("/calendar/upcoming", get(calendar_upcoming))
+        .route("/calendar/save", post(calendar_save))
+        .route("/calendar/delete", post(calendar_delete))
+        .route("/calendar/skip", post(calendar_skip))
+        .route("/calendar/export", get(calendar_export))
+        .route("/calendar/import", put(calendar_import).layer(DefaultBodyLimit::max(CALENDAR_UPLOAD_MAX)))
         .route("/comms", get(comms_overview))
         .route("/comms/thread", get(comms_thread))
         .route("/comms/search", get(comms_search))
@@ -4353,6 +4451,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         drives: drives::Drives::open(root.join(META_DIR).join("drives.json"), &root),
         theater: theater::Theater::open(root.join(META_DIR).join("theater")),
         contacts: contacts::Contacts::open(root.join(META_DIR).join("contacts")),
+        calendar: calendar::Calendar::open(root.join(META_DIR).join("calendar")),
         comms: comms::Comms::open(root.join(META_DIR).join("comms")),
         links: links::Links::open(root.join(META_DIR).join("links")),
         bucket: bucket::Bucket::open(&root.join(META_DIR)),

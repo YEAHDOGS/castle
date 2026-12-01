@@ -1332,6 +1332,53 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.post('/presence/node/rekey', { id })).json();
   }
 
+  // ---- Calendar: each person's events (see castled/src/calendar.rs) ----
+  // Times are the house's clock time: '2026-12-24T19:00', or '2026-12-24' for a whole day.
+
+  /** [{ id, title, start, end, allDay, place, repeats, reminders }]: every time something
+   *  happens from day `from` to day `to` ('YYYY-MM-DD', both included), repeats worked out. */
+  async calendar(person, from, to) {
+    const query = `person=${encodeURIComponent(person)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
+    return (await this.call(`/calendar?${query}`)).json();
+  }
+
+  /** Every event as kept, repeat rules included, for editing. */
+  async calendarEvents(person) {
+    return (await this.call(`/calendar/events?person=${encodeURIComponent(person)}`)).json();
+  }
+
+  /** What is on next, for Home: up to `limit` times in the next `days` days. */
+  async calendarUpcoming(person, days = 7, limit = 5) {
+    return (await this.call(`/calendar/upcoming?person=${encodeURIComponent(person)}&days=${days}&limit=${limit}`)).json();
+  }
+
+  /** Adds an event (no id) or replaces one. Answers the event as kept. */
+  async calendarSave(person, event) {
+    return (await this.post('/calendar/save', { person, event })).json();
+  }
+
+  /** { deleted } */
+  async calendarDelete(person, ids) {
+    return (await this.post('/calendar/delete', { person, ids })).json();
+  }
+
+  /** Takes one time (its start) out of a repeating event. Answers the event. */
+  async calendarSkip(person, id, start) {
+    return (await this.post('/calendar/skip', { person, id, start })).json();
+  }
+
+  /** An .ics from a phone or another calendar. { added, updated, skipped, simplified, zoned } */
+  async calendarImport(person, file) {
+    const query = `person=${encodeURIComponent(person)}&name=${encodeURIComponent(file.name || 'calendar.ics')}`;
+    return (await this.call(`/calendar/import?${query}`, { method: 'PUT', body: file })).json();
+  }
+
+  /** The calendar (or some events) as one .ics, as a Blob to save. */
+  async calendarExport(person, ids = null) {
+    const query = `person=${encodeURIComponent(person)}${ids ? `&ids=${encodeURIComponent(ids.join(','))}` : ''}`;
+    return (await this.call(`/calendar/export?${query}`)).blob();
+  }
+
   // ---- Contacts: each person's address book (see castled/src/contacts.rs) ----
   // `person` is the signed-in person's id; a box without accounts has only 'owner'.
 

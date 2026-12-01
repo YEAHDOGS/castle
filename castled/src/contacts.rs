@@ -631,15 +631,15 @@ fn fullness(c: &Contact) -> usize {
 // ---------------------------------------------------------------------------------------
 
 /// One property of a card: `item1.TEL;TYPE=CELL:+1 555` is group item1, name TEL.
-struct Prop {
-    group: String,
-    name: String,
-    params: Vec<(String, String)>,
-    value: String,
+pub(crate) struct Prop {
+    pub(crate) group: String,
+    pub(crate) name: String,
+    pub(crate) params: Vec<(String, String)>,
+    pub(crate) value: String,
 }
 
 impl Prop {
-    fn param(&self, key: &str) -> Option<&str> {
+    pub(crate) fn param(&self, key: &str) -> Option<&str> {
         self.params.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
     }
 
@@ -656,7 +656,7 @@ impl Prop {
 
 /// Lines with their folds undone: a line starting with a space or tab continues the one
 /// before it, and in 2.1's quoted-printable a line ending in "=" goes on to the next.
-fn unfold(text: &str) -> Vec<String> {
+pub(crate) fn unfold(text: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut qp_open = false;
     for raw in text.split('\n') {
@@ -683,7 +683,7 @@ fn unfold(text: &str) -> Vec<String> {
     lines
 }
 
-fn parse_prop(line: &str) -> Option<Prop> {
+pub(crate) fn parse_prop(line: &str) -> Option<Prop> {
     // The value starts at the first colon that is not inside a quoted parameter.
     let mut quoted = false;
     let colon = line.char_indices().find(|&(_, c)| {
@@ -737,7 +737,7 @@ fn quoted_printable(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn unescape(text: &str) -> String {
+pub(crate) fn unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
@@ -891,12 +891,12 @@ fn card_from(props: &[Prop]) -> (Contact, Option<(String, Vec<u8>)>) {
     (c, photo)
 }
 
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     text.replace('\\', "\\\\").replace('\n', "\\n").replace(',', "\\,").replace(';', "\\;")
 }
 
 /// Folds a line at 75 bytes, never inside a character.
-fn fold(line: &str, out: &mut String) {
+pub(crate) fn fold(line: &str, out: &mut String) {
     let mut start = 0;
     let mut first = true;
     while start < line.len() {
