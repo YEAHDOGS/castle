@@ -14,6 +14,7 @@ on:
     paths:
       - 'app/**'
       - '.github/workflows/android.yml'
+      - '.github/workflows/publish-latest-apk.yml'
   workflow_dispatch:
   workflow_call:
 

@@ -38,6 +38,11 @@ jobs:
           cp "$APK" "$STABLE"
           echo "Publishing $STABLE (from $APK) to latest release"
           TAG="android-${{ github.event.workflow_run.run_number }}"
+          HEAD=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq '.object.sha')
+          if [ "$HEAD" != "${{ github.event.workflow_run.head_sha }}" ] && ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "Superseded build: the current master build will publish instead."
+            exit 0
+          fi
           # Create the exact source tag explicitly before the Releases API uploads assets.
           gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1 || \
             gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="${{ github.event.workflow_run.head_sha }}"
