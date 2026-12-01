@@ -5,8 +5,6 @@ import { releasedUpdate } from './release.js';
 
 const RELEASE = 'https://api.github.com/repos/YEAHDOGS/castle/releases/latest';
 
-// A build is uploaded some minutes after it is made, so its own upload looks newer than it.
-
 const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
 const DISMISSED_KEY = 'castle-update-dismissed';
 const BUILT = typeof __CASTLE_BUILD_ID__ === 'number' ? __CASTLE_BUILD_ID__ : 0;
@@ -26,7 +24,7 @@ class Update {
     this.ready = null;
     if (!BUILT || !isAndroidApp()) return;
     try {
-      const res = await fetch(RELEASE, { headers: { Accept: 'application/vnd.github+json' } });
+      const res = await fetch(RELEASE, { cache: 'no-store', signal: AbortSignal.timeout(15000), headers: { Accept: 'application/vnd.github+json' } });
       if (!res.ok) return;
       const candidate = releasedUpdate(await res.json(), BUILT);
       if (!candidate) return;
@@ -54,7 +52,8 @@ class Update {
   }
 
   /** The old way, kept for when the in-app install fails: the browser downloads the file. */
-  installOutside() {
+  async installOutside() {
+    await this.check();
     if (!this.ready) return;
     this.progress = null;
     if (window.CastleShell?.open) window.CastleShell.open(this.ready.url);

@@ -38,7 +38,12 @@ jobs:
           cp "$APK" "$STABLE"
           echo "Publishing $STABLE (from $APK) to latest release"
           TAG="android-${{ github.event.workflow_run.run_number }}"
+          CURRENT=$(gh api "repos/$GH_REPO/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+          MAKE_LATEST=true
+          if [[ "$CURRENT" =~ ^android-([0-9]+)$ ]] && (( BASH_REMATCH[1] > ${{ github.event.workflow_run.run_number }} )); then
+            MAKE_LATEST=false
+          fi
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" "$STABLE" \
             --target "${{ github.event.workflow_run.head_sha }}" \
             --title "Castle Android build ${{ github.event.workflow_run.run_number }}" \
-            --notes "Android APK built from ${{ github.event.workflow_run.head_sha }}. Install the attached APK, then open Home to connect to your Castle box." --latest
+            --notes "Android APK built from ${{ github.event.workflow_run.head_sha }}. Install the attached APK, then open Home to connect to your Castle box." --latest="$MAKE_LATEST"
