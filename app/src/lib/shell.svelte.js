@@ -6,6 +6,7 @@ import { SECTIONS, DEFAULT_SECTION } from './sections.js';
 import { DEMO_USERS, DEMO_PIN, OWNER, DemoArcade, DemoClones, DemoNetwork, DemoBox, DemoSecurity, DemoTheater } from './demo-shell.js';
 import { DemoPresence } from './demo-presence.js';
 import { DemoContacts } from './demo-contacts.js';
+import { DemoCalendar } from './demo-calendar.js';
 import { DemoComms } from './demo-comms.js';
 import { DemoLinks } from './demo-links.js';
 import { DemoPhoenix } from './demo-phoenix.js';
@@ -61,6 +62,7 @@ class Shell {
   demoTheater = readOnly(new DemoTheater());
   demoPresence = readOnly(new DemoPresence());
   demoContacts = readOnly(new DemoContacts());
+  demoCalendar = readOnly(new DemoCalendar());
   demoComms = readOnly(new DemoComms());
   demoLinks = readOnly(new DemoLinks());
   demoPhoenix = readOnly(new DemoPhoenix());
@@ -196,6 +198,12 @@ class Shell {
   /** Where Contacts reads from, by the same rule. */
   get contactsSource() {
     if (store.isDemo) return this.demoContacts;
+    return store.boxUrl ? store.adapter : null;
+  }
+
+  /** Where Calendar reads from, by the same rule. */
+  get calendarSource() {
+    if (store.isDemo) return this.demoCalendar;
     return store.boxUrl ? store.adapter : null;
   }
 

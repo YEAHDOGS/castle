@@ -51,6 +51,8 @@ const READS = new Set([
   'presence', 'specs',
   // Contacts and Comms (exporting a .vcf is a download of a real file, so it is refused)
   'contacts', 'contactDuplicates', 'contactHistory', 'contactPhoto',
+  // Calendar (exporting an .ics is a download of a real file, so it is refused)
+  'calendar', 'calendarEvents', 'calendarUpcoming',
   'comms', 'commsThread', 'commsSearch', 'commsFile',
   // Links
   'links', 'link', 'linkPicture',

@@ -15,6 +15,7 @@
   import TheaterSection from './components/sections/TheaterSection.svelte';
   import CommsSection from './components/sections/CommsSection.svelte';
   import ContactsSection from './components/sections/ContactsSection.svelte';
+  import CalendarSection from './components/sections/CalendarSection.svelte';
   import LinksSection from './components/sections/LinksSection.svelte';
   import ClonesSection from './components/sections/ClonesSection.svelte';
   import PhoenixSection from './components/sections/PhoenixSection.svelte';
@@ -43,7 +44,7 @@
   import UpdateNotice from './components/UpdateNotice.svelte';
   import YourPassword from './components/YourPassword.svelte';
 
-  const SECTION_VIEWS = { home: HomeSection, storage: StorageSection, ai: AiSection, arcade: ArcadeSection, theater: TheaterSection, comms: CommsSection, contacts: ContactsSection, links: LinksSection, clones: ClonesSection, phoenix: PhoenixSection, network: NetworkSection, box: BoxSection, security: SecuritySection, settings: SettingsSection, wallet: WalletSection, transfers: TransfersSection };
+  const SECTION_VIEWS = { home: HomeSection, storage: StorageSection, ai: AiSection, arcade: ArcadeSection, theater: TheaterSection, comms: CommsSection, contacts: ContactsSection, links: LinksSection, clones: ClonesSection, phoenix: PhoenixSection, network: NetworkSection, box: BoxSection, security: SecuritySection, settings: SettingsSection, wallet: WalletSection, transfers: TransfersSection, calendar: CalendarSection };
   const Section = $derived(SECTION_VIEWS[shell.section] || StorageSection);
 
   // Who this device is signed in as decides which sections show (shell.sections).
