@@ -1359,6 +1359,39 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// Security gate 18: an SMS backup that defines its own entities reads no file and does
+    /// not grow (external entity, billion laughs).
+    #[test]
+    fn a_backup_with_its_own_entities_reads_no_file_and_does_not_grow() {
+        let dir = std::env::temp_dir().join(format!("castle-comms-xxe-{}", crate::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, "TOP-SECRET-LINE").unwrap();
+        let path = secret.display().to_string().replace('\\', "/");
+        let xml = format!(
+            r#"<?xml version="1.0"?>
+<!DOCTYPE smses [
+  <!ENTITY xxe SYSTEM "file:///{path}">
+  <!ENTITY a "aaaaaaaaaa">
+  <!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">
+]>
+<smses count="1"><sms address="+15550102030" date="1700000000000" type="1" body="x&xxe;y&c;z" contact_name="Dad" /></smses>"#
+        );
+        let mut batch = Batch::new(dir.join("files"), 0);
+        let read = read_sms_backup(std::io::Cursor::new(xml.into_bytes()), &mut batch);
+        let _ = std::fs::remove_dir_all(&dir);
+        if read.is_ok() {
+            assert!(!batch.convs.is_empty(), "the backup was read");
+            for (_, messages) in batch.convs.values() {
+                for m in messages {
+                    assert!(!m.body.contains("TOP-SECRET"), "a file was read into a text");
+                    assert!(m.body.len() < 64, "entities grew a text to {} bytes", m.body.len());
+                }
+            }
+        }
+    }
+
     const SMS: &str = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
 <smses count="4">
   <sms protocol="0" address="+15550102030" date="1700000000000" type="1" body="Dinner at 6? &#55357;&#56832;" contact_name="Dad" />

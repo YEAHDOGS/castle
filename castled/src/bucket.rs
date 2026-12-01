@@ -910,6 +910,34 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    /// Security gate 18: a listing that defines its own entities reads no file and does not
+    /// grow (external entity, billion laughs).
+    #[test]
+    fn a_listing_with_its_own_entities_reads_no_file_and_does_not_grow() {
+        let secret = std::env::temp_dir().join(format!("castled-xxe-{}", crate::random_hex(6)));
+        std::fs::write(&secret, "TOP-SECRET-LINE").unwrap();
+        let path = secret.display().to_string().replace('\\', "/");
+        let xml = format!(
+            r#"<?xml version="1.0"?>
+<!DOCTYPE l [
+  <!ENTITY xxe SYSTEM "file:///{path}">
+  <!ENTITY a "aaaaaaaaaa">
+  <!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">
+  <!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">
+]>
+<ListBucketResult><Contents><Key>x&xxe;y&c;z</Key><Size>1</Size></Contents></ListBucketResult>"#
+        );
+        let read = parse_listing(xml.as_bytes());
+        let _ = std::fs::remove_file(&secret);
+        if let Ok(page) = read {
+            assert!(!page.objects.is_empty(), "the listing was read");
+            for o in &page.objects {
+                assert!(!o.key.contains("TOP-SECRET"), "a file was read into the key");
+                assert!(o.key.len() < 64, "entities grew the key to {} bytes", o.key.len());
+            }
+        }
+    }
+
     const EXAMPLE_SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
     const EXAMPLE_HOST: &str = "examplebucket.s3.amazonaws.com";
     const EXAMPLE_DATE: &str = "20130524T000000Z";

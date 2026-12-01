@@ -26,7 +26,7 @@ says what still needs a test.
 | 15 | Padding oracle | The vault lock uses AES-256-CBC with HMAC-SHA256 over the ciphertext and checks the HMAC before decrypting, so a tampered file gets one error and no oracle. Moving to AES-GCM is optional. | `os/tools/castle/vault/vault_lock.py` | needed: tampered file gives the one generic error |
 | 16 | Prototype pollution | App: no deep merge of input found. To check: every `JSON.parse` that is spread into an object. | | needed |
 | 17 | Template injection | Not here yet: no template engine on the box. The app renders text through Svelte, which escapes it. | | |
-| 18 | XML external entities | quick-xml never fetches external entities or expands custom ones. Used for S3 bucket listings and contacts import. | `bucket.rs`, `comms.rs` | needed: entity and billion-laughs payloads into both |
+| 18 | XML external entities | Pass: quick-xml never fetches external entities or expands custom ones. The bucket listing drops them; the SMS backup import keeps them as plain text. | `bucket.rs`, `comms.rs` | tested: `*_with_its_own_entities_reads_no_file_and_does_not_grow` |
 | 19 | WebSocket hijack | Not here yet: castled has no WebSocket. The tunnel passes upgrades and now forwards Origin, so the box can refuse a foreign page when one is added. | `tunnel/proxy.go` | needed with the first WebSocket (VM screens) |
 | 20 | Unicode look-alike accounts | Not here yet: no accounts by name. Comes with People first. | | needed with People first |
 
