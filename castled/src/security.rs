@@ -413,6 +413,14 @@ pub fn run_audit(id: &str) -> SecurityResult<AuditReport> {
     if let Some(reason) = audits_unavailable() {
         return Err(reason.into());
     }
+    let (columns, rows, limited) = run_table_script(audit.script)?;
+    Ok(AuditReport { id: audit.id, at: now_ms(), columns, rows, limited })
+}
+
+/// Runs a compiled-in, read-only bash script that prints a table (see `parse_table`), with
+/// a time limit. Also used by the box's inventory (inventory.rs). The last value is true
+/// when the box runs without root, so the script may have seen less.
+pub(crate) fn run_table_script(script: &str) -> SecurityResult<(Vec<String>, Vec<Vec<String>>, bool)> {
     let mut child = quiet("bash")
         .arg("-s")
         .env("LC_ALL", "C")
@@ -422,7 +430,7 @@ pub fn run_audit(id: &str) -> SecurityResult<AuditReport> {
         .map_err(|_| "could not start bash".to_string())?;
     if let Some(mut stdin) = child.stdin.take() {
         // Windows checkouts may carry CRLF; bash needs LF.
-        let _ = stdin.write_all(audit.script.replace("\r\n", "\n").as_bytes());
+        let _ = stdin.write_all(script.replace("\r\n", "\n").as_bytes());
     }
     let mut stdout = child.stdout.take().ok_or("could not read the audit")?;
     let reader = std::thread::spawn(move || {
@@ -449,7 +457,12 @@ pub fn run_audit(id: &str) -> SecurityResult<AuditReport> {
         return Err("the audit produced nothing".into());
     }
     let limited = quiet("id").arg("-u").output().map(|o| String::from_utf8_lossy(&o.stdout).trim() != "0").unwrap_or(true);
-    Ok(AuditReport { id: audit.id, at: now_ms(), columns, rows, limited })
+    Ok((columns, rows, limited))
+}
+
+/// Why compiled-in scripts cannot run on this box, or None when they can.
+pub(crate) fn scripts_unavailable() -> Option<&'static str> {
+    audits_unavailable()
 }
 
 #[cfg(test)]

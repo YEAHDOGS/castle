@@ -1009,6 +1009,43 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/specs')).json();
   }
 
+  // ---- The box itself: its inventory, terminal and screen (castled/src/inventory.rs, relay.rs) ----
+
+  /** The reports about the machine: { available, reason, reports: [{ id, label, about }] } */
+  async hostInventory() {
+    return (await this.call('/host/inventory')).json();
+  }
+
+  /** One report: { id, at, columns, rows, limited } */
+  async hostInventoryReport(id) {
+    return (await this.call(`/host/inventory/report?id=${encodeURIComponent(id)}`)).json();
+  }
+
+  /** Whether this box has its terminal and screen set up: { terminal, screen, reason } */
+  async hostConsole() {
+    return (await this.call('/host/console')).json();
+  }
+
+  /** Connects to the box's terminal or screen; answers the connection's id. */
+  async relayOpen(kind) {
+    const { id } = await (await this.post(`/host/${kind === 'screen' ? 'screen' : 'terminal'}/open`, {})).json();
+    return id;
+  }
+
+  /** What the box sends on a connection: a response whose body keeps arriving. */
+  relayOut(id, signal) {
+    return this.call(`/host/relay/out?id=${encodeURIComponent(id)}`, { signal });
+  }
+
+  /** What the app sends on a connection. */
+  async relayIn(id, bytes) {
+    await this.call(`/host/relay/in?id=${encodeURIComponent(id)}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: bytes });
+  }
+
+  async relayClose(id) {
+    await this.post('/host/relay/close', { id });
+  }
+
   // ---- Security: checks, the activity record, the token, audits ----
 
   async security() {

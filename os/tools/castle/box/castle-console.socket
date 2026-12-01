@@ -1,0 +1,16 @@
+# The box's terminal: its own sign-in prompt, carried to the Castle app. Only the castle
+# account may open this socket; castled passes it to admins (castled/src/relay.rs).
+[Unit]
+Description=Castle terminal: the box's own sign-in, for the Castle app
+
+[Socket]
+ListenStream=/run/castle/console.sock
+SocketUser=castle
+SocketGroup=castle
+SocketMode=0600
+DirectoryMode=0755
+Accept=yes
+MaxConnections=6
+
+[Install]
+WantedBy=sockets.target

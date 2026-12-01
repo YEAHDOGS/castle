@@ -1,0 +1,4 @@
+# Run by labwc when the Castle screen's desktop starts (castle-desktop@.service).
+# Lock first; show the screen only once it is locked; then open a terminal behind the lock.
+swaylock --daemonize --color 0b0c0f --show-failed-attempts --indicator-idle-visible \
+  && { wayvnc --render-cursor --max-fps=30 --unix-socket /run/castle-screen/vnc.sock & konsole & }

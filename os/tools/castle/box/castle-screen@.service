@@ -1,0 +1,13 @@
+# Carries a viewer to the desktop's VNC socket, and exits a minute after the last one left;
+# the desktop then stops with it (StopWhenUnneeded).
+[Unit]
+Description=Castle screen: carries viewers to %i's desktop
+Requires=castle-desktop@%i.service
+After=castle-desktop@%i.service
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --exit-idle-time=60s /run/castle-screen/vnc.sock
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict

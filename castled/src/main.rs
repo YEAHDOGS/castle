@@ -20,12 +20,14 @@ mod bucket;
 mod changes;
 mod clones;
 mod comms;
+mod console;
 mod contacts;
 mod dns;
 mod docked;
 mod download;
 mod drives;
 mod host;
+mod inventory;
 mod jobs;
 mod links;
 mod lookup;
@@ -35,6 +37,7 @@ mod people;
 mod phoenix;
 mod places;
 mod presence;
+mod relay;
 mod results;
 mod rules;
 mod saves;
@@ -76,6 +79,10 @@ use tower_http::{
 };
 
 const DEFAULT_BIND: &str = "127.0.0.1:8787";
+/// Where the box's terminal and screen listen (os/tools/castle/box/castle-console.socket and
+/// castle-screen.socket); CASTLE_CONSOLE_SOCKET and CASTLE_SCREEN_SOCKET change them.
+const DEFAULT_CONSOLE_SOCKET: &str = "/run/castle/console.sock";
+const DEFAULT_SCREEN_SOCKET: &str = "/run/castle/screen.sock";
 /// When the box stops, how long open connections get to finish before it stops anyway.
 const CONNECTION_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// For `cargo run` in castled/ this is app/data/castle, which git ignores. The desktop app
@@ -157,6 +164,8 @@ struct AppState {
     phoenix: phoenix::Phoenix,
     /// The content policy sent with every answer (see harden).
     policy: HeaderValue,
+    /// The box's terminal and screen, carried to the app (see relay.rs).
+    relays: Arc<relay::Relays>,
     /// What the daemon was started with, for the app's Settings screen.
     listen: String,
     loopback: bool,
@@ -179,6 +188,7 @@ impl AppState {
     fn end_links_of(&self, session: &str) {
         self.theater.end_links_of(session);
         self.downloads.end_links_of(session);
+        self.relays.close_owner(session);
     }
 }
 
@@ -528,6 +538,11 @@ fn retarget_stars(st: &AppState, from: &str, to: Option<&str>) -> ApiResult<()> 
 struct PathQuery {
     #[serde(default)]
     path: String,
+}
+
+#[derive(Deserialize)]
+struct IdQuery {
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -2861,6 +2876,67 @@ async fn system_vitals(State(st): State<Shared>) -> ApiResult<Json<system::Vital
         .map_err(|msg| ApiError(StatusCode::CONFLICT, msg))
 }
 
+// ---------------------------------------------------------------------------------------
+// The box itself: its inventory, its terminal and its screen (inventory.rs, relay.rs)
+// ---------------------------------------------------------------------------------------
+
+async fn host_inventory() -> ApiResult<Json<inventory::ReportList>> {
+    tokio::task::spawn_blocking(inventory::list).await.map(Json).map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))
+}
+
+async fn host_inventory_report(Query(q): Query<IdQuery>) -> ApiResult<Json<inventory::Report>> {
+    tokio::task::spawn_blocking(move || inventory::run(&q.id))
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
+        .map(Json)
+        .map_err(|msg| ApiError(StatusCode::CONFLICT, msg))
+}
+
+async fn host_console(State(st): State<Shared>) -> Json<relay::Availability> {
+    Json(st.relays.availability())
+}
+
+async fn host_relay_open(st: Shared, caller: Caller, kind: relay::Kind) -> ApiResult<Json<serde_json::Value>> {
+    let id = st.relays.open(kind, caller.session(), random_hex(24)).await.map_err(|msg| ApiError::conflict(&msg))?;
+    Ok(Json(serde_json::json!({ "id": id })))
+}
+
+/// Connects to the box's own sign-in prompt (console.rs). Signing in there takes an account
+/// on the box and its password.
+async fn host_terminal_open(State(st): State<Shared>, Extension(caller): Extension<Caller>) -> ApiResult<Json<serde_json::Value>> {
+    host_relay_open(st, caller, relay::Kind::Terminal).await
+}
+
+/// Connects to the box's screen: a desktop systemd starts for whoever is watching, locked
+/// until the account's password is typed on it.
+async fn host_screen_open(State(st): State<Shared>, Extension(caller): Extension<Caller>) -> ApiResult<Json<serde_json::Value>> {
+    host_relay_open(st, caller, relay::Kind::Screen).await
+}
+
+/// What the box's terminal or screen sends, as one long answer the app keeps reading.
+async fn host_relay_out(State(st): State<Shared>, Extension(caller): Extension<Caller>, Query(q): Query<IdQuery>) -> ApiResult<Response> {
+    let (reader, _, hangup) = st.relays.take_output(&q.id, caller.session()).map_err(|msg| ApiError::conflict(&msg))?;
+    let stream = tokio_util::io::ReaderStream::with_capacity(reader, 64 * 1024).map(move |chunk| {
+        let _ = &hangup; // held while the device reads; dropped with the answer, which closes it
+        chunk
+    });
+    let mut res = Response::new(Body::from_stream(stream));
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    res.headers_mut().insert(HeaderName::from_static("x-accel-buffering"), HeaderValue::from_static("no"));
+    Ok(res)
+}
+
+/// What the app sends to the box's terminal or screen. Never recorded (see checked_call).
+async fn host_relay_in(State(st): State<Shared>, Extension(caller): Extension<Caller>, Query(q): Query<IdQuery>, body: axum::body::Bytes) -> ApiResult<StatusCode> {
+    st.relays.send(&q.id, caller.session(), &body).await.map_err(|msg| ApiError::conflict(&msg))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn host_relay_close(State(st): State<Shared>, Extension(caller): Extension<Caller>, Json(b): Json<IdBody>) -> StatusCode {
+    st.relays.close(&b.id, caller.session());
+    StatusCode::NO_CONTENT
+}
+
 /// The box in a few numbers, for the spec card on Home: its processor, and its disks added
 /// up with the oldest one's power-on hours. No paths and no names, so unlike the drive list
 /// it needs no access to the computer's folders.
@@ -3635,7 +3711,8 @@ async fn checked_call(st: Shared, mut req: Request, next: Next) -> Response {
     req.extensions_mut().insert(caller);
     req.extensions_mut().insert(who);
     // Reads are not recorded, nor re-checking the record, nor a link test's filler.
-    if req.method() == Method::GET || path == "/security/verify" || path == "/link/up" {
+    // Nor what is typed into the box's terminal or screen: a password passes through it.
+    if req.method() == Method::GET || path == "/security/verify" || path == "/link/up" || path == "/host/relay/in" {
         return next.run(req).await;
     }
 
@@ -3882,6 +3959,14 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/host/trash", post(host_trash))
         .route("/host/delete", post(host_delete))
         .route("/host/speedtest", post(host_speedtest))
+        .route("/host/inventory", get(host_inventory))
+        .route("/host/inventory/report", get(host_inventory_report))
+        .route("/host/console", get(host_console))
+        .route("/host/terminal/open", post(host_terminal_open))
+        .route("/host/screen/open", post(host_screen_open))
+        .route("/host/relay/out", get(host_relay_out))
+        .route("/host/relay/in", post(host_relay_in).layer(DefaultBodyLimit::max(relay::MAX_INPUT)))
+        .route("/host/relay/close", post(host_relay_close))
         .route("/theater", get(theater_overview))
         .route("/theater/library/add", post(theater_library_add))
         .route("/theater/library/update", post(theater_library_update))
@@ -4065,6 +4150,11 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // `castled console`: the terminal's other end, run by systemd as root once per
+    // connection (see console.rs). Nothing else of the daemon starts.
+    if std::env::args().nth(1).as_deref() == Some("console") {
+        std::process::exit(console::serve());
+    }
     let mut cfg = config();
     // A vault chosen from the app (Settings > Storage) wins over the one named at start.
     let places = match (cfg.places.take(), cfg.state.take()) {
@@ -4146,6 +4236,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ai: ai::Ai::new(addr, &root.join(META_DIR)),
         phoenix: phoenix::Phoenix::new(&root.join(META_DIR)),
         policy: content_policy(addr),
+        relays: Arc::new(relay::Relays::new(
+            std::env::var("CASTLE_CONSOLE_SOCKET").map(PathBuf::from).unwrap_or_else(|_| DEFAULT_CONSOLE_SOCKET.into()),
+            std::env::var("CASTLE_SCREEN_SOCKET").map(PathBuf::from).unwrap_or_else(|_| DEFAULT_SCREEN_SOCKET.into()),
+        )),
         listen: addr.to_string(),
         loopback: addr.ip().is_loopback(),
         names: cfg.names.clone(),

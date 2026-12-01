@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The Castle screen's menu: right-click (or hold) on the empty desktop. -->
+<openbox_menu>
+  <menu id="root-menu" label="Castle box">
+    <item label="Terminal"><action name="Execute" command="konsole" /></item>
+    <item label="Files"><action name="Execute" command="dolphin" /></item>
+    <item label="System monitor"><action name="Execute" command="plasma-systemmonitor" /></item>
+    <item label="Text editor"><action name="Execute" command="kate" /></item>
+    <item label="About this machine"><action name="Execute" command="kinfocenter" /></item>
+    <separator />
+    <item label="Lock"><action name="Execute" command="swaylock --daemonize --color 0b0c0f --show-failed-attempts" /></item>
+  </menu>
+</openbox_menu>

@@ -1,0 +1,17 @@
+# A desktop for one account with no monitor: labwc, a small Wayland desktop, drawing to
+# memory, and wayvnc showing it on a socket only root can reach. It starts locked
+# (swaylock: the account's password opens it) and wayvnc only starts once it is locked.
+# Started by castle-screen@.service, and only while someone is watching.
+[Unit]
+Description=Castle screen: a desktop for %i, while someone is watching
+StopWhenUnneeded=yes
+
+[Service]
+User=%i
+PAMName=login
+Environment=WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=labwc
+RuntimeDirectory=castle-screen
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/labwc --config-dir /etc/castle/desktop
+ExecStartPost=/bin/sh -c 'for i in $(seq 150); do [ -S /run/castle-screen/vnc.sock ] && exit 0; sleep 0.1; done; echo "the desktop did not open its screen"; exit 1'
+Restart=no

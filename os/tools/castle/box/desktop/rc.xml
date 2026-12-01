@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- labwc settings for the Castle screen's desktop. -->
+<labwc_config>
+  <core><decoration>server</decoration><gap>0</gap></core>
+  <theme><name></name><cornerRadius>0</cornerRadius><font name="sans" size="10" /></theme>
+  <placement><policy>center</policy></placement>
+  <keyboard><default /><keybind key="W-Return"><action name="Execute" command="konsole" /></keybind></keyboard>
+  <mouse><default /></mouse>
+</labwc_config>

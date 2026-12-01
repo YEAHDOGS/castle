@@ -1,0 +1,11 @@
+# One terminal: `castled console` makes a pseudo-terminal and runs the system's own login
+# in it (castled/src/console.rs). Root, because login is; the account and its password are
+# checked by the system, with its own lockout after wrong guesses.
+[Unit]
+Description=Castle terminal: one sign-in at the box's prompt
+
+[Service]
+ExecStart=/opt/castle/bin/castled console
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal

@@ -14,6 +14,8 @@ almost nothing out, and a daily update window that undoes itself when it breaks 
 | `castle-checksums` | `/opt/castle/bin/` | Lists every file in a folder with its SHA-256, resumes after a stop, and tells added, removed, moved and changed files apart between two lists. Read-only; lists are kept off the drive they describe. |
 | `castle-update`, `castle-update.service`, `castle-update.timer` | `/opt/castle/bin/`, `/etc/systemd/system/` | The 06:20 update window: system packages, a waiting Castle build, Money24's signed release. Rolls back when sshd, Castle or Money24 stops answering. |
 | `castle-update-verify.service` | `/etc/systemd/system/` | After an update restarted the box for a new kernel: checks again, rolls back and restarts once if it fails. |
+| `castle-console.socket`, `castle-console@.service` | `/etc/systemd/system/` | Box > Terminal in the app: the box's own sign-in prompt. Each connection runs `castled console` as root, which makes a pseudo-terminal and runs `login` in it, so an account and its password are needed, checked by the system. Only `castle` may open `/run/castle/console.sock`. |
+| `castle-screen@.socket`, `castle-screen@.service`, `castle-desktop@.service`, `desktop/` | `/etc/systemd/system/`, `/etc/castle/desktop/` | Box > Screen in the app: a desktop for one account (`castle-screen@<account>.socket`), started when someone connects and stopped a minute after the last viewer leaves. labwc draws it to memory (no monitor needed), wayvnc shows it on a socket only root reaches, and it opens locked (swaylock, the account's password). Needs the packages `labwc wayvnc swaylock`. Only `castle` may open `/run/castle/screen.sock`. |
 
 ## Layout on the box
 
@@ -76,3 +78,21 @@ write-protected by udev, which holds even if Castle is wrong.
   from pacman's cache has only been read, not run. The restart-and-verify path is the same.
 - A kernel that does not boot is not something this can undo: it needs the fallback entry
   in the boot menu and a person at the machine.
+
+## The terminal and the screen
+
+Installed as root, with `<account>` the box's admin account:
+
+```sh
+pacman -S --needed labwc wayvnc swaylock
+install -m 644 castle-console.socket castle-console@.service castle-screen@.socket castle-screen@.service castle-desktop@.service /etc/systemd/system/
+install -d -m 755 /etc/castle/desktop
+install -m 644 desktop/autostart desktop/menu.xml desktop/rc.xml /etc/castle/desktop/
+systemctl daemon-reload
+systemctl enable --now castle-console.socket castle-screen@<account>.socket
+usermod -aG systemd-journal castle   # lets Security's sign-ins and Box > Problems read the journal
+```
+
+Nothing runs until someone opens one in the app: systemd holds the two sockets. A terminal
+lasts as long as the app keeps it open; closing it hangs up the line. The desktop stops a
+minute after its last viewer leaves, closing whatever was open on it.

@@ -684,6 +684,88 @@ export const DEMO_DNS = { queriesToday: 48213, blockedToday: 9127, topBlocked: [
 const DEMO_BOX_STARTED = Date.now() - 12 * DAY - 7 * HOUR;
 const DEMO_CPU_WAVE_MS = 9000;
 
+const DEMO_INVENTORY_LIST = [
+  { id: 'overview', label: 'This machine', about: 'What it is, what it runs and how it is doing' },
+  { id: 'packages', label: 'Packages', about: 'Every installed package: version, why it is there, size and when it came' },
+  { id: 'services', label: 'Services', about: 'Every service, socket, timer and mount: whether it starts with the box and what it is doing' },
+  { id: 'processes', label: 'Processes', about: 'Everything running right now, busiest first' },
+  { id: 'hardware', label: 'Hardware', about: 'The board, processor, memory and every PCI and USB device' },
+  { id: 'disks', label: 'Disks', about: 'Every disk and partition, how full each is and how it is connected' },
+  { id: 'network', label: 'Network interfaces', about: 'Every interface, its addresses, speed and traffic since start' },
+  { id: 'sensors', label: 'Temperatures', about: 'Temperatures, fans and voltages the machine reports' },
+  { id: 'logins', label: 'Sign-ins', about: 'Who is signed in now, and the sign-ins and restarts the system recorded' },
+  { id: 'problems', label: 'Problems', about: 'Failed services, and errors logged since the box started' },
+];
+
+const DEMO_INVENTORY = {
+  overview: [
+    ['FIELD', 'VALUE'],
+    ['Name', 'castle'],
+    ['System', 'Debian GNU/Linux 13 (trixie)'],
+    ['Kernel', 'Linux 6.12.48-amd64'],
+    ['Processor', 'Intel(R) N100'],
+    ['Cores / threads', '4 / 4'],
+    ['Memory', '7.6 GiB total, 5.1 GiB free to use'],
+    ['Packages', '612 installed (98 chosen, 514 needed by others, 0 not from a repository)'],
+    ['Services', '24 running of 180 installed, 0 failed'],
+    ['Addresses', 'enp1s0 192.168.1.20/24, tailscale0 100.64.0.12/32'],
+  ],
+  packages: [
+    ['PACKAGE', 'VERSION', 'WHY', 'FROM', 'SIZE', 'INSTALLED', 'WHAT IT IS'],
+    ['bash', '5.2.37-1', 'needed by another', 'repository', '7340032', '2026-09-02 10:11', 'The GNU Bourne Again shell'],
+    ['ffmpeg', '7.1.1-3', 'chosen', 'repository', '1980416', '2026-09-02 10:14', 'Tools for transcoding, streaming and playing multimedia files'],
+    ['openssh-server', '1:10.0p1-5', 'chosen', 'repository', '2010000', '2026-09-02 10:12', 'Secure shell (SSH) server'],
+    ['tailscale', '1.90.2', 'chosen', 'repository', '64120000', '2026-10-11 18:40', 'The easiest, most secure way to use WireGuard'],
+  ],
+  services: [
+    ['UNIT', 'KIND', 'STARTS WITH BOX', 'NOW', 'STATE', 'WHAT IT IS'],
+    ['castle.service', 'service', 'enabled', 'active', 'running', 'Castle box daemon'],
+    ['ssh.service', 'service', 'enabled', 'active', 'running', 'OpenBSD Secure Shell server'],
+    ['tailscaled.service', 'service', 'enabled', 'active', 'running', 'Tailscale node agent'],
+    ['cups.service', 'service', 'disabled', 'inactive', 'dead', 'CUPS Scheduler'],
+    ['fstrim.timer', 'timer', 'enabled', 'active', 'waiting', 'Discard unused filesystem blocks once a week'],
+  ],
+  processes: [
+    ['PID', 'ACCOUNT', 'CPU %', 'MEMORY', 'RUNNING FOR', 'PROGRAM', 'COMMAND'],
+    ['812', 'castle', '1.2', '74000000', '86400', 'castled', '/opt/castle/bin/castled'],
+    ['640', 'root', '0.3', '120000000', '86400', 'tailscaled', '/usr/sbin/tailscaled --state=/var/lib/tailscale/tailscaled.state'],
+    ['1', 'root', '0.0', '13000000', '86460', 'systemd', '/sbin/init'],
+  ],
+  hardware: [
+    ['KIND', 'NAME', 'DETAIL'],
+    ['Machine', 'Example Mini PC', '1.0'],
+    ['Processor', 'Intel(R) N100', '4 threads, up to 3400 MHz'],
+    ['Memory', '7.6 GiB', 'swap 2.0 GiB'],
+    ['PCI: VGA compatible controller', 'Intel Corporation Alder Lake-N [UHD Graphics]', 'slot 00:02.0'],
+    ['USB', 'Western Digital Elements Desktop', 'bus 002, device 002, id 1058:25a3'],
+  ],
+  disks: [
+    ['DEVICE', 'KIND', 'SIZE', 'USED', 'FREE', 'FILESYSTEM', 'LABEL', 'MOUNTED AT', 'MODEL', 'CONNECTION', 'READ ONLY'],
+    ['nvme0n1', 'disk', '512110190592', '-', '-', '-', '-', '-', 'Example NVMe 512GB', 'nvme', 'no'],
+    ['nvme0n1p2', 'part', '511033262080', '40000000000', '445000000000', 'ext4', '-', '/', '-', '-', 'no'],
+    ['sda1', 'part', '2000396746752', '521000000000', '1479000000000', 'ext4', 'vault', '/srv/castle/drives/data', 'Elements', 'usb', 'no'],
+  ],
+  network: [
+    ['INTERFACE', 'STATE', 'ADDRESSES', 'MAC', 'MTU', 'SPEED', 'RECEIVED', 'SENT'],
+    ['enp1s0', 'up', '192.168.1.20/24', '00:11:22:33:44:55', '1500', '1000 Mb/s', '48120000000', '9120000000'],
+    ['tailscale0', 'unknown', '100.64.0.12/32', '-', '1280', '-', '310000000', '220000000'],
+  ],
+  sensors: [
+    ['CHIP', 'SENSOR', 'READING'],
+    ['coretemp', 'Package id 0', '41.0 °C'],
+    ['nvme', 'Composite', '38.9 °C'],
+  ],
+  logins: [
+    ['ACCOUNT', 'TERMINAL', 'FROM', 'SIGNED IN', 'UNTIL'],
+    ['admin', 'pts/0', '100.64.0.5', '2026-11-29T20:14:02+00:00', '2026-11-29T20:31:40+00:00 (00:17)'],
+    ['(restart)', '-', '-', '2026-11-28T06:20:11+00:00', 'still running'],
+  ],
+  problems: [
+    ['WHEN', 'SOURCE', 'WHAT'],
+    ['2026-11-28T06:20:15+00:00', 'kernel', 'ACPI BIOS Error (bug): Could not resolve symbol [_SB.PC00.TXHC.RHUB.SS01]'],
+  ],
+};
+
 export class DemoBox {
   isDemo = true;
 
@@ -735,6 +817,21 @@ export class DemoBox {
   async storagePlaceChoose(id) {
     this.place = id;
     return { restarting: true };
+  }
+
+  /** The pretend box's inventory: the same reports a real one gives, with a few rows each. */
+  async hostInventory() {
+    return { available: true, reason: '', reports: DEMO_INVENTORY_LIST };
+  }
+
+  async hostInventoryReport(id) {
+    const [columns, ...rows] = DEMO_INVENTORY[id] || [['NOTHING'], ['-']];
+    return { id, at: Date.now(), columns, rows, limited: true };
+  }
+
+  /** The demo has no machine behind it to show or sign in to. */
+  async hostConsole() {
+    return { terminal: false, screen: false, reason: 'The demo has no machine behind it. On a real box, this is its live screen and its own sign-in prompt.' };
   }
 
   async boxInfo() {
