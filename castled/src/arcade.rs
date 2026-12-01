@@ -58,34 +58,66 @@ const PLAYLIST_SYSTEMS: [PlaylistSystem; 9] = [
     PlaylistSystem { playlist: "Sony - PlayStation", short: "PS1", core: "swanstation_libretro.dll" },
 ];
 
-/// A system with no playlist: its games are the files in one folder, opened by one program.
+/// A system read straight from its folder: its games are the files of its kinds there,
+/// opened by one program when that program is on the drive. Systems RetroArch has a
+/// playlist for are read this way too when the drive has no playlist, as a drive that was
+/// never scanned by RetroArch does (`Roms/<maker>/<system>/` with nothing else).
 struct FolderSystem {
     name: &'static str,
     short: &'static str,
-    roms: &'static str,
+    /// Where its games may be, the first that is there wins.
+    roms: &'static [&'static str],
     extensions: &'static [&'static str],
     emulator: &'static str,
+    /// The program that opens a game; "" when there is none on the drive to run.
     exe: &'static str,
 }
 
-const FOLDER_SYSTEMS: [FolderSystem; 2] = [
-    FolderSystem {
-        name: "Sony - PlayStation 2",
-        short: "PS2",
-        roms: "Roms/PlayStation 2",
-        extensions: &["iso", "chd"],
-        emulator: "PCSX2",
-        exe: "Consoles/PCSX2/pcsx2-qt.exe",
-    },
-    FolderSystem {
-        name: "Sony - PlayStation Portable",
-        short: "PSP",
-        roms: "Roms/PlayStation Portable",
-        extensions: &["iso", "chd", "cso"],
-        emulator: "PPSSPP",
-        exe: "Consoles/PPSSPP/PPSSPPWindows64.exe",
-    },
+/// How deep below a system's folder games are looked for: a game in its own folder counts.
+const FOLDER_DEPTH: usize = 2;
+/// Folders under a system's folder that hold no games.
+const NOT_GAMES: [&str; 3] = ["imgs", "images", "saves"];
+
+const FOLDER_SYSTEMS: [FolderSystem; 18] = [
+    FolderSystem { name: "Sony - PlayStation 2", short: "PS2", roms: &["Roms/PlayStation 2", "Roms/Sony/PlayStation 2"], extensions: &["iso", "chd"], emulator: "PCSX2", exe: "Consoles/PCSX2/pcsx2-qt.exe" },
+    FolderSystem { name: "Sony - PlayStation Portable", short: "PSP", roms: &["Roms/PlayStation Portable", "Roms/Sony/PlayStation Portable"], extensions: &["iso", "chd", "cso"], emulator: "PPSSPP", exe: "Consoles/PPSSPP/PPSSPPWindows64.exe" },
+    FolderSystem { name: "Nintendo - Nintendo Entertainment System", short: "NES", roms: &["Roms/Nintendo/Nintendo Entertainment System", "Roms/NES"], extensions: &["nes", "fds", "unf"], emulator: "RetroArch", exe: "" },
+    FolderSystem { name: "Nintendo - Super Nintendo Entertainment System", short: "SNES", roms: &["Roms/Nintendo/Super Nintendo Entertainment System", "Roms/SNES"], extensions: &["sfc", "smc"], emulator: "RetroArch", exe: "" },
+    FolderSystem { name: "Nintendo - Nintendo 64", short: "N64", roms: &["Roms/Nintendo/Nintendo 64", "Roms/N64"], extensions: &["z64", "n64", "v64"], emulator: "RetroArch", exe: "" },
+    FolderSystem { name: "Nintendo - GameCube", short: "GameCube", roms: &["Roms/Nintendo/Gamecube", "Roms/Nintendo/GameCube", "Roms/GameCube"], extensions: &["rvz", "iso", "gcm", "gcz", "ciso"], emulator: "Dolphin", exe: "" },
+    FolderSystem { name: "Nintendo - Wii", short: "Wii", roms: &["Roms/Nintendo/Wii", "Roms/Wii"], extensions: &["rvz", "wbfs", "iso", "wad"], emulator: "Dolphin", exe: "" },
+    FolderSystem { name: "Nintendo - Game Boy Color", short: "GBC", roms: &["Roms/Nintendo/Game Boy Color", "Roms/GBC"], extensions: &["gbc", "gb"], emulator: "RetroArch", exe: "" },
+    FolderSystem { name: "Nintendo - Game Boy Advance", short: "GBA", roms: &["Roms/Nintendo/Game Boy Advanced", "Roms/Nintendo/Game Boy Advance", "Roms/GBA"], extensions: &["gba"], emulator: "RetroArch", exe: "" },
+    FolderSystem { name: "Nintendo - Nintendo DS", short: "DS", roms: &["Roms/Nintendo/Nintendo DS", "Roms/NDS"], extensions: &["nds"], emulator: "RetroArch", exe: "" },
+    FolderSystem { name: "Sony - PlayStation", short: "PS1", roms: &["Roms/Sony/PlayStation", "Roms/PlayStation"], extensions: &["chd", "cue", "pbp"], emulator: "RetroArch", exe: "" },
+    FolderSystem { name: "Sony - PlayStation 3", short: "PS3", roms: &["Roms/Sony/PlayStation 3"], extensions: &["iso", "pkg"], emulator: "RPCS3", exe: "" },
+    FolderSystem { name: "Sega - Dreamcast", short: "Dreamcast", roms: &["Roms/Retro/Sega Dreamcast", "Roms/Dreamcast"], extensions: &["chd", "gdi", "cdi"], emulator: "RetroArch", exe: "" },
+    FolderSystem { name: "Sega - Mega Drive - Genesis", short: "Genesis", roms: &["Roms/Retro/Sega Genesis", "Roms/Genesis"], extensions: &["md", "gen", "smd"], emulator: "RetroArch", exe: "" },
+    FolderSystem { name: "Atari - 7800", short: "7800", roms: &["Roms/Retro/Atari 7800"], extensions: &["a78"], emulator: "RetroArch", exe: "" },
+    FolderSystem { name: "Atari - Jaguar", short: "Jaguar", roms: &["Roms/Retro/Atari Jaguar"], extensions: &["j64", "jag"], emulator: "RetroArch", exe: "" },
+    FolderSystem { name: "Microsoft - Xbox", short: "Xbox", roms: &["Roms/Microsoft/Xbox"], extensions: &["iso", "xiso"], emulator: "xemu", exe: "" },
+    FolderSystem { name: "Microsoft - Xbox 360", short: "360", roms: &["Roms/Microsoft/Xbox 360"], extensions: &["iso", "xex"], emulator: "Xenia", exe: "" },
 ];
+
+/// Every file of `extensions` in `dir` and below it, `depth` folders down at most.
+fn game_files(dir: &Path, extensions: &[&str], depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if depth > 0 && !NOT_GAMES.contains(&name.as_str()) {
+                game_files(&path, extensions, depth - 1, out);
+            }
+        } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| extensions.contains(&e.to_ascii_lowercase().as_str())) {
+            out.push(path);
+        }
+    }
+}
 
 /// One game file as the drive lists it, before discs of the same game are put together.
 struct Entry {
@@ -397,14 +429,12 @@ impl Arcade {
     }
 
     fn read_folder(&self, spec: &FolderSystem) -> Option<System> {
-        let mut entries: Vec<Entry> = std::fs::read_dir(self.root.join(spec.roms))
-            .ok()?
-            .filter_map(|entry| {
-                let path = entry.ok()?.path();
-                let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-                if !spec.extensions.contains(&ext.as_str()) {
-                    return None;
-                }
+        let dir = spec.roms.iter().map(|r| self.root.join(r)).find(|d| d.is_dir())?;
+        let mut files = Vec::new();
+        game_files(&dir, spec.extensions, FOLDER_DEPTH, &mut files);
+        let mut entries: Vec<Entry> = files
+            .into_iter()
+            .filter_map(|path| {
                 let title = path.file_stem()?.to_str()?.to_string();
                 Some(Entry {
                     size: game_size(&path)?,
@@ -425,7 +455,7 @@ impl Arcade {
             name: spec.name.to_string(),
             short: spec.short,
             emulator: spec.emulator.to_string(),
-            launcher: exe.is_file().then(|| (exe, Vec::new())),
+            launcher: (!spec.exe.is_empty() && exe.is_file()).then(|| (exe, Vec::new())),
             thumbnails: None,
             games,
         })
@@ -439,12 +469,16 @@ impl Arcade {
                 return systems.clone();
             }
         }
-        let systems: Vec<System> = PLAYLIST_SYSTEMS
-            .iter()
-            .filter_map(|spec| self.read_playlist(spec))
-            .chain(FOLDER_SYSTEMS.iter().filter_map(|spec| self.read_folder(spec)))
-            .filter(|system| !system.games.is_empty())
-            .collect();
+        let mut systems: Vec<System> = PLAYLIST_SYSTEMS.iter().filter_map(|spec| self.read_playlist(spec)).filter(|s| !s.games.is_empty()).collect();
+        // A system with a playlist is read from it; the rest straight from their folders.
+        for spec in &FOLDER_SYSTEMS {
+            if systems.iter().any(|s| s.id == spec.name) {
+                continue;
+            }
+            if let Some(system) = self.read_folder(spec).filter(|s| !s.games.is_empty()) {
+                systems.push(system);
+            }
+        }
         *cached = Some((Instant::now(), systems.clone()));
         systems
     }
@@ -681,6 +715,28 @@ mod tests {
         let root = Path::new("X:\\Games");
         let found = reroot(root, "E:\\Games\\Roms\\Nintendo\\Game Boy Advanced\\Game (USA).gba").unwrap();
         assert_eq!(found, Path::new("X:\\Games").join("Roms").join("Nintendo").join("Game Boy Advanced").join("Game (USA).gba"));
+    }
+
+    #[test]
+    fn a_drive_with_no_playlists_is_read_from_its_folders() {
+        let dir = std::env::temp_dir().join(format!("castled-arcade-{}", crate::random_hex(6)));
+        let gc = dir.join("Roms/Nintendo/Gamecube");
+        let snes = dir.join("Roms/Nintendo/Super Nintendo Entertainment System");
+        std::fs::create_dir_all(&gc).unwrap();
+        std::fs::create_dir_all(snes.join("bsnes2014")).unwrap();
+        std::fs::create_dir_all(dir.join("Consoles")).unwrap();
+        std::fs::write(gc.join("Donkey Kong Jungle Beat (USA).rvz"), b"x").unwrap();
+        std::fs::write(gc.join("Mario Party 4 (USA).rvz"), b"x").unwrap();
+        std::fs::write(snes.join("Donkey Kong Country (USA).sfc"), b"x").unwrap();
+        std::fs::write(snes.join("bsnes2014/Donkey Kong Country (USA).srm"), b"save").unwrap();
+        let arcade = Arcade::new(dir.clone(), true);
+        let systems = arcade.systems();
+        let found: Vec<(&str, usize)> = systems.iter().map(|s| (s.short, s.games)).collect();
+        assert!(found.contains(&("GameCube", 2)), "{found:?}");
+        assert!(found.contains(&("SNES", 1)), "a save beside the game is not a game: {found:?}");
+        // Nothing to play them with on the drive: listed, not playable.
+        assert!(systems.iter().all(|s| !s.can_play));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
