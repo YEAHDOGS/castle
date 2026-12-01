@@ -21,7 +21,7 @@ func TestProxySendsEverythingToTheBox(t *testing.T) {
 	defer door.Close()
 
 	req, _ := http.NewRequest("GET", door.URL+"/api/files?path=%2Fmusic", nil)
-	req.Header.Set("Origin", "http://127.0.0.1:1420")
+	req.Header.Set("Origin", "http://tauri.localhost")
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -38,8 +38,9 @@ func TestProxySendsEverythingToTheBox(t *testing.T) {
 	if gotHost != boxURL.Host {
 		t.Errorf("host reached the box as %q, want %q", gotHost, boxURL.Host)
 	}
-	if gotOrigin != "" {
-		t.Errorf("the app's origin leaked to the box: %q", gotOrigin)
+	// The box answers the app's window only if it knows the window's origin.
+	if gotOrigin != "http://tauri.localhost" {
+		t.Errorf("origin reached the box as %q, want the app's own", gotOrigin)
 	}
 }
 

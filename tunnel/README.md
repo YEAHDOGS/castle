@@ -29,4 +29,5 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o castle-tunnel .
 ## Where it stands
 
 - Done: the helper, its tests, and a live check that a new device gets its login link.
-- Next: the desktop app starts it (Tauri sidecar) and points its box address at the door; the box pairs a device by link or QR; Android (the engine as a library inside the app, tried on a real phone).
+- Desktop app (started): with `"tunnel": { "box": "https://box.<tailnet>.ts.net" }` in box.json the app starts the helper, opens the sign-in page for a new device, and talks to the door on 127.0.0.1:8788. Not yet bundled into the installers.
+- Next: bundle it (externalBin, CI builds it with Go), the window asks for the box token once for a session; the box pairs a device by link or QR; Android (the engine as a library inside the app, tried on a real phone).

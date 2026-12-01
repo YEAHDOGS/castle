@@ -16,9 +16,11 @@ func newProxy(box *url.URL, transport http.RoundTripper) http.Handler {
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(box)
 			r.Out.Host = box.Host
-			// The box must not mistake the helper for the device's own
-			// browser on 127.0.0.1: drop what the app's origin would add.
-			r.Out.Header.Del("Origin")
+			// Origin goes through untouched: the box decides which pages
+			// may read its answers (the Castle app's own origins), and the
+			// app's window is a different origin from this door, so without
+			// it the box would send no permission and the window could read
+			// nothing. Referer says nothing the box needs.
 			r.Out.Header.Del("Referer")
 		},
 		Transport: transport,
