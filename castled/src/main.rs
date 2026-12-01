@@ -898,10 +898,21 @@ struct CopyBody {
     ids: Vec<String>,
     #[serde(default)]
     target: String,
+    /// The person said yes to a copy out of their encrypted space coming out readable.
+    #[serde(default)]
+    unseal: bool,
 }
 
+/// Said when a copy would take something out of a person's encrypted space unasked.
+const UNSEAL_ASK: &str = "this copy leaves your private space: it will not be encrypted, and everyone who can open the folder it goes to can read it";
+
 /// Starts copying vault items into a vault folder. Answers with the job (see jobs.rs).
-async fn copy_items(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<CopyBody>) -> ApiResult<Json<jobs::JobView>> {
+///
+/// Out of a person's encrypted space the copy is opened on the way: it comes out readable
+/// by anyone who can open the folder it lands in. That is how something private is shared
+/// (a share link cannot carry the key), so it is done only with `unseal`, once the person
+/// has said yes. Without it the box answers 409 with `"unseal": true` and copies nothing.
+async fn copy_items(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<CopyBody>) -> ApiResult<Response> {
     if (b.target.is_empty() || b.target == PEOPLE_DIR) && !who.admin {
         return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
     }
@@ -930,7 +941,10 @@ async fn copy_items(State(st): State<Shared>, Extension(who): Extension<Who>, Js
         return Err(ApiError::bad("copy from inside your private space and from outside it separately"));
     }
     let to_key = space_key_for(&who, &join_id(&b.target, "x"))?;
-    Ok(Json(st.jobs.copy_between(items, target, &who.person, from_key, to_key)))
+    if from_key.is_some() && to_key.is_none() && !b.unseal {
+        return Ok((StatusCode::CONFLICT, Json(serde_json::json!({ "error": UNSEAL_ASK, "unseal": true }))).into_response());
+    }
+    Ok(Json(st.jobs.copy_between(items, target, &who.person, from_key, to_key)).into_response())
 }
 
 /// Copies that are running or ended a short while ago.
@@ -4721,5 +4735,85 @@ break"))] {
         std::fs::create_dir(dir.join("New folder")).unwrap();
         assert_eq!(free_name(&dir, "New folder"), "New folder (2)");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Waits for every copy of `owner`'s to end, and says whether all of them went through.
+    async fn copies_end(st: &Shared, owner: &str) -> bool {
+        for _ in 0..200 {
+            let jobs = st.jobs.list(owner);
+            if jobs.iter().all(|j| j.state != "running") {
+                return jobs.iter().all(|j| j.state == "done");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        false
+    }
+
+    // A copy out of a person's encrypted space comes out readable, so the box makes it only
+    // when they have said yes; into it, and inside it, nothing is asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_copy_out_of_a_private_space_is_made_only_when_the_person_says_yes() {
+        use crate::wallet::tests::{call, scratch, sign_in, test_box};
+        use axum::body::Body;
+        use axum::http::{Request, header};
+        use serde_json::json;
+        use tower::ServiceExt;
+        const PLANTED: &str = "planted private letter about the cabin";
+
+        let root = scratch();
+        let st = test_box(&root);
+        st.people.add("Mom", "first-password-1", people::MEMBER).unwrap();
+        std::fs::create_dir_all(st.root.join(PEOPLE_DIR).join("mom")).unwrap();
+        st.people.set_password("mom", "first-password-1", "mom-password-1").unwrap();
+        let mom = sign_in(&st, "mom", "mom-password-1").await;
+
+        // Mom keeps a letter in her own space: it is sealed on disk.
+        let up = Request::builder()
+            .method("PUT")
+            .uri("/api/v1/upload?parent=People%2Fmom&name=letter.txt")
+            .header(header::HOST, "127.0.0.1")
+            .header(header::AUTHORIZATION, format!("Bearer {mom}"))
+            .body(Body::from(PLANTED))
+            .unwrap();
+        let res = router(st.clone(), None).oneshot(up).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let sealed = std::fs::read(st.root.join("People/mom/letter.txt")).unwrap();
+        assert!(!sealed.windows(PLANTED.len()).any(|w| w == PLANTED.as_bytes()), "the letter is sealed in her space");
+
+        // Out to Shared, unasked: refused, said why, and nothing is copied.
+        let out = json!({ "ids": ["People/mom/letter.txt"], "target": SHARED_DIR });
+        let refused = call(&st, "POST", "/copy", &mom, Some(out.clone())).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.text);
+        assert_eq!(refused.body["unseal"], true);
+        assert_eq!(refused.body["error"], UNSEAL_ASK);
+        assert!(st.jobs.list("mom").is_empty(), "no copy was started");
+        assert!(!st.root.join("Shared/letter.txt").exists());
+        // Saying no in so many words is the same.
+        let mut no = out.clone();
+        no["unseal"] = json!(false);
+        assert_eq!(call(&st, "POST", "/copy", &mom, Some(no)).await.status, StatusCode::CONFLICT);
+        assert!(!st.root.join("Shared/letter.txt").exists());
+
+        // She says yes: the copy in Shared reads as the letter, and her own stays sealed.
+        let mut yes = out;
+        yes["unseal"] = json!(true);
+        let started = call(&st, "POST", "/copy", &mom, Some(yes)).await;
+        assert_eq!(started.status, StatusCode::OK, "{}", started.text);
+        assert!(copies_end(&st, "mom").await, "the copy went through");
+        assert_eq!(std::fs::read_to_string(st.root.join("Shared/letter.txt")).unwrap(), PLANTED);
+        assert_eq!(std::fs::read(st.root.join("People/mom/letter.txt")).unwrap(), sealed);
+
+        // Back in, and from one folder of her space to another, nothing is asked: it stays sealed.
+        std::fs::create_dir_all(st.root.join("People/mom/Kept")).unwrap();
+        let back = call(&st, "POST", "/copy", &mom, Some(json!({ "ids": ["Shared/letter.txt"], "target": "People/mom/Kept" }))).await;
+        assert_eq!(back.status, StatusCode::OK, "{}", back.text);
+        let inside = call(&st, "POST", "/copy", &mom, Some(json!({ "ids": ["People/mom/letter.txt"], "target": "People/mom/Kept" }))).await;
+        assert_eq!(inside.status, StatusCode::OK, "{}", inside.text);
+        assert!(copies_end(&st, "mom").await, "both copies went through");
+        for name in ["letter.txt", "letter (2).txt"] {
+            let kept = std::fs::read(st.root.join("People/mom/Kept").join(name)).unwrap();
+            assert!(!kept.windows(PLANTED.len()).any(|w| w == PLANTED.as_bytes()), "{name} is sealed");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

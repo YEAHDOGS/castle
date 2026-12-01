@@ -1554,4 +1554,4 @@ pub fn routes() -> Router<Shared> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

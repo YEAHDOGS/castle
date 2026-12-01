@@ -15,7 +15,10 @@ const SEARCH_AGAIN_MS = 2000;
 const LOADING_SHOWN_AFTER_MS = 300;
 // What may be done in a folder nobody has given a type: everything.
 const OPEN_RULE = { rule: 'open', add: true, change: true };
-const SEALED_SAYS = 'This folder is sealed: it can be viewed, and nothing in it can be changed.';
+/** Asked before a copy leaves the person's encrypted private space (castled copy_items). */
+const UNSEAL_QUESTION = (n) =>
+  `${n > 1 ? `These ${n} items leave` : 'This leaves'} your private space. The copy will not be encrypted: everyone who can open the folder it goes to can read it. Your own stays locked. Copy it out?`;
+const SEALED_SAYS ='This folder is sealed: it can be viewed, and nothing in it can be changed.';
 const ADD_ONLY_SAYS = 'This folder only takes new files: what is in it cannot be changed or removed.';
 // How often a running copy is asked how far it is.
 const JOBS_EVERY_MS = 1000;
@@ -1079,7 +1082,15 @@ class DriveStore {
   async copySelection(targetFolderId) {
     const ids = this.targets();
     if (!ids.length) return;
-    const job = await this.adapter.copy(ids, targetFolderId);
+    let job;
+    try {
+      job = await this.adapter.copy(ids, targetFolderId);
+    } catch (err) {
+      // Out of your private space the copy is not encrypted: the box waits for a yes.
+      if (!err?.body?.unseal) throw err;
+      if (!(await ask(UNSEAL_QUESTION(ids.length), { yes: 'Copy it out' }))) return;
+      job = await this.adapter.copy(ids, targetFolderId, { unseal: true });
+    }
     this.clearSelection();
     this.jobs = [job, ...this.jobs.filter((j) => j.id !== job.id)];
     this.toast(ids.length > 1 ? `Copying ${ids.length} items` : 'Copying');

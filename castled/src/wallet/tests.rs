@@ -25,7 +25,7 @@ const LABEL: &str = "Planted Example Bank card";
 const NOTE: &str = "planted note about the safe at the cabin";
 const COUPON: &str = "PLANTEDCODE77";
 
-fn scratch() -> PathBuf {
+pub(crate) fn scratch() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("castled-wallet-{}", crate::random_hex(6)));
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -150,7 +150,7 @@ fn every_wallet_call_is_a_members_own() {
 // ---------------------------------------------------------------------------------------
 
 /// A box as main() makes it, in a scratch folder.
-fn test_box(root: &Path) -> Shared {
+pub(crate) fn test_box(root: &Path) -> Shared {
     let meta = root.join(crate::META_DIR);
     std::fs::create_dir_all(meta.join("trash")).unwrap();
     for dir in [crate::PEOPLE_DIR, crate::SHARED_DIR, crate::SPACES_DIR] {
@@ -204,14 +204,14 @@ fn test_box(root: &Path) -> Shared {
     })
 }
 
-struct Answer {
-    status: StatusCode,
-    cache: String,
-    body: Value,
-    text: String,
+pub(crate) struct Answer {
+    pub(crate) status: StatusCode,
+    pub(crate) cache: String,
+    pub(crate) body: Value,
+    pub(crate) text: String,
 }
 
-async fn call(st: &Shared, method: &str, path: &str, bearer: &str, body: Option<Value>) -> Answer {
+pub(crate) async fn call(st: &Shared, method: &str, path: &str, bearer: &str, body: Option<Value>) -> Answer {
     let mut req = Request::builder().method(method).uri(format!("/api/v1{path}")).header(header::HOST, "127.0.0.1");
     if !bearer.is_empty() {
         req = req.header(header::AUTHORIZATION, format!("Bearer {bearer}"));
@@ -228,7 +228,7 @@ async fn call(st: &Shared, method: &str, path: &str, bearer: &str, body: Option<
     Answer { status, cache, body: serde_json::from_slice(&bytes).unwrap_or(Value::Null), text }
 }
 
-async fn sign_in(st: &Shared, name: &str, password: &str) -> String {
+pub(crate) async fn sign_in(st: &Shared, name: &str, password: &str) -> String {
     let a = call(st, "POST", "/session/signin", "", Some(json!({ "name": name, "password": password, "device": "test" }))).await;
     assert_eq!(a.status, StatusCode::OK, "{}", a.text);
     a.body["session"].as_str().unwrap().to_string()

@@ -453,12 +453,16 @@ export class HttpAdapter extends StorageAdapter {
       throw new Error(SIGNED_OUT);
     }
     let message = `Box error ${res.status}`;
+    let body = null;
     try {
-      message = (await res.json()).error || message;
+      body = await res.json();
+      message = body.error || message;
     } catch {
       /* no JSON body: keep the status message */
     }
-    throw new Error(message);
+    // The status and the box's whole answer go along, for a caller that acts on more than
+    // the words (a copy out of a private space answers { unseal: true }).
+    throw Object.assign(new Error(message), { status: res.status, body });
   }
 
   post(path, body) {
@@ -638,11 +642,13 @@ export class HttpAdapter extends StorageAdapter {
   /**
    * Starts copying items into a folder. The box does it in the background and answers with
    * a job to follow (see `jobs`). Nothing is written over: a taken name gets " (2)".
+   * Out of the person's encrypted space the box asks first (an error with `body.unseal`);
+   * `unseal` says they agreed that the copy comes out readable.
    */
-  async copy(ids, targetFolderId) {
+  async copy(ids, targetFolderId, { unseal = false } = {}) {
     if (isBucketId(targetFolderId) || ids.some(isBucketId)) throw new Error(NO_BUCKET_COPY);
     if (!isHostId(targetFolderId) && !ids.some(isHostId)) {
-      return (await this.post('/copy', { ids, target: toBoxId(targetFolderId) })).json();
+      return (await this.post('/copy', { ids, target: toBoxId(targetFolderId), ...(unseal && { unseal: true }) })).json();
     }
     const paths = await Promise.all(ids.map((id) => this.diskPath(id)));
     return (await this.post('/host/copy', { paths, target: await this.diskPath(targetFolderId) })).json();
