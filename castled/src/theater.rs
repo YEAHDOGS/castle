@@ -430,6 +430,23 @@ pub struct Theater {
     gate: Gate,
 }
 
+/// ffmpeg and ffprobe, for other parts of the box (converting on command, jobs.rs).
+pub fn ffmpeg_paths() -> Option<(PathBuf, PathBuf)> {
+    find_ffmpeg()
+}
+
+/// How long a video runs, in milliseconds, as ffprobe reads it. 0 when it cannot say.
+pub fn duration_ms(ffprobe: &Path, file: &Path) -> u64 {
+    std::process::Command::new(ffprobe)
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"])
+        .arg(file)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f64>().ok())
+        .map_or(0, |s| (s * 1000.0) as u64)
+}
+
 /// ffmpeg and ffprobe, when they can be started: CASTLE_FFMPEG_DIR, then the system's path.
 fn find_ffmpeg() -> Option<(PathBuf, PathBuf)> {
     let name = |tool: &str| if cfg!(windows) { format!("{tool}.exe") } else { tool.to_string() };

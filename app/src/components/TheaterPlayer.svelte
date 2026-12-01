@@ -351,12 +351,20 @@
             <p class="text-[15px] font-semibold text-white">This player cannot open this file</p>
             <p class="text-[13px] leading-relaxed text-text-dim">
               {#if inside}It holds {inside}, and this device's built-in player has no decoder for that.{:else}This device's built-in player has no decoder for what is inside it.{/if}
-              A player app such as VLC plays it straight from the box, as it is.
+              A player app such as VLC plays it straight from the box, as it is. Or the box can make a kept copy that plays here; the
+              original stays as it is.
             </p>
             <button data-autofocus class="expo t-hover hud-corners flex h-11 items-center gap-2 bg-chiral px-4 font-semibold text-black" onclick={() => openElsewhere(link.url, link.mime)}>
               <ExternalLink class="h-4 w-4" strokeWidth={2.25} />
               <span class="micro font-bold">OPEN IN ANOTHER APP</span>
             </button>
+            {#if typeof store.adapter.convert === 'function'}
+              <div class="flex flex-wrap justify-center gap-2">
+                {#each [['720', 'CONVERT · 720P'], ['1080', 'CONVERT · 1080P'], ['', 'CONVERT · FULL SIZE']] as [quality, label] (quality)}
+                  <button class="micro expo t-hover h-9 border border-hairline px-3 font-bold text-white hover:border-chiral/60" onclick={() => store.convert(item.library ? { host: item.path } : item.id, quality)}>{label}</button>
+                {/each}
+              </div>
+            {/if}
           </div>
         </div>
       {/if}

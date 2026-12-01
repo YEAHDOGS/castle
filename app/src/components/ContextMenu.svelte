@@ -1,6 +1,6 @@
 <!-- ContextMenu: right-click actions. Pops at the cursor, expo-out. -->
 <script>
-  import { FolderOpen, PenLine, Star, StarOff, Download, FileArchive, Trash2, RotateCcw, XOctagon, Link2, FolderInput, Copy, CheckCheck } from '@lucide/svelte';
+  import { FolderOpen, PenLine, Star, StarOff, Download, FileArchive, Trash2, RotateCcw, XOctagon, Link2, FolderInput, Copy, CheckCheck, Clapperboard } from '@lucide/svelte';
   import { scale, fade } from 'svelte/transition';
   import { store } from '../lib/store.svelte.js';
   import { isHostId } from '../lib/computer.js';
@@ -63,6 +63,10 @@
     const zips = typeof store.adapter.downloadLink === 'function';
     if (node.kind === 'file' || zips) rows.push({ label: node.kind === 'folder' ? 'Download as zip' : `Download${many}`, icon: Download, fn: () => (store.selected.size > 1 ? store.downloadSelection() : store.download(node.id)) });
     if (zips && (node.kind === 'file' || store.selected.size > 1)) rows.push({ label: `Download${many} as zip`, icon: FileArchive, fn: () => store.downloadSelection({ zip: true }) });
+    if (node.kind === 'file' && typeof store.adapter.convert === 'function' && /\.(mkv|avi|wmv|flv|mov|m4v|mpg|mpeg|ts|m2ts|webm|vob|divx|3gp|ogv|mp4)$/i.test(node.name)) {
+      rows.push({ label: 'Convert to MP4 (720p)', icon: Clapperboard, fn: () => store.convert(node.id, '720') });
+      rows.push({ label: 'Convert to MP4 (full size)', icon: Clapperboard, fn: () => store.convert(node.id, '') });
+    }
     rows.push({ label: 'Pick several', icon: CheckCheck, fn: () => store.startSelecting(node.id) });
     if (!canChange) return rows;
     // A file on the computer goes to the system's bin; one in My Drive to Castle's Trash.

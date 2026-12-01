@@ -1051,7 +1051,25 @@ class DriveStore {
     this.followJobs();
   }
 
-  /** Asks the box about its copies once a second, only while one is running. */
+  /**
+   * Converts a video into a kept copy that plays here, on command only (never while
+   * playing). `target` is a Storage id (vault or computer) or { host: path } from Theater.
+   */
+  async convert(target, quality = '720') {
+    this.menu = null;
+    if (typeof this.adapter.convert !== 'function') return this.toast('Converting needs a Castle box');
+    const which = typeof target === 'string' ? (isHostId(target) ? { host: hostPath(target) } : { id: target }) : target;
+    try {
+      const job = await this.adapter.convert(which, quality);
+      this.jobs = [job, ...this.jobs.filter((j) => j.id !== job.id)];
+      this.toast(`Converting ${job.name}: it will be saved as ${job.to}`);
+      this.followJobs();
+    } catch (err) {
+      this.toast(err?.message || 'That file could not be converted');
+    }
+  }
+
+  /** Asks the box about its copies and conversions once a second, only while one runs. */
   followJobs() {
     clearTimeout(this.jobsTimer);
     this.jobsTimer = setTimeout(async () => {
@@ -1065,9 +1083,10 @@ class DriveStore {
       this.jobs = jobs;
       for (const job of jobs) {
         if (!wasRunning.has(job.id) || job.state === 'running') continue;
-        if (job.state === 'done') this.toast(`Copied ${job.name} to ${job.to}`);
-        else if (job.state === 'failed') this.toast(job.error || 'The copy failed');
-        else this.toast('Copy stopped');
+        const converting = job.what === 'convert';
+        if (job.state === 'done') this.toast(converting ? `Converted: ${job.to} is ready` : `Copied ${job.name} to ${job.to}`);
+        else if (job.state === 'failed') this.toast(job.error || (converting ? 'The conversion failed' : 'The copy failed'));
+        else this.toast(converting ? 'Conversion stopped' : 'Copy stopped');
         if (this.browsing) this.refresh().catch(() => {});
       }
       if (jobs.some((j) => j.state === 'running')) this.followJobs();

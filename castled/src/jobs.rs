@@ -1,4 +1,5 @@
-//! Work on files that takes longer than one request should wait: copying.
+//! Work on files that takes longer than one request should wait: copying, and converting a
+//! video into a kept copy that plays everywhere (only ever on command, never while playing).
 //!
 //! A copy is started, answers at once with a job, and carries on in the background. The app
 //! asks how far it is (`list`) and can stop it (`stop`). A copy never writes over anything:
@@ -33,7 +34,8 @@ const STOPPED: &str = "stopped";
 #[serde(rename_all = "camelCase")]
 pub struct JobView {
     pub id: String,
-    /// What it is doing: "copy".
+    /// What it is doing: "copy" or "convert". A conversion counts milliseconds of the
+    /// video done in `bytes` / `bytes_total`.
     pub what: &'static str,
     /// What is being copied, in words: a name, or "3 items".
     pub name: String,
@@ -169,6 +171,105 @@ impl Job {
     }
 }
 
+/// One conversion at a time: the box keeps serving while it works.
+static CONVERTING: Mutex<()> = Mutex::new(());
+/// How often a running conversion looks whether it was asked to stop.
+const CONVERT_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// What a conversion makes: H.264 video at the chosen height (or the video's own), AAC
+/// stereo sound, the index at the front so it plays while it streams.
+pub fn convert_args(source: &Path, out: &Path, height: Option<u32>) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = ["-hide_banner", "-nostdin", "-nostats", "-y", "-i"].iter().map(Into::into).collect();
+    args.push(source.into());
+    for a in ["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p", "-threads", "3"] {
+        args.push(a.into());
+    }
+    if let Some(h) = height {
+        args.push("-vf".into());
+        args.push(format!("scale=-2:'min({h},ih)'").into());
+    }
+    for a in ["-c:a", "aac", "-b:a", "160k", "-ac", "2", "-movflags", "+faststart", "-progress", "pipe:1", "-f", "mp4"] {
+        args.push(a.into());
+    }
+    args.push(out.into());
+    args
+}
+
+impl Job {
+    fn run_convert(&self, ffmpeg: &Path, source: &Path, out: &Path, height: Option<u32>) {
+        let _turn = CONVERTING.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stop.load(Ordering::Relaxed) {
+            self.update(|v| {
+                v.state = STOPPED;
+                v.ended = now();
+            });
+            return;
+        }
+        let tmp = out.with_extension("converting");
+        let mut command = std::process::Command::new(ffmpeg);
+        command.args(convert_args(source, &tmp, height)).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+        let ended = match command.spawn() {
+            Err(_) => (FAILED, "ffmpeg could not be started".to_string()),
+            Ok(mut child) => {
+                // ffmpeg says how far it is on its standard output, a line at a time.
+                let stdout = child.stdout.take();
+                let progress = Arc::new(Mutex::new(0u64));
+                let reader = stdout.map(|out| {
+                    let progress = progress.clone();
+                    std::thread::spawn(move || {
+                        use std::io::BufRead;
+                        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                            if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<u64>().ok()) {
+                                if let Ok(mut p) = progress.lock() {
+                                    *p = us / 1000;
+                                }
+                            }
+                        }
+                    })
+                });
+                let status = loop {
+                    if self.stop.load(Ordering::Relaxed) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    match child.try_wait() {
+                        Ok(Some(status)) => break Some(status),
+                        Ok(None) => {}
+                        Err(_) => break None,
+                    }
+                    let done = progress.lock().map(|p| *p).unwrap_or(0);
+                    self.update(|v| v.bytes = done.min(v.bytes_total.max(done)));
+                    std::thread::sleep(CONVERT_POLL);
+                };
+                if let Some(reader) = reader {
+                    let _ = reader.join();
+                }
+                match status {
+                    None => (STOPPED, String::new()),
+                    Some(s) if s.success() => match std::fs::rename(&tmp, out) {
+                        Ok(()) => (DONE, String::new()),
+                        Err(e) => (FAILED, format!("the copy could not be saved: {}", plain_reason(&e))),
+                    },
+                    Some(_) => (FAILED, "ffmpeg could not convert this file".to_string()),
+                }
+            }
+        };
+        if ended.0 != DONE {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        self.update(|v| {
+            v.state = ended.0;
+            v.error = ended.1.clone();
+            if ended.0 == DONE {
+                v.bytes = v.bytes_total;
+                v.files = 1;
+            }
+            v.ended = now();
+        });
+    }
+}
+
 fn plain_reason(e: &std::io::Error) -> &'static str {
     match e.kind() {
         std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => "that folder cannot be written to",
@@ -215,6 +316,33 @@ impl Jobs {
             list.push(job.clone());
         }
         std::thread::spawn(move || job.run(&items, &target));
+        view
+    }
+
+    /// Starts converting `source` into the new file `out` (a name nothing has yet), at
+    /// `height` lines or the video's own. Waits its turn behind another conversion.
+    pub fn convert(&self, ffmpeg: PathBuf, source: PathBuf, out: PathBuf, height: Option<u32>, duration_ms: u64) -> JobView {
+        let view = JobView {
+            id: crate::random_hex(8),
+            what: "convert",
+            name: source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            to: out.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            state: RUNNING,
+            error: String::new(),
+            bytes: 0,
+            bytes_total: duration_ms,
+            files: 0,
+            files_total: 1,
+            started: now(),
+            ended: 0,
+        };
+        let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false) });
+        {
+            let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+            prune(&mut list);
+            list.push(job.clone());
+        }
+        std::thread::spawn(move || job.run_convert(&ffmpeg, &source, &out, height));
         view
     }
 

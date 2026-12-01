@@ -582,6 +582,15 @@ export class HttpAdapter extends StorageAdapter {
   }
 
   /** Copies that are running or ended a short while ago, the newest first. */
+  /**
+   * Makes a kept MP4 copy of a video that plays everywhere (castled/src/jobs.rs). `target` is
+   * { id } for a vault file or { host } for a path on the computer; `quality` is '480',
+   * '720', '1080' or '' for the video's own size. Resolves to the job.
+   */
+  async convert(target, quality = '') {
+    return (await this.post('/convert', { id: target.id ? toBoxId(target.id) : '', host: target.host || '', quality })).json();
+  }
+
   async jobs() {
     return (await this.call('/jobs')).json();
   }

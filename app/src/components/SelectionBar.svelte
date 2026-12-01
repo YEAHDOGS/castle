@@ -40,9 +40,15 @@
       <div class="flex items-center gap-3 border-b border-hairline-faint px-4 py-2" role="status">
         <LoaderCircle class="h-4 w-4 shrink-0 animate-spin text-chiral" strokeWidth={2} />
         <div class="min-w-0 flex-1">
-          <p class="micro truncate text-text-dim">COPYING {job.name.toUpperCase()} TO {job.to.toUpperCase()}</p>
-          <div class="mt-1.5 h-0.5 w-full bg-white/[0.08]"><div class="h-full bg-chiral" style:width="{job.bytesTotal ? Math.min(100, (job.bytes / job.bytesTotal) * 100) : 0}%"></div></div>
-          <p class="micro mt-1 text-text-faint">{fmtSize(job.bytes)} OF {fmtSize(job.bytesTotal)} · {job.files} OF {job.filesTotal} {job.filesTotal === 1 ? 'FILE' : 'FILES'}</p>
+          {#if job.what === 'convert'}
+            <p class="micro truncate text-text-dim">CONVERTING {job.name.toUpperCase()} → {job.to.toUpperCase()}</p>
+            <div class="mt-1.5 h-0.5 w-full bg-white/[0.08]"><div class="h-full bg-chiral" style:width="{job.bytesTotal ? Math.min(100, (job.bytes / job.bytesTotal) * 100) : 0}%"></div></div>
+            <p class="micro mt-1 text-text-faint">{job.bytesTotal ? `${Math.floor(Math.min(100, (job.bytes / job.bytesTotal) * 100))}%` : 'WORKING'} · ONE AT A TIME, THE ORIGINAL STAYS AS IT IS</p>
+          {:else}
+            <p class="micro truncate text-text-dim">COPYING {job.name.toUpperCase()} TO {job.to.toUpperCase()}</p>
+            <div class="mt-1.5 h-0.5 w-full bg-white/[0.08]"><div class="h-full bg-chiral" style:width="{job.bytesTotal ? Math.min(100, (job.bytes / job.bytesTotal) * 100) : 0}%"></div></div>
+            <p class="micro mt-1 text-text-faint">{fmtSize(job.bytes)} OF {fmtSize(job.bytesTotal)} · {job.files} OF {job.filesTotal} {job.filesTotal === 1 ? 'FILE' : 'FILES'}</p>
+          {/if}
         </div>
         <button class="micro expo t-hover shrink-0 border border-hairline px-2.5 py-1.5 text-text-dim hover:text-white" onclick={() => store.stopJob(job.id)}>STOP</button>
       </div>

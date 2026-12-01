@@ -806,6 +806,70 @@ async fn copy_items(State(st): State<Shared>, Json(b): Json<CopyBody>) -> ApiRes
 }
 
 /// Copies that are running or ended a short while ago.
+#[derive(Deserialize)]
+struct ConvertBody {
+    /// A vault id, or (with `host`) a path on the computer.
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    host: String,
+    /// "1080", "720", "480", or "" to keep the video's own size.
+    #[serde(default)]
+    quality: String,
+}
+
+/// Where a kept copy goes: beside the original when that folder takes new files, otherwise
+/// into the vault's Converted folder.
+const CONVERTED_FOLDER: &str = "Converted";
+
+/// Converts a video into a kept copy that plays in the app and everywhere: only ever on
+/// command, never while playing. The original is never touched.
+async fn convert_start(State(st): State<Shared>, Json(b): Json<ConvertBody>) -> ApiResult<Json<jobs::JobView>> {
+    let height = match b.quality.as_str() {
+        "" | "original" => None,
+        q => Some(q.parse::<u32>().ok().filter(|h| [480, 720, 1080, 1440, 2160].contains(h)).ok_or_else(|| ApiError::bad("pick 480, 720, 1080 or the original size"))?),
+    };
+    let st2 = st.clone();
+    tokio::task::spawn_blocking(move || -> ApiResult<jobs::JobView> {
+        let (ffmpeg, ffprobe) = theater::ffmpeg_paths().ok_or_else(|| ApiError(StatusCode::CONFLICT, "converting needs ffmpeg on the box".into()))?;
+        let source = if !b.host.is_empty() {
+            let host = st2.host.as_ref().ok_or_else(|| ApiError(StatusCode::FORBIDDEN, HOST_OFF.into()))?;
+            host.readable_file(&host::parse(&b.host)?)?
+        } else {
+            let path = resolve(&st2.root, &b.id)?;
+            if b.id.is_empty() || !path.is_file() {
+                return Err(ApiError::not_found());
+            }
+            path
+        };
+        let stem = source.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "video".into());
+        let label = height.map_or_else(|| "converted".to_string(), |h| format!("{h}p"));
+        let name = format!("{stem} ({label}).mp4");
+        let beside = source.parent().map(Path::to_path_buf);
+        let may_add_beside = beside.as_ref().is_some_and(|dir| {
+            if !b.host.is_empty() {
+                st2.host.as_ref().is_some_and(|h| h.folder_for_new(dir, &name).is_ok())
+            } else {
+                st2.rules.may_add(dir).is_ok()
+            }
+        });
+        let dir = match beside.filter(|_| may_add_beside) {
+            Some(dir) => dir,
+            None => {
+                let dir = st2.root.join(CONVERTED_FOLDER);
+                std::fs::create_dir_all(&dir).map_err(|_| ApiError(StatusCode::CONFLICT, "the Converted folder could not be made".into()))?;
+                dir
+            }
+        };
+        let out = dir.join(free_name(&dir, &name));
+        let duration = theater::duration_ms(&ffprobe, &source);
+        Ok(st2.jobs.convert(ffmpeg, source, out, height, duration))
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
+    .map(Json)
+}
+
 async fn jobs_list(State(st): State<Shared>) -> Json<Vec<jobs::JobView>> {
     Json(st.jobs.list())
 }
@@ -3332,6 +3396,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/sessions", get(sessions_list))
         .route("/sessions/end", post(sessions_end))
         .route("/download", post(download_link))
+        .route("/convert", post(convert_start))
         .route("/link/down", get(link_down))
         .route("/link/up", post(link_up).layer(DefaultBodyLimit::disable()))
         .route("/security/audits", get(security_audits))
