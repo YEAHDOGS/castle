@@ -4427,6 +4427,32 @@ fn stop_everything(st: &AppState) {
 
 #[cfg(test)]
 mod tests {
+    // Security gate 1: castled speaks no HTTP/2 at all (no h2 in its build), so a stream of
+    // HTTP/2 openings and resets (rapid reset) is one malformed HTTP/1.1 request, refused once.
+    #[tokio::test]
+    async fn an_http2_opening_is_refused_as_plain_http1() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/api/v1/hello", axum::routing::get(|| async { "hello" }));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // The HTTP/2 preface, an empty SETTINGS frame, then a HEADERS frame and its RST_STREAM.
+        let mut opening = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        opening.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        opening.extend_from_slice(&[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x82]);
+        opening.extend_from_slice(&[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 8]);
+        conn.write_all(&opening).await.unwrap();
+        let mut answer = Vec::new();
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), conn.read_to_end(&mut answer)).await;
+        assert!(read.is_ok(), "the box kept the connection open instead of hanging up");
+        let text = String::from_utf8_lossy(&answer);
+        // An HTTP/2 server would answer with a binary SETTINGS frame; this one hangs up without a word
+        // (hyper sees the preface and closes), or refuses in HTTP/1.1 text.
+        assert!(answer.is_empty() || text.starts_with("HTTP/1.1 4"), "answered {text:?}");
+        assert!(!text.contains("hello"), "no request inside the frames was served");
+    }
+
     // Security gate 10: a box answer is never left for a shared cache to keep.
     #[tokio::test]
     async fn box_answers_are_kept_by_no_cache_unless_they_say_private() {

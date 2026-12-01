@@ -9,7 +9,7 @@ sign in by name). The tests column says what still needs a test.
 
 | # | Attack | Castle today | Rests on | Test |
 |---|--------|--------------|----------|------|
-| 1 | HTTP/2 rapid reset | castled has no HTTP/2 in its build (no h2 crate), and listens on 127.0.0.1 only; phones reach it through `tailscale serve` or ssh, which stand in front of it. | `Cargo.lock`, box setup | needed: flood the tailnet address, box stays up |
+| 1 | HTTP/2 rapid reset | Pass for castled: it has no HTTP/2 in its build (no h2 crate) and listens on 127.0.0.1 only; an HTTP/2 opening with a reset gets the connection closed, nothing served. Phones reach it through `tailscale serve`, the tunnel's door or ssh, which stand in front of it; those are Go servers with the rapid reset fix. Not done: flooding the tailnet address, which would only load the box. | `Cargo.lock`, box setup | tested: `an_http2_opening_is_refused_as_plain_http1` |
 | 2 | Over-long names and secrets | Pass: a name is 40 letters at most; a password, a name typed at sign-in and a recovery key are refused past 256 characters before anything is hashed. Session secrets are rejected by length before anything else. | `people.rs` `too_long`, `sessions.rs` `check` | tested: `over_long_names_and_passwords_are_refused_before_hashing` |
 | 3 | SAML bypass | Not here yet: no SAML or single sign-on. | | |
 | 4 | Unverified email takes an account | Not here yet: no social or email sign-in. | | |
