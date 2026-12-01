@@ -101,6 +101,17 @@ const ACCOUNTS = [
   { id: 'loan', name: 'Car loan', kind: 'loan', institution: 'Sample Credit Union', last4: '7788', currency: 'USD' },
 ];
 
+// What the two investment accounts hold; today's balance of each is their total.
+const HOLDINGS = [
+  { id: 'h1', account: 'brk', symbol: 'VTI', name: 'Total stock market fund', shares: 80, price: 28540, cost: 1850000 },
+  { id: 'h2', account: 'brk', symbol: 'VXUS', name: 'International stock fund', shares: 95, price: 6215, cost: 560000 },
+  { id: 'h3', account: 'brk', symbol: '', name: 'Cash', shares: 1, price: 266375, cost: 0 },
+  { id: 'h4', account: 'ret', symbol: '', name: 'Target date 2055 fund', shares: 410.5, price: 12315, cost: 4600000 },
+  { id: 'h5', account: 'ret', symbol: 'BND', name: 'Total bond fund', shares: 120, price: 7280, cost: 900000 },
+];
+const HOLDS = ['brokerage', 'retirement'];
+const holdingValue = (h) => Math.round(h.shares * h.price);
+
 function buildBalances(now) {
   const out = [];
   const start = { chk: 420000, sav: 1500000, cc: 180000, brk: 2600000, ret: 5200000, loan: 1450000 };
@@ -198,6 +209,9 @@ export class DemoWallet {
     this.coupons = buildCoupons(now);
     this.files = new Map([['r1', receiptPicture('EVERYTHING STORE', '$89.99')]]);
     this.n = 1000;
+    this.holdings = HOLDINGS.map((h) => ({ ...h, priceDate: ymd(now) }));
+    this.balances = this.balances.filter((b) => !(HOLDINGS.some((h) => h.account === b.account) && b.date === ymd(now)));
+    for (const id of ['brk', 'ret']) this.#followHoldings(id);
   }
 
   #id(prefix) {
@@ -213,6 +227,33 @@ export class DemoWallet {
 
   #couponView(c) {
     return { id: c.id, store: c.store, offer: c.offer, expires: c.expires, used: c.used, notes: c.notes, hasCode: !!c.code, file: c.file, days: c.expires ? daysUntil(c.expires) : null };
+  }
+
+  #holdingsOf(account) {
+    const list = this.holdings.filter((h) => h.account === account).map((h) => ({ ...h, value: holdingValue(h), gain: h.cost > 0 ? holdingValue(h) - h.cost : null }));
+    list.sort((a, b) => b.value - a.value);
+    const known = list.filter((h) => h.cost > 0);
+    return {
+      holdings: list,
+      holdingsValue: list.reduce((s, h) => s + h.value, 0),
+      holdingsCost: known.reduce((s, h) => s + h.cost, 0),
+      holdingsGain: known.reduce((s, h) => s + h.gain, 0),
+    };
+  }
+
+  // As on the box: today's balance of an account that holds shares is their total.
+  #followHoldings(account) {
+    const held = this.#holdingsOf(account);
+    if (!held.holdings.length) return;
+    const day = ymd(new Date());
+    this.balances = this.balances.filter((b) => !(b.account === account && b.date === day && b.source === 'holdings'));
+    this.balances.push({ id: this.#id('b'), account, date: day, amount: held.holdingsValue, source: 'holdings' });
+  }
+
+  #accountView(a) {
+    const b = this.#latestBalance(a.id);
+    const mine = this.transactions.filter((t) => t.account === a.id);
+    return { ...a, debt: DEBT.includes(a.kind), balance: b ? b.amount : null, balanceDate: b ? b.date : null, latest: mine.slice(0, 3).map((t) => ({ date: t.date, description: t.description, amount: t.amount })), transactions: mine.length, holds: HOLDS.includes(a.kind), ...this.#holdingsOf(a.id) };
   }
 
   #latestBalance(account, upTo = null) {
@@ -342,11 +383,7 @@ export class DemoWallet {
     });
     const dates = [...new Set(this.balances.map((b) => b.date))].sort();
     const series = dates.map((date) => ({ date, ...this.#netWorth(date) })).map(({ date, assets, debts, net }) => ({ date, assets, debts, net }));
-    const accounts = this.accounts.map((a) => {
-      const b = this.#latestBalance(a.id);
-      const mine = this.transactions.filter((t) => t.account === a.id);
-      return { ...a, debt: DEBT.includes(a.kind), balance: b ? b.amount : null, balanceDate: b ? b.date : null, latest: mine.slice(0, 3).map((t) => ({ date: t.date, description: t.description, amount: t.amount })), transactions: mine.length };
-    });
+    const accounts = this.accounts.map((a) => this.#accountView(a));
     const subs = this.#subscriptions();
     return copy({
       accounts,
@@ -458,6 +495,28 @@ export class DemoWallet {
     this.accounts = this.accounts.filter((a) => a.id !== id);
     this.transactions = this.transactions.filter((t) => t.account !== id);
     this.balances = this.balances.filter((b) => b.account !== id);
+    this.holdings = this.holdings.filter((h) => h.account !== id);
+  }
+
+  async walletHoldingSave(holding) {
+    const found = holding.id && this.holdings.find((h) => h.id === holding.id);
+    const account = this.accounts.find((a) => a.id === (found ? found.account : holding.account));
+    if (!account || !HOLDS.includes(account.kind)) return fail('only a brokerage or retirement account holds shares');
+    if (!holding.symbol?.trim() && !holding.name?.trim()) return fail('give it a symbol or a name');
+    if (!(holding.shares > 0)) return fail('the number of shares is more than nothing, like 12.5');
+    const fields = { account: account.id, symbol: (holding.symbol || '').trim().toUpperCase(), name: (holding.name || '').trim(), shares: Math.round(holding.shares * 1e6) / 1e6, price: holding.price || 0, priceDate: holding.priceDate || ymd(new Date()), cost: holding.cost || 0 };
+    if (found) Object.assign(found, fields);
+    else this.holdings.push({ id: this.#id('h'), ...fields });
+    this.#followHoldings(account.id);
+    return copy(this.#accountView(account));
+  }
+
+  async walletHoldingDelete(id) {
+    const found = this.holdings.find((h) => h.id === id);
+    if (!found) return fail('not found');
+    this.holdings = this.holdings.filter((h) => h.id !== id);
+    this.#followHoldings(found.account);
+    return copy(this.#accountView(this.accounts.find((a) => a.id === found.account)));
   }
 
   async walletBalanceAdd(account, date, amount) {

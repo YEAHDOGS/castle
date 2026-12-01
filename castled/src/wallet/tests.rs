@@ -434,3 +434,55 @@ async fn a_login_gives_its_one_time_code_and_its_secret_stays_sealed() {
     assert_eq!(call(&st, "POST", "/wallet/code", &me, Some(json!({ "id": id }))).await.status, StatusCode::NOT_FOUND);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn holdings_add_up_and_the_balance_follows_them() {
+    let root = scratch();
+    let st = test_box(&root);
+    st.people.set_password(people::OWNER, "", "owner-password-1").unwrap();
+    let me = sign_in(&st, "owner", "owner-password-1").await;
+    let brk = call(&st, "POST", "/wallet/account/save", &me, Some(json!({ "name": "Example Brokerage", "kind": "brokerage" }))).await.body["id"].as_str().unwrap().to_string();
+    let chk = call(&st, "POST", "/wallet/account/save", &me, Some(json!({ "name": "Example checking", "kind": "checking" }))).await.body["id"].as_str().unwrap().to_string();
+
+    // A checking account holds no shares; nonsense is refused.
+    let refused = call(&st, "POST", "/wallet/holding/save", &me, Some(json!({ "account": chk, "symbol": "VTI", "shares": 1, "price": 100 }))).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    for bad in [json!({ "symbol": "", "name": "", "shares": 1, "price": 1 }), json!({ "symbol": "V T I", "shares": 1, "price": 1 }), json!({ "symbol": "VTI", "shares": 0, "price": 1 }), json!({ "symbol": "VTI", "shares": -2, "price": 1 }), json!({ "symbol": "VTI", "shares": 1, "price": -1 }), json!({ "symbol": "VTI", "shares": 1, "price": 1, "priceDate": "2999-01-01" })] {
+        let mut b = bad.clone();
+        b["account"] = json!(brk);
+        assert_eq!(call(&st, "POST", "/wallet/holding/save", &me, Some(b)).await.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    // Two holdings: the account's value and today's balance are their total.
+    let one = call(&st, "POST", "/wallet/holding/save", &me, Some(json!({ "account": brk, "symbol": "vti", "name": "Total market fund", "shares": 10.1234567, "price": 25000, "cost": 200000 }))).await;
+    assert_eq!(one.status, StatusCode::OK, "{}", one.text);
+    let two = call(&st, "POST", "/wallet/holding/save", &me, Some(json!({ "account": brk, "name": "Cash", "shares": 1, "price": 5000 }))).await.body;
+    assert_eq!(two["holdings"][0]["symbol"], "VTI");
+    assert_eq!(two["holdings"][0]["shares"], 10.123457);
+    assert_eq!(two["holdingsValue"], 253086 + 5000);
+    assert_eq!((two["holdingsCost"].as_i64(), two["holdingsGain"].as_i64()), (Some(200000), Some(53086)));
+    assert_eq!((two["balance"].as_i64(), two["holds"].as_bool()), (Some(258086), Some(true)));
+    let money = call(&st, "GET", "/wallet/money", &me, None).await.body;
+    assert_eq!(money["netWorth"]["net"], 258086);
+    // Changing one writes over today's balance rather than adding another.
+    let vti = two["holdings"][0]["id"].as_str().unwrap().to_string();
+    call(&st, "POST", "/wallet/holding/save", &me, Some(json!({ "id": vti, "symbol": "VTI", "shares": 10, "price": 26000, "cost": 200000 }))).await;
+    let list = call(&st, "GET", &format!("/wallet/balances?account={brk}"), &me, None).await.body;
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+    assert_eq!((list[0]["amount"].as_i64(), list[0]["source"].as_str()), (Some(265000), Some("holdings")));
+
+    // While it holds shares it stays an account that can.
+    assert_eq!(call(&st, "POST", "/wallet/account/save", &me, Some(json!({ "id": brk, "name": "Example Brokerage", "kind": "checking" }))).await.status, StatusCode::BAD_REQUEST);
+    // Removing one leaves the other's worth as the balance.
+    let left = call(&st, "POST", "/wallet/holding/delete", &me, Some(json!({ "id": vti }))).await.body;
+    assert_eq!((left["holdingsValue"].as_i64(), left["balance"].as_i64()), (Some(5000), Some(5000)));
+    // The ticker is sealed with the rest of the wallet.
+    let mut files = Vec::new();
+    all_files(&st.root, &mut files);
+    assert!(!files.iter().any(|(_, b)| holds(b, "Total market fund")));
+    // Deleting the account takes its holdings with it.
+    call(&st, "POST", "/wallet/account/delete", &me, Some(json!({ "id": brk }))).await;
+    let cash = left["holdings"][0]["id"].as_str().unwrap();
+    assert_eq!(call(&st, "POST", "/wallet/holding/delete", &me, Some(json!({ "id": cash }))).await.status, StatusCode::NOT_FOUND);
+    std::fs::remove_dir_all(root).unwrap();
+}

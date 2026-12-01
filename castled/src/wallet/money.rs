@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use chrono::{Datelike, Months, NaiveDate};
 use serde::Serialize;
 
-use super::{Account, Balance, Rule, Txn};
+use super::{Account, Balance, Holding, Rule, Txn};
 
 pub const TRANSFERS: &str = "Transfers";
 pub const INCOME: &str = "Income";
@@ -172,6 +172,38 @@ pub fn now(accounts: &[Account], balances: &[Balance]) -> Point {
     let latest = latest_balances(balances, None);
     let as_of = latest.values().map(|(d, _)| *d).max().unwrap_or("");
     point(accounts, &latest, as_of)
+}
+
+// ---------------------------------------------------------------------------------------
+// Holdings
+// ---------------------------------------------------------------------------------------
+
+/// What a holding is worth at its price: shares times price, to the nearest cent.
+pub fn holding_value(h: &Holding) -> i64 {
+    (h.shares * h.price as f64).round() as i64
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct HoldingsSum {
+    /// What they are all worth.
+    pub value: i64,
+    /// What was paid, counting only those whose cost is known.
+    pub cost: i64,
+    /// Worth minus paid, for those same ones.
+    pub gain: i64,
+}
+
+pub fn holdings_sum(holdings: &[&Holding]) -> HoldingsSum {
+    let mut sum = HoldingsSum::default();
+    for h in holdings {
+        let value = holding_value(h);
+        sum.value += value;
+        if h.cost > 0 {
+            sum.cost += h.cost;
+            sum.gain += value - h.cost;
+        }
+    }
+    sum
 }
 
 // ---------------------------------------------------------------------------------------
@@ -459,6 +491,17 @@ mod tests {
         assert_eq!(s.categories[0], CategorySum { category: "Dining".into(), amount: 2000, prev: 5000 });
         let m = months(&txns);
         assert_eq!(m, vec![MonthSum { month: "2026-02".into(), income: 0, spending: 5000 }, MonthSum { month: "2026-03".into(), income: 300000, spending: 3000 }]);
+    }
+
+    #[test]
+    fn holdings_are_worth_shares_times_price_and_gain_counts_known_costs_only() {
+        let h = |shares: f64, price: i64, cost: i64| Holding { shares, price, cost, ..Holding::default() };
+        // 12.345678 shares at $250.01 is $3,086.54 to the cent.
+        assert_eq!(holding_value(&h(12.345678, 25001, 0)), 308654);
+        let list = [h(10.0, 10000, 80000), h(2.5, 4000, 0), h(1.0, 50000, 60000)];
+        let refs: Vec<&Holding> = list.iter().collect();
+        assert_eq!(holdings_sum(&refs), HoldingsSum { value: 160000, cost: 140000, gain: 10000 });
+        assert_eq!(holdings_sum(&[]), HoldingsSum::default());
     }
 
     #[test]

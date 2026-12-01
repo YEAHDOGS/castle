@@ -65,6 +65,10 @@ pub const MAX_IMPORT: usize = 8 * 1024 * 1024;
 const MAX_ITEMS: usize = 5000;
 const MAX_ACCOUNTS: usize = 200;
 const MAX_BALANCES: usize = 20_000;
+const MAX_HOLDINGS: usize = 2000;
+/// The most shares one holding can count, and the most places after the point kept.
+const MAX_SHARES: f64 = 1e12;
+const SHARE_PLACES: f64 = 1e6;
 const MAX_TXNS: usize = 100_000;
 const MAX_RECEIPTS: usize = 10_000;
 const MAX_COUPONS: usize = 5000;
@@ -83,10 +87,10 @@ pub const NOT_SET_UP: &str = "wallet locked: your private space is not set up ye
 const DOES_NOT_OPEN: &str = "your wallet does not open with your key";
 
 /// The calls a member may make: their own wallet's, every one of them (main.rs, `member_may_call`).
-pub const CALLS: [&str; 28] = [
+pub const CALLS: [&str; 30] = [
     "/wallet", "/wallet/items", "/wallet/item", "/wallet/item/save", "/wallet/item/delete", "/wallet/reveal", "/wallet/code",
     "/wallet/money", "/wallet/transactions", "/wallet/account/save", "/wallet/account/delete", "/wallet/balances",
-    "/wallet/balance/add", "/wallet/balance/delete", "/wallet/import/preview", "/wallet/import", "/wallet/txn/category",
+    "/wallet/balance/add", "/wallet/balance/delete", "/wallet/holding/save", "/wallet/holding/delete", "/wallet/import/preview", "/wallet/import", "/wallet/txn/category",
     "/wallet/rules", "/wallet/subscription/dismiss", "/wallet/receipts", "/wallet/receipt/save", "/wallet/receipt/delete",
     "/wallet/receipt/link", "/wallet/coupons", "/wallet/coupon/save", "/wallet/coupon/delete", "/wallet/file",
     "/wallet/file/delete",
@@ -153,8 +157,30 @@ pub struct Balance {
     pub account: String,
     pub date: String,
     pub amount: i64,
-    /// "typed" or "import".
+    /// "typed", "import", or "holdings" (worked out from the account's holdings).
     pub source: String,
+}
+
+/// Something a brokerage or retirement account holds: a fund, a share, or the cash in it
+/// (a holding named Cash, one share at the amount). Prices are typed in: Castle asks no
+/// market for them.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Holding {
+    pub id: String,
+    pub account: String,
+    /// The ticker, like VTI; may be empty when there is a name.
+    pub symbol: String,
+    pub name: String,
+    /// How many; a fraction is kept to six places.
+    pub shares: f64,
+    /// One share's price, in cents.
+    pub price: i64,
+    /// The day that price is from.
+    pub price_date: String,
+    /// What was paid for all of them, in cents; 0 when not known.
+    pub cost: i64,
+    pub updated: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -228,6 +254,7 @@ struct Wallet {
     items: Vec<Item>,
     accounts: Vec<Account>,
     balances: Vec<Balance>,
+    holdings: Vec<Holding>,
     transactions: Vec<Txn>,
     rules: Vec<Rule>,
     /// Payee keys the person said are not subscriptions.
@@ -238,7 +265,7 @@ struct Wallet {
 
 impl Default for Wallet {
     fn default() -> Self {
-        Self { version: 1, items: Vec::new(), accounts: Vec::new(), balances: Vec::new(), transactions: Vec::new(), rules: money::starter_rules(), dismissed: Vec::new(), receipts: Vec::new(), coupons: Vec::new() }
+        Self { version: 1, items: Vec::new(), accounts: Vec::new(), balances: Vec::new(), holdings: Vec::new(), transactions: Vec::new(), rules: money::starter_rules(), dismissed: Vec::new(), receipts: Vec::new(), coupons: Vec::new() }
     }
 }
 
@@ -437,6 +464,8 @@ const NETWORKS: [&str; 8] = ["", "visa", "mastercard", "amex", "discover", "dine
 const KINDS: [&str; 4] = ["card", "login", "key", "note"];
 const KEY_KINDS: [&str; 7] = ["", "api", "ssh", "recovery", "licence", "wifi", "other"];
 const ACCOUNT_KINDS: [&str; 8] = ["checking", "savings", "credit", "brokerage", "retirement", "cash", "loan", "other"];
+/// The kinds of account that hold shares.
+const HOLDING_KINDS: [&str; 2] = ["brokerage", "retirement"];
 
 /// "4/27", "04/2027" -> "04/27".
 fn expiry(value: &str) -> ApiResult<String> {
@@ -728,9 +757,23 @@ fn account_view(a: &Account, w: &Wallet) -> Value {
     let count = txns.len();
     txns.sort_by(|x, y| y.date.cmp(&x.date));
     let recent: Vec<Value> = txns.iter().take(3).map(|t| json!({ "date": t.date, "description": t.description, "amount": t.amount })).collect();
+    let mut held: Vec<&Holding> = w.holdings.iter().filter(|h| h.account == a.id).collect();
+    held.sort_by(|x, y| money::holding_value(y).cmp(&money::holding_value(x)).then(x.symbol.cmp(&y.symbol)).then(x.name.cmp(&y.name)));
+    let sum = money::holdings_sum(&held);
     json!({
         "id": a.id, "name": a.name, "kind": a.kind, "institution": a.institution, "last4": a.last4, "currency": a.currency,
         "debt": money::is_debt(&a.kind), "balance": balance, "balanceDate": date, "latest": recent, "transactions": count,
+        "holds": HOLDING_KINDS.contains(&a.kind.as_str()),
+        "holdings": held.iter().map(|h| holding_view(h)).collect::<Vec<_>>(),
+        "holdingsValue": sum.value, "holdingsCost": sum.cost, "holdingsGain": sum.gain,
+    })
+}
+
+fn holding_view(h: &Holding) -> Value {
+    json!({
+        "id": h.id, "account": h.account, "symbol": h.symbol, "name": h.name, "shares": h.shares, "price": h.price,
+        "priceDate": h.price_date, "cost": h.cost, "value": money::holding_value(h),
+        "gain": if h.cost > 0 { Value::from(money::holding_value(h) - h.cost) } else { Value::Null },
     })
 }
 
@@ -830,6 +873,9 @@ async fn account_save(State(st): State<Shared>, Extension(who): Extension<Who>, 
             w.accounts.push(account);
             id
         } else {
+            if !HOLDING_KINDS.contains(&fields.kind.as_str()) && w.holdings.iter().any(|h| h.account == b.id) {
+                return Err(bad("this account holds shares: remove them before making it another kind of account"));
+            }
             let a = w.accounts.iter_mut().find(|a| a.id == b.id).ok_or_else(ApiError::not_found)?;
             *a = Account { id: a.id.clone(), created: a.created, ..fields };
             a.id.clone()
@@ -849,6 +895,7 @@ async fn account_delete(State(st): State<Shared>, Extension(who): Extension<Who>
             return Err(ApiError::not_found());
         }
         w.balances.retain(|x| x.account != b.id);
+        w.holdings.retain(|h| h.account != b.id);
         let gone: Vec<String> = w.transactions.iter().filter(|t| t.account == b.id).map(|t| t.id.clone()).collect();
         w.transactions.retain(|t| t.account != b.id);
         for r in &mut w.receipts {
@@ -905,6 +952,103 @@ async fn balance_delete(State(st): State<Shared>, Extension(who): Extension<Who>
         let before = w.balances.len();
         w.balances.retain(|x| x.id != b.id);
         if before == w.balances.len() { Err(ApiError::not_found()) } else { Ok(StatusCode::NO_CONTENT) }
+    })
+    .await
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct HoldingBody {
+    id: String,
+    account: String,
+    symbol: String,
+    name: String,
+    shares: f64,
+    price: i64,
+    price_date: String,
+    cost: i64,
+}
+
+/// A ticker: letters and digits with a dot or a dash, up to twelve, in capitals.
+fn symbol(value: &str) -> ApiResult<String> {
+    let t = value.trim().to_ascii_uppercase();
+    if t.len() > 12 || !t.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-') {
+        return Err(bad("a symbol is letters and digits, like VTI or BRK.B"));
+    }
+    Ok(t)
+}
+
+/// The account's balance follows its holdings: today's balance is their total, written over
+/// one worked out earlier today. An account with no holdings keeps the balances it has.
+fn follow_holdings(w: &mut Wallet, account: &str, today: &str) -> ApiResult<()> {
+    let held: Vec<&Holding> = w.holdings.iter().filter(|h| h.account == account).collect();
+    if held.is_empty() {
+        return Ok(());
+    }
+    let total = money::holdings_sum(&held).value;
+    w.balances.retain(|b| !(b.account == account && b.date == today && b.source == "holdings"));
+    if w.balances.len() >= MAX_BALANCES {
+        return Err(bad("there are too many balances"));
+    }
+    w.balances.push(Balance { id: new_id(), account: account.into(), date: today.into(), amount: total, source: "holdings".into() });
+    Ok(())
+}
+
+async fn holding_save(State(st): State<Shared>, Extension(who): Extension<Who>, raw: Bytes) -> ApiResult<Json<Value>> {
+    let b: HoldingBody = body(&raw)?;
+    with_wallet(&st, &who, true, move |w, ctx| {
+        let today = ctx.today.to_string();
+        let account = if b.id.is_empty() { b.account.clone() } else { w.holdings.iter().find(|h| h.id == b.id).map(|h| h.account.clone()).ok_or_else(ApiError::not_found)? };
+        let kind = w.accounts.iter().find(|a| a.id == account).map(|a| a.kind.clone()).ok_or_else(ApiError::not_found)?;
+        if !HOLDING_KINDS.contains(&kind.as_str()) {
+            return Err(bad("only a brokerage or retirement account holds shares"));
+        }
+        let symbol = symbol(&b.symbol)?;
+        let name = text(&b.name, 80, "the name")?;
+        if symbol.is_empty() && name.is_empty() {
+            return Err(bad("give it a symbol or a name"));
+        }
+        if !b.shares.is_finite() || b.shares <= 0.0 || b.shares > MAX_SHARES {
+            return Err(bad("the number of shares is more than nothing, like 12.5"));
+        }
+        let shares = (b.shares * SHARE_PLACES).round() / SHARE_PLACES;
+        if b.price < 0 || b.cost < 0 {
+            return Err(bad("a price or a cost is not below nothing"));
+        }
+        let (price, cost) = (cents(b.price)?, cents(b.cost)?);
+        let price_date = day(&b.price_date, "the price's date")?;
+        let price_date = if price_date.is_empty() { today.clone() } else { price_date };
+        if price_date > today {
+            return Err(bad("the price's date is still to come"));
+        }
+        let fields = Holding { id: String::new(), account: account.clone(), symbol, name, shares, price, price_date, cost, updated: now_ms() };
+        if money::holding_value(&fields).abs() > MAX_CENTS {
+            return Err(bad("that amount is too large"));
+        }
+        if b.id.is_empty() {
+            if w.holdings.len() >= MAX_HOLDINGS {
+                return Err(bad("there are too many holdings"));
+            }
+            w.holdings.push(Holding { id: new_id(), ..fields });
+        } else {
+            let h = w.holdings.iter_mut().find(|h| h.id == b.id).ok_or_else(ApiError::not_found)?;
+            *h = Holding { id: h.id.clone(), ..fields };
+        }
+        follow_holdings(w, &account, &today)?;
+        let a = w.accounts.iter().find(|a| a.id == account).expect("checked above");
+        Ok(Json(account_view(a, w)))
+    })
+    .await
+}
+
+async fn holding_delete(State(st): State<Shared>, Extension(who): Extension<Who>, raw: Bytes) -> ApiResult<Json<Value>> {
+    let b: IdBody = body(&raw)?;
+    with_wallet(&st, &who, true, move |w, ctx| {
+        let account = w.holdings.iter().find(|h| h.id == b.id).map(|h| h.account.clone()).ok_or_else(ApiError::not_found)?;
+        w.holdings.retain(|h| h.id != b.id);
+        follow_holdings(w, &account, &ctx.today.to_string())?;
+        let a = w.accounts.iter().find(|a| a.id == account).ok_or_else(ApiError::not_found)?;
+        Ok(Json(account_view(a, w)))
     })
     .await
 }
@@ -1565,6 +1709,8 @@ pub fn routes() -> Router<Shared> {
         .route("/wallet/balances", get(balances))
         .route("/wallet/balance/add", post(balance_add))
         .route("/wallet/balance/delete", post(balance_delete))
+        .route("/wallet/holding/save", post(holding_save))
+        .route("/wallet/holding/delete", post(holding_delete))
         .route("/wallet/import/preview", post(import_preview).layer(DefaultBodyLimit::max(MAX_IMPORT + 64 * 1024)))
         .route("/wallet/import", post(import).layer(DefaultBodyLimit::max(MAX_IMPORT + 64 * 1024)))
         .route("/wallet/txn/category", post(txn_category))
