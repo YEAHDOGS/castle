@@ -24,6 +24,7 @@
   import { fmtSize } from '../../lib/format.js';
   import { fmtStamp } from '../../lib/computer.js';
   import { KINDS, kindById, AUDIENCES, canSeeLibrary, canSeeItem, matches, cardsFor, sortCards, SORTS, fmtLength, episodeCode, resolution } from '../../lib/theater.js';
+  import { arrange, groupings, GROUP_LABELS } from '../../lib/theater-cards.js';
   import { modalIn, itemIn, reducedMotion } from '../../lib/motion.js';
   import SectionFrame from '../SectionFrame.svelte';
   import Notice from '../Notice.svelte';
@@ -50,6 +51,7 @@
   let view = $state(RECENT);
   let query = $state('');
   let sort = $state('title');
+  let groupBy = $state(''); // a heading for each year, genre, letter, artist or folder; '' for none
   let page = $state(null); // an open show or album: a card from cardsFor
   let season = $state(0);
   let openItem = $state(null);
@@ -85,7 +87,11 @@
   const visible = $derived(overview ? items.filter((i) => canSeeItem(role, i, overview.libraries)) : []);
   const byKind = $derived(Object.fromEntries(KINDS.map((k) => [k.id, visible.filter((i) => kindOf.get(i.library) === k.id)])));
   const kindsShown = $derived(KINDS.filter((k) => libraries.some((l) => l.kind === k.id)));
-  const cards = $derived(view.startsWith('@') ? [] : sortCards(cardsFor(view, byKind[view].filter((i) => matches(i, query))), sort));
+  // Sorted and grouped by the same rules as the box's pages (lib/theater-cards.js).
+  const arranged = $derived(view.startsWith('@') ? null : arrange(view, cardsFor(view, byKind[view].filter((i) => matches(i, query))), sort, groupBy));
+  const cards = $derived(arranged ? arranged.cards : []);
+  const groupCounts = $derived(new Map((arranged?.groups || []).map((g) => [g.name, g.count])));
+  const groupsOffered = $derived(view.startsWith('@') ? [''] : groupings(view));
   const railItems = $derived([
     { id: RECENT, label: 'Recently added', icon: History },
     ...kindsShown.map((k) => ({ id: k.id, label: k.label, icon: k.icon, count: cardsFor(k.id, byKind[k.id]).length })),
@@ -539,11 +545,6 @@
       aria-label="Search Theater"
     />
   </label>
-  {#if !view.startsWith('@')}
-    <button class="micro expo t-hover hidden h-9 border border-hairline px-2.5 text-text-dim transition-colors hover:text-white sm:block" onclick={() => (sort = SORTS[(SORTS.findIndex((s) => s.id === sort) + 1) % SORTS.length].id)} title="Sort">
-      {SORTS.find((s) => s.id === sort).label}
-    </button>
-  {/if}
   {#if source && overview && canManage}
     <button class="micro expo t-hover flex h-9 items-center gap-1.5 border border-hairline px-2.5 text-text-dim transition-colors hover:text-white disabled:opacity-50" onclick={() => scan()} disabled={overview.scanning} title="Look for new files in every library">
       <RefreshCw class="h-3.5 w-3.5 {overview.scanning ? 'animate-spin' : ''}" />
@@ -751,8 +752,18 @@
     <!-- ---------------- one kind ---------------- -->
     {@const kind = kindById(view)}
     <div class="px-4 py-5 md:px-6">
+      <!-- Sort and group, on every size of screen. -->
+      <div class="mb-4 flex flex-wrap items-center justify-end gap-2">
+        <button class="micro expo t-hover h-9 border border-hairline px-2.5 text-text-dim transition-colors hover:text-white" onclick={() => (sort = SORTS[(SORTS.findIndex((s) => s.id === sort) + 1) % SORTS.length].id)} title="Sort" aria-label={`Sort: ${SORTS.find((s) => s.id === sort).label}`}>
+          {SORTS.find((s) => s.id === sort).label}
+        </button>
+        {#if groupsOffered.length > 1}
+          {@const now = arranged?.group || ''}
+          <button class="micro expo t-hover h-9 border px-2.5 transition-colors {now ? 'border-chiral/60 text-chiral' : 'border-hairline text-text-dim hover:text-white'}" onclick={() => (groupBy = groupsOffered[(groupsOffered.indexOf(now) + 1) % groupsOffered.length])} title="Group" aria-label={`Group: ${GROUP_LABELS[now]}`}>
+            {GROUP_LABELS[now]}
+          </button>
+        {/if}
       {#if kind.id === 'movies' || kind.id === 'shows' || kind.id === 'music'}
-        <div class="mb-4 flex items-center justify-end gap-3">
           {#if fetchingAll}
             <span class="micro text-text-faint">FINDING DETAILS {fetchingAll.done} / {fetchingAll.total}</span>
             <button class="micro expo t-hover text-text-dim hover:text-white" onclick={() => (fetchingAll = null)}>STOP</button>
@@ -761,11 +772,17 @@
               <Info class="h-3.5 w-3.5" />GET DETAILS FOR ALL
             </button>
           {/if}
-        </div>
       {/if}
+      </div>
       {#if cards.length}
         <ul class="grid gap-3 {SHAPES[kind.shape].grid}">
           {#each cards.slice(0, drawn) as c, i (c.key)}
+            {#if c.group && (i === 0 || cards[i - 1].group !== c.group)}
+              <li class="col-span-full flex items-baseline gap-2 border-b border-hairline-faint pb-1.5 {i ? 'mt-4' : ''}">
+                <h3 class="micro text-chiral">{c.group.toUpperCase()}</h3>
+                <span class="micro text-text-faint">{groupCounts.get(c.group) || ''}</span>
+              </li>
+            {/if}
             {@render card(c, i % CARDS_PER_PAGE, kind.shape)}
           {/each}
         </ul>

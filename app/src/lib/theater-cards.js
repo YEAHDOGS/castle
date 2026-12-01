@@ -90,6 +90,9 @@ function heading(card, by) {
   }
 }
 
+/** What each grouping is called on the button. */
+export const GROUP_LABELS = { '': 'NO GROUPS', year: 'BY YEAR', genre: 'BY GENRE', letter: 'BY LETTER', artist: 'BY ARTIST', folder: 'BY FOLDER' };
+
 /**
  * One page of a kind's cards for a person, sorted and grouped.
  * query: { kind, q, sort, group, role, offset, limit }.
@@ -99,11 +102,23 @@ export function cardsPage(items, libraries, query = {}) {
   const role = query.role || 'Admin';
   const ofKind = new Set(libraries.filter((l) => l.kind === kind).map((l) => l.id));
   const mine = items.filter((i) => ofKind.has(i.library) && canSeeItem(role, i, libraries) && matches(i, query.q || ''));
-  const cards = cardsFor(kind, mine).map((c) => ({ ...c, group: '' }));
-  const sort = ['title', 'added', 'year'].includes(query.sort) ? query.sort : 'title';
+  const { cards, groups, sort, group } = arrange(kind, cardsFor(kind, mine), query.sort, query.group);
+  const total = cards.length;
+  const limit = !query.limit ? DEFAULT_LIMIT : Math.min(Number(query.limit), MAX_LIMIT);
+  const offset = Math.min(Math.max(0, Number(query.offset) || 0), total);
+  return { total, offset, cards: cards.slice(offset, offset + limit), groups, sort, group, groupings: groupings(kind) };
+}
+
+/**
+ * A kind's cards sorted, and grouped when asked, each card carrying its heading in `group`.
+ * A sort or grouping the kind does not offer falls back to A to Z and none.
+ * Returns { cards, groups: [{ name, count }], sort, group }.
+ */
+export function arrange(kind, list, sortBy, groupBy) {
+  const cards = list.map((c) => ({ ...c, group: '' }));
+  const sort = ['title', 'added', 'year'].includes(sortBy) ? sortBy : 'title';
   sortCards(cards, sort);
-  const offered = groupings(kind);
-  const group = offered.includes(query.group) ? query.group : '';
+  const group = groupBy && groupings(kind).includes(groupBy) ? groupBy : '';
   const groups = [];
   if (group) {
     for (const c of cards) c.group = heading(c, group);
@@ -123,8 +138,5 @@ export function cardsPage(items, libraries, query = {}) {
       else groups.push({ name: c.group, count: 1 });
     }
   }
-  const total = cards.length;
-  const limit = !query.limit ? DEFAULT_LIMIT : Math.min(Number(query.limit), MAX_LIMIT);
-  const offset = Math.min(Math.max(0, Number(query.offset) || 0), total);
-  return { total, offset, cards: cards.slice(offset, offset + limit), groups, sort, group, groupings: offered };
+  return { cards, groups, sort, group };
 }
