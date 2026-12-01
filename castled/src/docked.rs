@@ -667,7 +667,7 @@ mod tests {
 
     #[test]
     fn only_adb_style_serials_are_taken() {
-        for good in ["ZT4228", "emulator-5554", "192.168.0.5:5555", "a.b_c-d", "R58M123ABC"] {
+        for good in ["ZT4228", "emulator-5554", "adb-ZT42-x._adb-tls-connect._tcp", "phone:5555", "a.b_c-d", "R58M123ABC"] {
             assert!(valid_serial(good), "{good:?}");
         }
         let long = "x".repeat(65);
