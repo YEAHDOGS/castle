@@ -23,7 +23,7 @@ says what still needs a test.
 | 12 | Views that skip per-person rules | Not here yet: one owner, no per-person rows. Comes with People first. | | needed with People first |
 | 13 | Predictable tokens | Pass: box token, sessions, download and play tickets, presence keys, AI keys all come from the operating system's random source (`getrandom`). `Math.random` in the app only shuffles music and makes item ids, never a secret. | `main.rs`, `sessions.rs`, `download.rs`, `theater.rs`, `presence.rs` `random_hex` | |
 | 14 | Timing attacks | Pass: the box token and presence keys are compared in constant time (`subtle`). A session is found by the SHA-256 of what was sent, so its time says nothing about the secret. | `main.rs` auth, `presence.rs`, `sessions.rs` | needed: response time sanity check |
-| 15 | Padding oracle | The vault lock uses AES-256-CBC with HMAC-SHA256 over the ciphertext and checks the HMAC before decrypting, so a tampered file gets one error and no oracle. Moving to AES-GCM is optional. | `os/tools/castle/vault/vault_lock.py` | needed: tampered file gives the one generic error |
+| 15 | Padding oracle | The vault lock uses AES-256-CBC with HMAC-SHA256 over the ciphertext and checks the HMAC before decrypting, so a tampered file gets one error and no oracle. Moving to AES-GCM is optional. | `os/tools/castle/vault/vault_lock.py` | tested: `test_vault_lock.py` (every byte of the last two blocks, cut or grown files, wrong key: one error, nothing decrypted) |
 | 16 | Prototype pollution | App: no deep merge of input found. To check: every `JSON.parse` that is spread into an object. | | needed |
 | 17 | Template injection | Not here yet: no template engine on the box. The app renders text through Svelte, which escapes it. | | |
 | 18 | XML external entities | Pass: quick-xml never fetches external entities or expands custom ones. The bucket listing drops them; the SMS backup import keeps them as plain text. | `bucket.rs`, `comms.rs` | tested: `*_with_its_own_entities_reads_no_file_and_does_not_grow` |
@@ -31,5 +31,10 @@ says what still needs a test.
 | 20 | Unicode look-alike accounts | Not here yet: no accounts by name. Comes with People first. | | needed with People first |
 
 ## Found while checking
+
+- The vault's HMAC covers the ciphertext but not its header. A changed IV is still refused (the
+  tarball hash catches it after decrypting), and cannot work as a padding oracle, since the IV only
+  touches the first block. Covering the header too would need a new file format: worth doing with
+  the move to AES-GCM, not alone.
 
 - `os/tools/castle/vault/__pycache__/` holds compiled Python files in git. Harmless, but they should not be there.
