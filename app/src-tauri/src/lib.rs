@@ -2,9 +2,13 @@
 //! the `castled` daemon that ships next to the app. The window asks for `local_box` on
 //! start and connects to it, so there is no address or token to type.
 //!
-//! While it runs it has an icon in the tray (Open, Quit). For now, closing the app stops
-//! everything: the box it is connected to is asked to stop, and the box stops what it
-//! started (Clones' machines, DOGS AI, ComfyUI) before it goes. The app waits for that.
+//! While it runs it has an icon in the tray (Open, Monitor, Start at sign-in, Keep running
+//! when the window closes, Quit). Quitting stops everything: the box it is connected to is
+//! asked to stop, and the box stops what it started (Clones' machines, DOGS AI, ComfyUI)
+//! before it goes. The app waits for that. Closing the window does the same, unless "Keep
+//! running" is on: then the window hides and the box carries on (see server.rs, which also
+//! has the sign-in start, the restarts of a box that stopped with an error, and the door
+//! that keeps a second copy from opening).
 //!
 //! A box elsewhere (the one at home) is reached through the tunnel inside Castle instead:
 //! `box.json` names it under `tunnel`, the app starts `castle-tunnel` next to it, opens the
@@ -16,7 +20,10 @@
 //! without a frame or a taskbar button. The tray's Monitor entry and the app's Monitor
 //! button show and hide it. Hidden means closed, so it asks the box for nothing while it is
 //! away. Where it was, its size and whether it was open are kept in `monitor.json` in the
-//! app's config folder. Closing the main window still quits Castle, monitor and all.
+//! app's config folder. Closing the main window quits Castle, monitor and all, unless Keep
+//! running is on (the monitor then stays where it is).
+
+mod server;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -28,7 +35,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager, RunEvent, State};
+use tauri::{Emitter, Manager, RunEvent};
 
 const DEFAULT_PORT: u16 = 8787;
 const DEFAULT_VAULT_FOLDER: &str = "Castle"; // inside the home folder
@@ -276,8 +283,16 @@ fn read_config(app: &tauri::AppHandle) -> Result<(PathBuf, BoxConfig), String> {
   Ok((dir, config))
 }
 
-fn spawn_daemon(exe: &Path, config_dir: &Path, config: &BoxConfig, data: &Path, port: u16) -> Result<Child, String> {
-  let log = std::fs::File::create(config_dir.join(LOG_FILE)).map_err(|e| e.to_string())?;
+/// Starts the bundled daemon. `fresh` starts a new box.log; a restart adds to it, so what
+/// the box said before it stopped is still there to read.
+fn spawn_daemon(exe: &Path, config_dir: &Path, config: &BoxConfig, data: &Path, port: u16, fresh: bool) -> Result<Child, String> {
+  let log = std::fs::OpenOptions::new()
+    .create(true)
+    .write(true)
+    .truncate(fresh)
+    .append(!fresh)
+    .open(config_dir.join(LOG_FILE))
+    .map_err(|e| e.to_string())?;
   let mut command = Command::new(exe);
   command.arg("--data").arg(data).arg("--bind").arg(format!("127.0.0.1:{port}"));
   // A folder that is not there right now (an unplugged drive) is left out, so the box still starts.
@@ -299,22 +314,33 @@ fn spawn_daemon(exe: &Path, config_dir: &Path, config: &BoxConfig, data: &Path, 
 /// The box on this computer: starts the bundled daemon unless one is already listening,
 /// then hands the window its address and token.
 #[tauri::command(async)]
-fn local_box(app: tauri::AppHandle, daemon: State<'_, Daemon>, tunnel: State<'_, Tunnel>) -> Result<LocalBox, String> {
-  let (config_dir, config) = read_config(&app)?;
-  if let Some(through) = &config.tunnel {
-    return tunnel_box(&app, &config_dir, through, &tunnel);
+fn local_box(app: tauri::AppHandle) -> Result<LocalBox, String> {
+  start_box(&app)
+}
+
+/// The vault folder `box.json` names, or `Castle` in the home folder.
+fn vault_folder(app: &tauri::AppHandle, config: &BoxConfig) -> Result<PathBuf, String> {
+  match &config.data {
+    Some(dir) => Ok(dir.clone()),
+    None => Ok(app.path().home_dir().map_err(|e| e.to_string())?.join(DEFAULT_VAULT_FOLDER)),
   }
+}
+
+/// What `local_box` does; also run at once when the app starts to the tray at sign-in.
+fn start_box(app: &tauri::AppHandle) -> Result<LocalBox, String> {
+  let (config_dir, config) = read_config(app)?;
+  if let Some(through) = &config.tunnel {
+    return tunnel_box(app, &config_dir, through, &app.state::<Tunnel>());
+  }
+  let daemon = app.state::<Daemon>();
   let port = config.port.unwrap_or(DEFAULT_PORT);
-  let data = match &config.data {
-    Some(dir) => dir.clone(),
-    None => app.path().home_dir().map_err(|e| e.to_string())?.join(DEFAULT_VAULT_FOLDER),
-  };
+  let data = vault_folder(app, &config)?;
 
   let mut running = daemon.child.lock().map_err(|_| "The box state is unavailable".to_string())?;
   if !is_listening(port) {
     let exe = daemon_path().ok_or("This build of Castle has no box inside it")?;
     std::fs::create_dir_all(&data).map_err(|e| format!("Can't create {}: {e}", data.display()))?;
-    *running = Some(spawn_daemon(&exe, &config_dir, &config, &data, port)?);
+    *running = Some(spawn_daemon(&exe, &config_dir, &config, &data, port, true)?);
     let deadline = Instant::now() + START_TIMEOUT;
     while !is_listening(port) {
       if Instant::now() > deadline {
@@ -332,6 +358,137 @@ fn local_box(app: tauri::AppHandle, daemon: State<'_, Daemon>, tunnel: State<'_,
     *connected = Some((port, token.clone()));
   }
   Ok(LocalBox { url: format!("http://127.0.0.1:{port}"), token, tunnel: false })
+}
+
+/// Looks at the box this app started every few seconds. One that stopped with an error is
+/// started again (box.log keeps what it said), at most RESTART_LIMIT times in
+/// RESTART_WINDOW. One that stopped because it was asked to (a clean exit) stays stopped. A
+/// box the app did not start, or one Quit is stopping, is not looked at: `stop_box` takes
+/// the child away first.
+fn watch_box(app: tauri::AppHandle) {
+  let mut restarts = server::Restarts::new(server::RESTART_LIMIT, server::RESTART_WINDOW);
+  loop {
+    std::thread::sleep(server::WATCH_EVERY);
+    let daemon = app.state::<Daemon>();
+    let Ok(mut running) = daemon.child.lock() else { return };
+    let Some(child) = running.as_mut() else { continue };
+    let Ok(Some(status)) = child.try_wait() else { continue };
+    *running = None;
+    if status.success() {
+      tray_says(&app, "Castle: the box was stopped. Open Castle to start it again.");
+      continue;
+    }
+    if !restarts.allow(Instant::now()) {
+      tray_says(&app, "Castle: the box keeps stopping, so it was left off. See box.log.");
+      continue;
+    }
+    match restart_box(&app) {
+      Ok(Some(child)) => {
+        *running = Some(child);
+        tray_says(&app, "Castle: the box stopped with an error and was started again.");
+      }
+      Ok(None) => tray_says(&app, "Castle: the box stopped, and something else now answers on its port."),
+      Err(e) => tray_says(&app, &format!("Castle: the box stopped and could not start again: {e}")),
+    }
+  }
+}
+
+/// Starts the box again after it stopped with an error, without waiting for it.
+fn restart_box(app: &tauri::AppHandle) -> Result<Option<Child>, String> {
+  let (config_dir, config) = read_config(app)?;
+  let port = config.port.unwrap_or(DEFAULT_PORT);
+  if config.tunnel.is_some() || is_listening(port) {
+    return Ok(None);
+  }
+  let exe = daemon_path().ok_or("This build of Castle has no box inside it")?;
+  let data = vault_folder(app, &config)?;
+  spawn_daemon(&exe, &config_dir, &config, &data, port, false).map(Some)
+}
+
+/// What the tray icon says when the pointer rests on it.
+fn tray_says(app: &tauri::AppHandle, text: &str) {
+  #[cfg(desktop)]
+  if let Some(tray) = app.tray_by_id(TRAY_ID) {
+    let _ = tray.set_tooltip(Some(text));
+  }
+  #[cfg(not(desktop))]
+  let _ = (app, text);
+}
+
+/// The desktop settings (desktop.json) and the tray's two check marks, kept in step.
+#[derive(Default)]
+struct ServerState {
+  settings: Mutex<server::Settings>,
+  #[cfg(desktop)]
+  checks: Mutex<Option<(tauri::menu::CheckMenuItem<tauri::Wry>, tauri::menu::CheckMenuItem<tauri::Wry>)>>,
+}
+
+#[cfg_attr(mobile, allow(dead_code))]
+fn keep_running(app: &tauri::AppHandle) -> bool {
+  app.state::<ServerState>().settings.lock().map(|s| s.keep_running).unwrap_or(false)
+}
+
+#[cfg_attr(mobile, allow(dead_code))]
+fn set_keep_running(app: &tauri::AppHandle, on: bool) {
+  let state = app.state::<ServerState>();
+  if let Ok(mut settings) = state.settings.lock() {
+    settings.keep_running = on;
+    if let Ok(dir) = app.path().app_config_dir() {
+      if let Err(e) = server::save_settings(&dir, *settings) {
+        tray_says(app, &format!("Castle: could not keep that setting: {e}"));
+      }
+    }
+  }
+  sync_checks(app);
+}
+
+/// The sign-in start entry this copy of Castle should have: itself, with --background.
+#[cfg_attr(mobile, allow(dead_code))]
+fn own_sign_in_command() -> Option<String> {
+  std::env::current_exe().ok().map(|exe| server::sign_in_command(&exe))
+}
+
+/// Turns the sign-in start on or off. On also turns Keep running on: a Castle that started
+/// hidden at sign-in should not stop the box the first time its window is closed.
+#[cfg_attr(mobile, allow(dead_code))]
+fn set_start_at_sign_in(app: &tauri::AppHandle, on: bool) {
+  let command = own_sign_in_command();
+  let result = match (on, command.as_deref()) {
+    (true, None) => Err("Castle could not find where it is installed".to_string()),
+    (true, Some(command)) => server::set_sign_in_entry(server::SIGN_IN_NAME, Some(command)),
+    (false, _) => server::set_sign_in_entry(server::SIGN_IN_NAME, None),
+  };
+  match result {
+    Ok(()) if on => set_keep_running(app, true),
+    Ok(()) => sync_checks(app),
+    Err(e) => {
+      tray_says(app, &format!("Castle: {e}"));
+      sync_checks(app);
+    }
+  }
+}
+
+/// An entry left by an older install in another folder is pointed at this one.
+#[cfg_attr(mobile, allow(dead_code))]
+fn refresh_sign_in_entry() {
+  if let (Some(entry), Some(own)) = (server::sign_in_entry(server::SIGN_IN_NAME), own_sign_in_command()) {
+    if entry != own {
+      let _ = server::set_sign_in_entry(server::SIGN_IN_NAME, Some(&own));
+    }
+  }
+}
+
+/// Puts the tray's check marks where the settings really are.
+fn sync_checks(app: &tauri::AppHandle) {
+  #[cfg(desktop)]
+  if let Ok(checks) = app.state::<ServerState>().checks.lock() {
+    if let Some((sign_in, keep)) = checks.as_ref() {
+      let _ = sign_in.set_checked(server::sign_in_entry(server::SIGN_IN_NAME).is_some());
+      let _ = keep.set_checked(keep_running(app));
+    }
+  }
+  #[cfg(not(desktop))]
+  let _ = app;
 }
 
 /// Asks the box on `port` to stop (POST /api/v1/box/stop). It answers at once and then stops
@@ -554,8 +711,15 @@ fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
         keep_monitor_place(app, place, true);
       }
     }
-    // The main window closing quits Castle, as it always has: the monitor goes too, and opens
-    // again next time if it was open.
+    // With Keep running on, the main window only hides: the box, the tray icon and the
+    // monitor stay, and Quit in the tray is what stops them.
+    ("main", WindowEvent::CloseRequested { api, .. }) if keep_running(app) => {
+      api.prevent_close();
+      let _ = window.hide();
+      tray_says(app, "Castle: the box is running. Quit from this menu to stop it.");
+    }
+    // Otherwise the main window closing quits Castle, as it always has: the monitor goes too,
+    // and opens again next time if it was open.
     ("main", WindowEvent::CloseRequested { .. }) => monitor_close(app, true),
     _ => {}
   }
@@ -564,13 +728,20 @@ fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
 /// The tray icon: a click opens the window; its menu opens it or quits Castle.
 #[cfg(desktop)]
 fn tray(app: &tauri::App) -> tauri::Result<()> {
-  use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+  use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
   use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
   let open = MenuItem::with_id(app, "open", "Open Castle", true, None::<&str>)?;
   let monitor = MenuItem::with_id(app, "monitor", "Monitor", true, None::<&str>)?;
+  let starts = server::sign_in_entry(server::SIGN_IN_NAME).is_some();
+  let sign_in = CheckMenuItem::with_id(app, "sign-in", "Start at sign-in", true, starts, None::<&str>)?;
+  let keep = CheckMenuItem::with_id(app, "keep", "Keep running when the window closes", true, keep_running(app.handle()), None::<&str>)?;
   let quit = MenuItem::with_id(app, "quit", "Quit Castle (stops the box)", true, None::<&str>)?;
-  let menu = Menu::with_items(app, &[&open, &monitor, &PredefinedMenuItem::separator(app)?, &quit])?;
+  let separator = PredefinedMenuItem::separator(app)?;
+  let menu = Menu::with_items(app, &[&open, &monitor, &separator, &sign_in, &keep, &PredefinedMenuItem::separator(app)?, &quit])?;
+  if let Ok(mut checks) = app.state::<ServerState>().checks.lock() {
+    *checks = Some((sign_in, keep));
+  }
   let mut builder = TrayIconBuilder::with_id(TRAY_ID)
     .tooltip("Castle")
     .menu(&menu)
@@ -580,6 +751,10 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
       "monitor" => {
         let _ = monitor_flip(app);
       }
+      // A check mark flips itself when clicked; the setting is changed and the mark put back
+      // where the setting really is.
+      "sign-in" => set_start_at_sign_in(app, server::sign_in_entry(server::SIGN_IN_NAME).is_none()),
+      "keep" => set_keep_running(app, !keep_running(app)),
       "quit" => {
         monitor_close(app, true); // it opens again next time
         app.exit(0)
@@ -600,18 +775,52 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+  // A copy already running (perhaps hidden in the tray) shows its window instead.
+  #[cfg(desktop)]
+  if server::another_copy_shown(server::DOOR_PORT) {
+    return;
+  }
+  let background = std::env::args().any(|arg| arg == server::BACKGROUND_ARG);
   tauri::Builder::default()
     .manage(Daemon::default())
     .manage(Tunnel::default())
     .manage(MonitorState::default())
+    .manage(ServerState::default())
     .invoke_handler(tauri::generate_handler![local_box, monitor_toggle, monitor_open_main])
     .on_window_event(|_window, _event| {
       #[cfg(desktop)]
       on_window_event(_window, _event);
     })
-    .setup(|app| {
+    .setup(move |app| {
+      if let Ok(dir) = app.path().app_config_dir() {
+        if let Ok(mut settings) = app.state::<ServerState>().settings.lock() {
+          *settings = server::load_settings(&dir);
+        }
+      }
       #[cfg(desktop)]
-      tray(app)?;
+      {
+        refresh_sign_in_entry();
+        tray(app)?;
+        let handle = app.handle().clone();
+        let _ = server::open_door(server::DOOR_PORT, move || show_window(&handle));
+        // The window starts hidden (tauri.windows.conf.json, tauri.linux.conf.json) so that a
+        // start at sign-in shows nothing but the tray icon.
+        if background {
+          let handle = app.handle().clone();
+          std::thread::spawn(move || {
+            if let Err(e) = start_box(&handle) {
+              tray_says(&handle, &format!("Castle: the box did not start: {e}"));
+            }
+          });
+          tray_says(app.handle(), "Castle: the box is running. Click to open.");
+        } else {
+          show_window(app.handle());
+        }
+      }
+      #[cfg(not(desktop))]
+      let _ = background;
+      let watcher = app.handle().clone();
+      std::thread::spawn(move || watch_box(watcher));
       // The monitor opens again if it was open when Castle last closed.
       #[cfg(desktop)]
       if monitor_place(app.handle()).open {

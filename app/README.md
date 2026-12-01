@@ -19,7 +19,8 @@ The web build is a fully working demo: same UI, same shortcuts, files persist to
 
 The desktop app is the interface plus a box: it carries the `castled` daemon inside it,
 starts it when the window opens, connects to it without asking for a token, and stops it
-when the window closes. A box already listening on the port is used as it is and left running.
+when the window closes (unless it is set to keep running, below). A box already listening on
+the port is used as it is and left running.
 
 ```bash
 npm install
@@ -45,6 +46,22 @@ says otherwise. Every field is optional:
 `arcade` and `clonewars` turn those two sections on. A folder that is missing when the app
 starts (an unplugged drive) is skipped, and that section stays off until the next start.
 The box writes its output to `box.log` in the same folder.
+
+### Running the box for good (a desktop that is the home's server)
+
+The tray icon's menu has two check marks:
+
+- **Start at sign-in** starts Castle when you sign in to the computer, with no window: only
+  the tray icon, and the box running. On Windows it is a `Castle` entry in your own
+  `HKCU\...\CurrentVersion\Run` key (Task Manager's Startup apps lists it and can turn it off);
+  on Linux a `castle.desktop` file in `~/.config/autostart`. Turning it on also turns on:
+- **Keep running when the window closes**: closing the window hides it, and **Quit** in the tray
+  menu is what stops the box. Kept in `desktop.json` next to `box.json`.
+
+A box the app started that stops with an error is started again (at most 5 times in 10 minutes;
+`box.log` keeps what it said before). One that was asked to stop stays stopped. Opening Castle
+while it already runs, hidden or not, brings the running copy's window forward instead of
+starting a second one.
 
 ## Keyboard-first, and a game controller
 
