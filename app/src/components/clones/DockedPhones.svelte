@@ -3,10 +3,12 @@
      person touched it, and the box last heard from it.
 
      The box reads all of it from the phone over its cable (castled/src/docked.rs); nothing
-     here changes a phone. source: where Automation Stable reads from. -->
+     here changes a phone. Screen opens PhoneScreen, which does: it shows the phone's screen
+     and sends taps and typing to it. source: where Automation Stable reads from. -->
 <script>
-  import { Smartphone, BatteryCharging, Battery, Thermometer, Sun, Moon, Hand, Wifi, Bluetooth, Cable, TriangleAlert } from '@lucide/svelte';
+  import { Smartphone, BatteryCharging, Battery, Thermometer, Sun, Moon, Hand, Wifi, Bluetooth, Cable, TriangleAlert, MonitorSmartphone } from '@lucide/svelte';
   import Notice from '../Notice.svelte';
+  import PhoneScreen from './PhoneScreen.svelte';
 
   const REFRESH_MS = 5000;
   // A game or a server draws more than a slow port gives: under this the phone drains while docked.
@@ -23,6 +25,10 @@
 
   let docked = $state(null); // { available, reason, phones } once read
   let problem = $state('');
+  let screenOf = $state(''); // the serial of the phone whose screen is open
+  // As the list last read it, so the open screen hears when the phone wakes or sleeps.
+  // A list read that missed it once does not close the screen: that shows the phone not answering.
+  const screenPhone = $derived(screenOf ? docked?.phones.find((p) => p.id === screenOf) || { id: screenOf } : null);
 
   async function read(from) {
     if (typeof from?.docked !== 'function') return;
@@ -97,6 +103,15 @@
             <p class="micro truncate text-text-faint">{phone.android ? `ANDROID ${phone.android} · ` : ''}…{phone.id.slice(-4)}</p>
           </div>
           <span class="micro shrink-0 {state.tone}">{state.label}</span>
+          {#if phone.state === 'ready' && typeof source.dockedScreen === 'function'}
+            <button
+              class="expo t-hover micro flex h-8 shrink-0 items-center gap-1.5 border border-chiral/60 px-2.5 font-bold text-chiral transition-colors hover:bg-chiral-dim"
+              onclick={() => (screenOf = phone.id)}
+              title="See its screen and use it from here"
+            >
+              <MonitorSmartphone class="h-3.5 w-3.5" /> SCREEN
+            </button>
+          {/if}
         </header>
         {#if phone.state === 'locked'}
           <p class="text-[13px] leading-relaxed text-text-dim">
@@ -106,7 +121,7 @@
           <p class="text-[13px] leading-relaxed text-text-dim">It is plugged in but does not answer. It may be starting up, or its cable only charges.</p>
         {:else}
           <div class="grid grid-cols-2 gap-2">
-            {@render fact(phone.awake ? Sun : Moon, 'SCREEN', phone.awake == null ? 'unknown' : phone.awake ? 'on' : 'off')}
+            {@render fact(phone.awake ? Sun : Moon, 'SCREEN', phone.awake == null ? 'unknown' : `${phone.awake ? 'on' : 'off'}${phone.screenLocked ? ', locked' : ''}${phone.screenWidth ? ` · ${phone.screenWidth}×${phone.screenHeight}` : ''}`)}
             {@render fact(phone.charging ? BatteryCharging : Battery, 'BATTERY', phone.battery == null ? 'unknown' : `${phone.battery}%${phone.charging ? ', charging' : ', not charging'}`, !phone.charging)}
             {@render fact(Sun, 'SCREEN CAME ON', ago(phone.screenOnAgo))}
             {@render fact(Moon, 'SCREEN WENT OFF', ago(phone.screenOffAgo))}
@@ -127,4 +142,8 @@
       </article>
     {/each}
   </div>
+{/if}
+
+{#if screenPhone}
+  <PhoneScreen {source} phone={screenPhone} onclose={() => (screenOf = '')} />
 {/if}

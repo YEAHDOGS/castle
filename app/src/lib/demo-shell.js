@@ -388,6 +388,81 @@ const DEMO_FIELDS = [
   { env: 'PENGUIN_PASSWORD', label: 'Password', secret: true },
 ];
 
+const DEMO_PHONE_W = 720;
+const DEMO_PHONE_H = 1604;
+const DEMO_PHONE_PICTURE_MS = 450;
+const DEMO_APPS = [
+  ['Phone', '#2e7d32', 'P'], ['Messages', '#1565c0', 'M'], ['Camera', '#455a64', 'C'], ['Photos', '#c62828', 'P'],
+  ['Clock', '#37474f', 'C'], ['Files', '#00838f', 'F'], ['Settings', '#546e7a', 'S'], ['Maps', '#2e7d32', 'M'],
+];
+
+/** A plausible Android home screen: status bar, clock, apps, a dock and the gesture bar. */
+function drawDemoHomeScreen(g, now) {
+  const w = DEMO_PHONE_W;
+  const h = DEMO_PHONE_H;
+  const sky = g.createLinearGradient(0, 0, w * 0.4, h);
+  sky.addColorStop(0, '#0f2f3a');
+  sky.addColorStop(0.55, '#2a1f4a');
+  sky.addColorStop(1, '#120c1f');
+  g.fillStyle = sky;
+  g.fillRect(0, 0, w, h);
+  g.fillStyle = 'rgba(255,106,0,0.10)';
+  g.beginPath();
+  g.arc(w * 0.85, h * 0.62, 260, 0, Math.PI * 2);
+  g.fill();
+
+  const time = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  g.fillStyle = '#fff';
+  g.font = '500 26px system-ui, sans-serif';
+  g.textBaseline = 'middle';
+  g.textAlign = 'left';
+  g.fillText(time, 36, 34);
+  g.textAlign = 'right';
+  g.fillText('87%', w - 36, 34);
+  g.strokeStyle = '#fff';
+  g.lineWidth = 2;
+  g.strokeRect(w - 128, 24, 34, 20);
+  g.fillRect(w - 125, 27, 24, 14);
+
+  g.textAlign = 'center';
+  g.font = '300 150px system-ui, sans-serif';
+  g.fillText(time, w / 2, 300);
+  g.font = '400 32px system-ui, sans-serif';
+  g.fillStyle = 'rgba(255,255,255,0.8)';
+  g.fillText(now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' }), w / 2, 400);
+
+  const icon = (x, y, [label, color, letter], withLabel = true) => {
+    g.fillStyle = color;
+    g.beginPath();
+    g.roundRect(x - 56, y - 56, 112, 112, 34);
+    g.fill();
+    g.fillStyle = '#fff';
+    g.font = '600 50px system-ui, sans-serif';
+    g.fillText(letter, x, y + 2);
+    if (withLabel) {
+      g.font = '400 24px system-ui, sans-serif';
+      g.fillText(label, x, y + 88);
+    }
+  };
+  const columns = [w * 0.14, w * 0.38, w * 0.62, w * 0.86];
+  DEMO_APPS.forEach((app, i) => icon(columns[i % 4], 860 + Math.floor(i / 4) * 220, app));
+
+  g.fillStyle = 'rgba(255,255,255,0.14)';
+  g.beginPath();
+  g.roundRect(40, h - 330, w - 80, 96, 48);
+  g.fill();
+  g.fillStyle = 'rgba(255,255,255,0.7)';
+  g.font = '400 30px system-ui, sans-serif';
+  g.textAlign = 'left';
+  g.fillText('Search', 110, h - 282);
+  g.textAlign = 'center';
+  DEMO_APPS.slice(0, 4).forEach((app, i) => icon(columns[i], h - 160, app, false));
+  g.fillStyle = 'rgba(255,255,255,0.85)';
+  g.beginPath();
+  g.roundRect(w / 2 - 70, h - 30, 140, 8, 4);
+  g.fill();
+}
+
 /** A pretend box for Automation Stable: one example automation whose bots walk through a launch, a
     small catalogue, and machines that start and stop at once. Nothing real is started. */
 export class DemoClones {
@@ -546,6 +621,32 @@ export class DemoClones {
 
   async cloneLive() {
     throw new Error('Taking control needs a real box: the demo has no containers');
+  }
+
+  /** One pretend phone on the box's cable, awake and charging. */
+  async docked() {
+    const phone = {
+      id: 'DEMO0PHONE01', name: 'Pixel 8a', state: 'ready', android: '16', battery: 87, charging: true, chargeMilliamps: 1500, celsius: 31.4,
+      awake: true, screenLocked: false, screenWidth: DEMO_PHONE_W, screenHeight: DEMO_PHONE_H, screenOnAgo: 340, screenOffAgo: 4200,
+      touchedAgo: 95, up: 3 * 24 * 3600, wifi: true, bluetooth: false, reached: Date.now(),
+    };
+    return { available: true, reason: '', phones: [phone] };
+  }
+
+  /** A home screen drawn on the spot, about as slowly as a phone on a USB 2 cable sends one. */
+  async dockedScreen() {
+    await new Promise((done) => setTimeout(done, DEMO_PHONE_PICTURE_MS));
+    const canvas = document.createElement('canvas');
+    canvas.width = DEMO_PHONE_W;
+    canvas.height = DEMO_PHONE_H;
+    drawDemoHomeScreen(canvas.getContext('2d'), new Date());
+    const blob = await new Promise((done) => canvas.toBlob(done, 'image/png'));
+    return URL.createObjectURL(blob);
+  }
+
+  /** Taps and typing go nowhere: there is no phone. */
+  async dockedInput() {
+    return { skipped: '' };
   }
 
   async cloneMachines() {

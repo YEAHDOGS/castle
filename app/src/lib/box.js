@@ -841,6 +841,17 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/docked')).json();
   }
 
+  /** @returns {Promise<string>} an object URL of a docked phone's screen right now; revoke it when replaced */
+  async dockedScreen(serial) {
+    const res = await this.call(`/docked/screen?serial=${encodeURIComponent(serial)}`);
+    return URL.createObjectURL(await res.blob());
+  }
+
+  /** action: { action: tap|longPress|swipe|key|text, ... } in the phone's pixels. @returns { skipped } characters left out */
+  async dockedInput(serial, action) {
+    return (await this.post('/docked/input', { serial, ...action })).json();
+  }
+
   /** Turns Automation Stable on in a running box. The box finds its own clonewars folder. */
   async clonesEnable() {
     return (await this.call('/clones/enable', { method: 'POST' })).json();
