@@ -31,6 +31,7 @@ mod links;
 mod lookup;
 mod media_tags;
 mod network;
+mod people;
 mod phoenix;
 mod places;
 mod presence;
@@ -105,6 +106,8 @@ struct AppState {
     security: security::Security,
     /// One per signed-in device (see sessions.rs).
     sessions: sessions::Sessions,
+    /// The people on this box and their passwords (see people.rs).
+    people: people::People,
     /// Download links: files and zips a browser saves by itself (see download.rs).
     downloads: download::Downloads,
     /// What changed in the watched folders, day by day (see changes.rs).
@@ -379,8 +382,8 @@ fn stat_node(st: &AppState, id: &str) -> ApiResult<Node> {
 
 /// Children of one folder. Hidden names (the daemon's own folder included) and symlinks
 /// are skipped, never listed.
-fn list_dir(st: &AppState, id: &str) -> ApiResult<Vec<Node>> {
-    let dir = resolve(&st.root, id)?;
+fn list_dir(st: &AppState, who: &Who, id: &str) -> ApiResult<Vec<Node>> {
+    let dir = resolve_for(st, who, id)?;
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -392,21 +395,27 @@ fn list_dir(st: &AppState, id: &str) -> ApiResult<Vec<Node>> {
         if meta.file_type().is_symlink() {
             continue;
         }
-        out.push(node_from(st, &join_id(id, &name), &meta));
+        let child = join_id(id, &name);
+        if !may_see(who, &child) {
+            continue;
+        }
+        out.push(node_from(st, &child, &meta));
     }
     Ok(out)
 }
 
-fn walk(st: &AppState, id: &str, out: &mut Vec<Node>) -> ApiResult<()> {
-    for node in list_dir(st, id)? {
+/// Everything below `id` that `who` may open; other people's folders are listed, never
+/// walked into.
+fn walk(st: &AppState, who: &Who, id: &str, out: &mut Vec<Node>) -> ApiResult<()> {
+    for node in list_dir(st, who, id)? {
         if out.len() >= MAX_TREE_NODES {
             return Ok(());
         }
         let is_folder = node.kind == "folder";
         let child = node.id.clone();
         out.push(node);
-        if is_folder {
-            walk(st, &child, out)?;
+        if is_folder && may_open(who, &child) {
+            walk(st, who, &child, out)?;
         }
     }
     Ok(())
@@ -443,7 +452,7 @@ fn read_trash_record(st: &AppState, key: &str) -> ApiResult<TrashRecord> {
     serde_json::from_slice(&raw).map_err(|_| ApiError::bad("damaged trash record"))
 }
 
-fn list_trash(st: &AppState) -> ApiResult<Vec<Node>> {
+fn list_trash(st: &AppState, who: &Who) -> ApiResult<Vec<Node>> {
     let dir = trash_dir(st);
     let mut out = Vec::new();
     for entry in std::fs::read_dir(&dir)? {
@@ -453,6 +462,9 @@ fn list_trash(st: &AppState) -> ApiResult<Vec<Node>> {
         }
         let Some(key) = entry.file_name().to_str().map(str::to_string) else { continue };
         let Ok(record) = read_trash_record(st, &key) else { continue };
+        if !may_open(who, &record.path) {
+            continue;
+        }
         let Ok(meta) = std::fs::symlink_metadata(entry.path().join(name_of(&record.path))) else {
             continue;
         };
@@ -552,16 +564,16 @@ async fn hello() -> Json<serde_json::Value> {
     }))
 }
 
-async fn list(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Json<Vec<Node>>> {
-    Ok(Json(list_dir(&st, &q.path)?))
+async fn list(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PathQuery>) -> ApiResult<Json<Vec<Node>>> {
+    Ok(Json(list_dir(&st, &who, &q.path)?))
 }
 
 /// Every item in the vault plus the trash, for search and the Recent / Starred / Trash views.
-async fn tree(State(st): State<Shared>) -> ApiResult<Json<Vec<Node>>> {
+async fn tree(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiResult<Json<Vec<Node>>> {
     let nodes = tokio::task::spawn_blocking(move || -> ApiResult<Vec<Node>> {
         let mut out = Vec::new();
-        walk(&st, "", &mut out)?;
-        out.extend(list_trash(&st)?);
+        walk(&st, &who, "", &mut out)?;
+        out.extend(list_trash(&st, &who)?);
         Ok(out)
     })
     .await
@@ -569,18 +581,22 @@ async fn tree(State(st): State<Shared>) -> ApiResult<Json<Vec<Node>>> {
     Ok(Json(nodes))
 }
 
-async fn stat(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Json<Node>> {
-    if q.path.is_empty() {
+async fn stat(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PathQuery>) -> ApiResult<Json<Node>> {
+    if q.path.is_empty() || !may_see(&who, &q.path) {
         return Err(ApiError::bad("invalid path"));
     }
     Ok(Json(stat_node(&st, &q.path)?))
 }
 
-async fn mkdir(State(st): State<Shared>, Json(b): Json<MkdirBody>) -> ApiResult<Json<Node>> {
+async fn mkdir(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<MkdirBody>) -> ApiResult<Json<Node>> {
     if !valid_name(&b.name) {
         return Err(ApiError::bad("invalid name"));
     }
-    let dir = resolve(&st.root, &b.parent)?;
+    // A folder made at the top or in People would be the admins' or someone's own space.
+    if (b.parent.is_empty() || b.parent == PEOPLE_DIR) && !who.admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
+    }
+    let dir = resolve_for(&st, &who, &b.parent)?;
     if !dir.is_dir() {
         return Err(ApiError::not_found());
     }
@@ -591,7 +607,7 @@ async fn mkdir(State(st): State<Shared>, Json(b): Json<MkdirBody>) -> ApiResult<
 }
 
 /// Shared by rename and move: both are "this item now lives at that id".
-fn relocate(st: &AppState, from: &str, to: &str) -> ApiResult<Node> {
+fn relocate(st: &AppState, who: &Who, from: &str, to: &str) -> ApiResult<Node> {
     if from.is_empty() {
         return Err(ApiError::bad("invalid path"));
     }
@@ -601,8 +617,12 @@ fn relocate(st: &AppState, from: &str, to: &str) -> ApiResult<Node> {
     if to.starts_with(&format!("{from}/")) {
         return Err(ApiError::bad("a folder cannot be moved into itself"));
     }
-    let src = resolve(&st.root, from)?;
-    let dst = resolve(&st.root, to)?;
+    let src = resolve_for(st, who, from)?;
+    let dst = resolve_for(st, who, to)?;
+    // A person's own folder, People and Shared themselves stay where they are.
+    if from == PEOPLE_DIR || from == SHARED_DIR || parent_of(from) == PEOPLE_DIR {
+        return Err(ApiError(StatusCode::FORBIDDEN, "that folder stays where it is".into()));
+    }
     st.rules.may_change(&src)?;
     if parent_of(from) != parent_of(to) {
         st.rules.may_add(dst.parent().unwrap_or(&st.root))?;
@@ -616,25 +636,25 @@ fn relocate(st: &AppState, from: &str, to: &str) -> ApiResult<Node> {
     stat_node(st, to)
 }
 
-async fn rename(State(st): State<Shared>, Json(b): Json<RenameBody>) -> ApiResult<Json<Node>> {
+async fn rename(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<RenameBody>) -> ApiResult<Json<Node>> {
     if !valid_name(&b.name) {
         return Err(ApiError::bad("invalid name"));
     }
-    Ok(Json(relocate(&st, &b.id, &join_id(parent_of(&b.id), &b.name))?))
+    Ok(Json(relocate(&st, &who, &b.id, &join_id(parent_of(&b.id), &b.name))?))
 }
 
-async fn move_item(State(st): State<Shared>, Json(b): Json<MoveBody>) -> ApiResult<Json<Node>> {
-    if !resolve(&st.root, &b.target)?.is_dir() {
+async fn move_item(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<MoveBody>) -> ApiResult<Json<Node>> {
+    if !resolve_for(&st, &who, &b.target)?.is_dir() {
         return Err(ApiError::not_found());
     }
-    Ok(Json(relocate(&st, &b.id, &join_id(&b.target, name_of(&b.id)))?))
+    Ok(Json(relocate(&st, &who, &b.id, &join_id(&b.target, name_of(&b.id)))?))
 }
 
-async fn star(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<Json<Node>> {
+async fn star(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<IdBody>) -> ApiResult<Json<Node>> {
     if b.id.is_empty() {
         return Err(ApiError::bad("invalid path"));
     }
-    std::fs::symlink_metadata(resolve(&st.root, &b.id)?)?;
+    std::fs::symlink_metadata(resolve_for(&st, &who, &b.id)?)?;
     {
         let mut stars = st.stars.lock().unwrap();
         if !stars.remove(&b.id) {
@@ -645,11 +665,11 @@ async fn star(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<Json
     Ok(Json(stat_node(&st, &b.id)?))
 }
 
-async fn trash(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<StatusCode> {
-    if b.id.is_empty() {
-        return Err(ApiError::bad("invalid path"));
+async fn trash(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<IdBody>) -> ApiResult<StatusCode> {
+    if b.id.is_empty() || b.id == PEOPLE_DIR || b.id == SHARED_DIR || parent_of(&b.id) == PEOPLE_DIR {
+        return Err(ApiError::bad("that folder stays where it is"));
     }
-    let src = resolve(&st.root, &b.id)?;
+    let src = resolve_for(&st, &who, &b.id)?;
     st.rules.may_change(&src)?;
     std::fs::symlink_metadata(&src)?;
     let key = random_hex(16);
@@ -672,15 +692,19 @@ fn forget_trash(st: &AppState, key: &str) {
 
 /// Puts a trashed item back where it was. If that folder is gone it returns to the top of
 /// the vault, and if the name has been reused it comes back as "name (2)".
-async fn restore(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<Json<Node>> {
+async fn restore(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<IdBody>) -> ApiResult<Json<Node>> {
     let key = trash_key(&b.id)?;
     let record = read_trash_record(&st, key)?;
+    if !may_open(&who, &record.path) {
+        return Err(ApiError(StatusCode::FORBIDDEN, NOT_YOURS.into()));
+    }
     let name = name_of(&record.path);
     let mut parent = parent_of(&record.path).to_string();
-    if !resolve(&st.root, &parent)?.is_dir() {
-        parent.clear();
+    if !resolve_for(&st, &who, &parent)?.is_dir() {
+        // Its folder is gone: back to the top of the person's own space, or the vault's.
+        parent = if who.admin { String::new() } else { format!("{PEOPLE_DIR}/{}", who.person) };
     }
-    let dir = resolve(&st.root, &parent)?;
+    let dir = resolve_for(&st, &who, &parent)?;
     st.rules.may_add(&dir)?;
     let final_name = free_name(&dir, name);
     std::fs::rename(trash_dir(&st).join(key).join(name), dir.join(&final_name))?;
@@ -690,17 +714,19 @@ async fn restore(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<J
 
 /// Permanent delete. This removes the file from the vault; it is an ordinary filesystem
 /// delete, not a guarantee the bytes are unrecoverable from the disk.
-async fn delete(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<StatusCode> {
+async fn delete(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<IdBody>) -> ApiResult<StatusCode> {
     if b.id.starts_with(TRASH_PREFIX) {
         let key = trash_key(&b.id)?;
-        read_trash_record(&st, key)?;
+        if !may_open(&who, &read_trash_record(&st, key)?.path) {
+            return Err(ApiError(StatusCode::FORBIDDEN, NOT_YOURS.into()));
+        }
         forget_trash(&st, key);
         return Ok(StatusCode::NO_CONTENT);
     }
-    if b.id.is_empty() {
-        return Err(ApiError::bad("invalid path"));
+    if b.id.is_empty() || b.id == PEOPLE_DIR || b.id == SHARED_DIR || parent_of(&b.id) == PEOPLE_DIR {
+        return Err(ApiError::bad("that folder stays where it is"));
     }
-    let path = resolve(&st.root, &b.id)?;
+    let path = resolve_for(&st, &who, &b.id)?;
     st.rules.may_change(&path)?;
     if std::fs::symlink_metadata(&path)?.is_dir() {
         std::fs::remove_dir_all(&path)?;
@@ -733,13 +759,17 @@ async fn receive(body: Body, tmp: &Path) -> ApiResult<()> {
 
 async fn upload(
     State(st): State<Shared>,
+    Extension(who): Extension<Who>,
     Query(q): Query<UploadQuery>,
     body: Body,
 ) -> ApiResult<Json<Node>> {
     if !valid_name(&q.name) {
         return Err(ApiError::bad("invalid name"));
     }
-    let dir = resolve(&st.root, &q.parent)?;
+    if (q.parent.is_empty() || q.parent == PEOPLE_DIR) && !who.admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
+    }
+    let dir = resolve_for(&st, &who, &q.parent)?;
     if !dir.is_dir() {
         return Err(ApiError::not_found());
     }
@@ -757,11 +787,11 @@ async fn upload(
     Ok(Json(stat_node(&st, &join_id(&q.parent, &name))?))
 }
 
-async fn file(State(st): State<Shared>, Query(q): Query<PathQuery>, headers: HeaderMap) -> ApiResult<Response> {
+async fn file(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PathQuery>, headers: HeaderMap) -> ApiResult<Response> {
     if q.path.is_empty() {
         return Err(ApiError::bad("invalid path"));
     }
-    let path = resolve(&st.root, &q.path)?;
+    let path = resolve_for(&st, &who, &q.path)?;
     if !std::fs::symlink_metadata(&path)?.is_file() {
         return Err(ApiError::not_found());
     }
@@ -775,8 +805,8 @@ fn rule_answer(kind: rules::Kind) -> Json<serde_json::Value> {
 }
 
 /// The type of a folder in the vault.
-async fn folder_rule(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Json<serde_json::Value>> {
-    Ok(rule_answer(st.rules.kind_of(&resolve(&st.root, &q.path)?)))
+async fn folder_rule(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PathQuery>) -> ApiResult<Json<serde_json::Value>> {
+    Ok(rule_answer(st.rules.kind_of(&resolve_for(&st, &who, &q.path)?)))
 }
 
 #[derive(Deserialize)]
@@ -787,8 +817,11 @@ struct CopyBody {
 }
 
 /// Starts copying vault items into a vault folder. Answers with the job (see jobs.rs).
-async fn copy_items(State(st): State<Shared>, Json(b): Json<CopyBody>) -> ApiResult<Json<jobs::JobView>> {
-    let target = resolve(&st.root, &b.target)?;
+async fn copy_items(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<CopyBody>) -> ApiResult<Json<jobs::JobView>> {
+    if (b.target.is_empty() || b.target == PEOPLE_DIR) && !who.admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
+    }
+    let target = resolve_for(&st, &who, &b.target)?;
     if !target.is_dir() {
         return Err(ApiError::not_found());
     }
@@ -801,11 +834,11 @@ async fn copy_items(State(st): State<Shared>, Json(b): Json<CopyBody>) -> ApiRes
         if id.is_empty() || b.target == *id || b.target.starts_with(&format!("{id}/")) {
             return Err(ApiError::bad("a folder cannot be copied into itself"));
         }
-        let path = resolve(&st.root, id)?;
+        let path = resolve_for(&st, &who, id)?;
         std::fs::symlink_metadata(&path)?;
         items.push(path);
     }
-    Ok(Json(st.jobs.copy(items, target)))
+    Ok(Json(st.jobs.copy(items, target, &who.person)))
 }
 
 /// Copies that are running or ended a short while ago.
@@ -827,7 +860,10 @@ const CONVERTED_FOLDER: &str = "Converted";
 
 /// Converts a video into a kept copy that plays in the app and everywhere: only ever on
 /// command, never while playing. The original is never touched.
-async fn convert_start(State(st): State<Shared>, Json(b): Json<ConvertBody>) -> ApiResult<Json<jobs::JobView>> {
+async fn convert_start(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<ConvertBody>) -> ApiResult<Json<jobs::JobView>> {
+    if !b.host.is_empty() && !who.admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
+    }
     let height = match b.quality.as_str() {
         "" | "original" => None,
         q => Some(q.parse::<u32>().ok().filter(|h| [480, 720, 1080, 1440, 2160].contains(h)).ok_or_else(|| ApiError::bad("pick 480, 720, 1080 or the original size"))?),
@@ -839,7 +875,7 @@ async fn convert_start(State(st): State<Shared>, Json(b): Json<ConvertBody>) -> 
             let host = st2.host.as_ref().ok_or_else(|| ApiError(StatusCode::FORBIDDEN, HOST_OFF.into()))?;
             host.readable_file(&host::parse(&b.host)?)?
         } else {
-            let path = resolve(&st2.root, &b.id)?;
+            let path = resolve_for(&st2, &who, &b.id)?;
             if b.id.is_empty() || !path.is_file() {
                 return Err(ApiError::not_found());
             }
@@ -853,39 +889,40 @@ async fn convert_start(State(st): State<Shared>, Json(b): Json<ConvertBody>) -> 
             if !b.host.is_empty() {
                 st2.host.as_ref().is_some_and(|h| h.folder_for_new(dir, &name).is_ok())
             } else {
-                st2.rules.may_add(dir).is_ok()
+                st2.rules.may_add(dir).is_ok() && dir.strip_prefix(&st2.root).is_ok_and(|rel| may_open(&who, &rel.to_string_lossy().replace('\\', "/")))
             }
         });
         let dir = match beside.filter(|_| may_add_beside) {
             Some(dir) => dir,
             None => {
-                let dir = st2.root.join(CONVERTED_FOLDER);
+                // An admin's copies go to the vault's Converted folder, a member's to their own.
+                let dir = if who.admin { st2.root.join(CONVERTED_FOLDER) } else { st2.root.join(PEOPLE_DIR).join(&who.person).join(CONVERTED_FOLDER) };
                 std::fs::create_dir_all(&dir).map_err(|_| ApiError(StatusCode::CONFLICT, "the Converted folder could not be made".into()))?;
                 dir
             }
         };
         let out = dir.join(free_name(&dir, &name));
         let duration = theater::duration_ms(&ffprobe, &source);
-        Ok(st2.jobs.convert(ffmpeg, source, out, height, duration))
+        Ok(st2.jobs.convert(ffmpeg, source, out, height, duration, &who.person))
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
     .map(Json)
 }
 
-async fn jobs_list(State(st): State<Shared>) -> Json<Vec<jobs::JobView>> {
-    Json(st.jobs.list())
+async fn jobs_list(State(st): State<Shared>, Extension(who): Extension<Who>) -> Json<Vec<jobs::JobView>> {
+    Json(st.jobs.list(&who.person))
 }
 
-async fn jobs_stop(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<StatusCode> {
-    if st.jobs.stop(&b.id) { Ok(StatusCode::NO_CONTENT) } else { Err(ApiError::not_found()) }
+async fn jobs_stop(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<IdBody>) -> ApiResult<StatusCode> {
+    if st.jobs.stop(&b.id, &who.person) { Ok(StatusCode::NO_CONTENT) } else { Err(ApiError::not_found()) }
 }
 
-async fn stats(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+async fn stats(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiResult<Json<serde_json::Value>> {
     let root = st.root.clone();
     let used = tokio::task::spawn_blocking(move || -> ApiResult<u64> {
         let mut out = Vec::new();
-        walk(&st, "", &mut out)?;
+        walk(&st, &who, "", &mut out)?;
         Ok(out.iter().map(|n| n.size).sum())
     })
     .await
@@ -1028,7 +1065,10 @@ struct DownloadBody {
 /// A link that saves what was picked: one file as it is, or a zip of several things or of
 /// any folder. The link carries no token and works for a few minutes, while the session
 /// that asked for it is signed in.
-async fn download_link(State(st): State<Shared>, Extension(caller): Extension<Caller>, Json(b): Json<DownloadBody>) -> ApiResult<Json<serde_json::Value>> {
+async fn download_link(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Json(b): Json<DownloadBody>) -> ApiResult<Json<serde_json::Value>> {
+    if !b.host.is_empty() && !who.admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
+    }
     let count = b.ids.len() + b.host.len();
     if count == 0 || count > MAX_DOWNLOAD_ITEMS {
         return Err(ApiError::bad("pick between one and a thousand things to download"));
@@ -1037,7 +1077,7 @@ async fn download_link(State(st): State<Shared>, Extension(caller): Extension<Ca
     let (items, single_file) = tokio::task::spawn_blocking(move || -> ApiResult<(Vec<download::Item>, bool)> {
         let mut items = Vec::new();
         for id in &b.ids {
-            let path = resolve(&st2.root, id)?;
+            let path = resolve_for(&st2, &who, id)?;
             if !path.exists() || id.is_empty() {
                 return Err(ApiError::not_found());
             }
@@ -1184,7 +1224,7 @@ async fn host_copy(State(st): State<Shared>, Json(b): Json<HostCopyBody>) -> Api
         let target = host::parse(&b.target)?;
         let items = b.paths.iter().map(|p| host::parse(p)).collect::<ApiResult<Vec<_>>>()?;
         host.copy_plan(&items, &target)?;
-        Ok(Json(st.jobs.copy(items, target)))
+        Ok(Json(st.jobs.copy(items, target, people::OWNER)))
     })
     .await
 }
@@ -1514,11 +1554,11 @@ async fn small_picture(st: Shared, path: PathBuf) -> ApiResult<Response> {
 }
 
 /// A small picture of a file in the vault, for Storage's grid.
-async fn thumb_file(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Response> {
+async fn thumb_file(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PathQuery>) -> ApiResult<Response> {
     if q.path.is_empty() {
         return Err(ApiError::bad("invalid path"));
     }
-    let path = resolve(&st.root, &q.path)?;
+    let path = resolve_for(&st, &who, &q.path)?;
     if !std::fs::symlink_metadata(&path)?.is_file() {
         return Err(ApiError::not_found());
     }
@@ -1534,11 +1574,11 @@ async fn host_thumb(State(st): State<Shared>, Query(q): Query<PathQuery>) -> Api
 /// A play link for a file in the vault, so Storage can show a photo, a film or a song in the
 /// same player Theater uses. The link carries no token (a player cannot send one) and stops
 /// working after a few hours.
-async fn play_file(State(st): State<Shared>, Extension(caller): Extension<Caller>, Query(q): Query<PathQuery>) -> ApiResult<Json<theater::PlayLink>> {
+async fn play_file(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Query(q): Query<PathQuery>) -> ApiResult<Json<theater::PlayLink>> {
     if q.path.is_empty() {
         return Err(ApiError::bad("invalid path"));
     }
-    let path = resolve(&st.root, &q.path)?;
+    let path = resolve_for(&st, &who, &q.path)?;
     if !std::fs::symlink_metadata(&path)?.is_file() {
         return Err(ApiError::not_found());
     }
@@ -2893,6 +2933,181 @@ impl Caller {
     }
 }
 
+/// The person a request is from, as the box knows them: from their session, or the owner
+/// for the box token.
+#[derive(Clone)]
+struct Who {
+    person: String,
+    admin: bool,
+}
+
+/// Each person's private folder lives here: `People/<id>/`.
+const PEOPLE_DIR: &str = "People";
+/// Everyone signed in may open this.
+const SHARED_DIR: &str = "Shared";
+const NOT_YOURS: &str = "that is someone else's private space";
+const ADMINS_ONLY: &str = "only an admin can do that";
+
+/// Whether `who` may open the vault item `id` (or look inside it). A person's own folder
+/// is theirs alone: no one else opens it, an admin included. Shared is everyone's. The
+/// rest of the vault belongs to the admins. The vault's top and the People folder itself
+/// may be listed by anyone; what is listed is filtered (`may_see`).
+fn may_open(who: &Who, id: &str) -> bool {
+    let mut parts = id.split('/');
+    match (parts.next().unwrap_or(""), parts.next()) {
+        ("", _) => true,
+        (PEOPLE_DIR, None) => true,
+        (PEOPLE_DIR, Some(person)) => person.eq_ignore_ascii_case(&who.person),
+        (SHARED_DIR, _) => true,
+        _ => who.admin,
+    }
+}
+
+/// Whether `who` sees `id` listed at all: other people's folders show (and refuse to
+/// open); at the top a member sees only People and Shared.
+fn may_see(who: &Who, id: &str) -> bool {
+    match id.split_once('/') {
+        None => who.admin || id == PEOPLE_DIR || id == SHARED_DIR,
+        Some((PEOPLE_DIR, rest)) if !rest.contains('/') => true,
+        _ => may_open(who, id),
+    }
+}
+
+/// A vault item's path, if `who` may open it.
+fn resolve_for(st: &AppState, who: &Who, id: &str) -> ApiResult<PathBuf> {
+    if !may_open(who, id) {
+        return Err(ApiError(StatusCode::FORBIDDEN, NOT_YOURS.into()));
+    }
+    resolve(&st.root, id)
+}
+
+/// Calls a member may make: their own files, their account, their downloads and copies.
+/// Everything else (this computer's drives, the bucket, Security, settings, the other
+/// sections) is an admin's.
+const MEMBER_CALLS: [&str; 29] = [
+    "/list", "/tree", "/stat", "/stats", "/file", "/thumb", "/play", "/mkdir", "/rename", "/move", "/star", "/rules", "/copy",
+    "/jobs", "/jobs/stop", "/trash", "/restore", "/delete", "/upload", "/download", "/convert", "/link/down", "/link/up",
+    "/session", "/session/end", "/people", "/people/password", "/people/rename", "/hello",
+];
+
+fn member_may_call(path: &str) -> bool {
+    MEMBER_CALLS.contains(&path)
+}
+
+// ---------------------------------------------------------------------------------------
+// People: accounts, signing in by name and password (see people.rs)
+// ---------------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct SignInBody {
+    name: String,
+    password: String,
+    #[serde(default)]
+    device: String,
+}
+
+/// Signs a device in as a person, by their name and password. Needs no token: this is how
+/// someone without the box token gets in. Wrong answers slow the account down (people.rs).
+async fn session_signin(State(st): State<Shared>, Json(b): Json<SignInBody>) -> ApiResult<Json<serde_json::Value>> {
+    let st2 = st.clone();
+    let person = tokio::task::spawn_blocking(move || st2.people.sign_in(&b.name, &b.password))
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
+    let person = match person {
+        Ok(p) => p,
+        Err(people::SignInError::Wait(wait)) => {
+            st.security.note_denied("/session/signin");
+            return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, format!("too many wrong passwords: try again in {} min", wait.as_secs().div_ceil(60))));
+        }
+        Err(people::SignInError::Wrong) => {
+            st.security.note_denied("/session/signin");
+            return Err(ApiError(StatusCode::UNAUTHORIZED, "that name and password do not match".into()));
+        }
+    };
+    let device = b.device;
+    security_call(st, move |st| {
+        let started = st.sessions.start(&device, &person.id)?;
+        st.security.record("session.signin", &format!("200 by={}", person.id));
+        Ok(serde_json::json!({ "session": started.secret, "id": started.view.id, "ends": started.view.ends, "person": person }))
+    })
+    .await
+}
+
+/// Who is asking, and everyone on the box (names and roles only).
+async fn people_list(State(st): State<Shared>, Extension(who): Extension<Who>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "me": st.people.get(&who.person), "people": st.people.list() }))
+}
+
+#[derive(Deserialize)]
+struct PersonAddBody {
+    name: String,
+    password: String,
+    #[serde(default)]
+    role: String,
+}
+
+/// An admin adds a person with a first password; their private folder is made with them.
+async fn people_add(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<PersonAddBody>) -> ApiResult<Json<people::Person>> {
+    if !who.admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
+    }
+    security_call(st, move |st| {
+        let role = if b.role.is_empty() { people::MEMBER } else { b.role.as_str() };
+        let person = st.people.add(&b.name, &b.password, role)?;
+        std::fs::create_dir_all(st.root.join(PEOPLE_DIR).join(&person.id)).map_err(|_| "their folder could not be made".to_string())?;
+        Ok(person)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct PasswordBody {
+    #[serde(default)]
+    old: String,
+    new: String,
+}
+
+/// A person changes their own password. Nobody changes someone else's: an admin who could
+/// would hold the key to that person's private space.
+async fn people_password(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<PasswordBody>) -> ApiResult<Json<serde_json::Value>> {
+    security_call(st, move |st| {
+        st.people.set_password(&who.person, &b.old, &b.new)?;
+        Ok(serde_json::json!({ "ok": true }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct PersonRenameBody {
+    id: String,
+    name: String,
+}
+
+/// A person renames themselves; an admin may rename anyone. The id and folder stay.
+async fn people_rename(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<PersonRenameBody>) -> ApiResult<Json<people::Person>> {
+    if !who.admin && b.id != who.person {
+        return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
+    }
+    security_call(st, move |st| st.people.rename(&b.id, &b.name)).await
+}
+
+/// An admin takes a person off the box: their devices are signed out; their folder stays,
+/// still closed to everyone.
+async fn people_remove(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<IdBody>) -> ApiResult<StatusCode> {
+    if !who.admin || b.id == who.person {
+        return Err(ApiError(StatusCode::FORBIDDEN, "an admin removes other people, not themselves".into()));
+    }
+    let _ = security_call(st, move |st| {
+        st.people.remove(&b.id)?;
+        for gone in st.sessions.end_person(&b.id)? {
+            st.end_links_of(&gone);
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 struct SessionStartBody {
     #[serde(default)]
@@ -2906,7 +3121,7 @@ async fn session_start(State(st): State<Shared>, Extension(caller): Extension<Ca
         return Err(ApiError(StatusCode::FORBIDDEN, "only the box token can sign a device in".into()));
     }
     security_call(st, move |st| {
-        let started = st.sessions.start(&b.device)?;
+        let started = st.sessions.start(&b.device, people::OWNER)?;
         Ok(serde_json::json!({ "session": started.secret, "id": started.view.id, "ends": started.view.ends }))
     })
     .await
@@ -3063,6 +3278,16 @@ fn recorded_detail(query: Option<&str>, body: &[u8]) -> String {
     parts.join(" ")
 }
 
+/// The person behind a caller: the owner for the box token, a session's person otherwise.
+fn who_of(st: &AppState, caller: &Caller) -> Option<Who> {
+    let id = match caller {
+        Caller::Owner => people::OWNER.to_string(),
+        Caller::Session(session) => st.sessions.get(session)?.person,
+    };
+    let person = st.people.get(&id)?;
+    Some(Who { admin: person.is_admin(), person: person.id })
+}
+
 /// What the box says to a device whose session has ended, or that never had one.
 const SIGNED_OUT: &str = "signed out: connect to this box again";
 
@@ -3086,7 +3311,7 @@ fn private_answer(headers: &mut HeaderMap) {
 fn caller_of(st: &AppState, given: &str) -> Option<Caller> {
     // Constant-time, so response timing does not reveal how much of a guess was right.
     let owner: bool = !given.is_empty() && st.token.read().is_ok_and(|token| given.as_bytes().ct_eq(token.as_bytes()).into());
-    if owner { Some(Caller::Owner) } else { st.sessions.check(given).map(Caller::Session) }
+    if owner { Some(Caller::Owner) } else { st.sessions.check(given).map(|(id, _)| Caller::Session(id)) }
 }
 
 async fn checked_call(st: Shared, mut req: Request, next: Next) -> Response {
@@ -3102,7 +3327,17 @@ async fn checked_call(st: Shared, mut req: Request, next: Next) -> Response {
         st.security.note_denied(&path);
         return ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()).into_response();
     };
+    let Some(who) = who_of(&st, &caller) else {
+        // The account behind the session is gone.
+        return ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()).into_response();
+    };
+    if !who.admin && !member_may_call(&path) {
+        return ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()).into_response();
+    }
+    let by = if who.person == people::OWNER { String::new() } else { format!(" by={}", who.person) };
+    let admin = who.admin;
     req.extensions_mut().insert(caller);
+    req.extensions_mut().insert(who);
     // Reads are not recorded, nor re-checking the record, nor a link test's filler.
     if req.method() == Method::GET || path == "/security/verify" || path == "/link/up" {
         return next.run(req).await;
@@ -3122,7 +3357,10 @@ async fn checked_call(st: Shared, mut req: Request, next: Next) -> Response {
         (Request::from_parts(parts, Body::from(bytes)), copy)
     };
     let response = next.run(req).await;
-    let detail = format!("{} {}", response.status().as_u16(), recorded_detail(query.as_deref(), &body));
+    // A member's calls are recorded without what they touched: names in someone's private
+    // space are not for the admin's record.
+    let what = if admin { recorded_detail(query.as_deref(), &body) } else { String::new() };
+    let detail = format!("{} {}{by}", response.status().as_u16(), what);
     let recorder = st.clone();
     let _ = tokio::task::spawn_blocking(move || recorder.security.record(&action, detail.trim())).await;
     response
@@ -3460,6 +3698,11 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/session/end", post(session_end))
         .route("/sessions", get(sessions_list))
         .route("/sessions/end", post(sessions_end))
+        .route("/people", get(people_list))
+        .route("/people/add", post(people_add))
+        .route("/people/password", post(people_password))
+        .route("/people/rename", post(people_rename))
+        .route("/people/remove", post(people_remove))
         .route("/download", post(download_link))
         .route("/convert", post(convert_start))
         .route("/changes", get(changes_overview))
@@ -3488,6 +3731,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/presence/report", post(presence_report).layer(DefaultBodyLimit::max(presence::MAX_REPORT_BYTES)))
         .route("/clones/report", post(clones_report).layer(DefaultBodyLimit::max(CLONES_REPORT_MAX)))
         .route("/download/{ticket}", get(download_get))
+        .route("/session/signin", post(session_signin))
         .merge(
             Router::new()
                 .route("/media/{ticket}", get(media))
@@ -3533,6 +3777,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(cfg.data.join(META_DIR).join("trash"))?;
     let root = cfg.data.canonicalize()?;
     let token = load_or_create_token(&root)?;
+    for dir in [PEOPLE_DIR, SHARED_DIR] {
+        std::fs::create_dir_all(root.join(dir))?;
+    }
     let stars: BTreeSet<String> = std::fs::read(stars_file(&root))
         .ok()
         .and_then(|raw| serde_json::from_slice(&raw).ok())
@@ -3570,6 +3817,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token: RwLock::new(token.clone()),
         security,
         sessions: sessions::Sessions::open(root.join(META_DIR).join("sessions.json")),
+        people: people::People::open(root.join(META_DIR).join("people.json")),
         downloads: download::Downloads::default(),
         changes: changes::Changes::open(root.join(META_DIR).join("changes")),
         stars: Mutex::new(stars),
@@ -3761,6 +4009,30 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_private_space_opens_for_its_person_alone_an_admin_included() {
+        let owner = Who { person: "owner".into(), admin: true };
+        let mom = Who { person: "mom".into(), admin: false };
+        // Mom's folder: hers, not the admin's.
+        assert!(may_open(&mom, "People/mom/photos/a.jpg"));
+        assert!(!may_open(&owner, "People/mom"));
+        assert!(!may_open(&owner, "People/mom/photos/a.jpg"));
+        assert!(may_open(&owner, "People/owner/x"));
+        assert!(!may_open(&mom, "People/owner/x"));
+        // Shared is everyone's; the rest of the vault is the admins'.
+        assert!(may_open(&mom, "Shared/trip/b.jpg") && may_open(&owner, "Shared"));
+        assert!(!may_open(&mom, "Projects/plan.txt") && may_open(&owner, "Projects/plan.txt"));
+        // Seen, not opened: other people's folders are listed; a member's top shows only People and Shared.
+        assert!(may_see(&owner, "People/mom") && !may_open(&owner, "People/mom"));
+        assert!(may_see(&mom, "People") && may_see(&mom, "Shared") && !may_see(&mom, "Projects"));
+        assert!(!may_see(&owner, "People/mom/photos"));
+        // A member reaches only their own things.
+        assert!(member_may_call("/list") && member_may_call("/upload") && member_may_call("/people/password"));
+        for admin_only in ["/host/list", "/host/file", "/security", "/settings", "/people/add", "/sessions", "/theater/items", "/comms", "/bucket/list"] {
+            assert!(!member_may_call(admin_only), "{admin_only} is an admin's");
+        }
+    }
 
     #[test]
     fn folders_for_programs_lose_the_windows_long_form() {

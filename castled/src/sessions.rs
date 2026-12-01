@@ -45,6 +45,9 @@ struct Stored {
     id: String,
     /// SHA-256 of the session, in hex.
     hash: String,
+    /// Who signed in on it (people.rs). Sessions from before accounts are the owner's.
+    #[serde(default = "owner")]
+    person: String,
     device: String,
     created: u64,
     last_seen: u64,
@@ -55,6 +58,7 @@ struct Stored {
 #[serde(rename_all = "camelCase")]
 pub struct SessionView {
     pub id: String,
+    pub person: String,
     pub device: String,
     pub created: u64,
     pub last_seen: u64,
@@ -81,6 +85,10 @@ struct Inner {
     by_hash: HashMap<String, Stored>,
     /// When the file was last written, in ms.
     written: u64,
+}
+
+fn owner() -> String {
+    crate::people::OWNER.to_string()
 }
 
 fn now_ms() -> u64 {
@@ -120,6 +128,7 @@ fn alive(s: &Stored, now: u64) -> bool {
 fn view(s: &Stored, current: Option<&str>) -> SessionView {
     SessionView {
         id: s.id.clone(),
+        person: s.person.clone(),
         device: s.device.clone(),
         created: s.created,
         last_seen: s.last_seen,
@@ -138,11 +147,12 @@ impl Sessions {
         Self { file, inner: Mutex::new(Inner { by_hash, written: now }) }
     }
 
-    /// Signs a device in. Only a caller holding the box token gets here (see main.rs).
-    pub fn start(&self, device: &str) -> Result<Started, String> {
+    /// Signs a device in as `person`: with the box token (the owner) or a person's own
+    /// password (see main.rs).
+    pub fn start(&self, device: &str, person: &str) -> Result<Started, String> {
         let now = now_ms();
         let secret = random_hex(SECRET_BYTES);
-        let stored = Stored { id: random_hex(8), hash: sha256_hex(&secret), device: clean_device(device), created: now, last_seen: now };
+        let stored = Stored { id: random_hex(8), hash: sha256_hex(&secret), person: person.to_string(), device: clean_device(device), created: now, last_seen: now };
         let shown = view(&stored, Some(&stored.id));
         let mut inner = self.lock()?;
         inner.by_hash.retain(|_, s| alive(s, now));
@@ -155,8 +165,9 @@ impl Sessions {
         Ok(Started { secret, view: shown })
     }
 
-    /// The id of the session `secret` names, if it is still good. Counts as a use.
-    pub fn check(&self, secret: &str) -> Option<String> {
+    /// The id of the session `secret` names and who it belongs to, if it is still good.
+    /// Counts as a use.
+    pub fn check(&self, secret: &str) -> Option<(String, String)> {
         if secret.len() != SECRET_BYTES * 2 {
             return None;
         }
@@ -170,7 +181,7 @@ impl Sessions {
             return None;
         }
         session.last_seen = now;
-        let id = session.id.clone();
+        let id = (session.id.clone(), session.person.clone());
         if now.saturating_sub(inner.written) >= ms(SEEN_WRITE_EVERY) {
             let _ = self.write(&mut inner, now);
         }
@@ -209,6 +220,15 @@ impl Sessions {
             self.write(&mut inner, now_ms())?;
         }
         Ok(ended)
+    }
+
+    /// Signs out every device of one person (their account was removed). Returns the ids.
+    pub fn end_person(&self, person: &str) -> Result<Vec<String>, String> {
+        let mut inner = self.lock()?;
+        let gone: Vec<String> = inner.by_hash.values().filter(|s| s.person == person).map(|s| s.id.clone()).collect();
+        inner.by_hash.retain(|_, s| s.person != person);
+        self.write(&mut inner, now_ms())?;
+        Ok(gone)
     }
 
     /// Signs out every device but `keep` (none, when it is None). Returns the ids signed out.
@@ -258,9 +278,9 @@ mod tests {
     fn a_session_works_until_it_is_signed_out_and_never_again() {
         let file = scratch();
         let sessions = Sessions::open(file.clone());
-        let started = sessions.start("Pixel 8").unwrap();
+        let started = sessions.start("Pixel 8", "mom").unwrap();
         assert_eq!(started.secret.len(), 64);
-        assert_eq!(sessions.check(&started.secret), Some(started.view.id.clone()));
+        assert_eq!(sessions.check(&started.secret), Some((started.view.id.clone(), "mom".to_string())));
         assert!(sessions.end(&started.view.id).unwrap());
         assert_eq!(sessions.check(&started.secret), None);
         // Still ended after the box restarts.
@@ -271,11 +291,11 @@ mod tests {
     #[test]
     fn the_file_keeps_only_a_hash_and_survives_a_restart() {
         let file = scratch();
-        let started = Sessions::open(file.clone()).start("Laptop").unwrap();
+        let started = Sessions::open(file.clone()).start("Laptop", "owner").unwrap();
         let raw = std::fs::read_to_string(&file).unwrap();
         assert!(!raw.contains(&started.secret), "the session itself must not be written down");
         assert!(raw.contains(&sha256_hex(&started.secret)));
-        assert_eq!(Sessions::open(file.clone()).check(&started.secret), Some(started.view.id));
+        assert_eq!(Sessions::open(file.clone()).check(&started.secret), Some((started.view.id, "owner".to_string())));
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 
@@ -283,7 +303,7 @@ mod tests {
     fn guesses_and_the_wrong_shape_open_nothing() {
         let file = scratch();
         let sessions = Sessions::open(file.clone());
-        let started = sessions.start("Phone").unwrap();
+        let started = sessions.start("Phone", "owner").unwrap();
         let mut wrong = started.secret.clone();
         wrong.replace_range(0..1, if wrong.starts_with('0') { "1" } else { "0" });
         for bad in ["", "short", wrong.as_str(), &started.secret[..63], &format!("{}0", started.secret)] {
@@ -296,9 +316,12 @@ mod tests {
     fn signing_out_everywhere_keeps_only_the_device_asking() {
         let file = scratch();
         let sessions = Sessions::open(file.clone());
-        let me = sessions.start("This phone").unwrap();
-        let other = sessions.start("Old laptop").unwrap();
-        let third = sessions.start("Tablet").unwrap();
+        let me = sessions.start("This phone", "owner").unwrap();
+        let other = sessions.start("Old laptop", "owner").unwrap();
+        let third = sessions.start("Tablet", "mom").unwrap();
+        assert_eq!(sessions.end_person("mom").unwrap(), vec![third.view.id.clone()]);
+        assert!(sessions.check(&third.secret).is_none());
+        let third = sessions.start("Tablet", "mom").unwrap();
         let gone = sessions.end_all_but(Some(&me.view.id)).unwrap();
         assert_eq!(gone.len(), 2);
         assert!(sessions.check(&me.secret).is_some());
@@ -312,7 +335,7 @@ mod tests {
     #[test]
     fn an_idle_or_old_session_has_ended() {
         let now = now_ms();
-        let fresh = Stored { id: "a".into(), hash: "h".into(), device: "d".into(), created: now, last_seen: now };
+        let fresh = Stored { id: "a".into(), hash: "h".into(), person: "owner".into(), device: "d".into(), created: now, last_seen: now };
         assert!(alive(&fresh, now));
         let idle = Stored { last_seen: now - ms(IDLE) - 1, created: now - ms(IDLE) - 1, ..fresh.clone() };
         assert!(!alive(&idle, now));
@@ -337,8 +360,8 @@ mod tests {
     fn the_list_never_shows_a_session_and_marks_the_one_asking() {
         let file = scratch();
         let sessions = Sessions::open(file.clone());
-        let a = sessions.start("A").unwrap();
-        let _b = sessions.start("B").unwrap();
+        let a = sessions.start("A", "owner").unwrap();
+        let _b = sessions.start("B", "mom").unwrap();
         let list = sessions.list(Some(&a.view.id));
         assert_eq!(list.len(), 2);
         assert_eq!(list.iter().filter(|s| s.current).count(), 1);

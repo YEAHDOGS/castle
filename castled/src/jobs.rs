@@ -50,6 +50,9 @@ pub struct JobView {
     pub files_total: u64,
     pub started: u64,
     pub ended: u64,
+    /// The person who started it: only they see it (and can stop it).
+    #[serde(skip)]
+    pub owner: String,
 }
 
 struct Job {
@@ -290,7 +293,7 @@ fn remove_unfinished(path: &Path) {
 impl Jobs {
     /// Starts copying `items` into the folder `target`. The caller has already checked that
     /// each may be read and that the folder may be added to.
-    pub fn copy(&self, items: Vec<PathBuf>, target: PathBuf) -> JobView {
+    pub fn copy(&self, items: Vec<PathBuf>, target: PathBuf, owner: &str) -> JobView {
         let name = match items.as_slice() {
             [one] => one.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
             many => format!("{} items", many.len()),
@@ -308,6 +311,7 @@ impl Jobs {
             files_total: 0,
             started: now(),
             ended: 0,
+            owner: owner.to_string(),
         };
         let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false) });
         {
@@ -321,7 +325,7 @@ impl Jobs {
 
     /// Starts converting `source` into the new file `out` (a name nothing has yet), at
     /// `height` lines or the video's own. Waits its turn behind another conversion.
-    pub fn convert(&self, ffmpeg: PathBuf, source: PathBuf, out: PathBuf, height: Option<u32>, duration_ms: u64) -> JobView {
+    pub fn convert(&self, ffmpeg: PathBuf, source: PathBuf, out: PathBuf, height: Option<u32>, duration_ms: u64, owner: &str) -> JobView {
         let view = JobView {
             id: crate::random_hex(8),
             what: "convert",
@@ -335,6 +339,7 @@ impl Jobs {
             files_total: 1,
             started: now(),
             ended: 0,
+            owner: owner.to_string(),
         };
         let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false) });
         {
@@ -346,17 +351,17 @@ impl Jobs {
         view
     }
 
-    /// Every job that is running or ended a short while ago, the newest first.
-    pub fn list(&self) -> Vec<JobView> {
+    /// Every job of `owner` that is running or ended a short while ago, the newest first.
+    pub fn list(&self, owner: &str) -> Vec<JobView> {
         let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
         prune(&mut list);
-        list.iter().rev().map(|job| job.view.lock().unwrap_or_else(|e| e.into_inner()).clone()).collect()
+        list.iter().rev().map(|job| job.view.lock().unwrap_or_else(|e| e.into_inner()).clone()).filter(|v| v.owner == owner).collect()
     }
 
-    /// Asks a running job to stop. False when there is no such job.
-    pub fn stop(&self, id: &str) -> bool {
+    /// Asks a running job of `owner` to stop. False when there is no such job.
+    pub fn stop(&self, id: &str, owner: &str) -> bool {
         let list = self.list.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(job) = list.iter().find(|job| job.view.lock().is_ok_and(|v| v.id == id)) else { return false };
+        let Some(job) = list.iter().find(|job| job.view.lock().is_ok_and(|v| v.id == id && v.owner == owner)) else { return false };
         job.stop.store(true, Ordering::Relaxed);
         true
     }
@@ -386,7 +391,7 @@ mod tests {
 
     fn wait_for(jobs: &Jobs, id: &str) -> JobView {
         for _ in 0..500 {
-            let view = jobs.list().into_iter().find(|v| v.id == id).unwrap();
+            let view = jobs.list("owner").into_iter().find(|v| v.id == id).unwrap();
             if view.state != RUNNING {
                 return view;
             }
@@ -406,7 +411,7 @@ mod tests {
         std::fs::write(dir.join("to/one.txt"), b"already here").unwrap();
 
         let jobs = Jobs::default();
-        let started = jobs.copy(vec![dir.join("from/album"), dir.join("from/one.txt")], dir.join("to"));
+        let started = jobs.copy(vec![dir.join("from/album"), dir.join("from/one.txt")], dir.join("to"), "owner");
         assert_eq!((started.name.as_str(), started.to.as_str(), started.state), ("2 items", "to", RUNNING));
         let ended = wait_for(&jobs, &started.id);
         assert_eq!((ended.state, ended.files, ended.files_total, ended.bytes, ended.bytes_total), (DONE, 3, 3, 3008, 3008));
@@ -424,12 +429,12 @@ mod tests {
         std::fs::write(dir.join("from/a.txt"), b"a").unwrap();
         let jobs = Jobs::default();
         // The folder to copy into is not there.
-        let started = jobs.copy(vec![dir.join("from/a.txt")], dir.join("nowhere"));
+        let started = jobs.copy(vec![dir.join("from/a.txt")], dir.join("nowhere"), "owner");
         let ended = wait_for(&jobs, &started.id);
         assert_eq!(ended.state, FAILED);
         assert!(ended.error.starts_with("a.txt could not be copied"), "{}", ended.error);
         assert!(!dir.join("nowhere").exists());
-        assert!(!jobs.stop("no-such-job"));
+        assert!(!jobs.stop("no-such-job", "owner"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

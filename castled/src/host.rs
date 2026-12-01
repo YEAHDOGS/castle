@@ -156,6 +156,9 @@ pub struct Host {
     /// The vault, and its private folder, as the system resolves them.
     vault: PathBuf,
     keep_out: PathBuf,
+    /// The vault's People folder: each person's private space, opened only through the
+    /// vault's own calls, where the box knows who is asking. Never from here.
+    people: PathBuf,
     /// One list of names per drive that has been searched (see `search`).
     names: Arc<Mutex<HashMap<PathBuf, Names>>>,
     rules: Arc<Rules>,
@@ -285,7 +288,8 @@ impl Host {
         let vault = vault.canonicalize().unwrap_or_else(|_| vault.to_path_buf());
         let keep_out = crate::plain_path(&vault.join(crate::META_DIR));
         let stars = std::fs::read(keep_out.join(STARS_FILE)).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
-        Self { keep_out, vault: crate::plain_path(&vault), names: Arc::default(), rules, stars: Mutex::new(stars) }
+        let people = crate::plain_path(&vault.join("People"));
+        Self { keep_out, people, vault: crate::plain_path(&vault), names: Arc::default(), rules, stars: Mutex::new(stars) }
     }
 
     /// The vault's folder on this computer, so "../" from My Drive lands beside it.
@@ -320,6 +324,9 @@ impl Host {
     fn guard(&self, path: &Path) -> ApiResult<()> {
         if is_within(path, &self.keep_out) || is_within(&Self::real(path), &self.keep_out) {
             return Err(refused("Castle's own private folder cannot be opened from here."));
+        }
+        if is_within(path, &self.people) || is_within(&Self::real(path), &self.people) {
+            return Err(refused("People's own spaces open only from My Drive, by the person whose they are."));
         }
         Ok(())
     }
@@ -470,6 +477,7 @@ impl Host {
             return Ok(Found { ready: true, names: list.len(), more: false, results: Vec::new() });
         }
         let found = matching(&list, under, &words);
+        let found: Vec<_> = found.into_iter().filter(|n| self.guard(&n.path).is_ok()).collect();
         let results = found.iter().take(MAX_FOUND).filter_map(|n| std::fs::symlink_metadata(&n.path).ok().map(|meta| self.node(&n.path, &meta, None))).collect();
         Ok(Found { ready: true, names: list.len(), more: found.len() > MAX_FOUND, results })
     }
