@@ -15,6 +15,7 @@
 //!     never leaves half a file where a whole one is expected.
 
 mod access;
+mod activity;
 mod ai;
 mod arcade;
 mod bucket;
@@ -52,6 +53,7 @@ mod stream;
 mod system;
 mod theater;
 mod wiki;
+mod writers;
 
 use std::{
     collections::BTreeSet,
@@ -3981,6 +3983,8 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/host/inventory", get(host_inventory))
         .route("/host/inventory/report", get(host_inventory_report))
         .route("/host/console", get(host_console))
+        .route("/host/activity", get(activity::snapshot))
+        .route("/host/activity/writers", get(activity::writers))
         .route("/host/terminal/open", post(host_terminal_open))
         .route("/host/screen/open", post(host_screen_open))
         .route("/host/relay/out", get(host_relay_out))
@@ -4180,6 +4184,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // connection (see console.rs). Nothing else of the daemon starts.
     if std::env::args().nth(1).as_deref() == Some("console") {
         std::process::exit(console::serve());
+    }
+    // `castled activity`: which programs are using the disks, run by systemd as root once per
+    // connection (see writers.rs). It answers one report and exits.
+    if std::env::args().nth(1).as_deref() == Some("activity") {
+        std::process::exit(writers::serve());
     }
     let mut cfg = config();
     // A vault chosen from the app (Settings > Storage) wins over the one named at start.
