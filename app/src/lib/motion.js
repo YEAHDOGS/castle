@@ -30,6 +30,12 @@ export function viewSwap(dir = 1) {
   return { duration: DUR.UI, easing: expoOut, x: 28 * dir, opacity: 0 };
 }
 
+/** The view leaving as another arrives: a short slide the other way and a fade. */
+export function viewSwapOut(dir = 1) {
+  if (reducedMotion()) return { duration: 0 };
+  return { duration: DUR.HOVER, easing: expoOut, x: -16 * dir, opacity: 0 };
+}
+
 /** Pop transition: context menus, dropdowns, toasts. */
 export function pop() {
   if (reducedMotion()) return { duration: 0 };

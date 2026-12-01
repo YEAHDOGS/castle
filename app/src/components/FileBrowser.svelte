@@ -1,5 +1,6 @@
 <!-- FileBrowser: grid/list, selection, inline rename, drag-drop upload.
-     Keyed by view+folder so folder drill-ins play a directional view-swap.
+     Keyed by view+folder+grid/list so opening a folder and going up slide opposite ways
+     (the old view slides out as the new one comes in) and grid/list crossfade.
 
      With a mouse: a click picks, a double click opens, a right click is the menu.
      With a finger: a tap opens, and a long press starts picking; after that every tap adds
@@ -14,7 +15,7 @@
   import { store } from '../lib/store.svelte.js';
   import { handleDriveKey } from '../lib/keys.js';
   import { fmtSize, fmtDate } from '../lib/format.js';
-  import { itemIn, viewSwap, expoOut, reducedMotion } from '../lib/motion.js';
+  import { itemIn, viewSwap, viewSwapOut, expoOut, reducedMotion } from '../lib/motion.js';
 
   let root = $state(null);
   let renameInput = $state(null);
@@ -46,7 +47,19 @@
     return File;
   }
 
-  const viewKey = $derived(`${store.view}:${store.cwd.id}:${store.query}`);
+  const folderKey = $derived(`${store.view}:${store.cwd.id}:${store.query}`);
+  const viewKey = $derived(`${folderKey}:${store.viewMode}`);
+
+  // Which way the view moves: into a folder slides left, going up slides right, and
+  // switching between grid and list in the same folder only crossfades (0).
+  let shownFolder = folderKey;
+  const swapDir = $derived.by(() => {
+    const key = folderKey;
+    void store.viewMode;
+    const dir = key === shownFolder ? 0 : store.slideDir;
+    shownFolder = key;
+    return dir;
+  });
 
   // ---- drag & drop upload ----
   function onDragEnter(e) {
@@ -180,8 +193,11 @@
   aria-label="Files"
   aria-multiselectable="true"
 >
+  <!-- The old view and the new one share one grid cell, so the old one can leave while
+       the new one arrives without the page jumping. -->
+  <div class="grid">
   {#key viewKey}
-    <div in:fly={viewSwap(store.slideDir)}>
+    <div class="min-w-0" style="grid-area: 1 / 1" in:fly={viewSwap(swapDir)} out:fly={viewSwapOut(swapDir)}>
       {#if store.items.length === 0}
         {#if store.canClimb}
           <div class="mb-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">
@@ -359,6 +375,7 @@
       {/if}
     </div>
   {/key}
+  </div>
 
   <!-- drop overlay -->
   {#if store.dragDepth > 0}
