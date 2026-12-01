@@ -207,7 +207,7 @@
   }
   .guide :global(.guide-script) {
     margin: 0 0 1rem;
-    border: 1px solid rgba(255, 106, 0, 0.35);
+    border: 1px solid color-mix(in srgb, var(--color-chiral) 35%, transparent);
   }
   .guide :global(.guide-script pre) {
     margin: 0;
@@ -218,7 +218,7 @@
     align-items: center;
     gap: 0.75rem;
     padding: 0.35rem 0.5rem 0.35rem 1rem;
-    border-bottom: 1px solid rgba(255, 106, 0, 0.25);
+    border-bottom: 1px solid color-mix(in srgb, var(--color-chiral) 25%, transparent);
     background: var(--color-chiral-dim);
     font-family: var(--font-mono2);
     font-size: 10px;
@@ -229,14 +229,14 @@
     flex: 1;
   }
   .guide :global(.guide-script-bar button) {
-    border: 1px solid rgba(255, 106, 0, 0.6);
+    border: 1px solid color-mix(in srgb, var(--color-chiral) 60%, transparent);
     padding: 0.3rem 0.6rem;
     color: #fff;
     letter-spacing: 0.14em;
     cursor: pointer;
   }
   .guide :global(.guide-script-bar button:hover) {
-    background: rgba(255, 106, 0, 0.25);
+    background: color-mix(in srgb, var(--color-chiral) 25%, transparent);
   }
   .guide.no-try :global(.guide-script-bar button) {
     display: none;

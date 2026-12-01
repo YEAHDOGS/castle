@@ -224,7 +224,7 @@
               class="expo t-hover group relative cursor-pointer border bg-white/[0.02] transition-all
                 {selected ? 'border-chiral/70 bg-chiral-dim/40' : 'border-hairline hover:border-white/20 hover:bg-white/[0.04]'}
                 {focused ? 'hud-focus' : ''} {node.hidden ? 'opacity-55' : ''}"
-              style={selected ? 'box-shadow: 0 0 18px rgba(255,106,0,.18)' : ''}
+              style={selected ? 'box-shadow: 0 0 18px color-mix(in srgb, var(--color-chiral) 18%, transparent)' : ''}
             >
               <!-- thumb -->
               <div class="relative aspect-[16/10] overflow-hidden border-b border-hairline-faint bg-black/40">

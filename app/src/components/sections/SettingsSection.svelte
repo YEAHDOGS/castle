@@ -13,6 +13,7 @@
   import { SETTING_GROUPS, SETTINGS, defaultsFor } from '../../lib/settings.js';
   import SectionFrame from '../SectionFrame.svelte';
   import { tour } from '../tour/tour.svelte.js';
+  import { THEMES, COLOR_PARTS, currentTheme, customColors, themeColors, pickTheme, setColor } from '../../lib/theme.svelte.js';
   import madeByDogs from '../../assets/made-by-dogs-sticker.webp';
 
   const BOX_PORT_FALLBACK = '8787';
@@ -280,6 +281,55 @@
         {/if}
       </section>
     {:else if group === 'look'}
+      {@const theme = currentTheme()}
+      {@const colors = themeColors()}
+      {@const changed = customColors()}
+      <section class="glass mb-4 p-4" aria-label="Theme">
+        <div class="flex flex-wrap items-baseline gap-x-3">
+          <p class="text-[14px] font-semibold text-white">Theme</p>
+          <p class="micro text-bridge">THIS DEVICE</p>
+        </div>
+        <p class="mt-0.5 text-[12px] leading-relaxed text-text-dim">Pick one, then change any of its colours. The whole app follows at once.</p>
+        <div class="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-7" role="radiogroup" aria-label="Ready-made themes">
+          {#each THEMES as t (t.id)}
+            {@const on = t.id === theme.id}
+            <button
+              class="expo t-hover flex flex-col gap-2 border p-2.5 text-left transition-colors {on ? 'border-chiral' : 'border-hairline hover:border-white/25'}"
+              style="background: {t.colors.ground}"
+              role="radio"
+              aria-checked={on}
+              onclick={() => pickTheme(t.id)}
+            >
+              <span class="flex gap-1" aria-hidden="true">
+                <span class="h-4 w-4 rounded-full" style="background: {t.colors.accent}"></span>
+                <span class="h-4 w-4 rounded-full" style="background: {t.colors.second}"></span>
+                <span class="h-4 w-4 rounded-full border border-white/15" style="background: {t.colors.panel}"></span>
+              </span>
+              <span class="micro text-white">{t.name.toUpperCase()}{on && Object.keys(changed).length ? ' · CHANGED' : ''}</span>
+            </button>
+          {/each}
+        </div>
+        <ul class="mt-3 grid gap-2 sm:grid-cols-2">
+          {#each COLOR_PARTS as part (part.id)}
+            <li class="flex items-center gap-3 border border-hairline p-2.5">
+              <input
+                type="color"
+                class="h-9 w-12 shrink-0 cursor-pointer border border-hairline bg-transparent p-0.5"
+                value={colors[part.id]}
+                oninput={(e) => setColor(part.id, e.currentTarget.value)}
+                aria-label={part.label}
+              />
+              <div class="min-w-0 flex-1">
+                <p class="text-[13px] font-semibold text-white">{part.label}</p>
+                <p class="truncate text-[11px] text-text-faint">{part.help}</p>
+              </div>
+              {#if changed[part.id]}
+                <button class="micro expo t-hover shrink-0 px-2 py-1 text-text-dim hover:text-white" onclick={() => setColor(part.id, null)} title="Back to {theme.name}'s own colour">RESET</button>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      </section>
       <section class="glass mb-4 flex flex-wrap items-center gap-x-4 gap-y-3 p-4">
         <div class="min-w-[12rem] flex-1">
           <p class="text-[14px] font-semibold text-white">The tutorial</p>

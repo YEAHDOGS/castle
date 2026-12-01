@@ -13,9 +13,9 @@
   --color-hairline: rgba(255, 255, 255, 0.08);
   --color-hairline-faint: rgba(255, 255, 255, 0.05);
   --color-chiral: #ff6a00;
-  --color-chiral-dim: rgba(255, 106, 0, 0.14);
+  --color-chiral-dim: color-mix(in srgb, var(--color-chiral) 14%, transparent);
   --color-bridge: #00d7ff;
-  --color-bridge-dim: rgba(0, 215, 255, 0.12);
+  --color-bridge-dim: color-mix(in srgb, var(--color-bridge) 12%, transparent);
   --color-text-dim: rgba(255, 255, 255, 0.55);
   --color-text-faint: rgba(255, 255, 255, 0.38);
   --color-violet: #a78bfa; /* third person tone in the people menu */
@@ -41,7 +41,7 @@ body {
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   /* faint ambient top-glow over the void — background moves, content doesn't */
-  background-image: radial-gradient(circle at 50% -10%, rgba(255, 106, 0, 0.07), transparent 55%);
+  background-image: radial-gradient(circle at 50% -10%, color-mix(in srgb, var(--color-chiral) 7%, transparent), transparent 55%);
   background-attachment: fixed;
 }
 
@@ -123,19 +123,19 @@ html.showcase { --strip: calc(3rem + env(safe-area-inset-bottom)); }
 
 /* ---- breathing glow for drag-over / live states (opacity+shadow only) ---- */
 @keyframes hud-breathe {
-  0%, 100% { box-shadow: 0 0 0 1px var(--color-chiral), 0 0 24px rgba(255, 106, 0, 0.25); }
-  50% { box-shadow: 0 0 0 1px var(--color-chiral), 0 0 44px rgba(255, 106, 0, 0.45); }
+  0%, 100% { box-shadow: 0 0 0 1px var(--color-chiral), 0 0 24px color-mix(in srgb, var(--color-chiral) 25%, transparent); }
+  50% { box-shadow: 0 0 0 1px var(--color-chiral), 0 0 44px color-mix(in srgb, var(--color-chiral) 45%, transparent); }
 }
 .hud-breathe { animation: hud-breathe 1.6s var(--ease-expo) infinite; }
 
 /* ---- the selection cursor: unmistakable animated HUD focus ring ---- */
 @keyframes focus-pulse {
-  0%, 100% { box-shadow: 0 0 0 2px var(--color-bridge), 0 0 14px rgba(0, 215, 255, 0.35); }
-  50% { box-shadow: 0 0 0 2px var(--color-bridge), 0 0 30px rgba(0, 215, 255, 0.7); }
+  0%, 100% { box-shadow: 0 0 0 2px var(--color-bridge), 0 0 14px color-mix(in srgb, var(--color-bridge) 35%, transparent); }
+  50% { box-shadow: 0 0 0 2px var(--color-bridge), 0 0 30px color-mix(in srgb, var(--color-bridge) 70%, transparent); }
 }
 .hud-focus {
   animation: focus-pulse 1.8s var(--ease-expo) infinite;
-  border-color: rgba(0, 215, 255, 0.7) !important;
+  border-color: color-mix(in srgb, var(--color-bridge) 70%, transparent) !important;
 }
 
 /* ---- mono microcopy ----
@@ -174,7 +174,7 @@ html[data-input="pad"] :focus:not([tabindex="-1"]) {
 html[data-input="keys"] .nav-card:focus,
 html[data-input="pad"] .nav-card:focus {
   transform: translateY(-3px) scale(1.03);
-  box-shadow: 0 0 0 1px var(--color-bridge), 0 0 28px rgba(0, 215, 255, 0.35);
+  box-shadow: 0 0 0 1px var(--color-bridge), 0 0 28px color-mix(in srgb, var(--color-bridge) 35%, transparent);
   z-index: 1;
 }
 html[data-input="keys"] .nav-card:focus .nav-reveal,
@@ -190,7 +190,7 @@ html[data-input="pad"] * {
 button, a, [tabindex], input, select { scroll-margin: 16px; }
 
 /* ---- selection ---- */
-::selection { background: rgba(255, 106, 0, 0.4); }
+::selection { background: color-mix(in srgb, var(--color-chiral) 40%, transparent); }
 
 /* ---- reduced motion: still everything, show final state ---- */
 @media (prefers-reduced-motion: reduce) {

@@ -217,7 +217,7 @@
           {:else}
             <div class="mx-4 mt-2 grid aspect-[2/1.15] place-items-center border border-hairline-faint">
               <div class="text-center">
-                <span class="mx-auto block h-10 w-10 rounded-full {node.present ? 'bg-chiral shadow-[0_0_30px_rgba(255,106,0,0.6)]' : 'border border-hairline'}"></span>
+                <span class="mx-auto block h-10 w-10 rounded-full {node.present ? 'bg-chiral shadow-[0_0_30px_color-mix(in_srgb,_var(--color-chiral)_60%,_transparent)]' : 'border border-hairline'}"></span>
                 <p class="micro mt-3 {node.present ? 'text-chiral' : 'text-text-faint'}">{node.online ? (node.present ? 'SOMEONE HERE' : 'NOBODY') : 'NOT REPORTING'}</p>
               </div>
             </div>

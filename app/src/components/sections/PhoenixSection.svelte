@@ -375,7 +375,7 @@
             {@const off = !cleanable(item)}
             <li class="border-b border-hairline-faint last:border-b-0">
               <div class="flex items-center gap-3 px-3 py-2.5">
-                <input type="checkbox" class="h-4 w-4 shrink-0 accent-[#ff6a00] disabled:opacity-30" bind:checked={picked[item.id]} disabled={off} aria-label={`Delete ${item.name}`} />
+                <input type="checkbox" class="h-4 w-4 shrink-0 accent-chiral disabled:opacity-30" bind:checked={picked[item.id]} disabled={off} aria-label={`Delete ${item.name}`} />
                 <button class="flex min-w-0 flex-1 items-center gap-2 text-left" onclick={() => (opened[item.id] = !opened[item.id])} aria-expanded={!!opened[item.id]}>
                   <span class="min-w-0 truncate text-[14px] {off ? 'text-text-dim' : 'text-white'}">{item.name}</span>
                   {@render riskTag(item.risk)}
@@ -535,7 +535,7 @@
       {#if setup.harden?.options?.length}
         <section class="mb-6 border border-hairline p-4">
           <label class="flex cursor-pointer items-start gap-3">
-            <input type="checkbox" class="mt-0.5 h-4 w-4 shrink-0 accent-[#ff6a00]" bind:checked={harden.enabled} onchange={() => { dirty = true; showHarden = harden.enabled; }} />
+            <input type="checkbox" class="mt-0.5 h-4 w-4 shrink-0 accent-chiral" bind:checked={harden.enabled} onchange={() => { dirty = true; showHarden = harden.enabled; }} />
             <span class="min-w-0">
               <span class="flex items-center gap-2 text-[14px] text-white"><ShieldCheck class="h-4 w-4 text-text-dim" />Also harden Windows</span>
               <span class="mt-1 block max-w-2xl text-[13px] leading-relaxed text-text-dim">{setup.harden.description}</span>
@@ -553,7 +553,7 @@
                   {#each list as option (option.name)}
                     <li>
                       <label class="flex cursor-pointer items-start gap-3 py-1.5">
-                        <input type="checkbox" class="mt-0.5 h-4 w-4 shrink-0 accent-[#ff6a00]" checked={hardenOn(option)} onchange={(e) => { harden.chosen[option.name] = e.currentTarget.checked; dirty = true; }} />
+                        <input type="checkbox" class="mt-0.5 h-4 w-4 shrink-0 accent-chiral" checked={hardenOn(option)} onchange={(e) => { harden.chosen[option.name] = e.currentTarget.checked; dirty = true; }} />
                         <span class="min-w-0">
                           <span class="flex flex-wrap items-center gap-2 text-[13.5px] text-white">{option.label}{@render riskTag(option.risk)}</span>
                           <span class="block text-[12px] leading-relaxed text-text-dim">{option.why}</span>
