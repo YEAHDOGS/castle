@@ -10,7 +10,7 @@ import { luhn, guessNetwork, digitsOf, daysUntil, expiryDays, today } from './wa
 const DAY = 24 * 60 * 60 * 1000;
 const DEBT = ['credit', 'loan'];
 const TRANSFERS = 'Transfers';
-const SECRET_FIELDS = ['number', 'cvc', 'password', 'secret', 'text'];
+const SECRET_FIELDS = ['number', 'cvc', 'password', 'totp', 'secret', 'text'];
 
 const ymd = (date) => today(date);
 const daysFrom = (n, from = new Date()) => {
@@ -80,7 +80,7 @@ function buildItems(now) {
     { id: 'c1', kind: 'card', label: 'Everyday Visa', colour: '#1e3a8a', network: 'visa', number: '4111111111111111', last4: '1111', expiry: exp(later), cvc: '123', nameOnCard: 'ALEX SAMPLE', postcode: '00000', notes: 'The one for groceries.', created: t - 400 * DAY, updated: t - 20 * DAY },
     { id: 'c2', kind: 'card', label: 'Travel Mastercard', colour: '#7c2d12', network: 'mastercard', number: '5555555555554444', last4: '4444', expiry: exp(soon), cvc: '321', nameOnCard: 'ALEX SAMPLE', postcode: '00000', notes: 'Renewal card is in the mail.', created: t - 900 * DAY, updated: t - 90 * DAY },
     { id: 'c3', kind: 'card', label: 'Store card', colour: '#065f46', network: 'amex', number: '', last4: '0005', expiry: exp(later), cvc: '', nameOnCard: '', postcode: '', notes: 'Only the last four are kept.', created: t - 200 * DAY, updated: t - 200 * DAY },
-    { id: 'l1', kind: 'login', label: 'Example Bank', site: 'examplebank.example', address: 'https://examplebank.example/login', username: 'alex.sample', password: 'Tide-Lantern-42-Orbit', notes: '', created: t - 300 * DAY, updated: t - 30 * DAY },
+    { id: 'l1', kind: 'login', label: 'Example Bank', site: 'examplebank.example', address: 'https://examplebank.example/login', username: 'alex.sample', password: 'Tide-Lantern-42-Orbit', totp: 'JBSWY3DPEHPK3PXP', notes: '', created: t - 300 * DAY, updated: t - 30 * DAY },
     { id: 'l2', kind: 'login', label: 'Sample Credit Union', site: 'samplecu.example', address: 'https://samplecu.example', username: 'asample', password: 'q7#Rk2!vNw9pLm', notes: 'Security question answer: a made-up word.', created: t - 250 * DAY, updated: t - 250 * DAY },
     { id: 'l3', kind: 'login', label: 'Streamflix', site: 'streamflix.example', address: 'https://streamflix.example', username: 'alex@example.com', password: 'popcorn-Comet-88', notes: '', created: t - 100 * DAY, updated: t - 100 * DAY },
     { id: 'k1', kind: 'key', label: 'Payments test key', keyKind: 'api', secret: 'sk_test_EXAMPLE0000000000000000000000', notes: 'Test mode only.', created: t - 60 * DAY, updated: t - 60 * DAY },
@@ -295,6 +295,15 @@ export class DemoWallet {
     const i = this.items.find((x) => x.id === id);
     if (!i) return fail('That is not in your wallet');
     return { ...this.#listed(i), nameOnCard: i.nameOnCard || '', postcode: i.postcode || '', address: i.address || '', username: i.username || '', notes: i.notes || '', created: i.created };
+  }
+
+  /** The demo has no secrets to work codes out from: a made-up code that changes every 30 seconds. */
+  async walletCode(id) {
+    const item = this.items.find((x) => x.id === id);
+    if (!item?.totp) return fail('This login has no authenticator secret');
+    const now = Math.floor(Date.now() / 1000);
+    const step = Math.floor(now / 30);
+    return { code: String((step * 7919 + 104729) % 1000000).padStart(6, '0'), secondsLeft: 30 - (now % 30), period: 30 };
   }
 
   async walletReveal(id, field) {

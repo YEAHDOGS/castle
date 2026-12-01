@@ -53,6 +53,7 @@ mod steam;
 mod stream;
 mod system;
 mod theater;
+mod totp;
 mod wallet;
 mod wiki;
 mod writers;

@@ -13,7 +13,7 @@
 
   const COLOURS = ['#1e3a8a', '#7c2d12', '#065f46', '#581c87', '#831843', '#334155', '#713f12', '#0e7490'];
   const TITLES = { card: 'card', login: 'login', key: 'key', note: 'note' };
-  const SECRETS = { card: ['number', 'cvc'], login: ['password'], key: ['secret'], note: ['text'] };
+  const SECRETS = { card: ['number', 'cvc'], login: ['password', 'totp'], key: ['secret'], note: ['text'] };
 
   // The form starts from the item as it was when the editor opened; it does not follow later changes.
   const start = () => ({
@@ -34,7 +34,7 @@
   const { kind: k, ...initial } = start();
   let form = $state(initial);
   // What was typed into each secret box; '' with `cleared` set means remove it.
-  let secret = $state({ number: '', cvc: '', password: '', secret: '', text: '' });
+  let secret = $state({ number: '', cvc: '', password: '', totp: '', secret: '', text: '' });
   let cleared = $state({});
   let showPassword = $state(false);
   let saving = $state(false);
@@ -192,6 +192,12 @@
         </div>
         <p class="mt-2 text-[11px] text-text-faint">Made on this device with its secure random. Look-alike letters are left out.</p>
       </div>
+      <label class="block">
+        <span class={LABEL}>AUTHENTICATOR SECRET (OPTIONAL)</span>
+        <input class="{INPUT} font-mono" type="password" bind:value={secret.totp} maxlength="1000" autocomplete="off" spellcheck="false" placeholder={has('totp') ? '••••••••' : 'JBSW Y3DP EHPK 3PXP'} />
+        <span class="mt-1 block text-[12px] leading-relaxed text-text-faint">When a site sets up two-step sign-in, it shows a QR code and a line of letters under it ("can't scan?"). Paste those letters, or the otpauth:// link, and the wallet shows the six-digit code an authenticator app would.</span>
+        {@render keptHint('totp')}
+      </label>
     {:else if k === 'key'}
       <label class="block">
         <span class={LABEL}>WHAT KIND</span>

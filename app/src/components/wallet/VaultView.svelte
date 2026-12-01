@@ -11,6 +11,7 @@
   import { NETWORKS, expiryDays } from '../../lib/wallet.js';
   import CardFace from './CardFace.svelte';
   import SecretField from './SecretField.svelte';
+  import OneTimeCode from './OneTimeCode.svelte';
   import ItemEditor from './ItemEditor.svelte';
   import Sheet from './Sheet.svelte';
   import { INPUT, BTN, CHIP, CHIP_ON, CHIP_OFF, KEY_KINDS, kindWord } from './ui.js';
@@ -172,6 +173,7 @@
         {@render plain('ADDRESS', open.address)}
         {@render plain('USERNAME', open.username)}
         {#if open.has.password}<SecretField {source} id={open.id} field="password" label="PASSWORD" />{/if}
+        {#if open.has.totp}<OneTimeCode {source} id={open.id} />{/if}
       {:else if open.kind === 'key'}
         {@render plain('KIND', kindWord(KEY_KINDS, open.keyKind))}
         {#if open.has.secret}<SecretField {source} id={open.id} field="secret" label="THE KEY" multiline />{/if}

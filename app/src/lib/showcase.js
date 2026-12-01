@@ -61,7 +61,7 @@ const READS = new Set([
   // Deployments in the Automation Stable (starting, confirming and saving are refused)
   'deployments', 'deploymentCatalog', 'deploymentRuns', 'deploymentRun', 'docked',
   // Wallet (a reveal shows a made-up secret; nothing is saved)
-  'walletOverview', 'walletItems', 'walletItem', 'walletReveal', 'walletMoney', 'walletTransactions', 'walletBalances', 'walletRules',
+  'walletOverview', 'walletItems', 'walletItem', 'walletReveal', 'walletCode', 'walletMoney', 'walletTransactions', 'walletBalances', 'walletRules',
   'walletReceipts', 'walletCoupons', 'walletFile', 'walletImportPreview',
 ]);
 

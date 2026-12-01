@@ -1774,6 +1774,8 @@ export class HttpAdapter extends StorageAdapter {
   async walletDelete(id) { await this.post('/wallet/item/delete', { id }); }
   /** One secret field of one item or coupon: { value }. */
   async walletReveal(id, field) { return (await this.post('/wallet/reveal', { id, field })).json(); }
+  /** A login's one-time code now, worked out on the box: { code, secondsLeft, period }. */
+  async walletCode(id) { return (await this.post('/wallet/code', { id })).json(); }
   async walletMoney(month = '') { return (await this.call(`/wallet/money${month ? `?month=${encodeURIComponent(month)}` : ''}`)).json(); }
   async walletTransactions(account = '', month = '') {
     return (await this.call(`/wallet/transactions?account=${encodeURIComponent(account)}&month=${encodeURIComponent(month)}`)).json();

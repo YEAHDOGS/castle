@@ -390,3 +390,46 @@ async fn receipts_link_to_the_matching_transaction_and_keep_their_picture_sealed
     assert_eq!(std::fs::read_dir(dir_of(&st.root, "owner").unwrap().join(FILES_DIR)).unwrap().count(), 0);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_gives_its_one_time_code_and_its_secret_stays_sealed() {
+    const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    let root = scratch();
+    let st = test_box(&root);
+    st.people.set_password(people::OWNER, "", "owner-password-1").unwrap();
+    let me = sign_in(&st, "owner", "owner-password-1").await;
+    // Something that is not a secret is refused when saved.
+    let bad = call(&st, "POST", "/wallet/item/save", &me, Some(json!({ "kind": "login", "label": "Example Bank", "totp": "hunter2!" }))).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    let login = call(&st, "POST", "/wallet/item/save", &me, Some(json!({ "kind": "login", "label": "Example Bank", "totp": format!("otpauth://totp/Example:me?secret={SECRET}&issuer=Example") }))).await;
+    assert_eq!(login.status, StatusCode::OK, "{}", login.text);
+    assert_eq!(login.body["has"]["totp"], true);
+    let id = login.body["id"].as_str().unwrap().to_string();
+
+    // The code is what any authenticator app shows now.
+    let got = call(&st, "POST", "/wallet/code", &me, Some(json!({ "id": id }))).await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.text);
+    assert_eq!(got.cache, "no-store");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let secret = crate::totp::parse(SECRET).unwrap();
+    let code = got.body["code"].as_str().unwrap();
+    // The 30-second step may turn between the call and this line: either side is right.
+    assert!([crate::totp::code(&secret, now).0, crate::totp::code(&secret, now - 1).0].contains(&code.to_string()), "{code}");
+    assert_eq!(code.len(), 6);
+    let left = got.body["secondsLeft"].as_u64().unwrap();
+    assert!((1..=30).contains(&left));
+    assert!(!got.text.contains(SECRET));
+
+    // The secret itself comes out only when asked for on purpose, and is never on disk as text.
+    assert!(call(&st, "POST", "/wallet/reveal", &me, Some(json!({ "id": id, "field": "totp" }))).await.body["value"].as_str().unwrap().contains(SECRET));
+    let mut files = Vec::new();
+    all_files(&st.root, &mut files);
+    assert!(!files.iter().any(|(_, b)| holds(b, SECRET)), "the secret is on disk as plain text");
+
+    // A login with no secret, and removing one.
+    let plain = call(&st, "POST", "/wallet/item/save", &me, Some(json!({ "kind": "login", "label": "Example Shop" }))).await.body["id"].as_str().unwrap().to_string();
+    assert_eq!(call(&st, "POST", "/wallet/code", &me, Some(json!({ "id": plain }))).await.status, StatusCode::NOT_FOUND);
+    call(&st, "POST", "/wallet/item/save", &me, Some(json!({ "id": id, "kind": "login", "label": "Example Bank", "totp": "" }))).await;
+    assert_eq!(call(&st, "POST", "/wallet/code", &me, Some(json!({ "id": id }))).await.status, StatusCode::NOT_FOUND);
+    std::fs::remove_dir_all(root).unwrap();
+}

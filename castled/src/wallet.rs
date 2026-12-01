@@ -83,8 +83,8 @@ pub const NOT_SET_UP: &str = "wallet locked: your private space is not set up ye
 const DOES_NOT_OPEN: &str = "your wallet does not open with your key";
 
 /// The calls a member may make: their own wallet's, every one of them (main.rs, `member_may_call`).
-pub const CALLS: [&str; 27] = [
-    "/wallet", "/wallet/items", "/wallet/item", "/wallet/item/save", "/wallet/item/delete", "/wallet/reveal",
+pub const CALLS: [&str; 28] = [
+    "/wallet", "/wallet/items", "/wallet/item", "/wallet/item/save", "/wallet/item/delete", "/wallet/reveal", "/wallet/code",
     "/wallet/money", "/wallet/transactions", "/wallet/account/save", "/wallet/account/delete", "/wallet/balances",
     "/wallet/balance/add", "/wallet/balance/delete", "/wallet/import/preview", "/wallet/import", "/wallet/txn/category",
     "/wallet/rules", "/wallet/subscription/dismiss", "/wallet/receipts", "/wallet/receipt/save", "/wallet/receipt/delete",
@@ -105,7 +105,7 @@ static WRITING: Mutex<()> = Mutex::new(());
 // What is kept
 // ---------------------------------------------------------------------------------------
 
-/// A card, login, key or note. Secret fields: number, cvc, password, secret, text.
+/// A card, login, key or note. Secret fields: number, cvc, password, totp, secret, text.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct Item {
@@ -127,6 +127,8 @@ struct Item {
     address: String,
     username: String,
     password: String,
+    /// A login's authenticator secret (base32, or the whole otpauth:// link): see totp.rs.
+    totp: String,
     key_kind: String,
     secret: String,
     text: String,
@@ -468,7 +470,7 @@ fn item_hint(i: &Item) -> Value {
     json!({
         "id": i.id, "kind": i.kind, "label": i.label, "colour": i.colour, "network": i.network, "last4": i.last4, "expiry": i.expiry,
         "site": i.site, "keyKind": i.key_kind, "updated": i.updated,
-        "has": { "number": !i.number.is_empty(), "cvc": !i.cvc.is_empty(), "password": !i.password.is_empty(), "secret": !i.secret.is_empty(), "text": !i.text.is_empty() },
+        "has": { "number": !i.number.is_empty(), "cvc": !i.cvc.is_empty(), "password": !i.password.is_empty(), "totp": !i.totp.is_empty(), "secret": !i.secret.is_empty(), "text": !i.text.is_empty() },
     })
 }
 
@@ -505,6 +507,7 @@ struct ItemBody {
     number: Option<String>,
     cvc: Option<String>,
     password: Option<String>,
+    totp: Option<String>,
     secret: Option<String>,
     text: Option<String>,
 }
@@ -555,6 +558,13 @@ fn apply_item(item: &mut Item, b: ItemBody) -> ApiResult<()> {
             item.username = text(&b.username, 200, "the username")?;
             if let Some(password) = b.password {
                 item.password = secret(&password, 1000, "the password")?;
+            }
+            if let Some(code) = b.totp {
+                let code = secret(code.trim(), 1000, "the authenticator secret")?;
+                if !code.is_empty() && crate::totp::parse(&code).is_none() {
+                    return Err(bad("that is not an authenticator secret: paste the letters under the site's QR code, or its otpauth:// link"));
+                }
+                item.totp = code;
             }
         }
         "key" => {
@@ -670,6 +680,7 @@ async fn reveal(State(st): State<Shared>, Extension(who): Extension<Who>, raw: B
                 ("card", "number") => &i.number,
                 ("card", "cvc") => &i.cvc,
                 ("login", "password") => &i.password,
+                ("login", "totp") => &i.totp,
                 ("key", "secret") => &i.secret,
                 ("note", "text") => &i.text,
                 _ => return Err(bad("that item has no such secret")),
@@ -686,6 +697,22 @@ async fn reveal(State(st): State<Shared>, Extension(who): Extension<Who>, raw: B
             return Err(ApiError(StatusCode::NOT_FOUND, "nothing is stored there".into()));
         }
         Ok(Json(json!({ "value": value })))
+    })
+    .await
+}
+
+/// A login's one-time code right now, worked out on the box from its saved secret (the
+/// secret stays here), with how many seconds it has left.
+async fn code(State(st): State<Shared>, Extension(who): Extension<Who>, raw: Bytes) -> ApiResult<Json<Value>> {
+    let b: IdBody = body(&raw)?;
+    with_wallet(&st, &who, false, move |w, _| {
+        let i = w.items.iter().find(|i| i.id == b.id).ok_or_else(ApiError::not_found)?;
+        if i.totp.is_empty() {
+            return Err(ApiError(StatusCode::NOT_FOUND, "this login has no authenticator secret".into()));
+        }
+        let secret = crate::totp::parse(&i.totp).ok_or_else(|| bad("the saved authenticator secret cannot be read"))?;
+        let (code, left) = crate::totp::code(&secret, now_ms() / 1000);
+        Ok(Json(json!({ "code": code, "secondsLeft": left, "period": secret.period })))
     })
     .await
 }
@@ -1530,6 +1557,7 @@ pub fn routes() -> Router<Shared> {
         .route("/wallet/item/save", post(item_save))
         .route("/wallet/item/delete", post(item_delete))
         .route("/wallet/reveal", post(reveal))
+        .route("/wallet/code", post(code))
         .route("/wallet/money", get(money_view))
         .route("/wallet/transactions", get(transactions))
         .route("/wallet/account/save", post(account_save))
