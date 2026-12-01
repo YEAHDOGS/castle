@@ -25,7 +25,8 @@ export default defineConfig(({ mode }) => ({
   // When this build was made, for the installed app to tell a newer one from itself (src/lib/update.svelte.js).
   define: { __CASTLE_BUILT__: Date.now(), __CASTLE_BUILD_ID__: Number(process.env.GITHUB_RUN_NUMBER || 0) },
   // Tauri expects a fixed dev port; the web build works on any static host.
-  server: { port: 1420, strictPort: true, watch: { ignored: notWatched } },
+  // The demo reads the box's built-in deployments from castled/deployments (src/lib/demo-deployments.js).
+  server: { port: 1420, strictPort: true, watch: { ignored: notWatched }, fs: { allow: [HERE, path.join(HERE, '..', 'castled', 'deployments')] } },
   build: {
     target: 'esnext',
     outDir: mode === 'showcase' ? 'dist-showcase' : 'dist',
