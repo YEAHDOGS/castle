@@ -1,0 +1,35 @@
+# Security gate: the 20 public attacks
+
+Every DOGS app must survive these before it ships. An item passes when it has a test, or a
+reasoned check written here with the code it rests on. "Not here yet" means Castle has no such
+surface today; the item comes back the day one is added. A failure becomes its own ticket.
+
+Last checked: 2026-11-30, against master 243b79f. Code review only so far: the tests column
+says what still needs a test.
+
+| # | Attack | Castle today | Rests on | Test |
+|---|--------|--------------|----------|------|
+| 1 | HTTP/2 rapid reset | castled has no HTTP/2 in its build (no h2 crate), and listens on 127.0.0.1 only; phones reach it through `tailscale serve` or ssh, which stand in front of it. | `Cargo.lock`, box setup | needed: flood the tailnet address, box stays up |
+| 2 | Over-long names and secrets | No usernames yet. Session secrets are rejected by length before anything else. | `sessions.rs` `check` | needed when people sign in (People first ticket) |
+| 3 | SAML bypass | Not here yet: no SAML or single sign-on. | | |
+| 4 | Unverified email takes an account | Not here yet: no social or email sign-in. | | |
+| 5 | GraphQL alias brute force | Not here yet: no GraphQL. | | |
+| 6 | 2FA code replay | Not here yet: no one-time codes. | | |
+| 7 | Regex that hangs (ReDoS) | castled uses no regex crate. App side: to check. | | needed: list the app's regexes on user input |
+| 8 | JWT algorithm confusion | Not here yet: no JWTs. Sessions are random secrets kept as SHA-256 on the box. | `sessions.rs` | |
+| 9 | Request smuggling | Two servers in a row on the way in: `tailscale serve` or the tunnel's door (Go `httputil`), then castled (hyper). Both are mainstream parsers; whether they agree on CL+TE is not proven yet. | hyper, `tunnel/proxy.go` | needed: CL+TE probes at the box and the door |
+| 10 | Cache poisoning | Box answers carry `no-store`; castle.dogs.red is a static site with no per-request pages. | `main.rs` `harden` | needed: hostile X-Forwarded-Host, then a clean fetch |
+| 11 | Spoofed IP header | Pass: castled never reads X-Forwarded-For or X-Real-IP. The one use of an address (Steam cache counts) is the socket's own peer. | `steam.rs` `serve` | needed: forged header changes nothing (cheap) |
+| 12 | Views that skip per-person rules | Not here yet: one owner, no per-person rows. Comes with People first. | | needed with People first |
+| 13 | Predictable tokens | Pass: box token, sessions, download and play tickets, presence keys, AI keys all come from the operating system's random source (`getrandom`). `Math.random` in the app only shuffles music and makes item ids, never a secret. | `main.rs`, `sessions.rs`, `download.rs`, `theater.rs`, `presence.rs` `random_hex` | |
+| 14 | Timing attacks | Pass: the box token and presence keys are compared in constant time (`subtle`). A session is found by the SHA-256 of what was sent, so its time says nothing about the secret. | `main.rs` auth, `presence.rs`, `sessions.rs` | needed: response time sanity check |
+| 15 | Padding oracle | The vault lock uses AES-256-CBC with HMAC-SHA256 over the ciphertext and checks the HMAC before decrypting, so a tampered file gets one error and no oracle. Moving to AES-GCM is optional. | `os/tools/castle/vault/vault_lock.py` | needed: tampered file gives the one generic error |
+| 16 | Prototype pollution | App: no deep merge of input found. To check: every `JSON.parse` that is spread into an object. | | needed |
+| 17 | Template injection | Not here yet: no template engine on the box. The app renders text through Svelte, which escapes it. | | |
+| 18 | XML external entities | quick-xml never fetches external entities or expands custom ones. Used for S3 bucket listings and contacts import. | `bucket.rs`, `comms.rs` | needed: entity and billion-laughs payloads into both |
+| 19 | WebSocket hijack | Not here yet: castled has no WebSocket. The tunnel passes upgrades and now forwards Origin, so the box can refuse a foreign page when one is added. | `tunnel/proxy.go` | needed with the first WebSocket (VM screens) |
+| 20 | Unicode look-alike accounts | Not here yet: no accounts by name. Comes with People first. | | needed with People first |
+
+## Found while checking
+
+- `os/tools/castle/vault/__pycache__/` holds compiled Python files in git. Harmless, but they should not be there.
