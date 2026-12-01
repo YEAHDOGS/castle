@@ -3681,6 +3681,18 @@ fn private_answer(headers: &mut HeaderMap) {
     headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
 }
 
+/// Every box answer that does not say how long it may be kept is kept nowhere, so no cache
+/// between a device and the box can hand one person's answer to another (security gate 10).
+/// Pictures and media that set their own `private, max-age` keep it: a shared cache may
+/// never keep a private answer either.
+async fn api_private(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    if !res.headers().contains_key(header::CACHE_CONTROL) {
+        private_answer(res.headers_mut());
+    }
+    res
+}
+
 /// The box token, or a session the box still knows. The session is checked here, on the
 /// box, on every request: nothing a device keeps or changes can sign it back in.
 fn caller_of(st: &AppState, given: &str) -> Option<(Caller, Option<space::Key>)> {
@@ -4149,7 +4161,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE])
         .expose_headers([header::CONTENT_RANGE, header::ACCEPT_RANGES, header::CONTENT_LENGTH]);
 
-    let app = Router::new().nest("/api/v1", api);
+    let app = Router::new().nest("/api/v1", api.layer(middleware::from_fn(api_private)));
     let app = match web {
         Some(dir) => {
             let index = dir.join("index.html");
@@ -4415,6 +4427,34 @@ fn stop_everything(st: &AppState) {
 
 #[cfg(test)]
 mod tests {
+    // Security gate 10: a box answer is never left for a shared cache to keep.
+    #[tokio::test]
+    async fn box_answers_are_kept_by_no_cache_unless_they_say_private() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+        let picture = || async {
+            let mut res = Response::new(Body::from("jpeg"));
+            res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+            res
+        };
+        let locked = Router::new()
+            .route("/locked", axum::routing::get(|| async { "secret" }))
+            .route_layer(middleware::from_fn(|_: Request, _: Next| async { StatusCode::UNAUTHORIZED.into_response() }));
+        let api = Router::new().route("/list", axum::routing::get(|| async { "[]" })).route("/thumb", axum::routing::get(picture)).merge(locked);
+        let app = Router::new().nest("/api/v1", api.layer(middleware::from_fn(super::api_private)));
+        let ask = |uri: &str| {
+            Request::builder().uri(uri).header("x-forwarded-host", "evil.example").header(header::HOST, "evil.example").body(Body::empty()).unwrap()
+        };
+        let list = app.clone().oneshot(ask("/api/v1/list")).await.unwrap();
+        assert_eq!(list.headers()[header::CACHE_CONTROL], "no-store");
+        let thumb = app.clone().oneshot(ask("/api/v1/thumb")).await.unwrap();
+        assert_eq!(thumb.headers()[header::CACHE_CONTROL], "private, max-age=3600");
+        // A refusal is not kept either (a call without a token is refused by a route layer).
+        let refused = app.oneshot(ask("/api/v1/locked")).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(refused.headers()[header::CACHE_CONTROL], "no-store");
+    }
+
     #[test]
     fn a_local_box_answers_only_to_its_own_names_and_the_ones_it_was_given() {
         let names = super::parse_names("Box.Example.ts.net, other.example:443 ,");
