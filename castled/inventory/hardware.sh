@@ -20,7 +20,7 @@ row 'Memory' "$(awk '/^MemTotal:/ { printf "%.1f GiB", $2 / 1048576 }' /proc/mem
 
 if command -v lspci >/dev/null 2>&1; then
     # -vmm: blocks of "Key:<tab>value" lines, a blank line between devices.
-    lspci -vmm 2>/dev/null | awk -F'	' -v OFS='	' '
+    lspci -vmm 2>/dev/null | awk -F'\t' -v OFS='\t' '
         $1 == "Slot:" { slot = $2 }
         $1 == "Class:" { class = $2 }
         $1 == "Vendor:" { vendor = $2 }

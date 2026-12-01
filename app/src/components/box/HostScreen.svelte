@@ -306,16 +306,16 @@
         <Keyboard class="h-3.5 w-3.5" /> KEYS
       </button>
       <button class="expo t-hover micro flex h-9 items-center gap-2 border border-hairline px-3 font-bold text-white hover:border-chiral/60" onclick={pasteFromClipboard} title="Types this device's clipboard on the box">
-        <ClipboardPaste class="h-3.5 w-3.5" /> TYPE CLIPBOARD
+        <ClipboardPaste class="h-3.5 w-3.5" /> <span class="hidden sm:inline">TYPE CLIPBOARD</span>
       </button>
       {#if boxClipboard}
         <button class="expo t-hover micro flex h-9 items-center gap-2 border border-hairline px-3 font-bold text-white hover:border-chiral/60" onclick={copyBoxClipboard} title="Copies what the box copied">
-          <ClipboardCopy class="h-3.5 w-3.5" /> COPY FROM BOX
+          <ClipboardCopy class="h-3.5 w-3.5" /> <span class="hidden sm:inline">COPY FROM BOX</span>
         </button>
       {/if}
       {#if canResize}
         <button class="expo t-hover micro flex h-9 items-center gap-2 border border-hairline px-3 font-bold text-white hover:border-chiral/60" onclick={fitDesktop} title="Makes the box's desktop the size of this view">
-          <Scaling class="h-3.5 w-3.5" /> FIT DESKTOP HERE
+          <Scaling class="h-3.5 w-3.5" /> <span class="hidden sm:inline">FIT DESKTOP HERE</span>
         </button>
       {/if}
       <button class="expo t-hover micro flex h-9 items-center gap-2 border border-hairline px-3 font-bold text-white hover:border-chiral/60" onclick={() => (actual = !actual)}>
@@ -325,7 +325,7 @@
         {#if full}<Minimize2 class="h-3.5 w-3.5" />{:else}<Maximize2 class="h-3.5 w-3.5" />{/if}
       </button>
       <button class="expo t-hover micro flex h-9 items-center gap-2 border border-hairline px-3 font-bold text-white hover:border-chiral/60" onclick={() => line?.close()}>
-        <Power class="h-3.5 w-3.5" /> DISCONNECT
+        <Power class="h-3.5 w-3.5" /> <span class="hidden sm:inline">DISCONNECT</span>
       </button>
     {:else if state === 'ended'}
       <button class="expo t-hover micro flex h-9 items-center gap-2 border border-chiral/60 px-3 font-bold text-white" onclick={connect}>

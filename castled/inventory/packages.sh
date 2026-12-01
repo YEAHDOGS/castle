@@ -11,13 +11,13 @@ if [ -d /var/lib/pacman/local ] && command -v pacman >/dev/null 2>&1; then
     for desc in /var/lib/pacman/local/*/desc; do
         [ -r "$desc" ] && cat "$desc"
         printf '\n%%END%%\n'
-    done | awk -v OFS='	' -v foreign=" $foreign " '
+    done | awk -v OFS='\t' -v foreign=" $foreign " '
         $0 == "%END%" {
             if (name != "") {
                 why = (reason == "1") ? "needed by another" : "chosen"
                 from = index(foreign, " " name " ") ? "not from a repository" : "repository"
                 when = (date != "") ? strftime("%Y-%m-%d %H:%M", date) : "-"
-                gsub(/	/, " ", desc)
+                gsub(/\t/, " ", desc)
                 print name, ver, why, from, (size != "" ? size : 0), when, desc
             }
             name = ver = desc = size = date = reason = key = ""

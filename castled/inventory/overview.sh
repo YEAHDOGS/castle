@@ -27,7 +27,10 @@ mem() { awk -v k="$1" '$1 == k":" { printf "%.1f GiB", $2 / 1048576 }' /proc/mem
 row 'Memory' "$(mem MemTotal) total, $(mem MemAvailable) free to use"
 row 'Swap' "$(mem SwapTotal) total, $(mem SwapFree) free"
 if command -v lspci >/dev/null 2>&1; then
-    row 'Graphics' "$(lspci -mm 2>/dev/null | awk -F'" "' '/VGA|3D|Display/ { gsub(/"/, "", $3); printf "%s%s %s", sep, $2, $3; sep = "; " }')"
+    row 'Graphics' "$(lspci -vmm 2>/dev/null | awk -F'\t' '
+        function out() { if (c ~ /VGA|3D|Display/) { printf "%s%s %s", sep, v, d; sep = "; " } c = v = d = "" }
+        $1 == "Class:" { c = $2 } $1 == "Vendor:" { v = $2 } $1 == "Device:" { d = $2 }
+        $0 == "" { out() } END { out() }')"
 fi
 board="$(dmi board_vendor) $(dmi board_name)"
 row 'Motherboard' "$(printf '%s' "$board" | sed 's/^ *//; s/ *$//')"

@@ -34,7 +34,9 @@
     disks: [{ id: 'mounted', label: 'Mounted', test: (row, col) => row[col('MOUNTED AT')] !== '-' }],
   };
 
-  let view = $state('overview');
+  // A link can name the view too: /?section=box&view=packages
+  const linkedView = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('view');
+  let view = $state(linkedView || 'overview');
   let list = $state(null); // { available, reason, reports }
   let consoleState = $state(null); // { terminal, screen, reason }
   let vitals = $state(null);
