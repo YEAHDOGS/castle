@@ -4,13 +4,13 @@ Every DOGS app must survive these before it ships. An item passes when it has a 
 reasoned check written here with the code it rests on. "Not here yet" means Castle has no such
 surface today; the item comes back the day one is added. A failure becomes its own ticket.
 
-Last checked: 2026-11-30, against master 243b79f. Code review only so far: the tests column
-says what still needs a test.
+Last checked: 2026-12-01, against master dd05321 (items 2, 12, 19, 20 again, now that people
+sign in by name). The tests column says what still needs a test.
 
 | # | Attack | Castle today | Rests on | Test |
 |---|--------|--------------|----------|------|
 | 1 | HTTP/2 rapid reset | castled has no HTTP/2 in its build (no h2 crate), and listens on 127.0.0.1 only; phones reach it through `tailscale serve` or ssh, which stand in front of it. | `Cargo.lock`, box setup | needed: flood the tailnet address, box stays up |
-| 2 | Over-long names and secrets | No usernames yet. Session secrets are rejected by length before anything else. | `sessions.rs` `check` | needed when people sign in (People first ticket) |
+| 2 | Over-long names and secrets | Pass: a name is 40 letters at most; a password, a name typed at sign-in and a recovery key are refused past 256 characters before anything is hashed. Session secrets are rejected by length before anything else. | `people.rs` `too_long`, `sessions.rs` `check` | tested: `over_long_names_and_passwords_are_refused_before_hashing` |
 | 3 | SAML bypass | Not here yet: no SAML or single sign-on. | | |
 | 4 | Unverified email takes an account | Not here yet: no social or email sign-in. | | |
 | 5 | GraphQL alias brute force | Not here yet: no GraphQL. | | |
@@ -20,15 +20,15 @@ says what still needs a test.
 | 9 | Request smuggling | Two servers in a row on the way in: `tailscale serve` or the tunnel's door (Go `httputil`), then castled (hyper). Both are mainstream parsers; whether they agree on CL+TE is not proven yet. | hyper, `tunnel/proxy.go` | needed: CL+TE probes at the box and the door |
 | 10 | Cache poisoning | Box answers carry `no-store`; castle.dogs.red is a static site with no per-request pages. | `main.rs` `harden` | needed: hostile X-Forwarded-Host, then a clean fetch |
 | 11 | Spoofed IP header | Pass: castled never reads X-Forwarded-For or X-Real-IP. The one use of an address (Steam cache counts) is the socket's own peer. | `steam.rs` `serve` | tested: `a_forged_address_header_is_not_believed` |
-| 12 | Views that skip per-person rules | Not here yet: one owner, no per-person rows. Comes with People first. | | needed with People first |
+| 12 | Views that skip per-person rules | Pass: a member may call only the routes on an allow list; every file path goes through `may_open`/`may_see`, so a private space opens for its person alone, an admin included. | `main.rs` `member_may_call`, `may_open`, `may_see` | tested: `a_private_space_opens_for_its_person_alone_an_admin_included` |
 | 13 | Predictable tokens | Pass: box token, sessions, download and play tickets, presence keys, AI keys all come from the operating system's random source (`getrandom`). `Math.random` in the app only shuffles music and makes item ids, never a secret. | `main.rs`, `sessions.rs`, `download.rs`, `theater.rs`, `presence.rs` `random_hex` | |
 | 14 | Timing attacks | Pass: the box token and presence keys are compared in constant time (`subtle`). A session is found by the SHA-256 of what was sent, so its time says nothing about the secret. | `main.rs` auth, `presence.rs`, `sessions.rs` | needed: response time sanity check |
 | 15 | Padding oracle | The vault lock uses AES-256-CBC with HMAC-SHA256 over the ciphertext and checks the HMAC before decrypting, so a tampered file gets one error and no oracle. Moving to AES-GCM is optional. | `os/tools/castle/vault/vault_lock.py` | tested: `test_vault_lock.py` (every byte of the last two blocks, cut or grown files, wrong key: one error, nothing decrypted) |
 | 16 | Prototype pollution | Pass: the app has no deep merge and no merge library. Its 11 `JSON.parse` calls read its own storage, a copy of a contact, a node list kept in a Map, or a music catalog that is rebuilt field by field. Spreads and `Object.assign` copy one level, so a `__proto__` key can only reach the one object it lands in. castled parses JSON in Rust (serde): no prototypes. | `catalog.js` `parseCatalog` | tested: `app/src/lib/prototype.test.js` |
 | 17 | Template injection | Not here yet: no template engine on the box. The app renders text through Svelte, which escapes it. | | |
 | 18 | XML external entities | Pass: quick-xml never fetches external entities or expands custom ones. The bucket listing drops them; the SMS backup import keeps them as plain text. | `bucket.rs`, `comms.rs` | tested: `*_with_its_own_entities_reads_no_file_and_does_not_grow` |
-| 19 | WebSocket hijack | Not here yet: castled has no WebSocket. The tunnel passes upgrades and now forwards Origin, so the box can refuse a foreign page when one is added. | `tunnel/proxy.go` | needed with the first WebSocket (VM screens) |
-| 20 | Unicode look-alike accounts | Not here yet: no accounts by name. Comes with People first. | | needed with People first |
+| 19 | WebSocket hijack | Not here yet: castled has no WebSocket. The box's terminal and screen (Box section) travel as one long answer plus short posts, each behind the same token or session as every other call, which a foreign page cannot send. The tunnel passes upgrades and forwards Origin, so the box can refuse a foreign page when one is added. | `relay.rs`, `tunnel/proxy.go` | needed with the first WebSocket |
+| 20 | Unicode look-alike accounts | Pass: a person's id is plain letters, digits and dashes, and their name may use only the letters that id is made from (plus the accents it folds), so a Cyrillic "о", a full-width letter, a combining mark, a zero-width space or a right-to-left mark is refused when adding or renaming. | `people.rs` `slug`, `plain_name` | tested: `look_alike_and_invisible_letters_are_refused_in_names` |
 
 ## Found while checking
 

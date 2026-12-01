@@ -25,7 +25,11 @@ pub const OWNER: &str = "owner";
 pub const ADMIN: &str = "admin";
 pub const MEMBER: &str = "member";
 const MIN_PASSWORD: usize = 8;
+/// Longer than any password a person types or a manager makes: anything past it is refused
+/// before it is hashed (security gate 2).
+const MAX_PASSWORD: usize = 256;
 const MAX_NAME: usize = 40;
+const NAME_LETTERS: &str = "a name can have letters, digits, spaces, dots, dashes and apostrophes";
 /// Wrong passwords in a row before the account starts waiting.
 const FREE_TRIES: u32 = 5;
 const FIRST_WAIT: Duration = Duration::from_secs(60);
@@ -182,7 +186,25 @@ fn check_password(password: &str) -> Result<(), String> {
     if password.chars().count() < MIN_PASSWORD {
         return Err(format!("a password needs at least {MIN_PASSWORD} characters"));
     }
+    if too_long(password) {
+        return Err(format!("a password can have at most {MAX_PASSWORD} characters"));
+    }
     Ok(())
+}
+
+/// Too long to be a password or a name anyone typed: refused before any hashing.
+fn too_long(text: &str) -> bool {
+    text.chars().count() > MAX_PASSWORD
+}
+
+/// Whether a name is written only in the letters its id is made from: plain letters and
+/// digits, the accented ones `slug` knows, spaces, dots, dashes and apostrophes. A Cyrillic
+/// "о" in "Mоm", a zero-width space or a right-to-left mark could make a name look like
+/// someone else's in a list while its id is different (security gate 20).
+fn plain_name(name: &str) -> bool {
+    name.chars().all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '-' | '\'') || c.to_lowercase().all(|l| "áàâäãéèêëíìîïóòôöõúùûüñç".contains(l))
+    })
 }
 
 impl People {
@@ -212,6 +234,9 @@ impl People {
         if id.is_empty() || name.chars().count() > MAX_NAME {
             return Err("a person needs a name of up to 40 letters".into());
         }
+        if !plain_name(name) {
+            return Err(NAME_LETTERS.into());
+        }
         if role != ADMIN && role != MEMBER {
             return Err("a person is an admin or a member".into());
         }
@@ -229,6 +254,9 @@ impl People {
     /// Checks a name (or id) and password, and opens their space key with it. A wrong one
     /// counts against the account.
     pub fn sign_in(&self, who: &str, password: &str) -> Result<(Person, Option<crate::space::Key>), SignInError> {
+        if too_long(who) || too_long(password) {
+            return Err(SignInError::Wrong);
+        }
         let id = slug(who);
         if let Some(wait) = self.waiting(&id) {
             return Err(SignInError::Wait(wait));
@@ -275,6 +303,9 @@ impl People {
     /// encrypted space: the recovery key comes back, to show once.
     pub fn set_password(&self, id: &str, old: &str, new: &str) -> Result<Option<String>, String> {
         check_password(new)?;
+        if too_long(old) {
+            return Err("the current password is not right".into());
+        }
         let mut list = self.lock()?;
         let person = list.iter_mut().find(|p| p.id == id).ok_or("no such person")?;
         if !person.hash.is_empty() && !matches(old, &person.hash) {
@@ -304,6 +335,9 @@ impl People {
     /// A forgotten password: the recovery key sets a new one and opens the same space.
     /// A wrong recovery key counts against the account like a wrong password.
     pub fn recover(&self, who: &str, recovery: &str, new: &str) -> Result<Person, SignInError> {
+        if too_long(who) || too_long(recovery) {
+            return Err(SignInError::Wrong);
+        }
         let id = slug(who);
         if let Some(wait) = self.waiting(&id) {
             return Err(SignInError::Wait(wait));
@@ -345,8 +379,11 @@ impl People {
     /// Renames a person; their id and folder stay.
     pub fn rename(&self, id: &str, name: &str) -> Result<Person, String> {
         let name = name.trim();
-        if name.is_empty() || name.chars().count() > MAX_NAME {
+        if slug(name).is_empty() || name.chars().count() > MAX_NAME {
             return Err("a person needs a name of up to 40 letters".into());
+        }
+        if !plain_name(name) {
+            return Err(NAME_LETTERS.into());
         }
         let mut list = self.lock()?;
         let person = list.iter_mut().find(|p| p.id == id).ok_or("no such person")?;
@@ -387,6 +424,38 @@ mod tests {
 
     fn scratch() -> PathBuf {
         std::env::temp_dir().join(format!("castled-people-{}", crate::random_hex(6))).join("people.json")
+    }
+
+    // Security gate 2: over-long names and secrets are refused before anything is hashed.
+    #[test]
+    fn over_long_names_and_passwords_are_refused_before_hashing() {
+        let people = People::open(scratch());
+        assert!(people.add("Mom", &"x".repeat(MAX_PASSWORD + 1), MEMBER).is_err());
+        assert!(people.add(&"a".repeat(MAX_NAME + 1), "correct horse", MEMBER).is_err());
+        people.add("Mom", &"y".repeat(MAX_PASSWORD), MEMBER).unwrap();
+        // A megabyte of password answers at once, as a wrong one, without an Argon2 run.
+        let huge = "z".repeat(1 << 20);
+        let started = Instant::now();
+        assert_eq!(people.sign_in("mom", &huge).unwrap_err(), SignInError::Wrong);
+        assert_eq!(people.sign_in(&huge, "correct horse").unwrap_err(), SignInError::Wrong);
+        assert!(people.set_password("mom", &huge, "a new password").is_err());
+        assert_eq!(people.recover("mom", &huge, "a new password").unwrap_err(), SignInError::Wrong);
+        assert!(started.elapsed() < Duration::from_millis(200), "nothing was hashed");
+    }
+
+    // Security gate 20: a name cannot hide a look-alike letter or an invisible one.
+    #[test]
+    fn look_alike_and_invisible_letters_are_refused_in_names() {
+        let people = People::open(scratch());
+        people.add("Mom", "correct horse", MEMBER).unwrap();
+        for fake in ["M\u{043e}m", "\u{041c}om", "Mom\u{200b}", "\u{202e}moM", "Mo\u{0301}m", "\u{ff2d}om", "Mom\u{2024}"] {
+            assert!(people.add(fake, "correct horse", MEMBER).is_err(), "{fake:?} should be refused");
+            assert!(people.rename("mom", fake).is_err(), "{fake:?} should be refused as a new name");
+        }
+        // Real names with the accents the id folds still work, in either case.
+        assert_eq!(people.add("Ana María", "correct horse", MEMBER).unwrap().id, "ana-maria");
+        assert_eq!(people.add("JOSÉ O'Neil", "correct horse", MEMBER).unwrap().id, "jose-o-neil");
+        assert_eq!(people.rename("mom", "Mamá").unwrap().name, "Mamá");
     }
 
     #[test]
