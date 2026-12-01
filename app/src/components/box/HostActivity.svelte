@@ -1,14 +1,15 @@
 <!-- HostActivity: Box > Activity. What the box is doing right now, refreshed live: each disk
      with its reads and writes, which programs are writing (from the box's root helper,
      castle-activity), the busiest processes, network and anything that failed. The same
-     numbers as the monitor (components/monitor), with room for all of them. -->
+     numbers as the monitor (components/monitor), with room for all of them. With `disksOnly`
+     (the Transfers section) it shows only the disks and who is using them. -->
 <script>
   import { HardDrive, TriangleAlert } from '@lucide/svelte';
   import Notice from '../Notice.svelte';
   import { fmtSize } from '../../lib/format.js';
   import { fmtRate, activityLevel, diskLabel, pct } from '../../lib/monitor.js';
 
-  let { source } = $props();
+  let { source, disksOnly = false } = $props();
 
   const ACTIVITY_MS = 2000;
   const WRITERS_MS = 5000;
@@ -89,6 +90,7 @@
 {:else if !act}
   <p class="micro text-text-faint">READING THE BOX…</p>
 {:else}
+  {#if !disksOnly}
   <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
     {@render stat('PROCESSOR', pct(act.cpuPercent), `LOAD ${load}`)}
     {@render stat('MEMORY', fmtSize(act.memoryUsed), `OF ${fmtSize(act.memoryTotal)}`)}
@@ -106,8 +108,9 @@
       </div>
     </div>
   {/if}
+  {/if}
 
-  <p class="micro mt-6 text-text-faint">DISKS</p>
+  <p class="micro text-text-faint" class:mt-6={!disksOnly}>DISKS</p>
   {#if act.disks?.length}
     <div class="mt-2 grid gap-3 md:grid-cols-2">
       {#each act.disks as d (d.name)}
@@ -171,9 +174,11 @@
     <p class="micro mt-2 text-text-faint">OVER ONE SECOND · LINUX COUNTS BY PROGRAM, NOT BY DISK</p>
   {/if}
 
+  {#if !disksOnly}
   <p class="micro mt-6 text-text-faint">BUSIEST PROCESSES</p>
   <div class="mt-2 grid gap-3 lg:grid-cols-2">
     {@render processes('BY PROCESSOR', act.busiest?.cpu || [], true)}
     {@render processes('BY MEMORY', act.busiest?.memory || [], false)}
   </div>
+  {/if}
 {/if}

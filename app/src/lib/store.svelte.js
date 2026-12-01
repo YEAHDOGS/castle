@@ -23,6 +23,7 @@ const ADD_ONLY_SAYS = 'This folder only takes new files: what is in it cannot be
 // How often a running copy is asked how far it is.
 const JOBS_EVERY_MS = 1000;
 import { isBucketId, bucketTrail } from './bucket.js';
+import { addTransfers, updateTransfer, clearEnded } from './transfers.js';
 import { SHOWCASE, REFUSED, onRefused, refused } from './showcase.js';
 
 export const VIEWS = ['drive', 'computer', 'bucket', 'shared', 'recent', 'starred', 'trash'];
@@ -112,6 +113,8 @@ class DriveStore {
   /** Copies the box is making or has just finished. */
   jobs = $state([]);
   jobsTimer = null;
+  /** Uploads and downloads this device is doing or has done in this visit (transfers.js). */
+  transfers = $state([]);
   /** A view is being read from the box; `loadingSlow` once that has taken long enough to say so. */
   loading = $state(false);
   loadingSlow = $state(false);
@@ -1139,6 +1142,40 @@ class DriveStore {
     }, JOBS_EVERY_MS);
   }
 
+  /** Asks the box for its copies and conversions now (the Transfers section asks on its own beat). */
+  async loadJobs() {
+    if (typeof this.adapter.jobs !== 'function') return;
+    this.jobs = await this.adapter.jobs();
+  }
+
+  /** Writes down transfers this device starts; answers their ids, in the same order. */
+  trackTransfers(items) {
+    const ids = items.map(() => uid());
+    this.transfers = addTransfers(this.transfers, items.map((t, i) => ({ ...t, id: ids[i] })));
+    return ids;
+  }
+
+  setTransfer(id, state, err) {
+    this.transfers = updateTransfer(this.transfers, id, { state, error: err ? err.message || String(err) : '' });
+  }
+
+  /** A download, written down, with the adapter telling how it went. */
+  trackedDownload(node) {
+    const [id] = this.trackTransfers([{ kind: 'download', name: node.name, size: node.size || 0, to: 'This device' }]);
+    let heard = false;
+    const ok = this.adapter.download(node, (state, err) => {
+      heard = true;
+      this.setTransfer(id, state, err);
+    });
+    // A drive in this browser saves at once and says nothing; one with no bytes saves nothing.
+    if (!heard) this.setTransfer(id, ok ? 'done' : 'stopped', ok ? null : new Error('There is nothing to save yet'));
+    return ok;
+  }
+
+  clearTransfers() {
+    this.transfers = clearEnded(this.transfers);
+  }
+
   async stopJob(id) {
     try {
       await this.adapter.jobStop(id);
@@ -1160,16 +1197,17 @@ class DriveStore {
     if (!this.adapter.downloadLink) {
       const files = picked.filter((i) => i.kind === 'file');
       if (!files.length) return this.toast('A folder can be downloaded only from a box');
-      for (const file of files) this.adapter.download(file);
+      for (const file of files) this.trackedDownload(file);
       return this.toast(files.length > 1 ? `Downloading ${files.length} files` : 'Downloading');
     }
     try {
       if (zip || folders) {
         const link = await this.adapter.downloadLink(picked.map((i) => i.id), { zip: true });
         this.adapter.saveLink(link);
+        this.trackTransfers([{ kind: 'download', name: link.name, to: 'This device', state: 'handed' }]);
         return this.toast(`Downloading ${link.name}`);
       }
-      for (const file of picked) this.adapter.download(file);
+      for (const file of picked) this.trackedDownload(file);
       this.toast(picked.length > 1 ? `Downloading ${picked.length} files` : 'Downloading');
     } catch (err) {
       this.toast(err?.message || GENERIC_ERROR);
@@ -1185,9 +1223,20 @@ class DriveStore {
     // A song or a film takes a while to reach a provider: the bucket bar counts what is on its way.
     const toBucket = isBucketId(this.cwd.id);
     if (toBucket) this.uploading += files.length;
+    const to = this.cwd.name || 'Storage';
+    const ids = this.trackTransfers(files.map((f) => ({ kind: 'upload', name: f.name || 'untitled', size: f.size || 0, to })));
     let made;
     try {
-      made = await this.adapter.upload(files, this.cwd.id);
+      made = await this.adapter.upload(files, this.cwd.id, { onEach: (i, state, err) => this.setTransfer(ids[i], state, err) });
+      for (const id of ids) if (this.transfers.find((t) => t.id === id)?.state === 'waiting') this.setTransfer(id, 'done'); // a backend that does not report each file
+    } catch (err) {
+      // What was not reached is not sent; the one that failed says why on the Transfers page.
+      for (const id of ids) {
+        const t = this.transfers.find((x) => x.id === id);
+        if (t?.state === 'waiting') this.setTransfer(id, 'stopped');
+        else if (t?.state === 'running') this.setTransfer(id, 'failed', err);
+      }
+      throw err;
     } finally {
       if (toBucket) this.uploading = Math.max(0, this.uploading - files.length);
     }
@@ -1203,7 +1252,7 @@ class DriveStore {
       if (!this.selected.has(node.id)) this.select(node.id);
       return this.downloadSelection({ zip: true });
     }
-    const ok = this.adapter.download(node);
+    const ok = this.trackedDownload(node);
     this.menu = null;
     this.toast(ok ? 'Downloading' : 'Demo file — no bytes yet');
   }

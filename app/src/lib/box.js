@@ -696,18 +696,29 @@ export class HttpAdapter extends StorageAdapter {
     return this.toNode(await (await this.post('/move', { id, target: toBoxId(targetFolderId) })).json());
   }
 
-  /** Sends each file straight from disk to the box; the box never overwrites, it renames. */
-  async upload(files, parentId) {
+  /**
+   * Sends each file straight from disk to the box, one at a time; the box never overwrites,
+   * it renames. `onEach(index, state, error)` hears each file start ('running'), arrive
+   * ('done') or fail ('failed'), for the Transfers section. A failure stops the rest.
+   */
+  async upload(files, parentId, { onEach = () => {} } = {}) {
     const made = [];
     const host = isHostId(parentId);
     const bucket = isBucketId(parentId);
     const route = bucket ? '/bucket/upload' : host ? '/host/upload' : '/upload';
-    for (const file of files) {
+    for (const [index, file] of files.entries()) {
       const parent = bucket ? bucketKey(parentId) : host ? hostPath(parentId) : toBoxId(parentId);
       const query = `parent=${encodeURIComponent(parent)}&name=${encodeURIComponent(file.name || 'untitled')}`;
-      const res = await this.call(`${route}?${query}`, { method: 'PUT', body: file });
-      const raw = await res.json();
-      made.push(bucket ? this.toBucketNode(raw) : host ? this.toHostNode(raw) : this.toNode(raw));
+      onEach(index, 'running');
+      try {
+        const res = await this.call(`${route}?${query}`, { method: 'PUT', body: file });
+        const raw = await res.json();
+        made.push(bucket ? this.toBucketNode(raw) : host ? this.toHostNode(raw) : this.toNode(raw));
+      } catch (err) {
+        onEach(index, 'failed', err);
+        throw err;
+      }
+      onEach(index, 'done');
     }
     return made;
   }
@@ -743,17 +754,27 @@ export class HttpAdapter extends StorageAdapter {
    * Saves a file from the box to this device, streamed straight to the disk by a download
    * link. A bucket's file, or a box too old for links, passes through memory instead.
    */
-  download(node) {
+  /**
+   * `track(state, error)`, when given, hears how it went for the Transfers section: 'handed'
+   * when a link went to the browser (which then saves it by itself), or 'running' then
+   * 'done' or 'failed' for a file that passes through memory.
+   */
+  download(node, track = () => {}) {
+    track('running'); // at once, so the store knows this one reports back
     if (!isBucketId(node.id)) {
       this.downloadLink([node.id])
-        .then((link) => this.saveLink(link))
-        .catch(() => this.downloadThroughMemory(node));
+        .then((link) => {
+          this.saveLink(link);
+          track('handed');
+        })
+        .catch(() => this.downloadThroughMemory(node, track));
       return true;
     }
-    return this.downloadThroughMemory(node);
+    return this.downloadThroughMemory(node, track);
   }
 
-  downloadThroughMemory(node) {
+  downloadThroughMemory(node, track = () => {}) {
+    track('running');
     this.call(this.fileUrl(node.id))
       .then((res) => res.blob())
       .then((blob) => {
@@ -763,10 +784,9 @@ export class HttpAdapter extends StorageAdapter {
         a.download = node.name;
         a.click();
         setTimeout(() => URL.revokeObjectURL(href), 60000);
+        track('done');
       })
-      .catch(() => {
-        /* the store already said "Downloading"; a failed fetch leaves nothing saved */
-      });
+      .catch((err) => track('failed', err)); // the store already said "Downloading"; nothing was saved
     return true;
   }
 
