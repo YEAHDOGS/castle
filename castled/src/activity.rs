@@ -278,7 +278,9 @@ struct Readings {
     disks: HashMap<String, DiskCounters>,
     disk_info: HashMap<String, DiskInfo>,
     net: HashMap<String, (u64, u64)>,
-    last: Option<Snapshot>,
+    /// The last snapshot, and when it was finished: a reading can take over a second (the
+    /// first one, or on a busy machine), and the next ask within MIN_GAP of its end gets it.
+    last: Option<(Instant, Snapshot)>,
 }
 
 struct Activity {
@@ -355,8 +357,8 @@ fn account_name(readings: &mut Readings, uid: Option<&sysinfo::Uid>) -> String {
 fn take_snapshot() -> Snapshot {
     let Ok(mut guard) = ACTIVITY.readings.lock() else { return Snapshot::default() };
     let readings = &mut *guard;
-    if let (Some(at), Some(last)) = (readings.at, readings.last.as_ref()) {
-        if at.elapsed() < MIN_GAP {
+    if let Some((done, last)) = readings.last.as_ref() {
+        if done.elapsed() < MIN_GAP {
             return last.clone();
         }
     }
@@ -441,7 +443,7 @@ fn take_snapshot() -> Snapshot {
 
     (snap.failed_units, snap.signed_in) = from_systemd();
     if let Ok(mut readings) = ACTIVITY.readings.lock() {
-        readings.last = Some(snap.clone());
+        readings.last = Some((Instant::now(), snap.clone()));
     }
     snap
 }
