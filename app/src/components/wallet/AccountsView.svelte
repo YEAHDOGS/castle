@@ -18,7 +18,7 @@
   let { source, onlocked } = $props();
 
   const ICONS = { checking: Landmark, savings: PiggyBank, credit: CreditCard, brokerage: TrendingUp, retirement: TrendingUp, cash: Banknote, loan: HandCoins, other: CircleDot };
-  const SOURCE_WORD = { import: 'FROM A FILE', holdings: 'FROM HOLDINGS', typed: 'TYPED' };
+  const SOURCE_WORD = { import: 'FROM A FILE', holdings: 'HOLDINGS', typed: 'TYPED' };
 
   let data = $state(null);
   let open = $state(null); // an account being looked at
@@ -251,7 +251,7 @@
               <li class="flex items-center gap-1 border-b border-hairline-faint last:border-0">
                 <button class="expo t-hover flex min-w-0 flex-1 items-center gap-3 px-3 py-2 text-left transition-colors hover:bg-white/[0.03]" onclick={() => editHolding(h)} aria-label="Change {h.symbol || h.name}">
                   <span class="min-w-0 flex-1">
-                    <span class="block truncate text-[13px] text-white">{#if h.symbol}<span class="font-mono font-bold">{h.symbol}</span> {/if}<span class={h.symbol ? 'text-text-dim' : ''}>{h.name}</span></span>
+                    <span class="block truncate text-[13px] text-white">{#if h.symbol}<span class="mr-1.5 font-mono font-bold">{h.symbol}</span>{/if}<span class={h.symbol ? 'text-text-dim' : ''}>{h.name}</span></span>
                     <span class="block truncate text-[11px] text-text-faint">{h.shares.toLocaleString(undefined, { maximumFractionDigits: 6 })} × {money(h.price)}{h.priceDate ? ` · ${showDate(h.priceDate, true)}` : ''}</span>
                   </span>
                   <span class="shrink-0 text-right">
