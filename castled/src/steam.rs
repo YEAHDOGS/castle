@@ -1067,4 +1067,30 @@ mod tests {
         assert_eq!(cache.book.lock().unwrap().depots[&7].hits, 1);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    // Security gate 11: a forged address header changes nothing; the PC is the socket's own peer.
+    #[tokio::test]
+    async fn a_forged_address_header_is_not_believed() {
+        use axum::extract::connect_info::MockConnectInfo;
+        use tower::ServiceExt;
+        let dir = std::env::temp_dir().join(format!("castled-steam-{}", crate::random_hex(6)));
+        let cache = Arc::new(SteamCache::open(dir.clone()));
+        let sha = "ef00000000000000000000000000000000000000";
+        let file = cache.chunk_path(8, sha);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"chunk bytes").unwrap();
+        let app = router(cache.clone()).layer(MockConnectInfo(SocketAddr::from(([192, 168, 1, 9], 5000))));
+        let req = Request::builder()
+            .uri(format!("/depot/8/chunk/{sha}"))
+            .header(header::HOST, LANCACHE_NAME)
+            .header("x-forwarded-for", "10.6.6.6")
+            .header("x-real-ip", "10.6.6.6")
+            .header("forwarded", "for=10.6.6.6")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
+        let clients: Vec<String> = cache.downloading().into_iter().map(|d| d.client).collect();
+        assert_eq!(clients, vec!["192.168.1.9".to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
