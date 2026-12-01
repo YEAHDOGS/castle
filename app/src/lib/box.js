@@ -1721,6 +1721,11 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/theater')).json();
   }
 
+  /** One page of a kind's cards, sorted and grouped on the box: { total, offset, cards, groups, sort, group, groupings }. */
+  async theaterCards({ kind, q = '', sort = 'title', group = '', role = '', offset = 0, limit = 60 }) {
+    const query = new URLSearchParams({ kind, q, sort, group, role, offset: String(offset), limit: String(limit) });
+    return (await this.call(`/theater/cards?${query}`)).json();
+  }
   async theaterItems(library = null) {
     return (await this.call(`/theater/items${library ? `?library=${encodeURIComponent(library)}` : ''}`)).json();
   }

@@ -1632,6 +1632,11 @@ async fn theater_items(State(st): State<Shared>, Query(q): Query<ItemsQuery>) ->
     theater_call(st, move |st| Ok(st.theater.items(q.library.as_deref()))).await.map(Json)
 }
 
+/// One page of a kind's cards, sorted and grouped on the box: `?kind=photos&sort=added&group=folder&offset=60&limit=60`.
+async fn theater_cards(State(st): State<Shared>, Query(q): Query<theater::cards::CardsQuery>) -> ApiResult<Json<theater::cards::Page>> {
+    theater_call(st, move |st| Ok(st.theater.cards(&q))).await.map(Json)
+}
+
 async fn theater_details(State(st): State<Shared>, Query(q): Query<DetailsQuery>) -> ApiResult<Json<theater::DetailsAnswer>> {
     theater_call(st, move |st| st.theater.details(&q.id, q.fetch)).await.map(Json)
 }
@@ -4172,6 +4177,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/theater/library/remove", post(theater_library_remove))
         .route("/theater/scan", post(theater_scan))
         .route("/theater/items", get(theater_items))
+        .route("/theater/cards", get(theater_cards))
         .route("/theater/details", get(theater_details))
         .route("/theater/art", get(theater_art))
         .route("/theater/edit", post(theater_edit))

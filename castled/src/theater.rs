@@ -14,6 +14,8 @@
 //! box's admins, and any item can be marked adults only. The box does not yet know which
 //! person is asking (every device holds the same token), so the app applies these limits.
 
+pub mod cards;
+
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -611,6 +613,12 @@ impl Theater {
             item.adults_only = edit.adults_only;
         }
         item
+    }
+
+    /// One page of a kind's cards, sorted and grouped on the box (cards.rs).
+    pub fn cards(&self, query: &cards::CardsQuery) -> cards::Page {
+        let libraries = self.index.lock().map(|i| i.libraries.clone()).unwrap_or_default();
+        cards::page(self.items(None), &libraries, query)
     }
 
     pub fn items(&self, library: Option<&str>) -> Vec<Item> {
