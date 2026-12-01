@@ -5,14 +5,25 @@ name: build-iso
 # privileged Arch Linux container on the runner. The workflow reuses the
 # repo's own build pipeline (build.sh), which assembles out/profile-<mode>/
 # from profile/ + the package fragments — no second build path to drift.
+#
+# Where the ISOs go. GitHub Free gives the whole organization 500 MB of
+# Actions artifact storage, and the two ISOs are about 1 GB together, so a
+# push to master only builds them (a broken build still shows) and keeps
+# nothing. A run started by hand keeps them as an artifact for 7 days. A tag
+# named os-v* attaches them to a GitHub Release, which is not metered and
+# takes files up to 2 GB.
 
 on:
   push:
     branches: [master]
+    tags: ["os-v*"]
     paths:
       - "os/**"
       - ".github/workflows/build-iso.yml"
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -45,9 +56,25 @@ jobs:
         run: ls -la out/*.iso
 
       - name: Upload ISO artifacts
+        if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: castle-os-iso
           path: os/out/*.iso
           if-no-files-found: error
           retention-days: 7
+
+      - name: Attach ISOs to the release
+        if: startsWith(github.ref, 'refs/tags/os-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          pacman -S --noconfirm --needed github-cli
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$REPO" --verify-tag --latest=false \
+              --title "Castle OS $TAG" \
+              --notes "Castle OS live ISOs (headless CLI and GUI) built from ${{ github.sha }}."
+          fi
+          gh release upload "$TAG" out/*.iso --repo "$REPO" --clobber
