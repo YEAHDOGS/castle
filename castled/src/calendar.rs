@@ -924,6 +924,50 @@ mod tests {
         assert_eq!(call(&st, "GET", "/calendar/events", "", None).await.status, StatusCode::UNAUTHORIZED);
     }
 
+    // Members use the calendar too, and each person reaches only their own, whoever the app
+    // names: Mom cannot read or change the owner's, and the owner (an admin) cannot read hers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_person_reaches_only_their_own_calendar() {
+        use crate::people;
+        use crate::wallet::tests::{call, scratch, sign_in, test_box};
+        use axum::http::StatusCode;
+        use serde_json::json;
+        let root = scratch();
+        let st = test_box(&root);
+        st.people.set_password(people::OWNER, "", "owner-password-1").unwrap();
+        st.people.add("Mom", "first-password-1", people::MEMBER).unwrap();
+        st.people.set_password("mom", "first-password-1", "mom-password-1").unwrap();
+        let owner = sign_in(&st, "owner", "owner-password-1").await;
+        let mom = sign_in(&st, "mom", "mom-password-1").await;
+        let token = "t".repeat(64);
+
+        let mine = call(&st, "POST", "/calendar/save", &owner, Some(json!({ "event": { "title": "Owner dentist", "start": "2026-12-08T09:00" } }))).await;
+        assert_eq!(mine.status, StatusCode::OK, "{}", mine.text);
+        let owner_id = mine.body["id"].as_str().unwrap().to_string();
+        // Mom names the owner on purpose: it still lands in her own calendar.
+        let hers = call(&st, "POST", "/calendar/save", &mom, Some(json!({ "person": "owner", "event": { "title": "Mom book club", "start": "2026-12-09T19:00" } }))).await;
+        assert_eq!(hers.status, StatusCode::OK, "{}", hers.text);
+        let mom_id = hers.body["id"].as_str().unwrap().to_string();
+
+        let titles = |a: &crate::wallet::tests::Answer| a.body.as_array().unwrap().iter().map(|e| e["title"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(titles(&call(&st, "GET", "/calendar/events?person=owner", &mom, None).await), ["Mom book club"]);
+        assert_eq!(titles(&call(&st, "GET", "/calendar?person=owner&from=2026-12-01&to=2026-12-31", &mom, None).await), ["Mom book club"]);
+        assert_eq!(titles(&call(&st, "GET", "/calendar/events?person=mom", &owner, None).await), ["Owner dentist"]);
+        assert_eq!(titles(&call(&st, "GET", "/calendar/events", &token, None).await), ["Owner dentist"], "the box token is the owner");
+        let ics = call(&st, "GET", "/calendar/export?person=owner", &mom, None).await;
+        assert!(ics.text.contains("Mom book club") && !ics.text.contains("Owner dentist"), "{}", ics.text);
+
+        // Mom cannot take out or delete the owner's event by its id, nor the owner hers.
+        let gone = call(&st, "POST", "/calendar/delete", &mom, Some(json!({ "person": "owner", "ids": [owner_id] }))).await;
+        assert_eq!(gone.body["deleted"], 0, "{}", gone.text);
+        assert_ne!(call(&st, "POST", "/calendar/skip", &mom, Some(json!({ "person": "owner", "id": owner_id, "start": "2026-12-08T09:00" }))).await.status, StatusCode::OK);
+        assert_eq!(call(&st, "POST", "/calendar/delete", &owner, Some(json!({ "person": "mom", "ids": [mom_id] }))).await.body["deleted"], 0);
+        assert_eq!(titles(&call(&st, "GET", "/calendar/events", &owner, None).await), ["Owner dentist"]);
+        assert_eq!(titles(&call(&st, "GET", "/calendar/events", &mom, None).await), ["Mom book club"]);
+        assert_eq!(call(&st, "GET", "/calendar/upcoming", &mom, None).await.status, StatusCode::OK);
+        std::fs::remove_dir_all(root).ok();
+    }
+
     const PHONE: &str ="BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Apple Inc.//iPhone OS 18.0//EN\r\nBEGIN:VTIMEZONE\r\nTZID:America/Chicago\r\nBEGIN:STANDARD\r\nDTSTART:19701101T020000\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0600\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:piano-1@example.com\r\nDTSTART;TZID=America/Chicago:20261202T160000\r\nDURATION:PT45M\r\nSUMMARY:Piano\\, with Ana\r\nLOCATION:12 Oak St\r\nDESCRIPTION:Bring the\\nbook\r\nRRULE:FREQ=WEEKLY;BYDAY=WE;UNTIL=20270301T000000Z\r\nEXDATE;TZID=America/Chicago:20261223T160000\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:bday@example.com\r\nDTSTART;VALUE=DATE:20270719\r\nDTEND;VALUE=DATE:20270720\r\nSUMMARY:Dad's birthday\r\nRRULE:FREQ=YEARLY\r\nBEGIN:VALARM\r\nTRIGGER:-P1D\r\nEND:VALARM\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:piano-1@example.com\r\nRECURRENCE-ID;TZID=America/Chicago:20261209T160000\r\nDTSTART;TZID=America/Chicago:20261209T170000\r\nSUMMARY:Piano (late)\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:x@example.com\r\nSUMMARY:No start\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:gone@example.com\r\nDTSTART:20261205T100000Z\r\nSTATUS:CANCELLED\r\nSUMMARY:Called off\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:tue@example.com\r\nDTSTART:20261201T180000\r\nSUMMARY:Second Tuesday club\r\nRRULE:FREQ=MONTHLY;BYDAY=2TU\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
 
     #[test]

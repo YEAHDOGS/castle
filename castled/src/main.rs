@@ -3076,16 +3076,12 @@ const CALENDAR_UPLOAD_MAX: usize = 16 * 1024 * 1024;
 
 #[derive(Deserialize)]
 struct CalendarRangeQuery {
-    #[serde(default = "owner")]
-    person: String,
     from: String,
     to: String,
 }
 
 #[derive(Deserialize)]
 struct CalendarUpcomingQuery {
-    #[serde(default = "owner")]
-    person: String,
     #[serde(default)]
     days: Option<u32>,
     #[serde(default)]
@@ -3094,59 +3090,69 @@ struct CalendarUpcomingQuery {
 
 #[derive(Deserialize)]
 struct CalendarSaveBody {
-    #[serde(default = "owner")]
-    person: String,
     event: calendar::Event,
 }
 
 #[derive(Deserialize)]
 struct CalendarSkipBody {
-    #[serde(default = "owner")]
-    person: String,
     id: String,
     start: String,
 }
 
-/// Every time something happens from one day to another, repeats worked out.
-async fn calendar_between(State(st): State<Shared>, Query(q): Query<CalendarRangeQuery>) -> ApiResult<Json<Vec<calendar::Occurrence>>> {
-    blocking(st, move |st| st.calendar.between(&q.person, &q.from, &q.to)).await.map(Json)
+/// Whose calendar a call reaches: always the signed-in person's own (the owner's for the box
+/// token), whatever person the app named. Like a wallet, an admin has no way into another's.
+fn calendar_person(who: &Who) -> String {
+    who.person.clone()
 }
 
-async fn calendar_events(State(st): State<Shared>, Query(q): Query<PersonQuery>) -> ApiResult<Json<Vec<calendar::Event>>> {
-    blocking(st, move |st| st.calendar.events(&q.person)).await.map(Json)
+/// Every time something happens from one day to another, repeats worked out.
+async fn calendar_between(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<CalendarRangeQuery>) -> ApiResult<Json<Vec<calendar::Occurrence>>> {
+    let person = calendar_person(&who);
+    blocking(st, move |st| st.calendar.between(&person, &q.from, &q.to)).await.map(Json)
+}
+
+async fn calendar_events(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiResult<Json<Vec<calendar::Event>>> {
+    let person = calendar_person(&who);
+    blocking(st, move |st| st.calendar.events(&person)).await.map(Json)
 }
 
 /// What is on next, for the Home screen.
-async fn calendar_upcoming(State(st): State<Shared>, Query(q): Query<CalendarUpcomingQuery>) -> ApiResult<Json<Vec<calendar::Occurrence>>> {
+async fn calendar_upcoming(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<CalendarUpcomingQuery>) -> ApiResult<Json<Vec<calendar::Occurrence>>> {
     let now = chrono::Local::now().naive_local();
-    blocking(st, move |st| st.calendar.upcoming(&q.person, now, q.days.unwrap_or(7), q.limit.unwrap_or(5))).await.map(Json)
+    let person = calendar_person(&who);
+    blocking(st, move |st| st.calendar.upcoming(&person, now, q.days.unwrap_or(7), q.limit.unwrap_or(5))).await.map(Json)
 }
 
-async fn calendar_save(State(st): State<Shared>, Json(b): Json<CalendarSaveBody>) -> ApiResult<Json<calendar::Event>> {
-    blocking(st, move |st| st.calendar.save(&b.person, b.event)).await.map(Json)
+async fn calendar_save(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<CalendarSaveBody>) -> ApiResult<Json<calendar::Event>> {
+    let person = calendar_person(&who);
+    blocking(st, move |st| st.calendar.save(&person, b.event)).await.map(Json)
 }
 
-async fn calendar_delete(State(st): State<Shared>, Json(b): Json<PersonIdsBody>) -> ApiResult<Json<serde_json::Value>> {
-    blocking(st, move |st| st.calendar.delete(&b.person, &b.ids)).await.map(|n| Json(serde_json::json!({ "deleted": n })))
+async fn calendar_delete(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<PersonIdsBody>) -> ApiResult<Json<serde_json::Value>> {
+    let person = calendar_person(&who);
+    blocking(st, move |st| st.calendar.delete(&person, &b.ids)).await.map(|n| Json(serde_json::json!({ "deleted": n })))
 }
 
 /// Takes one time out of a repeating event.
-async fn calendar_skip(State(st): State<Shared>, Json(b): Json<CalendarSkipBody>) -> ApiResult<Json<calendar::Event>> {
-    blocking(st, move |st| st.calendar.skip(&b.person, &b.id, &b.start)).await.map(Json)
+async fn calendar_skip(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<CalendarSkipBody>) -> ApiResult<Json<calendar::Event>> {
+    let person = calendar_person(&who);
+    blocking(st, move |st| st.calendar.skip(&person, &b.id, &b.start)).await.map(Json)
 }
 
 /// An .ics file from a phone or another calendar: new events added, known ones updated.
-async fn calendar_import(State(st): State<Shared>, Query(q): Query<PersonItemQuery>, body: Body) -> ApiResult<Json<calendar::ImportReport>> {
+async fn calendar_import(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PersonItemQuery>, body: Body) -> ApiResult<Json<calendar::ImportReport>> {
     let bytes = small_body(body, CALENDAR_UPLOAD_MAX).await?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let source = if q.name.is_empty() { "a calendar file".to_string() } else { q.name };
-    blocking(st, move |st| st.calendar.import(&q.person, &text, &source)).await.map(Json)
+    let person = calendar_person(&who);
+    blocking(st, move |st| st.calendar.import(&person, &text, &source)).await.map(Json)
 }
 
 /// The calendar as an .ics file, which a phone or any calendar app opens.
-async fn calendar_export(State(st): State<Shared>, Query(q): Query<PersonItemQuery>) -> ApiResult<Response> {
+async fn calendar_export(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PersonItemQuery>) -> ApiResult<Response> {
     let ids: Option<Vec<String>> = q.ids.map(|ids| ids.split(',').map(str::to_string).filter(|s| !s.is_empty()).collect());
-    let text = blocking(st, move |st| st.calendar.export(&q.person, ids.as_deref())).await?;
+    let person = calendar_person(&who);
+    let text = blocking(st, move |st| st.calendar.export(&person, ids.as_deref())).await?;
     let mut res = Response::new(Body::from(text));
     let headers = res.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/calendar; charset=utf-8"));
@@ -3358,14 +3364,18 @@ fn resolve_for(st: &AppState, who: &Who, id: &str) -> ApiResult<PathBuf> {
     resolve(&st.root, id)
 }
 
-/// Calls a member may make: their own files, their account, their downloads and copies.
+/// Calls a member may make: their own files, their account, their downloads and copies,
+/// their calendar.
 /// Everything else (this computer's drives, the bucket, Security, settings, the other
 /// sections) is an admin's.
-const MEMBER_CALLS: [&str; 36] = [
+const MEMBER_CALLS: [&str; 44] = [
     "/list", "/tree", "/stat", "/stats", "/file", "/thumb", "/play", "/mkdir", "/rename", "/move", "/star", "/rules", "/copy",
     "/jobs", "/jobs/stop", "/trash", "/restore", "/delete", "/upload", "/download", "/convert", "/link/down", "/link/up",
     "/session", "/session/end", "/people", "/people/password", "/people/rename", "/hello",
     "/spaces", "/spaces/add", "/spaces/members", "/spaces/remove", "/share", "/shares", "/share/end",
+    // A member's calendar is their own: the box picks it from who is signed in (calendar_person).
+    "/calendar", "/calendar/events", "/calendar/upcoming", "/calendar/save", "/calendar/delete", "/calendar/skip",
+    "/calendar/import", "/calendar/export",
 ];
 
 fn member_may_call(path: &str) -> bool {
@@ -4756,7 +4766,7 @@ mod tests {
         assert!(may_see(&mom, "People") && may_see(&mom, "Shared") && !may_see(&mom, "Projects"));
         assert!(!may_see(&owner, "People/mom/photos"));
         // A member reaches only their own things.
-        assert!(member_may_call("/list") && member_may_call("/upload") && member_may_call("/people/password"));
+        assert!(member_may_call("/list") && member_may_call("/upload") && member_may_call("/people/password") && member_may_call("/calendar/save"));
         for admin_only in ["/host/list", "/host/file", "/security", "/security/access", "/security/access/export", "/security/logins", "/settings", "/people/add", "/sessions", "/theater/items", "/comms", "/bucket/list"] {
             assert!(!member_may_call(admin_only), "{admin_only} is an admin's");
         }

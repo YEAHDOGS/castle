@@ -36,7 +36,7 @@ function readSection() {
 }
 
 /** Sections a member (not an admin) may open; the box refuses them the rest anyway. */
-const MEMBER_SECTIONS = ['home', 'storage', 'transfers', 'wallet', 'settings'];
+const MEMBER_SECTIONS = ['home', 'storage', 'transfers', 'calendar', 'wallet', 'settings'];
 const TONES = ['chiral', 'bridge', 'violet', 'live'];
 const ROLE_WORDS = { admin: 'Admin', member: 'Member' };
 
@@ -89,7 +89,7 @@ class Shell {
     return this.users.find((u) => u.id === this.userId) || this.users[0];
   }
 
-  /** An admin sees every section; a member Home, Storage, Transfers, Wallet and Settings. */
+  /** An admin sees every section; a member Home, Storage, Transfers, Calendar, Wallet and Settings. */
   get isAdmin() {
     if (store.isDemo || !store.boxUrl) return true;
     if (!this.peopleKnown) return false;
