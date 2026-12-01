@@ -25,8 +25,14 @@
 
   // Opened by the desktop app's tunnel with its door's address: the form is ready for the token.
   let formOpen = $state(!!store.connectUrl);
-  let url = $state(store.connectUrl || DEFAULT_BOX_URL);
+  // A page the box itself serves (over Tailscale, say) connects to that box by default.
+  const servedByBox = typeof location !== 'undefined' && /^https?:$/.test(location.protocol) && !['localhost', '127.0.0.1', 'tauri.localhost'].includes(location.hostname) && !location.pathname.startsWith('/demo');
+  let url = $state(store.connectUrl || (servedByBox ? location.origin : DEFAULT_BOX_URL));
   let token = $state('');
+  // Signing in as a person (name and password), or with the box token.
+  let byName = $state(true);
+  let name = $state('');
+  let password = $state('');
   let busy = $state(false);
   let tokenInput = $state(null);
 
@@ -89,8 +95,13 @@
     busy = true;
     error = '';
     try {
-      await store.connect(url, token);
-      token = '';
+      if (byName) {
+        await store.signInAs(url, name, password);
+        password = '';
+      } else {
+        await store.connect(url, token);
+        token = '';
+      }
     } catch (err) {
       error = err?.message || 'Could not connect';
     }
@@ -186,11 +197,26 @@
         <span class="micro mb-1.5 block text-text-faint">BOX ADDRESS</span>
         <input bind:value={url} type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" class="expo t-hover h-11 w-full border border-hairline bg-white/[0.03] px-3 text-[14px] text-white focus:border-chiral/60 focus:outline-none" />
       </label>
-      <label class="block">
-        <span class="micro mb-1.5 block text-text-faint">BOX TOKEN</span>
-        <input bind:this={tokenInput} bind:value={token} type="password" autocomplete="off" spellcheck="false" placeholder="printed when the box starts" class="expo t-hover h-11 w-full border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
-      </label>
-      <button type="submit" disabled={busy} class="expo t-hover micro h-11 w-full bg-chiral font-bold text-black hover:brightness-110 disabled:opacity-50">{busy ? 'CONNECTING' : 'CONNECT'}</button>
+      <div class="grid grid-cols-2 border border-hairline" role="tablist" aria-label="How to sign in">
+        <button type="button" role="tab" aria-selected={byName} class="micro h-9 {byName ? 'bg-chiral text-black' : 'text-text-dim'}" onclick={() => (byName = true)}>NAME AND PASSWORD</button>
+        <button type="button" role="tab" aria-selected={!byName} class="micro h-9 {!byName ? 'bg-chiral text-black' : 'text-text-dim'}" onclick={() => (byName = false)}>BOX TOKEN</button>
+      </div>
+      {#if byName}
+        <label class="block">
+          <span class="micro mb-1.5 block text-text-faint">YOUR NAME</span>
+          <input bind:value={name} type="text" autocomplete="username" autocapitalize="words" spellcheck="false" class="expo t-hover h-11 w-full border border-hairline bg-white/[0.03] px-3 text-[14px] text-white focus:border-chiral/60 focus:outline-none" />
+        </label>
+        <label class="block">
+          <span class="micro mb-1.5 block text-text-faint">PASSWORD</span>
+          <input bind:value={password} type="password" autocomplete="current-password" class="expo t-hover h-11 w-full border border-hairline bg-white/[0.03] px-3 text-[14px] text-white focus:border-chiral/60 focus:outline-none" />
+        </label>
+      {:else}
+        <label class="block">
+          <span class="micro mb-1.5 block text-text-faint">BOX TOKEN</span>
+          <input bind:this={tokenInput} bind:value={token} type="password" autocomplete="off" spellcheck="false" placeholder="printed when the box starts" class="expo t-hover h-11 w-full border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
+        </label>
+      {/if}
+      <button type="submit" disabled={busy} class="expo t-hover micro h-11 w-full bg-chiral font-bold text-black hover:brightness-110 disabled:opacity-50">{busy ? 'SIGNING IN' : byName ? 'SIGN IN' : 'CONNECT'}</button>
     </form>
   {/if}
 

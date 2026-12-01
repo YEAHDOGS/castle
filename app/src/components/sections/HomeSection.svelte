@@ -45,7 +45,7 @@
   let cardOpen = $state(false);
 
   const source = $derived(shell.boxSource);
-  const tiles = SECTIONS.filter((s) => s.id !== HOME);
+  const tiles = $derived(shell.sections.filter((s) => s.id !== HOME));
   const gauges = $derived(
     vitals
       ? [

@@ -124,6 +124,41 @@ async function signIn(url, token) {
 }
 
 /**
+ * Signs in to a box as a person, by name and password: a session of their own, kept like
+ * any other (castled/src/people.rs). Throws with a message fit to show.
+ * @returns {Promise<HttpAdapter>}
+ */
+export async function signInPerson(rawUrl, name, password) {
+  const url = cleanBoxUrl(rawUrl);
+  let res;
+  try {
+    res = await fetch(url + API_BASE + '/session/signin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: (name || '').trim(), password: password || '', device: deviceName() }),
+      cache: 'no-store',
+    });
+  } catch {
+    throw new Error(UNREACHABLE);
+  }
+  if (!res.ok) {
+    let message = res.status === 404 ? 'This box is older than sign-in by name: use its token' : `Box error ${res.status}`;
+    try {
+      message = (await res.json()).error || message;
+    } catch {
+      /* no JSON body */
+    }
+    throw new Error(message.charAt(0).toUpperCase() + message.slice(1));
+  }
+  const { session } = await res.json();
+  const box = { url, session };
+  const adapter = new HttpAdapter(box);
+  writeBox(box);
+  adapter.guarded = true;
+  return adapter;
+}
+
+/**
  * Tells a box to end a session. Resolves to whether the box heard it: one that does not
  * answer ends it by itself after IDLE unused (sessions.rs), or from Security elsewhere.
  */
@@ -986,6 +1021,31 @@ export class HttpAdapter extends StorageAdapter {
   /** Looks now instead of tonight; the look runs in the background. */
   async changesCheck() {
     return (await this.call('/changes/check', { method: 'POST' })).json();
+  }
+
+  // ---- People: accounts on this box (castled/src/people.rs) ----
+
+  /** { me, people: [{ id, name, role, hasPassword, created }] } */
+  async people() {
+    return (await this.call('/people')).json();
+  }
+
+  /** An admin adds a person with a first password; their private folder comes with them. */
+  async peopleAdd(name, password, role = 'member') {
+    return (await this.post('/people/add', { name, password, role })).json();
+  }
+
+  /** Changes this person's own password. */
+  async peoplePassword(old, next) {
+    return (await this.post('/people/password', { old, new: next })).json();
+  }
+
+  async peopleRename(id, name) {
+    return (await this.post('/people/rename', { id, name })).json();
+  }
+
+  async peopleRemove(id) {
+    await this.post('/people/remove', { id });
   }
 
   // ---- Sessions: the devices signed in to this box (castled/src/sessions.rs) ----

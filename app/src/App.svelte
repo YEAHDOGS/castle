@@ -41,6 +41,13 @@
   const SECTION_VIEWS = { home: HomeSection, storage: StorageSection, ai: AiSection, arcade: ArcadeSection, theater: TheaterSection, comms: CommsSection, contacts: ContactsSection, links: LinksSection, clones: ClonesSection, phoenix: PhoenixSection, network: NetworkSection, security: SecuritySection, settings: SettingsSection };
   const Section = $derived(SECTION_VIEWS[shell.section] || StorageSection);
 
+  // Who this device is signed in as decides which sections show (shell.sections).
+  $effect(() => {
+    store.boxUrl;
+    store.isDemo;
+    shell.loadPeople();
+  });
+
   onMount(() => {
     if (SHOWCASE) {
       document.title = 'Castle — Demo';

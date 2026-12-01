@@ -33,8 +33,18 @@ function readSection() {
   }
 }
 
+/** Sections a member (not an admin) may open; the box refuses them the rest anyway. */
+const MEMBER_SECTIONS = ['home', 'storage', 'settings'];
+const TONES = ['chiral', 'bridge', 'violet', 'live'];
+const ROLE_WORDS = { admin: 'Admin', member: 'Member' };
+
 class Shell {
   section = $state(readSection());
+  /** The people on the connected box, and who this device is signed in as (people.rs). */
+  people = $state([]);
+  me = $state(null);
+  /** The box has said who this device is (loadPeople). Until then a box's device is treated as a member's. */
+  peopleKnown = $state(false);
   wheelOpen = $state(false);
   userMenuOpen = $state(false);
   userId = $state(null); // null = the first person in `users`
@@ -63,17 +73,60 @@ class Shell {
    */
   focus = $state(null);
 
-  /** People on this box. Accounts exist only in the demo until the box grows them. */
+  /** People on this box: the demo's, the box's accounts, or the one owner of a box without them. */
   get users() {
-    return store.isDemo ? DEMO_USERS : [OWNER];
+    if (store.isDemo) return DEMO_USERS;
+    if (!this.people.length) return [OWNER];
+    return this.people.map((p, i) => ({ id: p.id, name: p.name, role: ROLE_WORDS[p.role] || p.role, tone: TONES[i % TONES.length], locked: p.id !== this.me?.id }));
   }
 
   get user() {
+    if (!store.isDemo && this.me) return this.users.find((u) => u.id === this.me.id) || this.users[0];
     return this.users.find((u) => u.id === this.userId) || this.users[0];
   }
 
+  /** An admin sees every section; a member Home, Storage and Settings. */
+  get isAdmin() {
+    if (store.isDemo || !store.boxUrl) return true;
+    if (!this.peopleKnown) return false;
+    return !this.me || this.me.role === 'admin'; // no me: a box from before accounts, all the owner's
+  }
+
+  get sections() {
+    return this.isAdmin ? SECTIONS : SECTIONS.filter((s) => MEMBER_SECTIONS.includes(s.id));
+  }
+
+  /** Asks the box who this device is signed in as, and who else is on it. */
+  async loadPeople() {
+    const adapter = store.adapter;
+    this.peopleKnown = false;
+    if (store.isDemo || typeof adapter.people !== 'function') {
+      this.people = [];
+      this.me = null;
+      store.member = false;
+      this.peopleKnown = true;
+      return;
+    }
+    try {
+      const { me, people } = await adapter.people();
+      this.people = people || [];
+      this.me = me || null;
+    } catch {
+      // A box from before accounts: one owner.
+      this.people = [];
+      this.me = null;
+    }
+    this.peopleKnown = true;
+    store.member = !this.isAdmin;
+    if (store.member) {
+      store.loadComputer();
+      store.loadBucket();
+      if (!this.sections.some((s) => s.id === this.section)) this.setSection('storage');
+    }
+  }
+
   setSection(id) {
-    if (!SECTIONS.some((s) => s.id === id)) return;
+    if (!this.sections.some((s) => s.id === id)) return;
     this.section = id;
     try {
       sessionStorage.setItem(SECTION_KEY, id);

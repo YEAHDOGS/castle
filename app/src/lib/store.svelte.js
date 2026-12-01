@@ -2,7 +2,7 @@
 // The UI is a thin skin over this. Keyboard shortcuts call these directly,
 // so everything here must feel instant: no awaits that block the first paint.
 
-import { startingAdapter, fixedDemoAdapter, connectBox, takeConnectLink, isDesktopApp, localBox, onTunnel, whenSignedOut, dropSession, upgradeKnownBoxes } from './box.js';
+import { startingAdapter, fixedDemoAdapter, connectBox, signInPerson, takeConnectLink, isDesktopApp, localBox, onTunnel, whenSignedOut, dropSession, upgradeKnownBoxes } from './box.js';
 import { SvelteSet } from 'svelte/reactivity';
 import { uid } from './format.js';
 import { ask } from './ask.svelte.js';
@@ -77,6 +77,8 @@ class DriveStore {
   wiping = false;
   /** When the box last said this device is still signed in. */
   verifiedAt = 0;
+  /** Signed in as a member, not an admin: the computer's drives and the bucket are not theirs (shell.loadPeople). */
+  member = $state(false);
   boxUrl = $state(this.adapter.isBox ? this.adapter.url : null); // null = not on a box
   isDemo = $state(!!this.adapter.isDemo); // true on /demo: fixed sample files, nothing saved
   connectOpen = $state(false);
@@ -273,6 +275,20 @@ class DriveStore {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Signs in to a box as a person, with their name and password (castled/src/people.rs).
+   * Throws with a message fit to show when they do not match.
+   */
+  async signInAs(url, name, password) {
+    const adapter = await signInPerson(url, name, password);
+    if (this.isDemo) history.replaceState(null, '', '/');
+    this.useAdapter(adapter);
+    this.boxUrl = adapter.url;
+    this.connectOpen = false;
+    await this.refresh();
+    this.toast(`Signed in as ${name}`);
   }
 
   /** Switch to a real box. Throws (with a message fit to show) if the address or token is wrong. */
@@ -647,7 +663,7 @@ class DriveStore {
   /** Asks the box whether it has a bucket. Leaves `bucket` null when this backend has none to offer. */
   async loadBucket() {
     const adapter = this.adapter;
-    if (!adapter.bucketStatus) {
+    if (!adapter.bucketStatus || this.member) {
       this.bucket = null;
       return;
     }
@@ -683,7 +699,7 @@ class DriveStore {
    * Leaves `computer` null when this backend has none or the box does not allow it.
    */
   async loadComputer() {
-    if (!this.adapter.hostDrives) {
+    if (!this.adapter.hostDrives || this.member) {
       this.computer = null;
       return;
     }

@@ -22,9 +22,11 @@
   // The sections repeat a whole number of times around the rim, so the order never
   // breaks where the last slot meets the first. Only as many repeats as keep the slots
   // MIN_STEP_DEG apart: with eleven sections that is once round.
-  const REPEATS = Math.max(1, Math.floor(360 / (MIN_STEP_DEG * SECTIONS.length)));
-  const SLOT_COUNT = SECTIONS.length * REPEATS;
-  const STEP_DEG = 360 / SLOT_COUNT; // angle between neighbouring slots
+  // The sections this person may open: everyone's on an admin's device, fewer on a member's.
+  const LIST = $derived(shell.sections);
+  const REPEATS = $derived(Math.max(1, Math.floor(360 / (MIN_STEP_DEG * LIST.length))));
+  const SLOT_COUNT = $derived(LIST.length * REPEATS);
+  const STEP_DEG = $derived(360 / SLOT_COUNT); // angle between neighbouring slots
   const BEAM_DEG = 135; // where the selected slot rests: the diagonal into the screen
   const SCROLL_THRESHOLD = 40; // wheel delta that counts as one notch
   const CONFIRM_DELAY_MS = 260; // lets the dial finish turning before the section changes
@@ -33,11 +35,11 @@
   // `max-width: 767px` rules in the style below, which mirror the dial top to bottom.
   const PHONE = typeof window !== 'undefined' ? window.matchMedia('(max-width: 767px)') : null;
   const HOLD_HOME_MS = 550; // how long the corner button is held before it goes Home
-  const SLOTS = Array.from({ length: SLOT_COUNT }, (_, k) => ({
+  const SLOTS = $derived(Array.from({ length: SLOT_COUNT }, (_, k) => ({
     k,
-    section: SECTIONS[k % SECTIONS.length],
+    section: LIST[k % LIST.length],
     angle: k * STEP_DEG,
-  }));
+  })));
 
   let index = $state(0); // which slot is under the beam; unbounded so the dial never rewinds
   let dragDeg = $state(0); // extra rotation while a finger or mouse is dragging the dial
@@ -53,7 +55,7 @@
   // what made the dial stutter on phones.
   const rotation = $derived(BEAM_DEG - index * STEP_DEG + dragDeg);
   const activeSlot = $derived(((index % SLOT_COUNT) + SLOT_COUNT) % SLOT_COUNT);
-  const active = $derived(SECTIONS[activeSlot % SECTIONS.length]);
+  const active = $derived(LIST[activeSlot % LIST.length]);
   const current = $derived(sectionById(shell.section));
   const CurrentIcon = $derived(current.icon);
 
@@ -62,7 +64,7 @@
   $effect(() => {
     if (!shell.wheelOpen) return;
     untrack(() => {
-      index = SECTIONS.findIndex((s) => s.id === shell.section);
+      index = Math.max(0, LIST.findIndex((s) => s.id === shell.section));
       dragDeg = 0;
       scrollSum = 0;
       shell.userMenuOpen = false;
@@ -316,7 +318,7 @@
 
     <div class="readout pointer-events-none">
       <p class="micro text-text-faint">
-        {String((activeSlot % SECTIONS.length) + 1).padStart(2, '0')} / {String(SECTIONS.length).padStart(2, '0')}
+        {String((activeSlot % LIST.length) + 1).padStart(2, '0')} / {String(LIST.length).padStart(2, '0')}
       </p>
       {#key active.id}
         <p class="name">{active.label}</p>

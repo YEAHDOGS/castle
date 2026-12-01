@@ -22,7 +22,22 @@
   const RESTART_POLL_MS = 1500;
   const RESTART_TRIES = 40; // a minute for the box to come back
 
-  let group = $state(SETTING_GROUPS[0].id);
+  // A member sees only their own account and this device's look; the box's settings are an admin's.
+  const MEMBER_GROUPS = ['people', 'look'];
+  const groups = $derived(shell.isAdmin ? SETTING_GROUPS : SETTING_GROUPS.filter((g) => MEMBER_GROUPS.includes(g.id)));
+  let group = $state(shell.isAdmin ? SETTING_GROUPS[0].id : 'people');
+  // People (admins add them; everyone changes their own password).
+  let newName = $state('');
+  let newPassword = $state('');
+  let newRole = $state('member');
+  let adding = $state(false);
+  let oldPassword = $state('');
+  let nextPassword = $state('');
+  let changing = $state(false);
+  // Once the box says this is a member, Settings opens on their account.
+  $effect(() => {
+    if (!groups.some((g) => g.id === group)) group = groups[0]?.id || 'look';
+  });
   let boxValues = $state(defaultsFor('box'));
   let info = $state(null); // facts the box reports about itself
   let copied = $state('');
@@ -30,8 +45,53 @@
   let moving = $state(''); // the name of the place the box is restarting on
 
   const source = $derived(shell.boxSource);
+  const accounts = $derived(!store.isDemo && typeof store.adapter.people === 'function' && store.boxUrl);
+
+  async function addPerson(e) {
+    e.preventDefault();
+    if (adding) return;
+    adding = true;
+    try {
+      const person = await store.adapter.peopleAdd(newName.trim(), newPassword, newRole);
+      store.toast(`${person.name} can sign in now, with the name ${person.name} and the password you chose. Their folder is People/${person.id}.`);
+      newName = '';
+      newPassword = '';
+      await shell.loadPeople();
+    } catch (err) {
+      store.toast(err?.message || 'That person could not be added');
+    }
+    adding = false;
+  }
+
+  async function removePerson(person) {
+    const question = `Take ${person.name} off the box? Their devices are signed out. Their folder stays, and nobody can open it.`;
+    if (!(await ask(question, { yes: `Remove ${person.name}`, danger: true }))) return;
+    try {
+      await store.adapter.peopleRemove(person.id);
+      await shell.loadPeople();
+      store.toast(`${person.name} is off the box`);
+    } catch (err) {
+      store.toast(err?.message || 'They could not be removed');
+    }
+  }
+
+  async function changePassword(e) {
+    e.preventDefault();
+    if (changing) return;
+    changing = true;
+    try {
+      await store.adapter.peoplePassword(oldPassword, nextPassword);
+      oldPassword = '';
+      nextPassword = '';
+      store.toast('Password changed');
+      await shell.loadPeople();
+    } catch (err) {
+      store.toast(err?.message || 'The password could not be changed');
+    }
+    changing = false;
+  }
   const current = $derived(SETTING_GROUPS.find((g) => g.id === group));
-  const rows = $derived(SETTINGS.filter((s) => s.group === group));
+  const rows = $derived(SETTINGS.filter((s) => s.group === group && (shell.isAdmin || s.where === 'device')));
   const port = $derived(info?.listen?.split(':').pop() || BOX_PORT_FALLBACK);
   const tailscale = $derived(info?.links?.tailscale || null);
   const serveCommand = $derived(`tailscale serve --bg ${port}`);
@@ -128,6 +188,7 @@
 
   $effect(() => {
     const from = source;
+    if (!shell.isAdmin) return; // a member has no box settings to read
     untrack(() => load(from));
   });
 </script>
@@ -158,12 +219,59 @@
   title="Settings"
   subtitle={current?.blurb}
   tag={store.isDemo ? 'SAMPLE DATA' : ''}
-  items={SETTING_GROUPS}
+  items={groups}
   active={group}
   onselect={(id) => (group = id)}
 >
   <div class="mx-auto max-w-3xl">
-    {#if group === 'connections'}
+    {#if group === 'people' && accounts}
+      <section class="glass mb-4 p-5" aria-label="People on this box">
+        <h2 class="text-[15px] font-bold text-white">People on this box</h2>
+        <p class="mt-1 text-[13px] leading-relaxed text-text-dim">
+          Each person signs in with their own name and password, and has a private folder, People/&lt;name&gt;, that only they can open. An
+          admin cannot open it either. Shared is everyone's. The rest of the drive is the admins'.
+        </p>
+        <ul class="mt-3 border border-hairline">
+          {#each shell.people as person (person.id)}
+            <li class="flex items-center gap-3 border-b border-hairline-faint px-3 py-2.5 last:border-0">
+              <div class="min-w-0 flex-1">
+                <p class="truncate text-[14px] font-semibold text-white">{person.name}{#if person.id === shell.me?.id}<span class="micro ml-2 text-live">YOU</span>{/if}</p>
+                <p class="micro text-text-faint">{person.role.toUpperCase()} · PEOPLE/{person.id.toUpperCase()}{person.hasPassword ? '' : ' · SIGNS IN WITH THE BOX TOKEN'}</p>
+              </div>
+              {#if shell.isAdmin && person.id !== shell.me?.id && person.id !== 'owner'}
+                <button class="micro expo t-hover h-8 shrink-0 border border-hairline px-3 text-text-dim hover:border-red-400/60 hover:text-red-400" onclick={() => removePerson(person)}>REMOVE</button>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+        {#if shell.isAdmin}
+          <form class="mt-4 grid gap-2 sm:grid-cols-[1fr_1fr_auto_auto]" onsubmit={addPerson}>
+            <input bind:value={newName} placeholder="Their name" autocomplete="off" class="expo h-10 border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
+            <input bind:value={newPassword} type="password" placeholder="A first password (8+)" autocomplete="new-password" class="expo h-10 border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
+            <select bind:value={newRole} class="h-10 border border-hairline bg-panel-solid px-2 text-[13px] text-white">
+              <option value="member">Member</option>
+              <option value="admin">Admin</option>
+            </select>
+            <button type="submit" disabled={adding || !newName.trim() || newPassword.length < 8} class="micro expo t-hover h-10 bg-chiral px-4 font-bold text-black disabled:opacity-40">{adding ? 'ADDING' : 'ADD'}</button>
+          </form>
+          <p class="mt-2 text-[12px] text-text-dim">Give them the name and password; they change the password themselves once signed in. Nobody, an admin included, can change someone else's.</p>
+        {/if}
+      </section>
+      <section class="glass mb-4 p-5" aria-label="Your password">
+        <h2 class="text-[15px] font-bold text-white">Your password</h2>
+        <p class="mt-1 text-[13px] text-text-dim">{shell.me?.hasPassword ? 'Change it here. You need the one you have now.' : 'You sign in with the box token. A password lets you sign in by name on a new device too.'}</p>
+        <form class="mt-3 grid gap-2 sm:grid-cols-[1fr_1fr_auto]" onsubmit={changePassword}>
+          {#if shell.me?.hasPassword}
+            <input bind:value={oldPassword} type="password" placeholder="Current password" autocomplete="current-password" class="expo h-10 border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
+          {/if}
+          <input bind:value={nextPassword} type="password" placeholder="New password (8+)" autocomplete="new-password" class="expo h-10 border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
+          <button type="submit" disabled={changing || nextPassword.length < 8} class="micro expo t-hover h-10 border border-chiral/60 px-4 font-bold text-chiral hover:bg-chiral hover:text-black disabled:opacity-40">{changing ? 'SAVING' : 'SAVE'}</button>
+        </form>
+      </section>
+    {/if}
+    {#if !shell.isAdmin && group === 'people'}
+      <!-- a member's Settings: their account (above) and this device's look; nothing of the box's -->
+    {:else if group === 'connections'}
       <section class="glass mb-4 p-5">
         <h2 class="text-[15px] font-bold text-white">Where the box answers</h2>
         {#if info}
