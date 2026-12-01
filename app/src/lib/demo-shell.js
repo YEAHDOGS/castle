@@ -4,6 +4,7 @@
 // call yet, the section says it is showing sample data.
 
 import { svgThumb } from './adapter.js';
+import { cardsPage } from './theater-cards.js';
 import { demoDeployments } from './demo-deployments.js';
 
 // The demo's posters, covers, stills and game art: public domain or freely licensed, built by
@@ -1442,6 +1443,11 @@ export class DemoTheater {
 
   async theaterItems(library = null) {
     return structuredClone(library ? this.items.filter((i) => i.library === library) : this.items);
+  }
+
+  /** One page of a kind's cards, as the box's GET /theater/cards answers it. */
+  async theaterCards(query) {
+    return structuredClone(cardsPage(this.items, this.libraries, query));
   }
 
   #tint(id) {

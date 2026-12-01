@@ -41,7 +41,7 @@ const READS = new Set([
   // Automation Stable
   'clones', 'cloneMachines', 'cloneScreen', 'botView', 'view', 'find', 'docked', 'dockedScreen',
   // Theater (a demo "play" opens the sample picture; nothing is streamed)
-  'theater', 'theaterItems', 'theaterArt', 'theaterDetails', 'theaterPlay', 'theaterFolders',
+  'theater', 'theaterCards', 'theaterItems', 'theaterArt', 'theaterDetails', 'theaterPlay', 'theaterFolders',
   // Network, the box, Settings and Security
   'network', 'networkProvider', 'deviceLinkTest', 'system', 'settings', 'boxInfo', 'storagePlaces',
   'hostInventory', 'hostInventoryReport', 'hostConsole', 'hostActivity', 'hostActivityWriters',
