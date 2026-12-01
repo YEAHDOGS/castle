@@ -22,6 +22,7 @@
 //      window.__castleUpdate({ state, got, total, why }): downloading, installing, confirm
 //      (Android is asking), failed. The manifest gets the two permissions this needs and
 //      the receiver Android reports to.
+//   5. Downloads go to Android's download manager: the WebView saves nothing by itself.
 
 import { readFileSync, writeFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -32,6 +33,7 @@ const MARK = 'CastleShell';
 const AFTER = 'webView.addJavascriptInterface(CastleShare(this), "CastleShare")';
 
 const IMPORTS = [
+  'android.app.DownloadManager',
   'android.app.PendingIntent',
   'android.content.BroadcastReceiver',
   'android.content.Context',
@@ -40,8 +42,10 @@ const IMPORTS = [
   'android.graphics.drawable.ColorDrawable',
   'android.net.Uri',
   'android.os.Build',
+  'android.os.Environment',
   'android.view.ViewGroup',
   'android.webkit.JavascriptInterface',
+  'android.webkit.URLUtil',
   'android.webkit.WebView',
   'androidx.core.view.ViewCompat',
   'androidx.core.view.WindowCompat',
@@ -216,6 +220,25 @@ class ${MARK}(private val activity: MainActivity, private val webView: WebView) 
       val shell = ${MARK}(activity, webView)
       said = { state, why -> shell.tell(state, 0L, 0L, why) }
       webView.addJavascriptInterface(shell, "${MARK}")
+      // A WebView saves nothing by itself: a download (a file, or a folder as a zip) is handed
+      // to Android's download manager, which shows it in the notifications and keeps it in
+      // Downloads. Castle's links carry their own permission, so it needs no token.
+      webView.setDownloadListener { url, userAgent, disposition, mime, _ ->
+        if (url.startsWith("https://") || url.startsWith("http://")) {
+          try {
+            val name = URLUtil.guessFileName(url, disposition, mime)
+            val request = DownloadManager.Request(Uri.parse(url))
+              .setMimeType(mime)
+              .addRequestHeader("User-Agent", userAgent)
+              .setTitle(name)
+              .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+              .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+            (activity.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(request)
+          } catch (e: Exception) {
+            // The phone has no download manager, or the address is not one it can fetch.
+          }
+        }
+      }
       activity.window.setBackgroundDrawable(ColorDrawable(GROUND))
       val bars = WindowCompat.getInsetsController(activity.window, webView)
       bars.isAppearanceLightStatusBars = false
