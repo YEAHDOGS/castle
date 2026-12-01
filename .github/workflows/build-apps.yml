@@ -134,9 +134,17 @@ jobs:
         run: |
           shopt -s nullglob globstar
           mkdir -p build
-          for f in artifacts/windows/* artifacts/linux/*; do cp "$f" build/; done
-          for f in artifacts/castle-android-apk/**/*.apk; do cp "$f" build/castle-android.apk; break; done
-          for f in artifacts/castle-ios-ipa/*.ipa; do cp "$f" build/castle-ios-unsigned.ipa; break; done
+          # Goes by the files, not the folders: download-artifact puts each artifact in
+          # artifacts/<name>/, except when only one was built, which it unpacks straight into
+          # artifacts/ (a Windows-only run on 2026-12-01 released nothing because of that).
+          for f in artifacts/**/*; do
+            [ -f "$f" ] || continue
+            case "$f" in
+              *.apk) [ -e build/castle-android.apk ] || cp "$f" build/castle-android.apk ;;
+              *.ipa) [ -e build/castle-ios-unsigned.ipa ] || cp "$f" build/castle-ios-unsigned.ipa ;;
+              *) cp "$f" build/ ;;
+            esac
+          done
           files=(build/*)
           if [ ${#files[@]} -eq 0 ]; then echo "Nothing was built; nothing to release."; exit 1; fi
           version=$(node -p 'require("./app/package.json").version')
