@@ -6,7 +6,7 @@
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
   import { ask } from '../../lib/ask.svelte.js';
-  import { ShieldCheck, ScrollText, KeyRound, ScanSearch, Hammer, Check, TriangleAlert, Minus, CircleHelp, RefreshCw, Play, Link2, Radar, MonitorSmartphone, LogOut, History } from '@lucide/svelte';
+  import { ShieldCheck, ScrollText, KeyRound, ScanSearch, Hammer, Check, TriangleAlert, Minus, CircleHelp, RefreshCw, Play, Link2, Radar, MonitorSmartphone, LogOut, History, Footprints } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { itemIn, viewIn } from '../../lib/motion.js';
@@ -14,6 +14,7 @@
   import SectionFrame from '../SectionFrame.svelte';
   import Notice from '../Notice.svelte';
   import PresenceView from '../security/PresenceView.svelte';
+  import AccessLogView from '../security/AccessLogView.svelte';
 
   const ADMIN = 'Admin';
   const VIEWS = [
@@ -21,6 +22,7 @@
     { id: 'activity', label: 'Activity record', icon: ScrollText },
     { id: 'changes', label: 'What changed', icon: History },
     { id: 'access', label: 'Access', icon: KeyRound },
+    { id: 'log', label: 'Access log', icon: Footprints },
     { id: 'audits', label: 'Audits', icon: ScanSearch },
     { id: 'presence', label: 'Presence', icon: Radar, wip: true },
     { id: 'planned', label: 'Not built yet', icon: Hammer },
@@ -508,6 +510,8 @@
             Audits only read; none changes the box. They list what is there and do not judge it: an unfamiliar entry is a prompt to look,
             not a verdict. They began as the Phoenix project's system listings, rewritten in bash for a Linux box.
           </p>
+        {:else if view === 'log'}
+          <AccessLogView {source} />
         {:else if view === 'presence'}
           <PresenceView source={shell.presenceSource} />
         {:else}

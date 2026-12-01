@@ -14,6 +14,7 @@
 //!   * Uploads stream to a temp file and are renamed into place, so a dropped connection
 //!     never leaves half a file where a whole one is expected.
 
+mod access;
 mod ai;
 mod arcade;
 mod bucket;
@@ -113,6 +114,8 @@ struct AppState {
     /// Replaced when the token is rotated from the Security screen.
     token: RwLock<String>,
     security: security::Security,
+    /// Every call the box answers, kept by day (see access.rs).
+    access: Arc<access::Access>,
     /// One per signed-in device (see sessions.rs).
     sessions: sessions::Sessions,
     /// The people on this box and their passwords (see people.rs).
@@ -3703,6 +3706,10 @@ async fn checked_call(st: Shared, mut req: Request, next: Next) -> Response {
         // The account behind the session is gone.
         return ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()).into_response();
     };
+    if let Some(note) = req.extensions().get::<access::Note>() {
+        let device = st.sessions.get(caller.session()).map(|s| s.device).unwrap_or_default();
+        note.set(if matches!(caller, Caller::Owner) { "token" } else { "session" }, caller.session(), &device, &who.person, !who.admin);
+    }
     if !who.admin && !member_may_call(&path) {
         return ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()).into_response();
     }
@@ -4099,6 +4106,11 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/link/up", post(link_up).layer(DefaultBodyLimit::disable()))
         .route("/security/audits", get(security_audits))
         .route("/security/audits/run", post(security_audit_run))
+        .route("/security/access", get(access::list).with_state(state.access.clone()))
+        .route("/security/access/summary", get(access::summary).with_state(state.access.clone()))
+        .route("/security/access/export", get(access::export).with_state(state.access.clone()))
+        .route("/security/access/verify", post(access::verify).with_state(state.access.clone()))
+        .route("/security/logins", get(access::logins))
         .route("/presence", get(presence_overview))
         .route("/presence/node/add", post(presence_node_add))
         .route("/presence/node/update", post(presence_node_update))
@@ -4145,7 +4157,9 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         }
         None => app,
     };
-    app.layer(middleware::from_fn_with_state(state.clone(), harden)).layer(cors).with_state(state)
+    // The access log sits outside harden, so it sees every answer, refusals included.
+    let access = middleware::from_fn_with_state(state.access.clone(), access::watch);
+    app.layer(middleware::from_fn_with_state(state.clone(), harden)).layer(access).layer(cors).with_state(state)
 }
 
 #[tokio::main]
@@ -4203,6 +4217,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
     let security = security::Security::new(root.join(META_DIR).join("security"))?;
+    let access = Arc::new(access::Access::open(root.join(META_DIR).join("security").join("access"))?);
     security.record("box.start", &format!("castled {} on {addr}", env!("CARGO_PKG_VERSION")));
     let folder_rules = Arc::new(rules::Rules::open(cfg.folder_types.clone(), &root));
     let state = Arc::new(AppState {
@@ -4211,6 +4226,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         jobs: jobs::Jobs::default(),
         token: RwLock::new(token.clone()),
         security,
+        access,
         sessions: sessions::Sessions::open(root.join(META_DIR).join("sessions.json")),
         people: people::People::open(root.join(META_DIR).join("people.json")),
         spaces: spaces::Spaces::open(root.join(META_DIR).join("spaces.json")),
@@ -4248,6 +4264,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         missing_place,
         stop: tokio::sync::Notify::new(),
     });
+    state.access.spawn_writer();
 
     // Windows canonical paths carry a verbatim prefix that only clutters the banner.
     let shown = root.display().to_string();
@@ -4370,7 +4387,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let _ = told.send(true);
     };
-    let server = axum::serve(listener, router(state, cfg.web)).with_graceful_shutdown(signal);
+    // With each connection's address, for the access log.
+    let app = router(state, cfg.web).into_make_service_with_connect_info::<SocketAddr>();
+    let server = axum::serve(listener, app).with_graceful_shutdown(signal);
     let grace = async move {
         let _ = heard.wait_for(|stopped| *stopped).await;
         tokio::time::sleep(CONNECTION_GRACE).await;
@@ -4385,6 +4404,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 /// What the box started stops with it: Clones' machines and bots, then DOGS AI and its ComfyUI.
 fn stop_everything(st: &AppState) {
+    st.access.flush();
     if let Some(clones) = st.clones.read().ok().and_then(|slot| slot.clone()) {
         for problem in clones.stop_all() {
             eprintln!("[castled] could not stop {problem}");
@@ -4440,7 +4460,7 @@ mod tests {
         assert!(!may_see(&owner, "People/mom/photos"));
         // A member reaches only their own things.
         assert!(member_may_call("/list") && member_may_call("/upload") && member_may_call("/people/password"));
-        for admin_only in ["/host/list", "/host/file", "/security", "/settings", "/people/add", "/sessions", "/theater/items", "/comms", "/bucket/list"] {
+        for admin_only in ["/host/list", "/host/file", "/security", "/security/access", "/security/access/export", "/security/logins", "/settings", "/people/add", "/sessions", "/theater/items", "/comms", "/bucket/list"] {
             assert!(!member_may_call(admin_only), "{admin_only} is an admin's");
         }
     }

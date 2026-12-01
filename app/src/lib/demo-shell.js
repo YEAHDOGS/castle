@@ -895,6 +895,82 @@ const DEMO_AUDIT_TABLES = {
 };
 const DEMO_AUDIT_MS = 600;
 
+// The access log of the pretend box (castled/src/access.rs): a day of calls from the people
+// and devices in Security > Access, through Tailscale, plus a few refused ones from the LAN.
+const DEMO_CALLERS = [
+  { caller: 'session', session: 'demothis', device: 'Chrome on Windows', person: 'owner', client: '100.101.102.5', tailnetLogin: 'owner@example.com', tailnetName: 'Owner', agent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0' },
+  { caller: 'session', session: 'demophon', device: 'Castle app on Android', person: 'owner', client: '100.101.102.9', tailnetLogin: 'owner@example.com', tailnetName: 'Owner', agent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) Castle/0.1' },
+  { caller: 'session', session: 'demomom1', device: 'Castle app on Android', person: 'mom', client: '100.101.102.21', tailnetLogin: 'mom@example.com', tailnetName: 'Mom', agent: 'Mozilla/5.0 (Linux; Android 14; SM-S911U) Castle/0.1' },
+  { caller: 'token', session: '', device: '', person: 'owner', client: '', tailnetLogin: '', tailnetName: '', agent: 'Castle desktop' },
+];
+const DEMO_CALLS = [
+  ['GET', '/stats', '', 200], ['GET', '/list', 'parent=photos', 200], ['GET', '/system', '', 200], ['GET', '/security', '', 200],
+  ['GET', '/thumb', 'id=photos/harbour.jpg', 200], ['POST', '/rename', '', 200], ['GET', '/theater', '', 200], ['POST', '/upload', 'parent=photos&name=beach-04.jpg', 200],
+  ['GET', '/file', 'id=documents/passport.pdf', 200], ['GET', '/network', '', 200], ['POST', '/trash', '', 204], ['GET', '/media/~3fa9c01b7e', '', 206],
+];
+const DEMO_REFUSED = [
+  { peer: '192.168.1.44', path: '/list', status: 401, agent: 'curl/8.10.1', ago: 9 * HOUR },
+  { peer: '192.168.1.44', path: '/stats', status: 401, agent: 'curl/8.10.1', ago: 9 * HOUR - 4000 },
+  { peer: '192.168.1.44', path: '/security', status: 401, agent: 'curl/8.10.1', ago: 9 * HOUR - 9000 },
+  { peer: '127.0.0.1', client: '100.101.102.21', path: '/security/access', status: 403, agent: 'Mozilla/5.0 (Linux; Android 14; SM-S911U) Castle/0.1', person: 'mom', session: 'demomom1', device: 'Castle app on Android', caller: 'session', ago: 3 * HOUR },
+  { peer: '127.0.0.1', client: '100.101.102.77', path: '/session/signin', status: 401, agent: 'Mozilla/5.0 (X11; Linux x86_64) Firefox/133.0', method: 'POST', ago: 50 * MINUTE },
+];
+const DEMO_ACCESS_SPAN = 26 * HOUR;
+const DEMO_ACCESS_GAP = 4 * MINUTE;
+/** Addresses the pretend box saw for the first time today; the family's are long known. */
+const DEMO_NEW_ADDRESSES = ['192.168.1.44', '100.101.102.77'];
+
+/** A day of pretend calls, oldest first, each folded and chained the way the box writes them. */
+function demoAccessEntries(now) {
+  const rows = [];
+  for (let ago = DEMO_ACCESS_SPAN, i = 0; ago > 0; ago -= DEMO_ACCESS_GAP, i++) {
+    // Quieter at night: most of the small hours are skipped.
+    const hour = new Date(now - ago).getHours();
+    if (hour >= 1 && hour < 7 && i % 5) continue;
+    const who = DEMO_CALLERS[(i * 7) % DEMO_CALLERS.length];
+    const [method, path, query, status] = DEMO_CALLS[(i * 5) % DEMO_CALLS.length];
+    const polling = method === 'GET' && !query;
+    // A member's query keeps its field names only, as on a real box.
+    const shownQuery = who.person === 'mom' && query ? query.replace(/=[^&]*/g, '=…') : query;
+    rows.push({ at: now - ago, count: polling ? 3 + (i % 9) : 1, last: polling ? now - ago + 25_000 : 0, method, path, query: shownQuery, status, ms: 2 + ((i * 13) % 40), bytes: 400 + ((i * 977) % 90_000), peer: '127.0.0.1', ...who });
+  }
+  for (const r of DEMO_REFUSED) {
+    rows.push({ at: now - r.ago, count: 1, last: 0, method: r.method || 'GET', path: r.path, query: '', status: r.status, ms: 1, bytes: 47, peer: r.peer, client: r.client || '', tailnetLogin: '', tailnetName: '', agent: r.agent, caller: r.caller || 'none', session: r.session || '', device: r.device || '', person: r.person || '' });
+  }
+  rows.sort((a, b) => a.at - b.at);
+  return rows.map((row, i) => ({ seq: 4100 + i, ...row, note: '', prev: demoHash(4099 + i), hash: demoHash(4100 + i) }));
+}
+
+/** The same filter the box applies (castled/src/access.rs, Filter::matches). */
+function demoAccessMatches(e, f) {
+  const lower = (v) => (v == null ? '' : String(v).trim().toLowerCase());
+  const has = (text, part) => (text || '').toLowerCase().includes(part);
+  const [person, device, addr, method, path, status, q] = [f.person, f.device, f.addr, f.method, f.path, f.status, f.q].map(lower);
+  if (f.from && Math.max(e.at, e.last) < f.from) return false;
+  if (f.to && e.at > f.to) return false;
+  if (f.before && e.seq >= f.before) return false;
+  if (person && e.person.toLowerCase() !== person) return false;
+  if (device && !has(e.device, device) && !e.session.startsWith(device)) return false;
+  if (addr && ![e.peer, e.client, e.tailnetLogin, e.tailnetName].some((x) => has(x, addr))) return false;
+  if (method && e.method.toLowerCase() !== method) return false;
+  if (path && !has(e.path, path)) return false;
+  if (status === 'denied' && ![401, 403].includes(e.status)) return false;
+  if (status === 'error' && e.status < 400) return false;
+  if (/^[1-5]xx$/.test(status) && Math.floor(e.status / 100) !== Number(status[0])) return false;
+  if (q && ![e.method, e.path, e.query, String(e.status), e.peer, e.client, e.tailnetLogin, e.tailnetName, e.agent, e.caller, e.session, e.device, e.person].some((x) => has(x, q))) return false;
+  return true;
+}
+
+const DEMO_LOGINS = [
+  { ok: true, kind: 'ssh', user: 'castle', from: '100.101.102.5', method: 'publickey', ago: 2 * HOUR, what: 'Accepted publickey for castle from 100.101.102.5 port 51234 ssh2: ED25519 SHA256:q3…' },
+  { ok: true, kind: 'sudo', user: 'castle', from: 'pts/0', method: 'as root', ago: 2 * HOUR - 60_000, what: 'castle : TTY=pts/0 ; PWD=/home/castle ; USER=root ; COMMAND=/usr/bin/systemctl restart castled' },
+  { ok: true, kind: 'session', user: 'castle', from: '', method: 'session 41', ago: 2 * HOUR + 2000, what: 'New session 41 of user castle.' },
+  { ok: false, kind: 'ssh', user: 'admin', from: '192.168.1.44', method: 'password, unknown user', ago: 9 * HOUR, what: 'Failed password for invalid user admin from 192.168.1.44 port 40112 ssh2' },
+  { ok: false, kind: 'ssh', user: 'root', from: '192.168.1.44', method: 'password', ago: 9 * HOUR + 5000, what: 'Failed password for root from 192.168.1.44 port 40108 ssh2' },
+  { ok: false, kind: 'sudo', user: 'castle', from: 'pts/1', method: 'wrong password', ago: 30 * HOUR, what: 'castle : 1 incorrect password attempt ; TTY=pts/1 ; PWD=/home/castle ; USER=root ; COMMAND=/usr/bin/pacman -Syu' },
+  { ok: true, kind: 'console', user: 'castle', from: 'tty1', method: 'password', ago: 3 * DAY, what: 'LOGIN ON tty1 BY castle' },
+];
+
 /** A pretend box's security state: a fixed set of checks, a short record, canned audits. */
 export class DemoSecurity {
   isDemo = true;
@@ -904,6 +980,7 @@ export class DemoSecurity {
     this.startedAt = now - DEMO_ACTIVITY[0][2];
     this.tokenMadeAt = now - 30 * DAY;
     this.entries = DEMO_ACTIVITY.map(([action, detail, ago], i) => ({ seq: i + 1, at: now - ago, action, detail, prev: demoHash(i), hash: demoHash(i + 1) }));
+    this.access = demoAccessEntries(now);
     this.devices = [
       { id: 'demo-this', device: 'Chrome on Windows', created: now - 12 * DAY, lastSeen: now, current: true },
       { id: 'demo-phone', device: 'Castle app on Android', created: now - 9 * DAY, lastSeen: now - 2 * HOUR, current: false },
@@ -988,6 +1065,88 @@ export class DemoSecurity {
     await new Promise((done) => setTimeout(done, DEMO_AUDIT_MS));
     const [columns, ...rows] = DEMO_AUDIT_TABLES[id];
     return { id, at: Date.now(), columns, rows, limited: false };
+  }
+
+  /** One page of the pretend access log, newest first. */
+  async accessLog(filter = {}) {
+    const limit = Math.min(Number(filter.limit) || 200, 1000);
+    const found = [...this.access].reverse().filter((e) => demoAccessMatches(e, filter));
+    const entries = found.slice(0, limit);
+    return { entries, next: found.length > limit ? entries.at(-1).seq : null };
+  }
+
+  /** Counts per hour, where calls came from and who made them, as the box sums them up. */
+  async accessSummary(hours = 24) {
+    const now = Date.now();
+    const from = (Math.floor(now / HOUR) + 1 - hours) * HOUR;
+    const buckets = Array.from({ length: hours }, (_, i) => ({ at: from + i * HOUR, total: 0, denied: 0 }));
+    const addresses = new Map();
+    const people = new Map();
+    const sessions = new Set();
+    let total = 0;
+    let denied = 0;
+    for (const e of this.access) {
+      if (e.at < from) continue;
+      const refused = [401, 403].includes(e.status) ? e.count : 0;
+      total += e.count;
+      denied += refused;
+      const bucket = buckets[Math.floor((e.at - from) / HOUR)];
+      if (bucket) {
+        bucket.total += e.count;
+        bucket.denied += refused;
+      }
+      const address = e.client || e.peer;
+      const isNew = DEMO_NEW_ADDRESSES.includes(address);
+      const a = addresses.get(address) || { address, tailnet: e.tailnetName || e.tailnetLogin, count: 0, denied: 0, first: isNew ? e.at : now - 40 * DAY, last: 0, new: isNew };
+      a.count += e.count;
+      a.denied += refused;
+      a.last = Math.max(a.last, e.last || e.at);
+      addresses.set(address, a);
+      if (e.session) sessions.add(e.session);
+      if (e.caller === 'token' || e.caller === 'session') {
+        const key = `${e.person}|${e.session}`;
+        const p = people.get(key) || { person: e.person, session: e.session, device: e.caller === 'token' ? 'Box token' : e.device, count: 0, denied: 0, last: 0 };
+        p.count += e.count;
+        p.denied += refused;
+        p.last = Math.max(p.last, e.last || e.at);
+        people.set(key, p);
+      }
+    }
+    const top = (map) => [...map.values()].sort((x, y) => y.count - x.count).slice(0, 12);
+    const newAddresses = [...addresses.values()].filter((a) => a.new).length;
+    return { from, to: now, total, denied, errors: 0, distinctAddresses: addresses.size, newAddresses, devices: sessions.size, hours: buckets, addresses: top(addresses), people: top(people) };
+  }
+
+  /** The matching sample entries as a CSV or JSONL file. */
+  async accessExport(filter = {}, format = 'csv') {
+    const rows = [...this.access].reverse().filter((e) => demoAccessMatches(e, filter));
+    if (format === 'jsonl') return new Blob(rows.map((e) => JSON.stringify(e) + '\n'), { type: 'application/x-ndjson' });
+    const cell = (v) => {
+      const text = String(v ?? '');
+      const safe = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+      return /[",\n\r]/.test(safe) || safe !== text ? `"${safe.replaceAll('"', '""')}"` : safe;
+    };
+    const columns = ['seq', 'at', 'count', 'method', 'path', 'query', 'status', 'ms', 'peer', 'client', 'tailnetLogin', 'agent', 'caller', 'session', 'device', 'person', 'hash'];
+    const lines = rows.map((e) => columns.map((c) => cell(c === 'at' ? new Date(e.at).toISOString() : e[c])).join(',') + '\n');
+    return new Blob([columns.join(',') + '\n', ...lines], { type: 'text/csv' });
+  }
+
+  async accessVerify() {
+    await new Promise((done) => setTimeout(done, DEMO_AUDIT_MS));
+    return { intact: true, entries: this.access.length, files: 2, head: this.access.at(-1).hash, prunedBefore: 4099, brokenAt: null, brokenFile: null, brokenLine: null };
+  }
+
+  /** The pretend box's own sign-ins: SSH from the laptop, sudo, and a stranger on the LAN. */
+  async boxLogins(days = 7) {
+    const now = Date.now();
+    const entries = DEMO_LOGINS.filter((l) => l.ago <= days * DAY).map(({ ago, ...l }) => ({ at: now - ago, ...l }));
+    const when = (ago) => new Date(now - ago).toUTCString();
+    const history = [
+      `castle   pts/0        100.101.102.5    ${when(2 * HOUR)}   still logged in`,
+      `castle   tty1         0.0.0.0          ${when(3 * DAY)} - ${when(3 * DAY - 20 * MINUTE)}  (00:20)`,
+      `reboot   system boot  6.12.4-arch1-1   ${when(3 * DAY + 5 * MINUTE)}   still running`,
+    ];
+    return { available: true, reason: '', since: now - days * DAY, entries, history };
   }
 }
 
