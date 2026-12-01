@@ -1082,13 +1082,33 @@ class DriveStore {
     }
   }
 
-  /** Saves every picked file to this device. Folders are left out: they have no download yet. */
-  downloadSelection() {
-    const files = this.items.filter((i) => this.targets().includes(i.id) && i.kind === 'file');
+  /**
+   * Saves what is picked to this device. Files come one by one, each as it is; with `zip`,
+   * or when a folder is among them, everything comes as one zip. Downloads go straight to
+   * the disk where the box can give a link (box.js, downloadLink).
+   */
+  async downloadSelection({ zip = false } = {}) {
+    const picked = this.items.filter((i) => this.targets().includes(i.id));
     this.menu = null;
-    if (!files.length) return this.toast('Pick files to download: a folder cannot be downloaded yet');
-    for (const file of files) this.adapter.download(file);
-    this.toast(files.length > 1 ? `Downloading ${files.length} files` : 'Downloading');
+    if (!picked.length) return;
+    const folders = picked.some((i) => i.kind === 'folder');
+    if (!this.adapter.downloadLink) {
+      const files = picked.filter((i) => i.kind === 'file');
+      if (!files.length) return this.toast('A folder can be downloaded only from a box');
+      for (const file of files) this.adapter.download(file);
+      return this.toast(files.length > 1 ? `Downloading ${files.length} files` : 'Downloading');
+    }
+    try {
+      if (zip || folders) {
+        const link = await this.adapter.downloadLink(picked.map((i) => i.id), { zip: true });
+        this.adapter.saveLink(link);
+        return this.toast(`Downloading ${link.name}`);
+      }
+      for (const file of picked) this.adapter.download(file);
+      this.toast(picked.length > 1 ? `Downloading ${picked.length} files` : 'Downloading');
+    } catch (err) {
+      this.toast(err?.message || GENERIC_ERROR);
+    }
   }
 
   async uploadFiles(fileList) {
@@ -1113,7 +1133,11 @@ class DriveStore {
 
   download(id = this.focusId) {
     const node = this.items.find((i) => i.id === id);
-    if (!node || node.kind === 'folder') return;
+    if (!node) return;
+    if (node.kind === 'folder') {
+      if (!this.selected.has(node.id)) this.select(node.id);
+      return this.downloadSelection({ zip: true });
+    }
     const ok = this.adapter.download(node);
     this.menu = null;
     this.toast(ok ? 'Downloading' : 'Demo file — no bytes yet');

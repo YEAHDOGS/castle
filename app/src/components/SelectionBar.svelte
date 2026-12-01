@@ -5,7 +5,7 @@
 
      Running copies show in a line above it, each with how far it is and a way to stop it. -->
 <script>
-  import { X, FolderInput, Copy, PenLine, Star, Download, Trash2, CheckCheck, LoaderCircle } from '@lucide/svelte';
+  import { X, FolderInput, Copy, PenLine, Star, Download, FileArchive, Trash2, CheckCheck, LoaderCircle } from '@lucide/svelte';
   import { fly } from 'svelte/transition';
   import { store } from '../lib/store.svelte.js';
   import { isBucketId } from '../lib/bucket.js';
@@ -16,6 +16,8 @@
   const picked = $derived(store.items.filter((i) => store.selected.has(i.id)));
   const inBucket = $derived(picked.some((i) => isBucketId(i.id)));
   const canCopy = $derived(typeof store.adapter.copy === 'function' && !inBucket);
+  // A box gives download links: folders and zips. A bucket's files come one at a time.
+  const canZip = $derived(typeof store.adapter.downloadLink === 'function' && !inBucket);
   // In a view that is not one folder (Recent, a search) the box decides, item by item.
   const canChange = $derived(!store.browsing || store.canChange);
   const allStarred = $derived(picked.length > 0 && picked.every((i) => i.starred));
@@ -26,7 +28,8 @@
     { id: 'copy', label: 'COPY', icon: Copy, on: canCopy && count > 0, fn: () => store.openPicker('copy') },
     { id: 'rename', label: 'RENAME', icon: PenLine, on: canChange && count === 1, fn: () => store.startRename(picked[0]?.id) },
     { id: 'star', label: allStarred ? 'UNSTAR' : 'STAR', icon: Star, on: !inBucket && count > 0, fn: () => store.starSelection() },
-    { id: 'download', label: 'DOWNLOAD', icon: Download, on: picked.some((i) => i.kind === 'file'), fn: () => store.downloadSelection() },
+    { id: 'download', label: 'DOWNLOAD', icon: Download, on: picked.some((i) => i.kind === 'file') || (canZip && count > 0), fn: () => store.downloadSelection() },
+    { id: 'zip', label: 'ZIP', icon: FileArchive, on: canZip && count > 0, fn: () => store.downloadSelection({ zip: true }) },
     { id: 'bin', label: 'BIN', icon: Trash2, on: canChange && count > 0, danger: true, fn: () => store.trashSelection() },
   ]);
 </script>
@@ -51,7 +54,7 @@
           <p class="micro flex-1 text-white">{count} PICKED</p>
           <button class="micro expo t-hover flex items-center gap-1.5 px-2 py-2 text-text-dim hover:text-white" onclick={() => { store.selectAll(); store.selecting = true; }}><CheckCheck class="h-4 w-4" />ALL</button>
         </div>
-        <div class="grid grid-cols-6 gap-1" role="toolbar" aria-label="What to do with what is picked">
+        <div class="grid grid-cols-7 gap-1" role="toolbar" aria-label="What to do with what is picked">
           {#each actions as action (action.id)}
             {@const Icon = action.icon}
             <button

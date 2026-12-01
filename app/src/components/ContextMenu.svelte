@@ -1,6 +1,6 @@
 <!-- ContextMenu: right-click actions. Pops at the cursor, expo-out. -->
 <script>
-  import { FolderOpen, PenLine, Star, StarOff, Download, Trash2, RotateCcw, XOctagon, Link2, FolderInput, Copy, CheckCheck } from '@lucide/svelte';
+  import { FolderOpen, PenLine, Star, StarOff, Download, FileArchive, Trash2, RotateCcw, XOctagon, Link2, FolderInput, Copy, CheckCheck } from '@lucide/svelte';
   import { scale, fade } from 'svelte/transition';
   import { store } from '../lib/store.svelte.js';
   import { isHostId } from '../lib/computer.js';
@@ -60,7 +60,9 @@
     rows.push(node.starred ? { label: 'Unstar', icon: StarOff, fn: () => store.toggleStar(node.id) } : { label: 'Star', icon: Star, fn: () => store.toggleStar(node.id) });
     if (canCopy) rows.push({ label: `Copy${many} to…`, icon: Copy, fn: () => store.openPicker('copy') });
     if (canChange) rows.push({ label: `Move${many} to…`, icon: FolderInput, fn: () => store.openPicker('move') });
-    if (node.kind === 'file') rows.push({ label: 'Download', icon: Download, fn: () => (store.selected.size > 1 ? store.downloadSelection() : store.download(node.id)) });
+    const zips = typeof store.adapter.downloadLink === 'function';
+    if (node.kind === 'file' || zips) rows.push({ label: node.kind === 'folder' ? 'Download as zip' : `Download${many}`, icon: Download, fn: () => (store.selected.size > 1 ? store.downloadSelection() : store.download(node.id)) });
+    if (zips && (node.kind === 'file' || store.selected.size > 1)) rows.push({ label: `Download${many} as zip`, icon: FileArchive, fn: () => store.downloadSelection({ zip: true }) });
     rows.push({ label: 'Pick several', icon: CheckCheck, fn: () => store.startSelecting(node.id) });
     if (!canChange) return rows;
     // A file on the computer goes to the system's bin; one in My Drive to Castle's Trash.
@@ -93,7 +95,7 @@
         <button
           role="menuitem"
           class="expo t-hover flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-white/[0.05] {row.danger ? 'text-red-400' : 'text-white'}"
-          onclick={() => { store.closeMenu(); row.fn(); }}
+          onclick={() => { row.fn(); store.closeMenu(); }}
         >
           <Icon class="h-4 w-4 {row.danger ? '' : 'text-text-dim'}" strokeWidth={1.75} />
           <span class="flex-1 text-[13px]">{row.label}</span>

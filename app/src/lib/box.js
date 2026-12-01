@@ -42,6 +42,7 @@ const NO_BUCKET_COPY = 'Copying to or from a bucket is not here yet';
 const NO_MIXING = 'Moving between My Drive, the computer and a bucket is not here yet';
 const NO_BUCKET_TRASH = 'A bucket has no trash';
 const NOT_FOUND = 'not found'; // what the box says for a file that is not there
+const NO_BUCKET_ZIP = 'A bucket’s files download one at a time, not in a zip';
 
 const SESSION_START = '/session/start';
 const SESSION_END = '/session/end';
@@ -634,10 +635,43 @@ export class HttpAdapter extends StorageAdapter {
   }
 
   /**
-   * Saves a file from the box to this device. The whole file passes through memory first,
-   * so very large downloads need a streaming path before this is the final version.
+   * A link that saves what `ids` name, straight to the disk (castled/src/download.rs): one
+   * file as it is, or a zip of several things or of any folder. A bucket's files are not
+   * zipped. Resolves to { url, name, zip }.
+   */
+  async downloadLink(ids, { zip = false, pack = false } = {}) {
+    if (ids.some(isBucketId)) throw new Error(NO_BUCKET_ZIP);
+    const vault = ids.filter((id) => !isHostId(id)).map(toBoxId);
+    const host = ids.filter(isHostId).map(hostPath);
+    return (await this.post('/download', { ids: vault, host, zip, pack })).json();
+  }
+
+  /** Opens a download link: the browser saves it by itself, never through this page. */
+  saveLink(link) {
+    const a = document.createElement('a');
+    a.href = this.url + link.url;
+    a.download = link.name;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  /**
+   * Saves a file from the box to this device, streamed straight to the disk by a download
+   * link. A bucket's file, or a box too old for links, passes through memory instead.
    */
   download(node) {
+    if (!isBucketId(node.id)) {
+      this.downloadLink([node.id])
+        .then((link) => this.saveLink(link))
+        .catch(() => this.downloadThroughMemory(node));
+      return true;
+    }
+    return this.downloadThroughMemory(node);
+  }
+
+  downloadThroughMemory(node) {
     this.call(this.fileUrl(node.id))
       .then((res) => res.blob())
       .then((blob) => {

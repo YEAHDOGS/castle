@@ -22,6 +22,7 @@ mod comms;
 mod contacts;
 mod dns;
 mod docked;
+mod download;
 mod drives;
 mod host;
 mod jobs;
@@ -103,6 +104,8 @@ struct AppState {
     security: security::Security,
     /// One per signed-in device (see sessions.rs).
     sessions: sessions::Sessions,
+    /// Download links: files and zips a browser saves by itself (see download.rs).
+    downloads: download::Downloads,
     stars: Mutex<BTreeSet<String>>,
     /// Set when the daemon was started with --clonewars, or when Clones was turned on later.
     clones: RwLock<Option<Arc<clones::Clones>>>,
@@ -160,6 +163,14 @@ struct AppState {
 }
 
 type Shared = Arc<AppState>;
+
+impl AppState {
+    /// Ends every link a session asked for (play links, download links): it signed out.
+    fn end_links_of(&self, session: &str) {
+        self.theater.end_links_of(session);
+        self.downloads.end_links_of(session);
+    }
+}
 
 // ---------------------------------------------------------------------------------------
 // Errors
@@ -872,6 +883,112 @@ where
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
+}
+
+// ---------------------------------------------------------------------------------------
+// Downloads: files, several at once, whole folders (see download.rs)
+// ---------------------------------------------------------------------------------------
+
+/// The most things one download may name.
+const MAX_DOWNLOAD_ITEMS: usize = 1000;
+
+#[derive(Deserialize)]
+struct DownloadBody {
+    /// Vault ids.
+    #[serde(default)]
+    ids: Vec<String>,
+    /// Paths on this computer, outside the vault.
+    #[serde(default)]
+    host: Vec<String>,
+    /// A zip even for one file.
+    #[serde(default)]
+    zip: bool,
+    /// Compress what goes in the zip.
+    #[serde(default)]
+    pack: bool,
+}
+
+/// A link that saves what was picked: one file as it is, or a zip of several things or of
+/// any folder. The link carries no token and works for a few minutes, while the session
+/// that asked for it is signed in.
+async fn download_link(State(st): State<Shared>, Extension(caller): Extension<Caller>, Json(b): Json<DownloadBody>) -> ApiResult<Json<serde_json::Value>> {
+    let count = b.ids.len() + b.host.len();
+    if count == 0 || count > MAX_DOWNLOAD_ITEMS {
+        return Err(ApiError::bad("pick between one and a thousand things to download"));
+    }
+    let st2 = st.clone();
+    let (items, single_file) = tokio::task::spawn_blocking(move || -> ApiResult<(Vec<download::Item>, bool)> {
+        let mut items = Vec::new();
+        for id in &b.ids {
+            let path = resolve(&st2.root, id)?;
+            if !path.exists() || id.is_empty() {
+                return Err(ApiError::not_found());
+            }
+            items.push(download::Item { path, host: false });
+        }
+        if !b.host.is_empty() {
+            let host = st2.host.as_ref().ok_or_else(|| ApiError(StatusCode::FORBIDDEN, HOST_OFF.into()))?;
+            for raw in &b.host {
+                let path = host::parse(raw)?;
+                // A file must be readable by the folder rules; a folder must be listable.
+                if path.is_dir() {
+                    host.list(&path)?;
+                } else {
+                    host.readable_file(&path)?;
+                }
+                items.push(download::Item { path, host: true });
+            }
+        }
+        let single_file = items.len() == 1 && items[0].path.is_file();
+        Ok((items, single_file))
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))??;
+    let zip = b.zip || !single_file;
+    let first = items[0].path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "files".into());
+    let name = match (zip, items.len()) {
+        (false, _) => first,
+        (true, 1) => format!("{first}.zip"),
+        (true, n) => format!("Castle, {n} items.zip"),
+    };
+    let ticket = st.downloads.open(name.clone(), items, zip, b.pack, caller.session()).ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "downloads are unavailable".into()))?;
+    Ok(Json(serde_json::json!({ "url": format!("/api/v1/download/{ticket}"), "name": name, "zip": zip })))
+}
+
+/// What a download link saves: the file, or a zip written as it is sent.
+async fn download_get(State(st): State<Shared>, UrlPath(ticket): UrlPath<String>, headers: HeaderMap) -> ApiResult<Response> {
+    if !valid_ticket(&ticket) {
+        return Err(ApiError::not_found());
+    }
+    let (name, items, zip, pack, owner) = st.downloads.get(&ticket).ok_or_else(ApiError::not_found)?;
+    if !owner.is_empty() && !st.sessions.alive_id(&owner) {
+        return Err(ApiError::not_found());
+    }
+    let disposition = |name: &str| {
+        let safe = download::saved_name(name);
+        let ascii: String = safe.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
+        let encoded: String = safe.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+        HeaderValue::from_str(&format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")).unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+    };
+    let mut res = if !zip {
+        let path = items[0].path.clone();
+        let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
+        stream::file(&path, headers.get(header::RANGE), &mime, stream::Offer::Download).await?
+    } else {
+        let st2 = st.clone();
+        let files = tokio::task::spawn_blocking(move || {
+            let allowed = |item: &download::Item| !item.host || st2.host.as_ref().is_some_and(|h| h.readable_file(&item.path).is_ok());
+            download::files_of(&items, META_DIR, &allowed)
+        })
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
+        let mut res = Response::new(download::zip_body(files, pack));
+        res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+        res
+    };
+    res.headers_mut().insert(header::CONTENT_DISPOSITION, disposition(&name));
+    private_answer(res.headers_mut());
+    Ok(res)
 }
 
 /// Every drive, the ones seen before, and where the vault is.
@@ -2560,9 +2677,9 @@ async fn security_rotate(State(st): State<Shared>, Extension(caller): Extension<
         write_token(&st.root, &token).map_err(|_| "could not save the new token".to_string())?;
         *st.token.write().map_err(|_| "the token is unavailable".to_string())? = token.clone();
         for gone in st.sessions.end_all_but(caller.kept())? {
-            st.theater.end_links_of(&gone);
+            st.end_links_of(&gone);
         }
-        st.theater.end_links_of(""); // the links the old token asked for
+        st.end_links_of(""); // the links the old token asked for
         Ok(serde_json::json!({ "token": token }))
     })
     .await
@@ -2633,7 +2750,7 @@ async fn session_end(State(st): State<Shared>, Extension(caller): Extension<Call
     if let Caller::Session(id) = caller {
         let _ = security_call(st, move |st| {
             st.sessions.end(&id)?;
-            st.theater.end_links_of(&id);
+            st.end_links_of(&id);
             Ok(())
         })
         .await?;
@@ -2668,7 +2785,7 @@ async fn sessions_end(State(st): State<Shared>, Extension(caller): Extension<Cal
             Vec::new()
         };
         for id in &gone {
-            st.theater.end_links_of(id);
+            st.end_links_of(id);
         }
         Ok(serde_json::json!({ "ended": gone.len() }))
     })
@@ -3164,6 +3281,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/session/end", post(session_end))
         .route("/sessions", get(sessions_list))
         .route("/sessions/end", post(sessions_end))
+        .route("/download", post(download_link))
         .route("/security/audits", get(security_audits))
         .route("/security/audits/run", post(security_audit_run))
         .route("/presence", get(presence_overview))
@@ -3185,6 +3303,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/hello", get(hello))
         .route("/presence/report", post(presence_report).layer(DefaultBodyLimit::max(presence::MAX_REPORT_BYTES)))
         .route("/clones/report", post(clones_report).layer(DefaultBodyLimit::max(CLONES_REPORT_MAX)))
+        .route("/download/{ticket}", get(download_get))
         .merge(
             Router::new()
                 .route("/media/{ticket}", get(media))
@@ -3267,6 +3386,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token: RwLock::new(token.clone()),
         security,
         sessions: sessions::Sessions::open(root.join(META_DIR).join("sessions.json")),
+        downloads: download::Downloads::default(),
         stars: Mutex::new(stars),
         clones: RwLock::new(clones.map(|c| running_clones(c, addr.port()))),
         arcade: RwLock::new(arcade.map(Arc::new)),
