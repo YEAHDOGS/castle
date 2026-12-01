@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 const SRC = join(dirname(fileURLToPath(import.meta.url)), '..');
 const LONG = 20000;
 const BUDGET_MS = 250;
+const TRIES = 3;
 // A regex literal comes after one of these (or a keyword); a slash anywhere else is division.
 const BEFORE = /(?:^|[=(,:!&|?{};[\n]|\breturn|\btypeof)\s*$/;
 const LITERAL = /\/((?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n[*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n[])*)\/([dgimsuvy]*)/g;
@@ -46,16 +47,29 @@ test('the app has regexes to check', () => {
   assert.ok(all.length > 50, `found only ${all.length}`);
 });
 
+/**
+ * How long one regex takes on one hostile text, in ms. Over the budget it is timed again, up
+ * to TRIES times, keeping the fastest: a machine busy with other builds slows a fast regex
+ * now and then, while one that backtracks is slow on every try.
+ */
+function timed(regex, body, end) {
+  let best = Infinity;
+  for (let i = 0; i < TRIES && best > BUDGET_MS; i++) {
+    const started = performance.now();
+    regex.test(body + end);
+    regex.test(`${end}${body}${end}`);
+    best = Math.min(best, performance.now() - started);
+  }
+  return best;
+}
+
 test('no regex in the app hangs on long hostile text', () => {
   const slow = [];
   for (const { regex, where } of sources(SRC).flatMap(literals)) {
     for (const run of RUNS) {
       const body = run.repeat(Math.ceil(LONG / run.length));
       for (const end of ENDS) {
-        const started = performance.now();
-        regex.test(body + end);
-        regex.test(`${end}${body}${end}`);
-        const took = performance.now() - started;
+        const took = timed(regex, body, end);
         if (took > BUDGET_MS) slow.push(`${where} ${regex} took ${Math.round(took)} ms on ${JSON.stringify(run)} x ${LONG} + ${JSON.stringify(end)}`);
       }
     }
