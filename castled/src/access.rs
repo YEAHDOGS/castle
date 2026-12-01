@@ -200,9 +200,10 @@ impl Entry {
     }
 
     /// Two successful reads that differ only in time fold into one entry. So do the posts
-    /// that carry typing to the box's terminal or screen (relay.rs): one each few keys.
+    /// that carry typing to the box's terminal or screen (relay.rs): one each few keys. And
+    /// the taps and typing sent to a docked phone (docked.rs), one a touch.
     fn folds_with(&self, other: &Entry) -> bool {
-        (self.method == "GET" || self.path.ends_with("/host/relay/in"))
+        (self.method == "GET" || self.path.ends_with("/host/relay/in") || self.path.ends_with("/docked/input"))
             && self.status < 400
             && self.note.is_empty()
             && (&self.method, &self.path, &self.query, self.status, &self.peer, &self.client, &self.tailnet_login, &self.agent, &self.caller, &self.session, &self.person)
@@ -1426,6 +1427,23 @@ mod tests {
         assert_eq!(ok.len(), 1);
         assert_eq!((ok[0].count, ok[0].at, ok[0].last), (10, now, now + 9));
         assert_eq!(page.entries.iter().filter(|e| e.status == 401).count(), 10);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn taps_on_a_docked_phone_fold_like_typing_does() {
+        let dir = temp_dir("fold-docked");
+        let log = Access::open(dir.clone()).unwrap();
+        let now = now_ms();
+        let post = |path: &str, at: u64| Entry { method: "POST".into(), ..hit(path, 200, at) };
+        for i in 0..5 {
+            log.record(post("/api/v1/docked/input", now + i));
+            log.record(post("/api/v1/rename", now + i));
+        }
+        let page = log.page(&Filter::default());
+        let taps: Vec<&Entry> = page.entries.iter().filter(|e| e.path.ends_with("/docked/input")).collect();
+        assert_eq!((taps.len(), taps[0].count), (1, 5));
+        assert_eq!(page.entries.iter().filter(|e| e.path.ends_with("/rename")).count(), 5, "other posts stay one each");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -2616,6 +2616,41 @@ async fn docked_list() -> ApiResult<Json<docked::Docked>> {
     tokio::task::spawn_blocking(docked::list).await.map(Json).map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "the phones could not be read".into()))
 }
 
+#[derive(Deserialize)]
+struct SerialQuery {
+    serial: String,
+}
+
+fn docked_refused(refused: docked::Refused) -> ApiError {
+    let status = match refused {
+        docked::Refused::Bad(_) => StatusCode::BAD_REQUEST,
+        docked::Refused::NotDocked => StatusCode::NOT_FOUND,
+        docked::Refused::NoAnswer => StatusCode::CONFLICT,
+    };
+    ApiError(status, refused.message())
+}
+
+/// A docked phone's screen right now, as a PNG.
+async fn docked_screen(Query(q): Query<SerialQuery>) -> ApiResult<Response> {
+    let picture = tokio::task::spawn_blocking(move || docked::screen(&q.serial))
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "the phone could not be read".into()))?
+        .map_err(docked_refused)?;
+    let mut res = Response::new(Body::from(picture));
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(res)
+}
+
+/// A tap, swipe, key or text on a docked phone. What is typed is never recorded (checked_call).
+async fn docked_input(Json(b): Json<docked::InputBody>) -> ApiResult<Json<docked::Done>> {
+    tokio::task::spawn_blocking(move || docked::input(&b))
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "the phone could not be reached".into()))?
+        .map(Json)
+        .map_err(docked_refused)
+}
+
 async fn clones_list(State(st): State<Shared>) -> ApiResult<Json<Vec<serde_json::Value>>> {
     clones_call(st, |c| Ok(c.list())).await
 }
@@ -3654,6 +3689,18 @@ fn recorded_detail(query: Option<&str>, body: &[u8]) -> String {
     parts.join(" ")
 }
 
+/// What the activity record keeps of a call. Taps and typing on a docked phone keep only
+/// their kind ("text, 8 characters"): a password typed on the phone passes through.
+fn recorded_for(path: &str, admin: bool, query: Option<&str>, body: &[u8]) -> String {
+    if path == "/docked/input" {
+        docked::recorded(body)
+    } else if admin {
+        recorded_detail(query, body)
+    } else {
+        String::new()
+    }
+}
+
 /// The person behind a caller: the owner for the box token, a session's person otherwise.
 fn who_of(st: &AppState, caller: &Caller, space: Option<space::Key>) -> Option<Who> {
     let id = match caller {
@@ -3758,7 +3805,7 @@ async fn checked_call(st: Shared, mut req: Request, next: Next) -> Response {
     let response = next.run(req).await;
     // A member's calls are recorded without what they touched: names in someone's private
     // space are not for the admin's record.
-    let what = if admin { recorded_detail(query.as_deref(), &body) } else { String::new() };
+    let what = recorded_for(&path, admin, query.as_deref(), &body);
     let detail = format!("{} {}{by}", response.status().as_u16(), what);
     let recorder = st.clone();
     let _ = tokio::task::spawn_blocking(move || recorder.security.record(&action, detail.trim())).await;
@@ -4049,6 +4096,8 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/phoenix/script", post(phoenix_script))
         .route("/phoenix/answerfile", post(phoenix_answer_file))
         .route("/docked", get(docked_list))
+        .route("/docked/screen", get(docked_screen))
+        .route("/docked/input", post(docked_input))
         .route("/clones", get(clones_list))
         .route("/clones/enable", post(clones_enable))
         .route("/clones/screen", get(clones_screen))
@@ -4576,6 +4625,19 @@ mod tests {
         for admin_only in ["/host/list", "/host/file", "/security", "/security/access", "/security/access/export", "/security/logins", "/settings", "/people/add", "/sessions", "/theater/items", "/comms", "/bucket/list"] {
             assert!(!member_may_call(admin_only), "{admin_only} is an admin's");
         }
+    }
+
+    #[test]
+    fn what_is_typed_on_a_docked_phone_never_reaches_the_activity_record() {
+        let body = br#"{"serial":"ZT4228AB","action":"text","text":"my-pin-1234","name":"also-secret","path":"x"}"#;
+        for admin in [true, false] {
+            let said = recorded_for("/docked/input", admin, Some("q=1"), body);
+            assert_eq!(said, "text, 11 characters on …28AB");
+            assert!(!said.contains("my-pin") && !said.contains("secret") && !said.contains("q=1"), "{said}");
+        }
+        assert!(!member_may_call("/docked/input") && !member_may_call("/docked/screen"), "phones are an admin's");
+        // Other calls keep what they acted on, as before.
+        assert_eq!(recorded_for("/rename", true, None, br#"{"id":"a.txt","name":"b.txt"}"#), "id=a.txt name=b.txt");
     }
 
     #[test]
