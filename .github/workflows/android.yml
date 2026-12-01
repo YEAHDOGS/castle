@@ -60,6 +60,7 @@ jobs:
           targets: aarch64-linux-android
 
       - run: npm ci
+      - run: node --test src/lib/release.test.js
 
       - name: Init Android target
         run: npx tauri android init
@@ -88,7 +89,8 @@ jobs:
             echo "$ANDROID_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
             echo "Signing with the repository's key."
           else
-            echo "::warning::No ANDROID_KEYSTORE_B64 secret: this build is signed with a throwaway key and will not install over another build."
+            echo "::error::ANDROID_KEYSTORE_B64 is required for installable updates."
+            exit 1
           fi
 
       - name: Disk check before build

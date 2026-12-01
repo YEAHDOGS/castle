@@ -100,6 +100,22 @@ class ${MARK}(private val activity: MainActivity, private val webView: WebView) 
     Thread {
       try {
         val file = File(activity.cacheDir, "castle-update.apk")
+        val tag = Uri.parse(url).pathSegments.getOrNull(4) ?: throw IOException("Missing release")
+        if (!tag.matches(Regex("android-[0-9]+"))) throw IOException("Not a published Android release")
+        val api = URL("https://api.github.com/repos/YEAHDOGS/castle/releases/tags/" + tag).openConnection() as HttpURLConnection
+        api.connectTimeout = TIMEOUT_MS
+        api.readTimeout = TIMEOUT_MS
+        try {
+          val release = JSONObject(api.inputStream.bufferedReader().use { it.readText() })
+          if (release.getBoolean("draft") || release.getBoolean("prerelease") || release.isNull("published_at")) throw IOException("Release is not public")
+          val assets = release.getJSONArray("assets")
+          var listed = false
+          for (i in 0 until assets.length()) {
+            val asset = assets.getJSONObject(i)
+            if (asset.getString("browser_download_url") == url && asset.getString("state") == "uploaded" && asset.getLong("size") > 0) listed = true
+          }
+          if (!listed) throw IOException("APK is not on the public release")
+        } finally { api.disconnect() }
         download(url, file)
         tell("installing", 0L, 0L, "")
         install(file)

@@ -1,23 +1,15 @@
-// Updates: whether a newer build of the installed app has been published, and how to get it.
-//
-// Only the installed apps ask. Castle in a browser is served by the box, so it is always
-// the build the box has. The Android app is a rolling build: every change that passes its
-// build replaces one file on the `latest` release, so "newer" means that file was uploaded
-// after this build was made. The answer comes from GitHub's public release list; nothing
-// about this device or its box is sent.
-//
-// "Not now" is remembered on the device under DISMISSED_KEY as the time that build was
-// published, so the notice stays away until a build newer than the one turned down is out.
+// Android updates are immutable, published public GitHub releases.
 
 import { isDesktopApp } from './box.js';
+import { releasedUpdate } from './release.js';
 
-const RELEASE = 'https://api.github.com/repos/YEAHDOGS/castle/releases/tags/latest';
-const ANDROID_FILE = 'castle-android-latest.apk';
+const RELEASE = 'https://api.github.com/repos/YEAHDOGS/castle/releases/latest';
+
 // A build is uploaded some minutes after it is made, so its own upload looks newer than it.
-const OWN_UPLOAD_MS = 40 * 60 * 1000;
+
 const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
 const DISMISSED_KEY = 'castle-update-dismissed';
-const BUILT = typeof __CASTLE_BUILT__ === 'number' ? __CASTLE_BUILT__ : 0;
+const BUILT = typeof __CASTLE_BUILD_ID__ === 'number' ? __CASTLE_BUILD_ID__ : 0;
 
 const isAndroidApp = () => isDesktopApp() && /Android/i.test(navigator.userAgent);
 
@@ -31,15 +23,17 @@ class Update {
   progress = $state(null);
 
   async check() {
+    this.ready = null;
     if (!BUILT || !isAndroidApp()) return;
     try {
       const res = await fetch(RELEASE, { headers: { Accept: 'application/vnd.github+json' } });
       if (!res.ok) return;
-      const file = (await res.json()).assets?.find((a) => a.name === ANDROID_FILE);
-      const published = Date.parse(file?.updated_at || '');
-      if (!file || !published || published <= BUILT + OWN_UPLOAD_MS) return;
-      if (localStorage.getItem(DISMISSED_KEY) === String(published)) return;
-      this.ready = { url: file.browser_download_url, published };
+      const candidate = releasedUpdate(await res.json(), BUILT);
+      if (!candidate) return;
+      try {
+        if (localStorage.getItem(DISMISSED_KEY) === String(candidate.published)) return;
+      } catch { /* blocked storage must not block updates */ }
+      this.ready = candidate;
     } catch {
       /* offline, or GitHub not reachable from here: ask again later */
     }
@@ -50,7 +44,8 @@ class Update {
    * hands it to Android's installer (scripts/android-shell.mjs). A shell too old to do
    * that sends the download to the phone's browser instead.
    */
-  install() {
+  async install() {
+    await this.check();
     if (!this.ready) return;
     if (!window.CastleShell?.update) return this.installOutside();
     this.progress = { state: 'downloading', got: 0, total: 0, why: '' };

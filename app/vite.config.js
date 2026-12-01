@@ -23,7 +23,7 @@ export default defineConfig(({ mode }) => ({
   // src/lib/showcase.js), and every address in it starts with /demo/.
   base: mode === 'showcase' ? '/demo/' : '/',
   // When this build was made, for the installed app to tell a newer one from itself (src/lib/update.svelte.js).
-  define: { __CASTLE_BUILT__: Date.now() },
+  define: { __CASTLE_BUILT__: Date.now(), __CASTLE_BUILD_ID__: Number(process.env.GITHUB_RUN_NUMBER || 0) },
   // Tauri expects a fixed dev port; the web build works on any static host.
   server: { port: 1420, strictPort: true, watch: { ignored: notWatched } },
   build: {

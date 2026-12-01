@@ -1,18 +1,22 @@
 name: Publish latest APK
 
 # Keeps the "Download here" button on the README evergreen:
-# every green Android APK build refreshes the rolling `latest` release.
+# Every green master Android build gets its own public release.
 on:
   workflow_run:
     workflows: ["Android APK"]
     types: [completed]
+
+concurrency:
+  group: publish-android
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
   publish:
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'master' && github.event.workflow_run.event == 'push' }}
     runs-on: ubuntu-latest
     steps:
       - name: Download APK artifact
@@ -33,7 +37,8 @@ jobs:
           STABLE="castle-android-latest.apk"
           cp "$APK" "$STABLE"
           echo "Publishing $STABLE (from $APK) to latest release"
-          gh release view latest >/dev/null 2>&1 || \
-            gh release create latest --prerelease --title "Latest Android build" \
-              --notes "Rolling build of the Castle Android app. Updated automatically on every green build."
-          gh release upload latest "$STABLE" --clobber
+          TAG="android-${{ github.event.workflow_run.run_number }}"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" "$STABLE" \
+            --target "${{ github.event.workflow_run.head_sha }}" \
+            --title "Castle Android build ${{ github.event.workflow_run.run_number }}" \
+            --notes "Android APK built from ${{ github.event.workflow_run.head_sha }}. Install the attached APK, then open Home to connect to your Castle box." --latest

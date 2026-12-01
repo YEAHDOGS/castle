@@ -12,10 +12,13 @@ import { DemoPhoenix } from './demo-phoenix.js';
 import { prefs } from './prefs.svelte.js';
 import { SHOWCASE, readOnly } from './showcase.js';
 
+import { isDesktopApp, readBox } from './box.js';
+
 const SECTION_KEY = 'castle-section';
 const WRONG_PIN = 'Wrong PIN';
 
 function readSection() {
+  if (!SHOWCASE && isDesktopApp() && !readBox()) return 'home';
   // A link can name the section to open, e.g. /demo?section=security.
   const linked = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('section');
   if (SECTIONS.some((s) => s.id === linked)) return linked;
