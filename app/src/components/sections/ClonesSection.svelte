@@ -9,6 +9,7 @@
   import { Boxes, Bot, Monitor, Play, Square, Power, Plus, Trash2, Pencil, Search, Timer, LayoutGrid, ScrollText, Container, Smartphone, Zap, FileCode, CalendarClock, BookOpen } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
+  import { backStep } from '../../lib/back.js';
   import { fmtSize } from '../../lib/format.js';
   import { prefs } from '../../lib/prefs.svelte.js';
   import { STATE_LABEL, STATE_TONE, INPUT, BTN, BTN_PRIMARY, BTN_STOP, FAMILIES, fmtSeconds } from '../../lib/clones-ui.js';
@@ -69,6 +70,15 @@
   let picked = $state(null); // the system whose launch dialog is open
   let editing = $state(null); // { initial, draft } while the automation editor is open
   let openMachine = $state(''); // id of the machine whose log and screen are shown
+
+  // Back closes a machine's screen and log. The launch dialog and the editor close on Escape.
+  $effect(() =>
+    backStep(() => {
+      if (!openMachine) return false;
+      openMachine = '';
+      return true;
+    }),
+  );
   let confirming = $state(''); // id of the thing whose delete button was pressed once
 
   const source = $derived(shell.clonesSource);

@@ -15,6 +15,7 @@
   import { SvelteMap } from 'svelte/reactivity';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
+  import { backStep } from '../../lib/back.js';
   import { ask } from '../../lib/ask.svelte.js';
   import { setHints } from '../../lib/input.svelte.js';
   import { fmtDate } from '../../lib/format.js';
@@ -262,6 +263,21 @@
     await keepWords();
     open = null;
   }
+
+  // Back closes the open link's drawer (keeping what was typed in it), then clears a search.
+  $effect(() =>
+    backStep(() => {
+      if (open) {
+        close();
+        return true;
+      }
+      if (query) {
+        query = '';
+        return true;
+      }
+      return false;
+    }),
+  );
 
   const kindIcon = (card) => KINDS.find((k) => k.id === kindOf(card))?.icon || FileText;
   /** A saved address is only ever opened as a web page. */

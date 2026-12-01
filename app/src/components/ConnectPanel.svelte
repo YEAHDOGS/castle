@@ -8,7 +8,7 @@
   import { onMount } from 'svelte';
   import { Server, Plus, Radar, X, LoaderCircle, RefreshCw } from '@lucide/svelte';
   import { store } from '../lib/store.svelte.js';
-  import { DEFAULT_BOX_URL, knownBoxes, forgetKnownBox, probeBox, scanForBoxes, canScan } from '../lib/box.js';
+  import { DEFAULT_BOX_URL, knownBoxes, forgetKnownBox, probeBox, scanForBoxes, canScan, secretOf } from '../lib/box.js';
   import { fmtDate } from '../lib/format.js';
 
   /** down: the connected box has stopped answering (Home says so above the list). */
@@ -55,10 +55,21 @@
 
   async function connectTo(box) {
     if (connecting) return;
+    // Signed out of: connecting again needs the box token (the desktop app has its own box's).
+    if (!secretOf(box)) {
+      connecting = box.url;
+      const back = await store.signInLocal(box.url);
+      connecting = '';
+      if (back) return;
+      url = box.url;
+      formOpen = true;
+      requestAnimationFrame(() => tokenInput?.focus());
+      return;
+    }
     connecting = box.url;
     error = '';
     try {
-      await store.connect(box.url, box.token);
+      await store.connect(box.url, null);
     } catch (err) {
       error = `${nameOf(box)}: ${err?.message || 'could not connect'}`;
       states[box.url] = 'down';
@@ -131,17 +142,17 @@
             </span>
             <div class="min-w-0 flex-1">
               <p class="truncate text-[14px] font-semibold text-white">{nameOf(box)}</p>
-              <p class="micro truncate {state === 'up' ? 'text-live' : 'text-text-faint'}">{state === 'up' ? 'ANSWERING' : state === 'down' ? 'NOT ANSWERING' : 'CHECKING'}</p>
+              <p class="micro truncate {state === 'up' ? 'text-live' : 'text-text-faint'}">{state === 'up' ? 'ANSWERING' : state === 'down' ? 'NOT ANSWERING' : 'CHECKING'}{secretOf(box) ? '' : ' · SIGNED OUT'}</p>
               <p class="truncate text-[11px] text-text-faint">{#if box.name}{box.url.replace(/^https?:\/\//, '')}{/if}{#if box.name && box.last}{' · '}{/if}{#if box.last}last connected {fmtDate(box.last).toLowerCase()}{/if}</p>
             </div>
             {#if store.boxUrl === box.url && !down}
               <span class="micro shrink-0 text-bridge">CONNECTED</span>
             {:else}
               <button class="micro expo t-hover h-10 shrink-0 bg-chiral px-3.5 font-bold text-black hover:brightness-110 disabled:opacity-40" onclick={() => connectTo(box)} disabled={!!connecting}>
-                {connecting === box.url ? 'CONNECTING' : 'CONNECT'}
+                {connecting === box.url ? 'CONNECTING' : secretOf(box) ? 'CONNECT' : 'SIGN IN'}
               </button>
             {/if}
-            <button class="expo t-hover shrink-0 p-2 text-text-faint hover:text-white" onclick={() => forget(box)} aria-label="Forget {nameOf(box)}" title="Forget this box and its token"><X class="h-4 w-4" /></button>
+            <button class="expo t-hover shrink-0 p-2 text-text-faint hover:text-white" onclick={() => forget(box)} aria-label="Forget {nameOf(box)}" title="Sign out of this box and take it off this device"><X class="h-4 w-4" /></button>
           </li>
         {/each}
       </ul>

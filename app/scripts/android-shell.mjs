@@ -9,7 +9,8 @@
 //   1. The page is kept clear of the status bar, the navigation bar and a camera cut-out.
 //      The app draws edge to edge, so without this the top bar sits under the clock. The
 //      space behind the bars is Castle's black, with light icons on it.
-//   2. window.CastleShell.open(url) opens an https address outside the app.
+//   2. window.CastleShell.open(url) opens an https address outside the app, and
+//      window.CastleShell.leave() sends the app to the background (Back at the top level).
 //   3. window.CastleShell.openAs(url, type) hands a film or a song to a player app, for a
 //      file the built-in player has no decoder for (app/src/lib/handoff.js).
 //   4. window.CastleShell.update(url) installs a newer build of the app without leaving it
@@ -74,6 +75,14 @@ class ${MARK}(private val activity: MainActivity, private val webView: WebView) 
         // Nothing on the phone opens links: there is nothing to do.
       }
     }
+  }
+
+  // Sends the app to the background, as Back does at the top of any Android app. Castle's
+  // own Back (app/src/lib/back.js) calls this when there is nowhere left to go up to; music
+  // keeps playing, and the app opens where it was.
+  @JavascriptInterface
+  fun leave() {
+    activity.runOnUiThread { activity.moveTaskToBack(true) }
   }
 
   // Hands a file's address to another app by kind (any video, or any audio): the phone asks

@@ -797,6 +797,23 @@ export class DemoSecurity {
     this.startedAt = now - DEMO_ACTIVITY[0][2];
     this.tokenMadeAt = now - 30 * DAY;
     this.entries = DEMO_ACTIVITY.map(([action, detail, ago], i) => ({ seq: i + 1, at: now - ago, action, detail, prev: demoHash(i), hash: demoHash(i + 1) }));
+    this.devices = [
+      { id: 'demo-this', device: 'Chrome on Windows', created: now - 12 * DAY, lastSeen: now, current: true },
+      { id: 'demo-phone', device: 'Castle app on Android', created: now - 9 * DAY, lastSeen: now - 2 * HOUR, current: false },
+      { id: 'demo-laptop', device: 'Firefox on Linux', created: now - 40 * DAY, lastSeen: now - 6 * DAY, current: false },
+    ];
+  }
+
+  /** The devices signed in to the pretend box. */
+  async sessions() {
+    return this.devices.map((d) => ({ ...d, ends: Math.min(d.lastSeen + 30 * DAY, d.created + 180 * DAY) }));
+  }
+
+  /** Signs out one pretend device, or all but this one. */
+  async sessionsEnd({ id, others }) {
+    const before = this.devices.length;
+    this.devices = this.devices.filter((d) => d.current || (!others && d.id !== id));
+    return { ended: before - this.devices.length };
   }
 
   record() {
@@ -833,6 +850,7 @@ export class DemoSecurity {
 
   async securityRotate() {
     this.tokenMadeAt = Date.now();
+    this.devices = this.devices.filter((d) => d.current);
     const last = this.entries.at(-1);
     this.entries.push({ seq: last.seq + 1, at: Date.now(), action: 'security.token.rotate', detail: '200', prev: last.hash, hash: demoHash(last.seq + 1) });
   }

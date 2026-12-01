@@ -1,0 +1,343 @@
+//! Sessions: one per signed-in device, kept on the box.
+//!
+//! The box token is the key to the whole box. A device shows it once, when it connects (the
+//! connect link, the Connect screen, or the desktop app asking its own box), and gets back a
+//! session of its own. From then on the device sends only the session, and never keeps the
+//! token.
+//!
+//! The box decides, on every request, whether a session is still good. A device cannot keep
+//! itself signed in: signing out ends the session here, so a copy of it left in the page, in
+//! the browser's history or on a stolen phone opens nothing afterwards. Security lists the
+//! devices and can sign any of them out, or all of them at once. Replacing the box token
+//! signs out every other device too.
+//!
+//! What is kept, in `.castle/sessions.json`: an id, the device's own name for itself, and
+//! when the session began, was last used and will end. Never the session itself: only its
+//! SHA-256, so the file is no use to someone who reads it.
+//!
+//! A session ends when it is signed out, after IDLE without use, and after LONGEST however
+//! much it is used, whichever comes first.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// A device not used for this long is signed out.
+pub const IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// A device is signed out this long after it signed in, however much it is used.
+pub const LONGEST: Duration = Duration::from_secs(180 * 24 * 60 * 60);
+/// The most devices signed in at once; the one used longest ago makes room for a new one.
+const MAX_SESSIONS: usize = 64;
+/// How stale "last used" may be in the file. It is exact in memory; the file is written
+/// only this often for it, so a device in use does not write to the disk on every call.
+const SEEN_WRITE_EVERY: Duration = Duration::from_secs(5 * 60);
+/// Bytes of randomness in a session. Sixty-four hex characters.
+const SECRET_BYTES: usize = 32;
+/// A device's name is cut to this many characters.
+const MAX_DEVICE_CHARS: usize = 80;
+const UNNAMED: &str = "A device";
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Stored {
+    id: String,
+    /// SHA-256 of the session, in hex.
+    hash: String,
+    device: String,
+    created: u64,
+    last_seen: u64,
+}
+
+/// A session as Security shows it. The session itself is never in it.
+#[derive(Clone, Serialize, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionView {
+    pub id: String,
+    pub device: String,
+    pub created: u64,
+    pub last_seen: u64,
+    /// When it ends if nothing else ends it first.
+    pub ends: u64,
+    /// The session the asking device is using.
+    pub current: bool,
+}
+
+/// A new session: the secret goes to the device once, here, and is not kept.
+pub struct Started {
+    pub secret: String,
+    pub view: SessionView,
+}
+
+pub struct Sessions {
+    file: PathBuf,
+    inner: Mutex<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// hash -> session
+    by_hash: HashMap<String, Stored>,
+    /// When the file was last written, in ms.
+    written: u64,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn ms(d: Duration) -> u64 {
+    d.as_millis() as u64
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    getrandom::fill(&mut buf).expect("the operating system provides randomness");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A device's name, as it gave it: one line, printable, not too long.
+fn clean_device(raw: &str) -> String {
+    let name: String = raw.chars().filter(|c| !c.is_control()).take(MAX_DEVICE_CHARS).collect();
+    let name = name.trim();
+    if name.is_empty() { UNNAMED.to_string() } else { name.to_string() }
+}
+
+fn ends_at(s: &Stored) -> u64 {
+    (s.last_seen + ms(IDLE)).min(s.created + ms(LONGEST))
+}
+
+fn alive(s: &Stored, now: u64) -> bool {
+    now < ends_at(s)
+}
+
+fn view(s: &Stored, current: Option<&str>) -> SessionView {
+    SessionView {
+        id: s.id.clone(),
+        device: s.device.clone(),
+        created: s.created,
+        last_seen: s.last_seen,
+        ends: ends_at(s),
+        current: current == Some(s.id.as_str()),
+    }
+}
+
+impl Sessions {
+    /// Reads the sessions kept at `file`. A file that is missing or cannot be read means
+    /// nobody is signed in: every device connects again with the box token.
+    pub fn open(file: PathBuf) -> Self {
+        let now = now_ms();
+        let list: Vec<Stored> = std::fs::read(&file).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+        let by_hash = list.into_iter().filter(|s| alive(s, now)).map(|s| (s.hash.clone(), s)).collect();
+        Self { file, inner: Mutex::new(Inner { by_hash, written: now }) }
+    }
+
+    /// Signs a device in. Only a caller holding the box token gets here (see main.rs).
+    pub fn start(&self, device: &str) -> Result<Started, String> {
+        let now = now_ms();
+        let secret = random_hex(SECRET_BYTES);
+        let stored = Stored { id: random_hex(8), hash: sha256_hex(&secret), device: clean_device(device), created: now, last_seen: now };
+        let shown = view(&stored, Some(&stored.id));
+        let mut inner = self.lock()?;
+        inner.by_hash.retain(|_, s| alive(s, now));
+        while inner.by_hash.len() >= MAX_SESSIONS {
+            let Some(oldest) = inner.by_hash.values().min_by_key(|s| s.last_seen).map(|s| s.hash.clone()) else { break };
+            inner.by_hash.remove(&oldest);
+        }
+        inner.by_hash.insert(stored.hash.clone(), stored);
+        self.write(&mut inner, now)?;
+        Ok(Started { secret, view: shown })
+    }
+
+    /// The id of the session `secret` names, if it is still good. Counts as a use.
+    pub fn check(&self, secret: &str) -> Option<String> {
+        if secret.len() != SECRET_BYTES * 2 {
+            return None;
+        }
+        let hash = sha256_hex(secret);
+        let now = now_ms();
+        let mut inner = self.inner.lock().ok()?;
+        let session = inner.by_hash.get_mut(&hash)?;
+        if !alive(session, now) {
+            inner.by_hash.remove(&hash);
+            let _ = self.write(&mut inner, now);
+            return None;
+        }
+        session.last_seen = now;
+        let id = session.id.clone();
+        if now.saturating_sub(inner.written) >= ms(SEEN_WRITE_EVERY) {
+            let _ = self.write(&mut inner, now);
+        }
+        Some(id)
+    }
+
+    /// One session, as Security shows it.
+    pub fn get(&self, id: &str) -> Option<SessionView> {
+        let now = now_ms();
+        let inner = self.inner.lock().ok()?;
+        inner.by_hash.values().find(|s| s.id == id && alive(s, now)).map(|s| view(s, Some(id)))
+    }
+
+    /// Every device signed in, the one used most recently first.
+    pub fn list(&self, current: Option<&str>) -> Vec<SessionView> {
+        let now = now_ms();
+        let Ok(inner) = self.inner.lock() else { return Vec::new() };
+        let mut all: Vec<SessionView> = inner.by_hash.values().filter(|s| alive(s, now)).map(|s| view(s, current)).collect();
+        all.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+        all
+    }
+
+    /// Signs one device out. True when it was signed in.
+    pub fn end(&self, id: &str) -> Result<bool, String> {
+        let mut inner = self.lock()?;
+        let before = inner.by_hash.len();
+        inner.by_hash.retain(|_, s| s.id != id);
+        let ended = inner.by_hash.len() != before;
+        if ended {
+            self.write(&mut inner, now_ms())?;
+        }
+        Ok(ended)
+    }
+
+    /// Signs out every device but `keep` (none, when it is None). Returns the ids signed out.
+    pub fn end_all_but(&self, keep: Option<&str>) -> Result<Vec<String>, String> {
+        let mut inner = self.lock()?;
+        let gone: Vec<String> = inner.by_hash.values().filter(|s| Some(s.id.as_str()) != keep).map(|s| s.id.clone()).collect();
+        inner.by_hash.retain(|_, s| Some(s.id.as_str()) == keep);
+        self.write(&mut inner, now_ms())?;
+        Ok(gone)
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Inner>, String> {
+        self.inner.lock().map_err(|_| "sessions are unavailable".to_string())
+    }
+
+    /// Writes the file whole, through a temporary file, readable by this user only.
+    fn write(&self, inner: &mut Inner, now: u64) -> Result<(), String> {
+        let list: Vec<&Stored> = inner.by_hash.values().collect();
+        let raw = serde_json::to_vec_pretty(&list).map_err(|_| "sessions could not be saved".to_string())?;
+        let dir = self.file.parent().ok_or_else(|| "sessions could not be saved".to_string())?;
+        std::fs::create_dir_all(dir).map_err(|_| "sessions could not be saved".to_string())?;
+        let tmp = dir.join(format!(".sessions-{}.tmp", random_hex(6)));
+        std::fs::write(&tmp, raw).map_err(|_| "sessions could not be saved".to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, &self.file).map_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+            "sessions could not be saved".to_string()
+        })?;
+        inner.written = now;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch() -> PathBuf {
+        std::env::temp_dir().join(format!("castled-sessions-{}", random_hex(8))).join("sessions.json")
+    }
+
+    #[test]
+    fn a_session_works_until_it_is_signed_out_and_never_again() {
+        let file = scratch();
+        let sessions = Sessions::open(file.clone());
+        let started = sessions.start("Pixel 8").unwrap();
+        assert_eq!(started.secret.len(), 64);
+        assert_eq!(sessions.check(&started.secret), Some(started.view.id.clone()));
+        assert!(sessions.end(&started.view.id).unwrap());
+        assert_eq!(sessions.check(&started.secret), None);
+        // Still ended after the box restarts.
+        assert_eq!(Sessions::open(file.clone()).check(&started.secret), None);
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_file_keeps_only_a_hash_and_survives_a_restart() {
+        let file = scratch();
+        let started = Sessions::open(file.clone()).start("Laptop").unwrap();
+        let raw = std::fs::read_to_string(&file).unwrap();
+        assert!(!raw.contains(&started.secret), "the session itself must not be written down");
+        assert!(raw.contains(&sha256_hex(&started.secret)));
+        assert_eq!(Sessions::open(file.clone()).check(&started.secret), Some(started.view.id));
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn guesses_and_the_wrong_shape_open_nothing() {
+        let file = scratch();
+        let sessions = Sessions::open(file.clone());
+        let started = sessions.start("Phone").unwrap();
+        let mut wrong = started.secret.clone();
+        wrong.replace_range(0..1, if wrong.starts_with('0') { "1" } else { "0" });
+        for bad in ["", "short", wrong.as_str(), &started.secret[..63], &format!("{}0", started.secret)] {
+            assert_eq!(sessions.check(bad), None, "{bad:?} must not open a session");
+        }
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn signing_out_everywhere_keeps_only_the_device_asking() {
+        let file = scratch();
+        let sessions = Sessions::open(file.clone());
+        let me = sessions.start("This phone").unwrap();
+        let other = sessions.start("Old laptop").unwrap();
+        let third = sessions.start("Tablet").unwrap();
+        let gone = sessions.end_all_but(Some(&me.view.id)).unwrap();
+        assert_eq!(gone.len(), 2);
+        assert!(sessions.check(&me.secret).is_some());
+        assert!(sessions.check(&other.secret).is_none());
+        assert!(sessions.check(&third.secret).is_none());
+        sessions.end_all_but(None).unwrap();
+        assert!(sessions.check(&me.secret).is_none());
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_idle_or_old_session_has_ended() {
+        let now = now_ms();
+        let fresh = Stored { id: "a".into(), hash: "h".into(), device: "d".into(), created: now, last_seen: now };
+        assert!(alive(&fresh, now));
+        let idle = Stored { last_seen: now - ms(IDLE) - 1, created: now - ms(IDLE) - 1, ..fresh.clone() };
+        assert!(!alive(&idle, now));
+        let old = Stored { created: now - ms(LONGEST) - 1, last_seen: now, ..fresh.clone() };
+        assert!(!alive(&old, now), "using a session does not keep it past its longest life");
+        // A session that ended while the box was off is not loaded back.
+        let file = scratch();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, serde_json::to_vec(&vec![Stored { hash: sha256_hex(&"0".repeat(64)), ..idle }]).unwrap()).unwrap();
+        assert!(Sessions::open(file.clone()).check(&"0".repeat(64)).is_none());
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_device_name_is_one_short_line() {
+        assert_eq!(clean_device("  Pixel\n8\u{7}  "), "Pixel8");
+        assert_eq!(clean_device(""), UNNAMED);
+        assert_eq!(clean_device(&"x".repeat(500)).chars().count(), MAX_DEVICE_CHARS);
+    }
+
+    #[test]
+    fn the_list_never_shows_a_session_and_marks_the_one_asking() {
+        let file = scratch();
+        let sessions = Sessions::open(file.clone());
+        let a = sessions.start("A").unwrap();
+        let _b = sessions.start("B").unwrap();
+        let list = sessions.list(Some(&a.view.id));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.iter().filter(|s| s.current).count(), 1);
+        let shown = serde_json::to_string(&list).unwrap();
+        assert!(!shown.contains(&a.secret) && !shown.contains("hash"));
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+}

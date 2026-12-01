@@ -184,6 +184,15 @@ function onBack() {
   guarded = false;
   if (!tv.on) return;
   guardBack();
+  tvBack();
+}
+
+/**
+ * What the TV's Back does: close what is open, or go Home. The Android app's Back button
+ * comes here straight from the phone (back.js), with no history entry in between.
+ */
+export function tvBack() {
+  if (!hooks) return;
   tv.last = 'back';
   const target = document.activeElement || document.body;
   const event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, composed: true });

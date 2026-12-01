@@ -37,6 +37,7 @@ mod rules;
 mod saves;
 mod script;
 mod security;
+mod sessions;
 mod steam;
 mod stream;
 mod system;
@@ -54,8 +55,8 @@ use std::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Path as UrlPath, Query, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    extract::{DefaultBodyLimit, Extension, Path as UrlPath, Query, Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -100,6 +101,8 @@ struct AppState {
     /// Replaced when the token is rotated from the Security screen.
     token: RwLock<String>,
     security: security::Security,
+    /// One per signed-in device (see sessions.rs).
+    sessions: sessions::Sessions,
     stars: Mutex<BTreeSet<String>>,
     /// Set when the daemon was started with --clonewars, or when Clones was turned on later.
     clones: RwLock<Option<Arc<clones::Clones>>>,
@@ -509,6 +512,8 @@ async fn hello() -> Json<serde_json::Value> {
         "name": "castle",
         "version": env!("CARGO_PKG_VERSION"),
         "auth": "token",
+        // The token is traded for a session of the device's own (POST /session/start).
+        "sessions": true,
     }))
 }
 
@@ -1175,8 +1180,8 @@ async fn theater_edit(State(st): State<Shared>, Json(b): Json<theater::EditBody>
     theater_call(st, move |st| st.theater.edit(b)).await.map(Json)
 }
 
-async fn theater_play(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<Json<theater::PlayLink>> {
-    theater_call(st, move |st| st.theater.play(&b.id)).await.map(Json)
+async fn theater_play(State(st): State<Shared>, Extension(caller): Extension<Caller>, Json(b): Json<IdBody>) -> ApiResult<Json<theater::PlayLink>> {
+    theater_call(st, move |st| st.theater.play(&b.id, caller.session())).await.map(Json)
 }
 
 /// Sends the small picture Theater keeps for a file: a photo made small, a frame of a
@@ -1212,7 +1217,7 @@ async fn host_thumb(State(st): State<Shared>, Query(q): Query<PathQuery>) -> Api
 /// A play link for a file in the vault, so Storage can show a photo, a film or a song in the
 /// same player Theater uses. The link carries no token (a player cannot send one) and stops
 /// working after a few hours.
-async fn play_file(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Json<theater::PlayLink>> {
+async fn play_file(State(st): State<Shared>, Extension(caller): Extension<Caller>, Query(q): Query<PathQuery>) -> ApiResult<Json<theater::PlayLink>> {
     if q.path.is_empty() {
         return Err(ApiError::bad("invalid path"));
     }
@@ -1220,13 +1225,13 @@ async fn play_file(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiR
     if !std::fs::symlink_metadata(&path)?.is_file() {
         return Err(ApiError::not_found());
     }
-    theater_call(st, move |st| st.theater.play_file(path)).await.map(Json)
+    theater_call(st, move |st| st.theater.play_file(path, caller.session())).await.map(Json)
 }
 
 /// The same for a file elsewhere on the computer, under the rules Storage reads it by.
-async fn host_play(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Json<theater::PlayLink>> {
+async fn host_play(State(st): State<Shared>, Extension(caller): Extension<Caller>, Query(q): Query<PathQuery>) -> ApiResult<Json<theater::PlayLink>> {
     let path = host_call(st.clone(), move |_, host| host.readable_file(&host::parse(&q.path)?)).await?;
-    theater_call(st, move |st| st.theater.play_file(path)).await.map(Json)
+    theater_call(st, move |st| st.theater.play_file(path, caller.session())).await.map(Json)
 }
 
 async fn theater_subtitles(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<Json<serde_json::Value>> {
@@ -2492,13 +2497,124 @@ async fn security_verify(State(st): State<Shared>) -> ApiResult<Json<security::V
     security_call(st, |st| Ok(st.security.verify())).await
 }
 
-/// Replaces the box token. Every device holding the old one is locked out at once.
-async fn security_rotate(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
-    security_call(st, |st| {
+/// Replaces the box token. Every device holding the old one is locked out at once, and
+/// every device signed in is signed out, but the one asking.
+async fn security_rotate(State(st): State<Shared>, Extension(caller): Extension<Caller>) -> ApiResult<Json<serde_json::Value>> {
+    security_call(st, move |st| {
         let token = random_hex(32);
         write_token(&st.root, &token).map_err(|_| "could not save the new token".to_string())?;
         *st.token.write().map_err(|_| "the token is unavailable".to_string())? = token.clone();
+        for gone in st.sessions.end_all_but(caller.kept())? {
+            st.theater.end_links_of(&gone);
+        }
         Ok(serde_json::json!({ "token": token }))
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------------------
+// Sessions: one per signed-in device (see sessions.rs)
+// ---------------------------------------------------------------------------------------
+
+/// Who a request comes from: whoever holds the box token, or one signed-in device.
+#[derive(Clone)]
+enum Caller {
+    Owner,
+    Session(String),
+}
+
+impl Caller {
+    /// The session's id, or "" for the box token.
+    fn session(&self) -> &str {
+        match self {
+            Caller::Owner => "",
+            Caller::Session(id) => id,
+        }
+    }
+
+    /// The session to keep when every other device is signed out: none for the box token.
+    fn kept(&self) -> Option<&str> {
+        match self {
+            Caller::Owner => None,
+            Caller::Session(id) => Some(id),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SessionStartBody {
+    #[serde(default)]
+    device: String,
+}
+
+/// Signs a device in: the box token is traded for a session of the device's own, which is
+/// all the device keeps. Only the box token can do this; a session cannot make another.
+async fn session_start(State(st): State<Shared>, Extension(caller): Extension<Caller>, Json(b): Json<SessionStartBody>) -> ApiResult<Json<serde_json::Value>> {
+    if !matches!(caller, Caller::Owner) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "only the box token can sign a device in".into()));
+    }
+    security_call(st, move |st| {
+        let started = st.sessions.start(&b.device)?;
+        Ok(serde_json::json!({ "session": started.secret, "id": started.view.id, "ends": started.view.ends }))
+    })
+    .await
+}
+
+/// The session the asking device is using; the app asks to make sure it is still signed in.
+async fn session_get(State(st): State<Shared>, Extension(caller): Extension<Caller>) -> ApiResult<Json<serde_json::Value>> {
+    match caller {
+        Caller::Owner => Ok(Json(serde_json::json!({ "owner": true }))),
+        Caller::Session(id) => {
+            let view = st.sessions.get(&id).ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()))?;
+            Ok(Json(serde_json::json!({ "owner": false, "session": view })))
+        }
+    }
+}
+
+/// Signs the asking device out. Its session opens nothing from now on, and neither do the
+/// play links it asked for. The browser is told to drop what it kept from the box.
+async fn session_end(State(st): State<Shared>, Extension(caller): Extension<Caller>) -> ApiResult<Response> {
+    if let Caller::Session(id) = caller {
+        let _ = security_call(st, move |st| {
+            st.sessions.end(&id)?;
+            st.theater.end_links_of(&id);
+            Ok(())
+        })
+        .await?;
+    }
+    let mut res = StatusCode::NO_CONTENT.into_response();
+    res.headers_mut().insert(HeaderName::from_static("clear-site-data"), HeaderValue::from_static("\"cache\""));
+    Ok(res)
+}
+
+async fn sessions_list(State(st): State<Shared>, Extension(caller): Extension<Caller>) -> ApiResult<Json<Vec<sessions::SessionView>>> {
+    Ok(Json(st.sessions.list(caller.kept())))
+}
+
+#[derive(Deserialize)]
+struct SessionsEndBody {
+    /// One device to sign out.
+    #[serde(default)]
+    id: String,
+    /// Every device but the one asking.
+    #[serde(default)]
+    others: bool,
+}
+
+/// Signs out one device, or every device but the one asking.
+async fn sessions_end(State(st): State<Shared>, Extension(caller): Extension<Caller>, Json(b): Json<SessionsEndBody>) -> ApiResult<Json<serde_json::Value>> {
+    security_call(st, move |st| {
+        let gone = if b.others {
+            st.sessions.end_all_but(caller.kept())?
+        } else if !b.id.is_empty() && st.sessions.end(&b.id)? {
+            vec![b.id.clone()]
+        } else {
+            Vec::new()
+        };
+        for id in &gone {
+            st.theater.end_links_of(id);
+        }
+        Ok(serde_json::json!({ "ended": gone.len() }))
     })
     .await
 }
@@ -2595,20 +2711,46 @@ fn recorded_detail(query: Option<&str>, body: &[u8]) -> String {
     parts.join(" ")
 }
 
+/// What the box says to a device whose session has ended, or that never had one.
+const SIGNED_OUT: &str = "signed out: connect to this box again";
+
+/// Lets a request through when it carries the box token or a session that is still good,
+/// and marks every answer as one no cache may keep (see `private_answer`).
 async fn require_token(State(st): State<Shared>, req: Request, next: Next) -> Response {
+    let mut res = checked_call(st, req, next).await;
+    private_answer(res.headers_mut());
+    res
+}
+
+/// What the box answers with is for the device that asked, now. Neither the browser's cache
+/// nor anything between keeps it, so after signing out Back finds nothing stored to show.
+fn private_answer(headers: &mut HeaderMap) {
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+}
+
+/// The box token, or a session the box still knows. The session is checked here, on the
+/// box, on every request: nothing a device keeps or changes can sign it back in.
+fn caller_of(st: &AppState, given: &str) -> Option<Caller> {
+    // Constant-time, so response timing does not reveal how much of a guess was right.
+    let owner: bool = !given.is_empty() && st.token.read().is_ok_and(|token| given.as_bytes().ct_eq(token.as_bytes()).into());
+    if owner { Some(Caller::Owner) } else { st.sessions.check(given).map(Caller::Session) }
+}
+
+async fn checked_call(st: Shared, mut req: Request, next: Next) -> Response {
     let given = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
-    // Constant-time, so response timing does not reveal how much of a guess was right.
-    let allowed: bool = st.token.read().is_ok_and(|token| given.as_bytes().ct_eq(token.as_bytes()).into());
+        .unwrap_or("")
+        .to_string();
     let path = req.uri().path().trim_start_matches("/api/v1").to_string();
-    if !allowed {
+    let Some(caller) = caller_of(&st, &given) else {
         st.security.note_denied(&path);
-        return ApiError(StatusCode::UNAUTHORIZED, "this box needs its token".into()).into_response();
-    }
+        return ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()).into_response();
+    };
+    req.extensions_mut().insert(caller);
     // Reads are not recorded; neither is re-checking the record itself.
     if req.method() == Method::GET || path == "/security/verify" {
         return next.run(req).await;
@@ -2672,6 +2814,12 @@ async fn harden(State(st): State<Shared>, req: Request, next: Next) -> Response 
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    // The app's page itself is never kept either: a page restored from a cache could show
+    // what was on screen before its device signed out.
+    let page = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("text/html"));
+    if page {
+        private_answer(headers);
+    }
     res
 }
 
@@ -2955,6 +3103,11 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/security/log", get(security_log))
         .route("/security/verify", post(security_verify))
         .route("/security/token/rotate", post(security_rotate))
+        .route("/session", get(session_get))
+        .route("/session/start", post(session_start))
+        .route("/session/end", post(session_end))
+        .route("/sessions", get(sessions_list))
+        .route("/sessions/end", post(sessions_end))
         .route("/security/audits", get(security_audits))
         .route("/security/audits/run", post(security_audit_run))
         .route("/presence", get(presence_overview))
@@ -3053,6 +3206,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         jobs: jobs::Jobs::default(),
         token: RwLock::new(token.clone()),
         security,
+        sessions: sessions::Sessions::open(root.join(META_DIR).join("sessions.json")),
         stars: Mutex::new(stars),
         clones: RwLock::new(clones.map(|c| running_clones(c, addr.port()))),
         arcade: RwLock::new(arcade.map(Arc::new)),

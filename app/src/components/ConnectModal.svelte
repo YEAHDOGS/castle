@@ -1,5 +1,5 @@
-<!-- ConnectModal: the box this device is connected to, with a way to leave it; or, with
-     none, the ways to connect to one (ConnectPanel). -->
+<!-- ConnectModal: the box this device is signed in to, with Sign out; or, with none, the
+     ways to connect to one (ConnectPanel). -->
 <script>
   import { X, Server } from '@lucide/svelte';
   import { scale, fade } from 'svelte/transition';
@@ -32,9 +32,9 @@
         <div class="space-y-4 p-5">
           <p class="micro text-text-faint">CONNECTED TO</p>
           <p class="break-all text-[14px] text-bridge">{store.boxUrl}</p>
-          <p class="text-[13px] text-text-dim">Files you see are on this box. Disconnecting returns to the local drive. The box stays in your list, so connecting again is one tap; Forget, in that list, takes it and its token off this device.</p>
-          <button class="expo t-hover micro h-10 w-full border border-hairline font-bold text-white transition-colors hover:border-chiral/60" onclick={() => store.disconnect()}>
-            DISCONNECT
+          <p class="text-[13px] text-text-dim">Files you see are on this box. Signing out ends this device's session on the box itself, so nothing left on this device, not even Back, opens it again. The box stays in your list by its address; connecting again needs the box token.</p>
+          <button class="expo t-hover micro h-10 w-full border border-hairline font-bold text-white transition-colors hover:border-chiral/60" onclick={() => store.signOut()}>
+            SIGN OUT
           </button>
         </div>
       {:else}

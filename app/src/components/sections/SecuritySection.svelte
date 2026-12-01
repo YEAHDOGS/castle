@@ -6,7 +6,7 @@
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
   import { ask } from '../../lib/ask.svelte.js';
-  import { ShieldCheck, ScrollText, KeyRound, ScanSearch, Hammer, Check, TriangleAlert, Minus, CircleHelp, RefreshCw, Play, Link2, Radar } from '@lucide/svelte';
+  import { ShieldCheck, ScrollText, KeyRound, ScanSearch, Hammer, Check, TriangleAlert, Minus, CircleHelp, RefreshCw, Play, Link2, Radar, MonitorSmartphone, LogOut } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { itemIn, viewIn } from '../../lib/motion.js';
@@ -54,6 +54,9 @@
     'arcade.play': 'Launched a game',
     'network.speedtest': 'Ran a speed test',
     'security.token.rotate': 'Replaced the box token',
+    'session.start': 'Signed a device in',
+    'session.end': 'A device signed out',
+    'sessions.end': 'Signed a device out from Security',
     'security.audits.run': 'Ran an audit',
     'presence.node.add': 'Added a presence node',
     'presence.node.update': 'Changed a presence node',
@@ -71,6 +74,9 @@
   let report = $state(null); // the audit shown
   let running = $state(''); // id of the audit in flight
   let problem = $state('');
+  let devices = $state(null); // the devices signed in to the box, or null until read (or a box without sessions)
+  let newToken = $state(''); // the token just made, shown once so another device can connect with it
+  let signingOut = $state(''); // id of the device being signed out, or 'others'
 
   const source = $derived(shell.securitySource);
   const allowed = $derived(shell.user.role === ADMIN);
@@ -101,9 +107,14 @@
   async function load(from) {
     if (!from) return;
     try {
-      const [nextOverview, nextEntries] = await Promise.all([from.security(), from.securityLog(LOG_LIMIT)]);
+      const [nextOverview, nextEntries, nextDevices] = await Promise.all([
+        from.security(),
+        from.securityLog(LOG_LIMIT),
+        from.sessions ? from.sessions().catch(() => null) : null,
+      ]);
       overview = nextOverview;
       entries = nextEntries;
+      devices = nextDevices;
       problem = '';
     } catch (err) {
       problem = err?.message || 'Security is unavailable';
@@ -127,13 +138,31 @@
     if (!(await ask(question, { yes: 'Replace the token', danger: true }))) return;
     rotating = true;
     try {
-      await source.securityRotate();
-      store.toast('Token replaced. This device stays connected.');
+      newToken = (await source.securityRotate()) || '';
+      store.toast('Token replaced. Every other device is signed out; this one stays.');
       await load(source);
     } catch (err) {
       store.toast(err?.message || 'Could not replace the token');
     } finally {
       rotating = false;
+    }
+  }
+
+  /** Signs one device out of the box, or every device but this one. */
+  async function signOutDevice(device) {
+    const question = device
+      ? `Sign out ${device.device}? It needs the box token to connect again.`
+      : 'Sign out every other device? Each needs the box token to connect again. This one stays signed in.';
+    if (!(await ask(question, { yes: 'Sign out', danger: true }))) return;
+    signingOut = device ? device.id : 'others';
+    try {
+      const { ended } = await source.sessionsEnd(device ? { id: device.id } : { others: true });
+      store.toast(device ? `${device.device} signed out` : `${ended} ${ended === 1 ? 'device' : 'devices'} signed out`);
+      await load(source);
+    } catch (err) {
+      store.toast(err?.message || 'Could not sign that device out');
+    } finally {
+      signingOut = '';
     }
   }
 
@@ -158,6 +187,8 @@
       verdict = null;
       audits = null;
       report = null;
+      devices = null;
+      newToken = '';
       load(from);
       from.securityAudits().then((list) => (audits = list)).catch(() => (audits = { available: false, reason: 'The audit list could not be read.', audits: [] }));
     });
@@ -284,10 +315,62 @@
             >
               <KeyRound class="h-4 w-4" strokeWidth={2} /> {rotating ? 'REPLACING' : 'REPLACE THE TOKEN'}
             </button>
+            {#if newToken}
+              <div class="mt-4 border border-chiral/50 bg-chiral-dim p-3" role="status">
+                <p class="micro text-chiral">THE NEW TOKEN, SHOWN THIS ONCE</p>
+                <p class="mt-1 select-all break-all font-mono text-[13px] text-white">{newToken}</p>
+                <p class="mt-1 text-[12px] text-text-dim">Another device connects with this. This device does not keep it: it stays signed in with its own session.</p>
+              </div>
+            {/if}
           </div>
+          {#if devices}
+            <div class="glass mt-3 p-4">
+              <div class="flex flex-wrap items-center gap-3">
+                <h2 class="flex-1 text-[15px] font-bold text-white">Devices signed in</h2>
+                {#if devices.some((d) => !d.current)}
+                  <button
+                    disabled={!!signingOut}
+                    onclick={() => signOutDevice(null)}
+                    class="expo t-hover micro flex h-9 items-center gap-2 border border-hairline px-3 font-bold text-white transition-colors hover:border-chiral/60 disabled:opacity-40"
+                  >
+                    <LogOut class="h-3.5 w-3.5" /> {signingOut === 'others' ? 'SIGNING OUT' : 'SIGN OUT ALL OTHERS'}
+                  </button>
+                {/if}
+              </div>
+              <p class="mt-1 max-w-2xl text-[13px] leading-relaxed text-text-dim">
+                Each device shows the box token once and gets a session of its own, which is all it keeps. The box checks it on every call, so
+                a device signed out here opens nothing, whatever it still has on screen or in its history. Unused for 30 days, a device is signed
+                out by itself; after 180 days it has to sign in again, however much it is used.
+              </p>
+              {#if devices.length}
+                <ul class="mt-3 border border-hairline">
+                  {#each devices as device (device.id)}
+                    <li class="flex items-center gap-3 border-b border-hairline-faint px-3 py-3 last:border-0">
+                      <MonitorSmartphone class="h-5 w-5 shrink-0 {device.current ? 'text-live' : 'text-text-faint'}" strokeWidth={1.75} />
+                      <div class="min-w-0 flex-1">
+                        <p class="truncate text-[14px] font-semibold text-white">{device.device}{#if device.current}<span class="micro ml-2 text-live">THIS DEVICE</span>{/if}</p>
+                        <p class="truncate text-[11px] text-text-faint">Signed in {when(device.created)} · last used {when(device.lastSeen)}</p>
+                      </div>
+                      {#if !device.current}
+                        <button
+                          disabled={!!signingOut}
+                          onclick={() => signOutDevice(device)}
+                          class="expo t-hover micro h-9 shrink-0 border border-hairline px-3 font-bold text-white transition-colors hover:border-chiral/60 disabled:opacity-40"
+                        >
+                          {signingOut === device.id ? 'SIGNING OUT' : 'SIGN OUT'}
+                        </button>
+                      {/if}
+                    </li>
+                  {/each}
+                </ul>
+              {:else}
+                <p class="mt-3 text-[13px] text-text-dim">No device is signed in with a session. This one uses the box token itself (the desktop app on the box's own computer does).</p>
+              {/if}
+            </div>
+          {/if}
           <p class="mt-4 max-w-3xl text-[12px] leading-relaxed text-text-dim">
-            Refused calls are counted since the box last started. There are no per-person accounts or per-device keys yet, so the box cannot
-            say which device made a call.
+            Refused calls are counted since the box last started. There are no per-person accounts yet: every device signed in can do
+            everything the token can, except sign another device in.
           </p>
         {:else if view === 'audits'}
           {#if audits && !audits.available}

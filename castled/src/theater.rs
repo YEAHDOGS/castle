@@ -288,6 +288,9 @@ struct Ticket {
     /// The captions file, if the video has one (see `captions_choice`).
     captions: Option<PathBuf>,
     made: Instant,
+    /// The session that asked for it (empty for the box token): signing that device out
+    /// ends its links too.
+    owner: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -799,7 +802,7 @@ impl Theater {
     // ---- playing ----
 
     /// A link that plays one item for the next few hours, with its subtitles.
-    pub fn play(&self, id: &str) -> TheaterResult<PlayLink> {
+    pub fn play(&self, id: &str, owner: &str) -> TheaterResult<PlayLink> {
         let item = self.item(id)?;
         let path = PathBuf::from(&item.path);
         if !path.is_file() {
@@ -812,18 +815,18 @@ impl Theater {
             subtitles.push(("English (OpenSubtitles)".into(), fetched));
         }
         let probe = self.probe(&item);
-        self.open_ticket(path, media_type(&item.path), subtitles, probe)
+        self.open_ticket(path, media_type(&item.path), subtitles, probe, owner)
     }
 
     /// A link that plays any file the caller was allowed to read: one in Storage, which is
     /// not in a library and has no subtitles of its own.
-    pub fn play_file(&self, path: PathBuf) -> TheaterResult<PlayLink> {
+    pub fn play_file(&self, path: PathBuf, owner: &str) -> TheaterResult<PlayLink> {
         let item = file_item(&path);
         let probe = self.probe(&item);
-        self.open_ticket(path, media_type(&item.path), Vec::new(), probe)
+        self.open_ticket(path, media_type(&item.path), Vec::new(), probe, owner)
     }
 
-    fn open_ticket(&self, path: PathBuf, mime: String, mut subtitles: Vec<(String, PathBuf)>, probe: Option<Probe>) -> TheaterResult<PlayLink> {
+    fn open_ticket(&self, path: PathBuf, mime: String, mut subtitles: Vec<(String, PathBuf)>, probe: Option<Probe>, owner: &str) -> TheaterResult<PlayLink> {
         let ticket = crate::random_hex(16);
         let mut tickets = self.tickets.lock().map_err(|_| "Theater is unavailable".to_string())?;
         tickets.retain(|_, t| t.made.elapsed() < TICKET_LIFE);
@@ -840,7 +843,7 @@ impl Theater {
         };
         let captions_file = chosen.map(|n| subtitles.remove(n).1);
         let links = subtitles.iter().enumerate().map(|(n, (label, _))| SubtitleLink { label: label.clone(), url: format!("/api/v1/media/{ticket}/sub/{n}") }).collect();
-        tickets.insert(ticket.clone(), Ticket { path, subtitles: subtitles.into_iter().map(|(_, p)| p).collect(), captions: captions_file, made: Instant::now() });
+        tickets.insert(ticket.clone(), Ticket { path, subtitles: subtitles.into_iter().map(|(_, p)| p).collect(), captions: captions_file, made: Instant::now(), owner: owner.to_string() });
         let probe = probe.unwrap_or(Probe { modified: 0, seconds: 0.0, width: 0, height: 0, video: String::new(), audio: String::new(), bitrate: 0 });
         Ok(PlayLink {
             url: format!("/api/v1/media/{ticket}"),
@@ -852,6 +855,13 @@ impl Theater {
             video: probe.video,
             audio: probe.audio,
         })
+    }
+
+    /// Ends every play link a signed-out session asked for.
+    pub fn end_links_of(&self, owner: &str) {
+        if let Ok(mut tickets) = self.tickets.lock() {
+            tickets.retain(|_, t| t.owner != owner);
+        }
     }
 
     /// The file a play link opens, if the link is still good.
@@ -1211,10 +1221,15 @@ mod tests {
         assert!(theater.scan(None));
         assert!(theater.items(None).iter().any(|i| i.id == heat.id && i.adults_only));
         // A play link opens that file, and nothing else.
-        let link = theater.play(&heat.id).unwrap();
+        let link = theater.play(&heat.id, "phone").unwrap();
         let ticket = link.url.rsplit('/').next().unwrap();
         assert_eq!(theater.ticket_file(ticket), Some(PathBuf::from(&heat.path)));
         assert_eq!(theater.ticket_file("0123456789abcdef0123456789abcdef"), None);
+        // Signing that device out ends its link; another device's stays.
+        let kept = theater.play(&heat.id, "laptop").unwrap();
+        theater.end_links_of("phone");
+        assert_eq!(theater.ticket_file(ticket), None);
+        assert!(theater.ticket_file(kept.url.rsplit('/').next().unwrap()).is_some());
         theater.remove_library(&library.id).unwrap();
         assert!(theater.items(None).is_empty());
         assert!(films.join("Arrival.2016.mp4").exists(), "forgetting a library leaves its files alone");

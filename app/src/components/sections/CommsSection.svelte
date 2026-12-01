@@ -22,6 +22,7 @@
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
+  import { backStep } from '../../lib/back.js';
   import { ask } from '../../lib/ask.svelte.js';
   import { setHints, focusSoon } from '../../lib/input.svelte.js';
   import { fmtSize } from '../../lib/format.js';
@@ -279,6 +280,21 @@
     thread = null;
     if (was) focusSoon(`[data-nav-key="${CSS.escape(was)}"]`);
   }
+
+  // Back closes the open conversation, then clears a search, before leaving the view.
+  $effect(() =>
+    backStep(() => {
+      if (openId) {
+        closeConversation();
+        return true;
+      }
+      if (query) {
+        query = '';
+        return true;
+      }
+      return false;
+    }),
+  );
 
   async function forget(conv) {
     const yes = await ask(`Forget the conversation with ${conv.title}? Its ${plural(conv.count, 'message')} and their pictures are removed from the box. A later import of the same backup brings them back.`, { yes: 'Forget it', danger: true });

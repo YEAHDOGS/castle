@@ -19,6 +19,7 @@
   import { SvelteMap } from 'svelte/reactivity';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
+  import { backStep } from '../../lib/back.js';
   import { prefs } from '../../lib/prefs.svelte.js';
   import { fmtSize } from '../../lib/format.js';
   import { fmtStamp } from '../../lib/computer.js';
@@ -65,6 +66,15 @@
   // Adding a library
   let draft = $state({ path: '', kind: 'movies', audience: 'everyone', name: '' });
   let picker = $state(null); // { path, folders } while browsing for a folder
+
+  // Back closes the folder picker. An open title or page closes on Escape (onKey).
+  $effect(() =>
+    backStep(() => {
+      if (!picker) return false;
+      picker = null;
+      return true;
+    }),
+  );
   let adding = $state(false);
 
   const source = $derived(shell.theaterSource);

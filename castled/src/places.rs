@@ -23,7 +23,7 @@ const VAULT_FOLDER: &str = "Castle";
 const CHOICE_FILE: &str = "vault";
 const META_DIR: &str = ".castle";
 /// What is carried into a new vault, so devices and settings survive the move.
-const CARRIED: [&str; 2] = ["token", "settings.json"];
+const CARRIED: [&str; 3] = ["token", "sessions.json", "settings.json"];
 const NOT_IN_A_NAME: [char; 3] = ['/', '\\', ':'];
 
 pub struct Places {

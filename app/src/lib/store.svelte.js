@@ -2,7 +2,7 @@
 // The UI is a thin skin over this. Keyboard shortcuts call these directly,
 // so everything here must feel instant: no awaits that block the first paint.
 
-import { startingAdapter, localAdapter, fixedDemoAdapter, connectBox, forgetBox, takeConnectLink, isDesktopApp, localBox } from './box.js';
+import { startingAdapter, fixedDemoAdapter, connectBox, takeConnectLink, isDesktopApp, localBox, whenSignedOut, dropSession } from './box.js';
 import { SvelteSet } from 'svelte/reactivity';
 import { uid } from './format.js';
 import { ask } from './ask.svelte.js';
@@ -43,9 +43,18 @@ const GUARDED_ACTIONS = [
 // file picker appears, nothing is half done. The adapter refuses the same calls as well.
 const SHOWCASE_REFUSED = [
   'newFolder', 'startRename', 'trashSelection', 'restoreSelection', 'deleteForeverSelection',
-  'toggleStar', 'moveSelection', 'uploadFiles', 'speedTest', 'connect', 'disconnect',
+  'toggleStar', 'moveSelection', 'uploadFiles', 'speedTest', 'connect', 'signOut',
   'copySelection', 'starSelection', 'openPicker',
 ];
+// Said after the page starts again clean, when it was signed out (see wipe).
+const NOTICE_KEY = 'castle-notice';
+const SIGNED_OUT_HERE = 'Signed out. This device no longer opens the box.';
+// How often coming back to the app asks the box whether this device is still signed in.
+const RECHECK_MS = 30_000;
+// The desktop app signs in to the box on its own computer by itself. After Sign out it does
+// not, until someone connects again: this names the box it stays out of.
+const STAY_OUT_KEY = 'castle-stay-signed-out';
+
 function readPrefs() {
   try {
     return JSON.parse(sessionStorage.getItem(PREFS_KEY)) || {};
@@ -63,6 +72,10 @@ function writePrefs(prefs) {
 
 class DriveStore {
   adapter = startingAdapter();
+  /** Set while the page drops everything and starts again (see wipe). */
+  wiping = false;
+  /** When the box last said this device is still signed in. */
+  verifiedAt = 0;
   boxUrl = $state(this.adapter.isBox ? this.adapter.url : null); // null = not on a box
   isDemo = $state(!!this.adapter.isDemo); // true on /demo: fixed sample files, nothing saved
   connectOpen = $state(false);
@@ -162,6 +175,8 @@ class DriveStore {
 
   /** Boot: restore session prefs, then load the current view. */
   async init() {
+    whenSignedOut((message) => this.lostSession(message));
+    this.sayNotice();
     const prefs = readPrefs();
     if (SORT_KEYS.includes(prefs.sortKey)) this.sortKey = prefs.sortKey;
     if (prefs.sortDir === 1 || prefs.sortDir === -1) this.sortDir = prefs.sortDir;
@@ -177,12 +192,34 @@ class DriveStore {
       }
     }
     if (await this.connectLocalBox()) return;
+    // A box remembered by an older version of the app, with its token: traded for a session
+    // of this device's own, so the token is no longer kept here.
+    if (this.adapter.isBox && !this.adapter.session) {
+      try {
+        await this.connect(this.adapter.url, this.adapter.token, { quiet: true });
+        return;
+      } catch {
+        /* not answering now: the next start tries again */
+      }
+    }
     this.loadComputer();
     this.loadBucket();
     try {
       await this.refresh();
     } catch (err) {
       this.toast(err?.message || GENERIC_ERROR);
+    }
+  }
+
+  /** What the page was asked to say when it started again (see wipe). */
+  sayNotice() {
+    try {
+      const notice = sessionStorage.getItem(NOTICE_KEY);
+      if (!notice) return;
+      sessionStorage.removeItem(NOTICE_KEY);
+      this.toast(notice);
+    } catch {
+      /* storage blocked: nothing to say */
     }
   }
 
@@ -196,6 +233,7 @@ class DriveStore {
     try {
       const box = await localBox();
       if (this.boxUrl && this.boxUrl !== box.url) return false;
+      if (localStorage.getItem(STAY_OUT_KEY) === box.url) return false;
       await this.connect(box.url, box.token, { quiet: true });
       return true;
     } catch (err) {
@@ -204,9 +242,30 @@ class DriveStore {
     }
   }
 
+  /**
+   * The desktop app, after Sign out: signs in to the box on this computer again, which the
+   * app can do without the token being typed. False when `url` is not that box.
+   */
+  async signInLocal(url) {
+    if (this.isDemo || !isDesktopApp()) return false;
+    try {
+      const box = await localBox();
+      if (box.url !== url) return false;
+      await this.connect(box.url, box.token);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Switch to a real box. Throws (with a message fit to show) if the address or token is wrong. */
   async connect(url, token, { quiet = false } = {}) {
     const adapter = await connectBox(url, token);
+    try {
+      localStorage.removeItem(STAY_OUT_KEY); // connecting is the way back in after Sign out
+    } catch {
+      /* storage blocked */
+    }
     // Connecting from /demo leaves the demo: a reload must not land back on sample files.
     if (this.isDemo) history.replaceState(null, '', '/');
     this.useAdapter(adapter);
@@ -241,14 +300,83 @@ class DriveStore {
     }
   }
 
-  /** Back to the local drive. The box stays in this device's list until it is forgotten there. */
-  async disconnect() {
-    forgetBox();
-    this.useAdapter(localAdapter());
-    this.boxUrl = null;
-    this.connectOpen = false;
-    await this.refresh();
-    this.toast('Disconnected');
+  /**
+   * Signs this device out of the box: the box ends the session (so nothing left on this
+   * device opens it again), then the page starts again clean. The box stays in this
+   * device's list by its address; connecting again needs the box token.
+   */
+  async signOut() {
+    if (!this.adapter.isBox) return;
+    const url = this.adapter.url;
+    await this.adapter.signOut();
+    try {
+      if (isDesktopApp()) localStorage.setItem(STAY_OUT_KEY, url);
+    } catch {
+      /* storage blocked: the app signs in to its own box again at the next start */
+    }
+    this.wipe(SIGNED_OUT_HERE);
+  }
+
+  /**
+   * The box has ended this device's session (signed out from another device, a new box
+   * token, unused too long), or this device no longer holds it. Everything shown goes.
+   */
+  lostSession(message) {
+    if (this.wiping) return;
+    if (this.adapter.isBox) dropSession(this.adapter.url);
+    this.wipe(message);
+  }
+
+  /**
+   * Drops everything the page holds from the box and starts it again from nothing. A page
+   * started again has nothing in memory to show; the one left behind is emptied first, so
+   * even a browser that keeps it for Back or Forward has nothing in it.
+   */
+  wipe(message) {
+    if (this.wiping) return;
+    this.wiping = true;
+    try {
+      sessionStorage.setItem(NOTICE_KEY, message);
+    } catch {
+      /* storage blocked: the page starts again without saying why */
+    }
+    this.adapter.dispose?.();
+    this.items = [];
+    this.path = [{ id: 'root', name: 'My Drive' }];
+    this.previewId = null;
+    if (typeof document !== 'undefined') document.body.replaceChildren();
+    if (typeof location !== 'undefined') location.replace(location.pathname);
+  }
+
+  /**
+   * Whether this device still holds the session the page was opened with. Asked before
+   * Back shows anything, so a session wiped from storage cannot be walked back into.
+   * False (and the page starts again) when it does not.
+   */
+  checkSession() {
+    if (this.wiping) return false;
+    const adapter = this.adapter;
+    if (!adapter.isBox || !adapter.guarded || adapter.stillHeld()) return true;
+    this.lostSession(SIGNED_OUT_HERE);
+    return false;
+  }
+
+  /**
+   * Asks the box whether this device is still signed in: when the page is shown again
+   * (Back or Forward to it, the app brought back) and when Back is pressed. A session the
+   * box has ended signs out here (box.js, lost). Not answering is not signed out.
+   */
+  async verifySession({ now = false } = {}) {
+    if (!this.checkSession()) return;
+    const adapter = this.adapter;
+    if (!adapter.isBox || !adapter.session) return;
+    if (!now && Date.now() - (this.verifiedAt || 0) < RECHECK_MS) return;
+    this.verifiedAt = Date.now();
+    try {
+      await adapter.sessionCheck();
+    } catch {
+      /* signed out is handled by the adapter; not answering is left alone */
+    }
   }
 
   /** Shows one person's drive. Only the demo has more than one person so far. */

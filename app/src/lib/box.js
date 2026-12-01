@@ -3,6 +3,17 @@
 //
 // Every client -- web, desktop, Android, iOS -- uses this same adapter. Nothing here needs
 // Samba or any other file-sharing protocol on the device.
+//
+// Signing in. The box token opens the whole box, so a device shows it once and keeps
+// something smaller: it trades the token for a session of its own (POST /session/start)
+// and stores only that. The box checks the session on every request and can end it at any
+// time: Sign out here, Security on another device, or a new box token. Once it has ended,
+// nothing left on this device opens the box, whatever the page, its history or a cache
+// still holds. A box too old to give sessions is kept with its token, as before.
+//
+// The adapter also refuses to send anything once this device no longer holds the session
+// it was made with (signed out in another tab, or the stored session wiped), and tells the
+// app, which then drops everything it was showing (store.svelte.js, lostSession).
 
 import { StorageAdapter, LocalStorageAdapter } from './adapter.js';
 import { isDemoRoute, demoNodes, demoComputer } from './demo.js';
@@ -32,30 +43,120 @@ const NO_MIXING = 'Moving between My Drive, the computer and a bucket is not her
 const NO_BUCKET_TRASH = 'A bucket has no trash';
 const NOT_FOUND = 'not found'; // what the box says for a file that is not there
 
-/** @returns {{ url: string, token: string } | null} the remembered box, if any */
+const SESSION_START = '/session/start';
+const SESSION_END = '/session/end';
+const SIGNED_OUT = 'Signed out. Connect to the box again with its token.';
+const SIGN_OUT_MS = 4000; // how long Sign out waits for the box to hear it before going anyway
+
+/**
+ * What a device sends to its box: its own session, or (a box too old for sessions) the
+ * box token itself.
+ * @param {{ session?: string, token?: string } | null | undefined} box
+ */
+export const secretOf = (box) => box?.session || box?.token || '';
+
+/** @returns {{ url: string, session?: string, token?: string } | null} the box this device is signed in to, if any */
 export function readBox() {
   try {
     const box = JSON.parse(localStorage.getItem(BOX_KEY));
-    return box?.url && box?.token ? box : null;
+    return box?.url && secretOf(box) ? box : null;
   } catch {
     return null;
   }
 }
 
+/** Only what is needed: the address and the session (or a session-less box's token). */
+const keptOf = (box) => (box.session ? { url: box.url, session: box.session } : { url: box.url, token: box.token });
+
 function writeBox(box) {
   try {
-    localStorage.setItem(BOX_KEY, JSON.stringify(box));
+    localStorage.setItem(BOX_KEY, JSON.stringify(keptOf(box)));
   } catch {
     /* storage blocked: the connection lasts for this session only */
   }
   rememberBox(box);
 }
 
+// Who this device is, in the box's list of signed-in devices (Security > Access).
+function deviceName() {
+  if (typeof navigator === 'undefined') return '';
+  const ua = navigator.userAgent || '';
+  const system = /Android/i.test(ua) ? 'Android' : /iPhone|iPad|iPod/i.test(ua) ? 'iPhone or iPad' : /Windows/i.test(ua) ? 'Windows' : /Mac OS X|Macintosh/i.test(ua) ? 'Mac' : /Linux/i.test(ua) ? 'Linux' : 'a device';
+  if (isDesktopApp()) return `Castle app on ${system}`;
+  const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\//.test(ua) ? 'Firefox' : /Chrome\//.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari' : 'A browser';
+  return `${browser} on ${system}`;
+}
+
+/**
+ * Trades the box token for a session of this device's own.
+ * @returns {Promise<{ url: string, session: string } | { url: string, token: string }>}
+ */
+async function signIn(url, token) {
+  let res;
+  try {
+    res = await fetch(url + API_BASE + SESSION_START, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device: deviceName() }),
+      cache: 'no-store',
+    });
+  } catch {
+    throw new Error(UNREACHABLE);
+  }
+  if (res.ok) {
+    const { session } = await res.json();
+    if (session) return { url, session };
+  }
+  // A box from before sessions has no such route: it is kept with its token, as it always was.
+  if (res.status === 404 || res.status === 405) {
+    const legacy = new HttpAdapter({ url, token });
+    await legacy.stats(); // proves the token
+    return { url, token };
+  }
+  let message = res.status === 401 ? 'That token is not this box’s token' : `Box error ${res.status}`;
+  try {
+    if (res.status !== 401) message = (await res.json()).error || message;
+  } catch {
+    /* no JSON body: keep the status message */
+  }
+  throw new Error(message);
+}
+
+/** Tells a box to end a session. Best effort: a box that does not answer ends it later by itself (IDLE in sessions.rs). */
+async function endSession(box) {
+  if (!box?.session) return;
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), SIGN_OUT_MS);
+  try {
+    await fetch(box.url + API_BASE + SESSION_END, { method: 'POST', headers: { Authorization: `Bearer ${box.session}` }, signal: stop.signal, cache: 'no-store' });
+  } catch {
+    /* unreachable: the session ends on the box once it has gone unused long enough */
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Takes this device's session for a box off the device: the box stays in the list, by
+ * address and name only, and connecting again needs the token.
+ */
+export function dropSession(url) {
+  if (readBox()?.url === url) forgetBox();
+  saveBoxes(knownBoxes().map((b) => (b.url === url ? { url: b.url, name: b.name, last: b.last } : b)));
+}
+
+/** Who to tell when the box says this device is no longer signed in (store.svelte.js). */
+let onLost = null;
+/** @param {(message: string) => void} handler */
+export function whenSignedOut(handler) {
+  onLost = handler;
+}
+
 // ---- the boxes this device has connected to ----
 //
 // Kept on this device so a box can be connected to again with one tap, and so the app can
-// say which of them answers right now. Disconnecting keeps a box in the list; Forget takes
-// it and its token off this device.
+// say which of them answers right now. Signing out keeps a box in the list by its address
+// only; Forget signs out and takes it off this device.
 
 const BOXES_KEY = 'castle-boxes-v1';
 const BOX_PORT = 8787;
@@ -67,11 +168,15 @@ const SCAN_AT_ONCE = 48;
 const HOME_RANGES = ['192.168.1', '192.168.0', '10.0.0', '192.168.68'];
 const LAST_IN_RANGE = 254;
 
-/** @returns {{ url: string, token: string, name: string, last: number }[]} the newest first */
+/**
+ * A box with neither a session nor a token has been signed out of: it is listed so it can
+ * be found again, and connecting to it needs the token.
+ * @returns {{ url: string, session?: string, token?: string, name: string, last: number }[]} the newest first
+ */
 export function knownBoxes() {
   let list = [];
   try {
-    list = (JSON.parse(localStorage.getItem(BOXES_KEY)) || []).filter((b) => b?.url && b?.token);
+    list = (JSON.parse(localStorage.getItem(BOXES_KEY)) || []).filter((b) => b?.url);
   } catch {
     /* a list that cannot be read is an empty one */
   }
@@ -92,13 +197,15 @@ function saveBoxes(list) {
 function rememberBox(box, name = '') {
   const rest = knownBoxes().filter((b) => b.url !== box.url);
   const before = knownBoxes().find((b) => b.url === box.url);
-  saveBoxes([{ url: box.url, token: box.token, name: name || before?.name || '', last: Date.now() }, ...rest]);
+  saveBoxes([{ ...keptOf(box), name: name || before?.name || '', last: Date.now() }, ...rest]);
 }
 
-/** Takes a box and its token off this device. */
+/** Takes a box off this device: its session is ended on the box, then it leaves the list. */
 export function forgetKnownBox(url) {
+  const box = knownBoxes().find((b) => b.url === url);
   saveBoxes(knownBoxes().filter((b) => b.url !== url));
   if (readBox()?.url === url) forgetBox();
+  endSession(box);
 }
 
 /**
@@ -207,22 +314,41 @@ const toBoxId = (id) => (id === ROOT_ID ? '' : id);
 export class HttpAdapter extends StorageAdapter {
   isBox = true;
 
-  /** @param {{ url: string, token: string }} box */
+  /** @param {{ url: string, session?: string, token?: string }} box */
   constructor(box) {
     super();
     this.url = box.url;
-    this.token = box.token;
+    this.session = box.session || '';
+    this.token = secretOf(box); // what is sent: the session, or a session-less box's token
+    // Set once this device keeps the session (writeBox): from then on, losing it here signs out.
+    this.guarded = false;
     this.thumbs = new Map(); // `${id}:${modified}` -> object URL
     this.texts = new Map(); // `${id}:${modified}` -> preview text
     this.art = new Map(); // `${system}:${game}:${kind}` -> object URL of arcade art
     this.abouts = new Map(); // `${system}:${game}` -> what Wikipedia says about the game, or null
   }
 
+  /** Whether this device still keeps the session this adapter was made with. */
+  stillHeld() {
+    return !this.guarded || secretOf(readBox()) === this.token;
+  }
+
+  /** The box, or this device, says the session is over: the app drops what it shows. */
+  lost() {
+    this.token = '';
+    if (this.guarded) onLost?.(SIGNED_OUT);
+  }
+
   /** One request to the box. Throws an Error whose message is fit to show in a toast. */
   async call(path, init = {}) {
+    if (!this.token || !this.stillHeld()) {
+      this.lost();
+      throw new Error(SIGNED_OUT);
+    }
     let res;
     try {
       res = await fetch(this.url + API_BASE + path, {
+        cache: 'no-store',
         ...init,
         headers: { ...init.headers, Authorization: `Bearer ${this.token}` },
       });
@@ -230,6 +356,10 @@ export class HttpAdapter extends StorageAdapter {
       throw new Error(UNREACHABLE);
     }
     if (res.ok) return res;
+    if (res.status === 401) {
+      this.lost();
+      throw new Error(SIGNED_OUT);
+    }
     let message = `Box error ${res.status}`;
     try {
       message = (await res.json()).error || message;
@@ -719,11 +849,44 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/security/verify', { method: 'POST' })).json();
   }
 
-  /** Replaces the box token and keeps this device connected with the new one. */
+  /**
+   * Replaces the box token. Every other device is signed out; this one keeps its session.
+   * A box without sessions is kept with its new token, as before. Returns the new token, to
+   * show once: it is how another device connects from now on.
+   */
   async securityRotate() {
     const { token } = await (await this.call('/security/token/rotate', { method: 'POST' })).json();
-    this.token = token;
-    writeBox({ url: this.url, token });
+    if (!this.session) {
+      this.token = token;
+      writeBox({ url: this.url, token });
+    }
+    return token;
+  }
+
+  // ---- Sessions: the devices signed in to this box (castled/src/sessions.rs) ----
+
+  /** [{ id, device, created, lastSeen, ends, current }], the one used most recently first. */
+  async sessions() {
+    return (await this.call('/sessions')).json();
+  }
+
+  /** Signs out one device ({ id }) or every device but this one ({ others: true }). */
+  async sessionsEnd(which) {
+    return (await this.post('/sessions/end', which)).json();
+  }
+
+  /** Asks the box whether this device is still signed in. Throws (and signs out) when it is not. */
+  async sessionCheck() {
+    return (await this.call('/session')).json();
+  }
+
+  /** Signs this device out: the box ends the session, then this device forgets it. */
+  async signOut() {
+    const box = { url: this.url, session: this.session };
+    this.token = '';
+    this.guarded = false;
+    await endSession(box);
+    dropSession(this.url);
   }
 
   async securityAudits() {
@@ -1201,15 +1364,36 @@ export class HttpAdapter extends StorageAdapter {
 }
 
 /**
- * Checks an address and token against a live box, and remembers them if they work.
+ * Signs in to a box: with a session this device already has for it, if the box still takes
+ * it; otherwise by trading the token for a new one. Remembers the box if it works.
+ * @param {string | null} rawToken the box token (from a connect link, the Connect screen or
+ *   the desktop app), or null to use only the session this device already has
  * @returns {Promise<HttpAdapter>}
  */
 export async function connectBox(rawUrl, rawToken) {
-  const box = { url: cleanBoxUrl(rawUrl), token: (rawToken || '').trim() };
-  if (!box.token) throw new Error('The box token is required');
+  const url = cleanBoxUrl(rawUrl);
+  const token = (rawToken || '').trim();
+  let box = null;
+  const held = knownBoxes().find((b) => b.url === url && secretOf(b));
+  // A session this device already has is used again rather than adding another to the box.
+  // A token kept by an older version of the app is traded for a session now.
+  if (held?.session) {
+    const again = new HttpAdapter({ url, session: held.session });
+    try {
+      await again.stats();
+      box = { url, session: held.session };
+    } catch (err) {
+      if (err?.message !== SIGNED_OUT) throw err; // not answering is not signed out
+      dropSession(url); // ended on the box: the token, if given, makes a new one
+    }
+  }
+  const proof = token || (held && !held.session ? held.token : '');
+  if (!box && !proof) throw new Error(held ? SIGNED_OUT : 'The box token is required');
+  if (!box) box = await signIn(url, proof);
   const adapter = new HttpAdapter(box);
-  await adapter.stats(); // proves both the address and the token
+  await adapter.stats(); // proves the address and the session
   writeBox(box);
+  adapter.guarded = true;
   // The machine's own name, for the list of boxes; a box too old to say keeps its address.
   adapter
     .system()
@@ -1244,7 +1428,11 @@ export function fixedDemoAdapter(person = null) {
 export function startingAdapter() {
   if (isDemoRoute() || SHOWCASE) return fixedDemoAdapter(); // the showcase is always the demo
   const box = readBox();
-  if (box) return new HttpAdapter(box);
+  if (box) {
+    const adapter = new HttpAdapter(box);
+    adapter.guarded = true;
+    return adapter;
+  }
   const adapter = new LocalStorageAdapter();
   adapter.isNative = isDesktopApp();
   return adapter;

@@ -44,7 +44,7 @@
       if (viewsOpen || first == null || active == null || active === first) return false;
       onselect(first);
       return true;
-    }),
+    }, { last: true }),
   );
 </script>
 
