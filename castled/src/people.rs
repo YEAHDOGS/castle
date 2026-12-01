@@ -34,6 +34,19 @@ const NAME_LETTERS: &str = "a name can have letters, digits, spaces, dots, dashe
 const FREE_TRIES: u32 = 5;
 const FIRST_WAIT: Duration = Duration::from_secs(60);
 const LONGEST_WAIT: Duration = Duration::from_secs(60 * 60);
+/// A name with no wrong try for this long is forgotten, and its tries start again from none.
+const FORGET_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+/// The most names remembered at once. Past it, the oldest name nobody on the box has goes first,
+/// so a flood of made-up names cannot grow the list, nor push a real person's tries out of it.
+const MOST_REMEMBERED: usize = 10_000;
+
+/// Wrong tries in a row for one name.
+struct Miss {
+    tries: u32,
+    /// When the name may answer again.
+    until: Instant,
+    last: Instant,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -134,8 +147,8 @@ pub enum SignInError {
 pub struct People {
     file: PathBuf,
     list: Mutex<Vec<Stored>>,
-    /// person id -> (wrong tries in a row, when the account may answer again)
-    misses: Mutex<HashMap<String, (u32, Instant)>>,
+    /// person id (or a name nobody has) -> its wrong tries in a row
+    misses: Mutex<HashMap<String, Miss>>,
 }
 
 fn now_ms() -> u64 {
@@ -284,18 +297,27 @@ impl People {
 
     fn waiting(&self, id: &str) -> Option<Duration> {
         let misses = self.misses.lock().ok()?;
-        let (_, until) = misses.get(id)?;
-        until.checked_duration_since(Instant::now())
+        misses.get(id)?.until.checked_duration_since(Instant::now())
     }
 
     fn missed(&self, id: &str) {
+        let people: Vec<String> = self.list.lock().map(|l| l.iter().map(|p| p.id.clone()).collect()).unwrap_or_default();
         let Ok(mut misses) = self.misses.lock() else { return };
-        let entry = misses.entry(id.to_string()).or_insert((0, Instant::now()));
-        entry.0 += 1;
-        if entry.0 >= FREE_TRIES {
-            let doublings = (entry.0 - FREE_TRIES).min(6);
+        let now = Instant::now();
+        misses.retain(|_, m| now.duration_since(m.last) < FORGET_AFTER);
+        if misses.len() >= MOST_REMEMBERED && !misses.contains_key(id) {
+            let oldest = misses.iter().filter(|(name, _)| !people.contains(name)).min_by_key(|(_, m)| m.last).map(|(name, _)| name.clone());
+            if let Some(oldest) = oldest {
+                misses.remove(&oldest);
+            }
+        }
+        let entry = misses.entry(id.to_string()).or_insert(Miss { tries: 0, until: now, last: now });
+        entry.tries += 1;
+        entry.last = now;
+        if entry.tries >= FREE_TRIES {
+            let doublings = (entry.tries - FREE_TRIES).min(6);
             let wait = (FIRST_WAIT * 2u32.pow(doublings)).min(LONGEST_WAIT);
-            entry.1 = Instant::now() + wait;
+            entry.until = now + wait;
         }
     }
 
@@ -524,6 +546,38 @@ mod tests {
             assert_eq!(people.sign_in("mom", "guess guess").unwrap_err(), SignInError::Wrong);
         }
         assert!(matches!(people.sign_in("mom", "correct horse"), Err(SignInError::Wait(_))), "even the right password waits");
+    }
+
+    // Made-up names are not remembered without end: a quiet day forgets a name, and past
+    // MOST_REMEMBERED the oldest made-up name goes, never a real person's count.
+    #[test]
+    fn wrong_names_are_forgotten_but_a_real_persons_tries_are_kept() {
+        let people = People::open(scratch());
+        people.add("Mom", "correct horse", MEMBER).unwrap();
+        for _ in 0..FREE_TRIES {
+            people.missed("mom");
+        }
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        {
+            let mut misses = people.misses.lock().unwrap();
+            misses.get_mut("mom").unwrap().last = long_ago;
+            for i in 0..MOST_REMEMBERED - 1 {
+                misses.insert(format!("made-up-{i}"), Miss { tries: 1, until: long_ago, last: long_ago });
+            }
+        }
+        people.missed("one-more");
+        let misses = people.misses.lock().unwrap();
+        assert!(misses.len() <= MOST_REMEMBERED, "the list stays capped: {}", misses.len());
+        assert!(misses.contains_key("one-more"));
+        assert_eq!(misses["mom"].tries, FREE_TRIES, "her count is kept though it is among the oldest");
+        drop(misses);
+        assert!(matches!(people.sign_in("mom", "correct horse"), Err(SignInError::Wait(_))), "she still waits");
+        // A day without a wrong try forgets a name.
+        if let Some(a_day_ago) = Instant::now().checked_sub(FORGET_AFTER) {
+            people.misses.lock().unwrap().get_mut("one-more").unwrap().last = a_day_ago;
+            people.missed("another");
+            assert!(!people.misses.lock().unwrap().contains_key("one-more"));
+        }
     }
 
     #[test]

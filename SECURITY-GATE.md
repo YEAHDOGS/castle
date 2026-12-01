@@ -41,8 +41,8 @@ sign in by name); item 14 against a781c9f. The tests column says what still need
   hash and answered at once, so the clock told an outsider that name was on the box. Fixed with
   item 14.
 
-- Every wrong sign-in name is remembered for its wait, and nothing forgets them. Names are capped
-  at 40 letters, so it grows slowly, but a flood of made-up names would keep growing it until the
-  box restarts. Worth a cap or an expiry.
+- Every wrong sign-in name was remembered for its wait, and nothing forgot them, so a flood of
+  made-up names grew the list until the box restarted. Now a name is forgotten after a day with no
+  wrong try, and at 10,000 names the oldest made-up one goes first, never a real person's count.
 
 - `os/tools/castle/vault/__pycache__/` holds compiled Python files in git. Harmless, but they should not be there.
