@@ -65,6 +65,16 @@ pub fn sign_in_command(exe: &Path) -> String {
   format!("\"{}\" {BACKGROUND_ARG}", exe.display())
 }
 
+/// The program a sign-in start entry runs: the quoted path at its start, or its first word.
+pub fn entry_program(entry: &str) -> Option<std::path::PathBuf> {
+  let entry = entry.trim();
+  let path = match entry.strip_prefix('"') {
+    Some(rest) => rest.split('"').next()?,
+    None => entry.split_whitespace().next()?,
+  };
+  (!path.is_empty()).then(|| std::path::PathBuf::from(path))
+}
+
 #[cfg(windows)]
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
@@ -250,6 +260,15 @@ mod tests {
   fn the_sign_in_command_quotes_a_path_with_spaces() {
     let exe = Path::new(r"C:\Program Files\Castle\Castle.exe");
     assert_eq!(sign_in_command(exe), "\"C:\\Program Files\\Castle\\Castle.exe\" --background");
+  }
+
+  #[test]
+  fn the_program_is_read_back_out_of_an_entry() {
+    let exe = Path::new(r"C:\Program Files\Castle\Castle.exe");
+    assert_eq!(entry_program(&sign_in_command(exe)).as_deref(), Some(exe));
+    assert_eq!(entry_program("/usr/bin/castle --background").as_deref(), Some(Path::new("/usr/bin/castle")));
+    assert_eq!(entry_program(""), None);
+    assert_eq!(entry_program("\"\" --background"), None);
   }
 
   #[test]

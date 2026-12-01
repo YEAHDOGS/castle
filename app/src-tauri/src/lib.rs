@@ -468,11 +468,14 @@ fn set_start_at_sign_in(app: &tauri::AppHandle, on: bool) {
   }
 }
 
-/// An entry left by an older install in another folder is pointed at this one.
+/// An entry whose program is gone (an older install in another folder) is pointed at this
+/// copy. One whose program is still there is left alone: another copy (a test build, one in
+/// Downloads) must not take the sign-in start over just by being opened.
 #[cfg_attr(mobile, allow(dead_code))]
 fn refresh_sign_in_entry() {
   if let (Some(entry), Some(own)) = (server::sign_in_entry(server::SIGN_IN_NAME), own_sign_in_command()) {
-    if entry != own {
+    let gone = server::entry_program(&entry).map_or(true, |exe| !exe.is_file());
+    if entry != own && gone {
       let _ = server::set_sign_in_entry(server::SIGN_IN_NAME, Some(&own));
     }
   }
