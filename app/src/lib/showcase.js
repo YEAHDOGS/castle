@@ -58,6 +58,8 @@ const READS = new Set([
   'phoenixStatus', 'phoenixDevices', 'phoenixScan', 'phoenixSetup', 'phoenixChoco', 'phoenixScript',
   // AI
   'aiStatus',
+  // Deployments in the Automation Stable (starting, confirming and saving are refused)
+  'deployments', 'deploymentCatalog', 'deploymentRuns', 'deploymentRun', 'docked',
 ]);
 
 let notify = () => {};

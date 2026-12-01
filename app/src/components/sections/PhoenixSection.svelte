@@ -28,7 +28,8 @@
   const BIGGEST_SHOWN = 12;
 
   // ?view=setup (or phone) opens straight on that view, so a link can point at it.
-  const asked = new URLSearchParams(location.search).get('view');
+  // Another section can open one too (a deployment's step does, through shell.openWith).
+  const asked = shell.focus?.section === 'phoenix' && shell.focus.view ? shell.focus.view : new URLSearchParams(location.search).get('view');
   let view = $state(VIEWS.some((v) => v.id === asked) ? asked : 'pc');
   let status = $state(null); // { available, reason, isAdmin, android, canChange }, null until read
   let problem = $state('');

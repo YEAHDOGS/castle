@@ -1,0 +1,60 @@
+{
+  "id": "android-bring-back",
+  "name": "Bring Google's apps back",
+  "purpose": "Undoes Android without the carrier's and Google's apps: puts back Google Play services, the Play Store and Google's apps from the copy the phone keeps. The carrier's installers stay removed.",
+  "target": "android",
+  "steps": [
+    {
+      "id": "seen",
+      "kind": "check",
+      "title": "The phone answers the box",
+      "text": "USB debugging has to be on and this box allowed, as before.",
+      "action": "android.seen"
+    },
+    {
+      "id": "play-services",
+      "kind": "action",
+      "title": "Bring back Google Play services",
+      "action": "android.restore",
+      "params": { "packages": ["com.google.android.gsf", "com.google.android.gms", "com.android.vending"] }
+    },
+    {
+      "id": "google-apps",
+      "kind": "action",
+      "title": "Bring back Google's apps",
+      "action": "android.restore",
+      "params": {
+        "packages": [
+          "com.android.chrome",
+          "com.google.android.inputmethod.latin",
+          "com.google.android.youtube",
+          "com.google.android.apps.youtube.music",
+          "com.google.android.gm",
+          "com.google.android.apps.maps",
+          "com.google.android.apps.photos",
+          "com.google.android.googlequicksearchbox",
+          "com.google.android.apps.bard",
+          "com.google.android.apps.docs",
+          "com.google.android.apps.tachyon",
+          "com.google.android.videos",
+          "com.google.android.apps.walletnfcrel",
+          "com.google.android.apps.subscriptions.red",
+          "com.google.android.apps.wellbeing"
+        ]
+      }
+    },
+    {
+      "id": "restart",
+      "kind": "action",
+      "title": "Restart the phone",
+      "action": "android.reboot",
+      "params": { "to": "system" }
+    },
+    {
+      "id": "check",
+      "kind": "person",
+      "title": "Check the phone",
+      "text": "Once it has started, open the Play Store and sign in if you want to. Apps that were installed from the Play Store after the phone came are not on its own copy: those come back from the store, not from here."
+    }
+  ]
+}

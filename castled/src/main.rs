@@ -24,6 +24,7 @@ mod clones;
 mod comms;
 mod console;
 mod contacts;
+mod deployments;
 mod dns;
 mod docked;
 mod download;
@@ -167,6 +168,8 @@ struct AppState {
     ai: ai::Ai,
     /// Phoenix's engine: the cleaner and the set-up of a fresh Windows PC (see phoenix.rs).
     phoenix: phoenix::Phoenix,
+    /// Deployments: plans of person steps and machine steps, and their runs (see deployments.rs).
+    deployments: Arc<deployments::Deployments>,
     /// The content policy sent with every answer (see harden).
     policy: HeaderValue,
     /// The box's terminal and screen, carried to the app (see relay.rs).
@@ -4098,6 +4101,16 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/docked", get(docked_list))
         .route("/docked/screen", get(docked_screen))
         .route("/docked/input", post(docked_input))
+        .route("/deployments", get(deployments::list).with_state(state.deployments.clone()))
+        .route("/deployments/item", get(deployments::item).with_state(state.deployments.clone()))
+        .route("/deployments/catalog", get(deployments::catalog))
+        .route("/deployments/save", post(deployments::save).with_state(state.deployments.clone()))
+        .route("/deployments/delete", post(deployments::delete).with_state(state.deployments.clone()))
+        .route("/deployments/start", post(deployments::start).with_state(state.deployments.clone()))
+        .route("/deployments/runs", get(deployments::runs).with_state(state.deployments.clone()))
+        .route("/deployments/run", get(deployments::run).with_state(state.deployments.clone()))
+        .route("/deployments/step", post(deployments::step).with_state(state.deployments.clone()))
+        .route("/deployments/stop", post(deployments::stop).with_state(state.deployments.clone()))
         .route("/clones", get(clones_list))
         .route("/clones/enable", post(clones_enable))
         .route("/clones/screen", get(clones_screen))
@@ -4326,6 +4339,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         dns: Mutex::new(None),
         ai: ai::Ai::new(addr, &root.join(META_DIR)),
         phoenix: phoenix::Phoenix::new(&root.join(META_DIR)),
+        deployments: Arc::new(deployments::Deployments::open(root.join(META_DIR).join("deployments"))),
         policy: content_policy(addr),
         relays: Arc::new(relay::Relays::new(
             std::env::var("CASTLE_CONSOLE_SOCKET").map(PathBuf::from).unwrap_or_else(|_| DEFAULT_CONSOLE_SOCKET.into()),

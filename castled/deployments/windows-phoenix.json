@@ -1,0 +1,84 @@
+{
+  "id": "windows-phoenix",
+  "name": "Set up a fresh Windows PC with Phoenix",
+  "purpose": "Phoenix's runbook, step by step: build the Phoenix USB, wipe and install Windows with no questions, let Phoenix's phases harden it offline, then bring it online and install your apps. The phases run on the PC by themselves or from the Phoenix app there; this keeps track of where you are.",
+  "target": "pc",
+  "steps": [
+    {
+      "id": "prepare",
+      "kind": "person",
+      "title": "Build the Phoenix USB",
+      "text": "On any working PC:\n\n1. Choose the apps a fresh PC gets in [Phoenix > Set up a PC](castle:phoenix?view=setup), here in Castle, or on the **Apps** screen of the Phoenix app.\n2. In the Phoenix app: **Profile** (computer name, the admin, the lead user, any extra users) and **Packs** (a tier and a hardware pack; review every step).\n3. **USB**: plug in the Phoenix USB, fetch and verify the loadout, type the passwords, build.\n\nYou also need an ordinary Windows 11 install USB (Media Creation Tool or Rufus). Phoenix does not change it.",
+      "warning": "Passwords are written into autounattend.xml on the Phoenix USB (the format requires it). Treat the USB as secret and change the passwords after the install."
+    },
+    {
+      "id": "wifi-out",
+      "kind": "person",
+      "title": "Remove the Wi-Fi card",
+      "text": "The best install is one with no network at all.\n\n1. Shut down, unplug the power, hold the power button for 10 seconds.\n2. Open the bottom panel, disconnect the antenna leads, then remove the M.2 Wi-Fi card. Keep the screw.\n3. Close it up. Do not plug in Ethernet.",
+      "warning": "Ground yourself first. Antenna connectors are fragile: lift them straight up."
+    },
+    {
+      "id": "bios-wipe",
+      "kind": "person",
+      "title": "Wipe the SSD from the firmware",
+      "text": "1. Enter firmware setup (HP: tap **F10** at power on; Esc shows the menu).\n2. Run the drive's secure erase. HP: **Security > Hard Drive Utilities > Secure Erase** (newer models: *HP Secure Erase*). Other makers: look for Secure Erase or NVMe Sanitize under Security or Storage.\n3. Make sure Secure Boot and the TPM are on.\n4. Put USB first in the boot order for the next start, or use the one-time boot menu (HP: **F9**).",
+      "warning": "Secure erase destroys everything on the SSD. Make sure the backups are done. If BitLocker was on, the old data is already unreadable without its key, but erase anyway."
+    },
+    {
+      "id": "install",
+      "kind": "person",
+      "title": "Install Windows, unattended",
+      "text": "1. Plug in **both** USBs: the Windows 11 one and the Phoenix one.\n2. Start from the Windows 11 USB.\n3. Windows Setup finds `autounattend.xml` on the Phoenix USB, partitions the disk and installs with no questions.\n4. It restarts a few times and signs in as the admin by itself.",
+      "warning": "The answer file erases the disk number set in the profile (0 unless changed). With the SSD freshly erased and only USBs besides it that is the internal drive, but check the profile if the PC has more than one internal disk."
+    },
+    {
+      "id": "admin",
+      "kind": "person",
+      "title": "Admin phase (runs on the PC by itself)",
+      "text": "At the admin's first sign-in Phoenix copies its kit from the USB to `C:\\ProgramData\\Phoenix\\kit` and applies the admin phase: settings, page file, services, tasks, features, apps, devices, autoruns and the firewall lockdown.\n\nWhen it finishes the PC **powers off**. If something failed it stays on and opens the log instead. Mark this done once it has powered off.",
+      "warning": "Do not touch the PC while it runs. Powering off by itself at the end is expected."
+    },
+    {
+      "id": "playbook",
+      "kind": "person",
+      "title": "Dogs Playbook",
+      "text": "1. Unplug the Windows 11 USB. Keep the Phoenix USB in.\n2. Power on and sign in as the admin.\n3. Open Phoenix (`Phoenix.exe` on the USB) and launch AME Wizard with the Dogs Playbook from its runbook.\n4. Let it finish and restart.",
+      "warning": "AME Wizard needs Defender off while it runs. The next step turns it back on."
+    },
+    {
+      "id": "admin-post",
+      "kind": "person",
+      "title": "Defender, attack surface rules, BitLocker",
+      "text": "Sign in as the admin, open Phoenix and run this phase: Defender real-time protection on, offline signatures from the USB, the attack surface reduction rules, and BitLocker if you chose it.\n\nThen **shut down**.",
+      "warning": "If BitLocker is on, its recovery key is written to the Phoenix USB. Move it somewhere safe and delete it from the USB."
+    },
+    {
+      "id": "user-offline",
+      "kind": "person",
+      "title": "Lead user set-up, offline",
+      "text": "Power on and sign in as the **lead user** (not the admin). Open Phoenix and run this phase: your privacy settings, your autoruns, tools in `C:\\Tools`, PATH and the PowerShell profile.\n\nParts for the whole machine ask for the admin password. Then **shut down**.",
+      "warning": "From here on, use the admin account only through those password prompts."
+    },
+    {
+      "id": "wifi-in",
+      "kind": "person",
+      "title": "Put the Wi-Fi card back",
+      "text": "1. Power off, unplug, hold the power button for 10 seconds.\n2. Put the Wi-Fi card and its antenna leads back.\n3. Power on and sign in as the lead user. The firewall already blocks everything but core networking.",
+      "warning": "Windows installs the Wi-Fi driver it carries. If it has none, install the maker's driver from the Phoenix USB (the HP drivers loadout item)."
+    },
+    {
+      "id": "user-online",
+      "kind": "person",
+      "title": "Network, firewall, apps",
+      "text": "Connect to your Wi-Fi, open Phoenix and run this phase: it removes the virtual adapters the Wi-Fi driver added, binds only IPv4 and IPv6, opens a timed firewall window, installs Chocolatey and your apps, closes the window, and adds allow rules for your browsers.\n\nOptional: install Portmaster for per-app firewall control.",
+      "warning": "While the install window is open, everything may go out. It closes by itself when the installs finish or its timer runs out."
+    },
+    {
+      "id": "breathe",
+      "kind": "person",
+      "title": "Breathe",
+      "text": "Change the passwords typed into the answer file. Move the BitLocker recovery key off the USB. Run a Phoenix **Scan** on the PC to confirm the plan shows nothing left to change.\n\nYou did it."
+    }
+  ]
+}

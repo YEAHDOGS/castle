@@ -6,7 +6,7 @@
      Benchmarks shows how long launches took. -->
 <script>
   import { untrack } from 'svelte';
-  import { Boxes, Bot, Monitor, Play, Square, Power, Plus, Trash2, Pencil, Search, Timer, LayoutGrid, ScrollText, Container, Smartphone, Zap, FileCode, CalendarClock, BookOpen } from '@lucide/svelte';
+  import { Boxes, Bot, Monitor, Play, Square, Power, Plus, Trash2, Pencil, Search, Timer, LayoutGrid, ScrollText, Container, Smartphone, Zap, FileCode, CalendarClock, BookOpen, ListChecks } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { backStep } from '../../lib/back.js';
@@ -16,6 +16,7 @@
   import SectionFrame from '../SectionFrame.svelte';
   import Notice from '../Notice.svelte';
   import DockedPhones from '../clones/DockedPhones.svelte';
+  import Deployments from '../clones/Deployments.svelte';
   import VmScreen from '../VmScreen.svelte';
   import BotPanel from '../clones/BotPanel.svelte';
   import LaunchDialog from '../clones/LaunchDialog.svelte';
@@ -31,6 +32,7 @@
   const VIEWS = [
     { id: 'boxes', label: 'Boxes', icon: Container },
     { id: 'docked', label: 'Docked phones', icon: Smartphone },
+    { id: 'deployments', label: 'Deployments', icon: ListChecks },
     { id: 'automations', label: 'Automations', icon: Bot },
     { id: 'systems', label: 'Systems', icon: LayoutGrid },
     { id: 'guide', label: 'Castle script', icon: BookOpen },
@@ -56,7 +58,9 @@
   ];
   const MODE_LABEL = { existing: 'EXISTING DISK', new: 'NEW MACHINE', temporary: 'TEMPORARY', automation: 'AUTOMATION' };
 
-  let view = $state('boxes');
+  // ?view=deployments (or another view) opens straight on it, so a link can point at it.
+  const askedView = new URLSearchParams(location.search).get('view');
+  let view = $state(VIEWS.some((v) => v.id === askedView) ? askedView : 'boxes');
   let automations = $state([]);
   let lab = $state({ targets: [], machines: [], bench: [] });
   let problem = $state('');
@@ -234,7 +238,7 @@
 
 <SectionFrame
   title="Automation Stable"
-  subtitle="Machines, docked phones and automations"
+  subtitle="Machines, docked phones, deployments and automations"
   tag={store.isDemo ? 'SAMPLE DATA' : ''}
   items={VIEWS}
   active={view}
@@ -258,6 +262,9 @@
   {:else if view === 'docked'}
     <!-- before the checks below: phones are read on their own, with or without the clonewars folder -->
     <DockedPhones {source} />
+  {:else if view === 'deployments'}
+    <!-- also before the checks below: deployments are the box's own, with or without clonewars -->
+    <Deployments {source} />
   {:else if !loaded}
     <p class="micro text-text-faint">CHECKING THE BOX</p>
   {:else if problem.includes(NO_CLONES)}

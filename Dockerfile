@@ -16,6 +16,8 @@ COPY app/public ./public
 COPY app/src ./src
 # The Clones script guide reads its pages from here (app/src/lib/script-guide.js).
 COPY app/clonewars/automation ./clonewars/automation
+# The demo shows the built-in deployments from here (app/src/lib/demo-deployments.js).
+COPY castled/deployments /src/castled/deployments
 RUN npm run build
 
 FROM rust:1-bookworm AS box
@@ -23,6 +25,8 @@ WORKDIR /src/castled
 COPY castled/Cargo.toml castled/Cargo.lock ./
 COPY castled/src ./src
 COPY castled/audits ./audits
+# The built-in deployments the daemon carries inside it (castled/src/deployments.rs).
+COPY castled/deployments ./deployments
 # The example script the daemon carries inside it (castled/src/clones.rs).
 COPY app/clonewars/automation/examples /src/app/clonewars/automation/examples
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

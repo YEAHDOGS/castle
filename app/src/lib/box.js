@@ -850,6 +850,47 @@ export class HttpAdapter extends StorageAdapter {
   /** action: { action: tap|longPress|swipe|key|text, ... } in the phone's pixels. @returns { skipped } characters left out */
   async dockedInput(serial, action) {
     return (await this.post('/docked/input', { serial, ...action })).json();
+  // ---- Deployments: plans of person steps and machine steps, and their runs (deployments.rs) ----
+
+  async deployments() {
+    return (await this.call('/deployments')).json();
+  }
+
+  /** What machine steps can do, for the editor. */
+  async deploymentCatalog() {
+    return (await this.call('/deployments/catalog')).json();
+  }
+
+  /** Makes a deployment (no id) or changes one of the box's own. Returns it as saved. */
+  async deploymentSave(def) {
+    return (await this.post('/deployments/save', def)).json();
+  }
+
+  async deploymentDelete(id) {
+    return (await this.post('/deployments/delete', { id })).json();
+  }
+
+  /** Starts a run. `phone` is the docked phone's id, for a deployment run against one. */
+  async deploymentStart(deployment, phone = '') {
+    return (await this.post('/deployments/start', { deployment, phone })).json();
+  }
+
+  /** Runs, newest first; only one deployment's when it is named. */
+  async deploymentRuns(deployment = '') {
+    return (await this.call(`/deployments/runs?deployment=${encodeURIComponent(deployment)}`)).json();
+  }
+
+  async deploymentRun(id) {
+    return (await this.call(`/deployments/run?id=${encodeURIComponent(id)}`)).json();
+  }
+
+  /** act: confirm, run, run-through, retry or skip. extra: { answer } or { reason }. */
+  async deploymentStep(run, step, act, extra = {}) {
+    return (await this.post('/deployments/step', { run, step, act, ...extra })).json();
+  }
+
+  async deploymentStop(run) {
+    return (await this.post('/deployments/stop', { run })).json();
   }
 
   /** Turns Automation Stable on in a running box. The box finds its own clonewars folder. */

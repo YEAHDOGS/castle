@@ -4,6 +4,7 @@
 // call yet, the section says it is showing sample data.
 
 import { svgThumb } from './adapter.js';
+import { demoDeployments } from './demo-deployments.js';
 
 // The demo's posters, covers, stills and game art: public domain or freely licensed, built by
 // scripts/demo-media.mjs into media/ (credits: data.wearedogs.net/castle/CREDITS.md) and hosted here.
@@ -1537,4 +1538,10 @@ export class DemoTheater {
     const tree = { '': ['C:\\', 'D:\\'], 'C:\\': ['Users'], 'C:\\Users': ['alex'], 'C:\\Users\\alex': ['Videos', 'Pictures', 'Music'], 'D:\\': ['Media'], 'D:\\Media': ['Films', 'Shows', 'Music', 'Home videos'] };
     return (tree[path] || []).map((name) => ({ path: path ? (path.endsWith('\\') ? path + name : `${path}\\${name}`) : name, name: name.replace(/\\$/, '') }));
   }
+}
+
+// Deployments (demo-deployments.js) ride on the Automation Stable's demo source. A method the
+// class already has is kept as it is.
+for (const [name, method] of Object.entries(demoDeployments)) {
+  if (!(name in DemoClones.prototype)) DemoClones.prototype[name] = method;
 }
