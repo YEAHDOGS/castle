@@ -14,6 +14,7 @@
   import { ask } from '../../lib/ask.svelte.js';
   import { modalIn } from '../../lib/motion.js';
   import { WEEKDAYS, monthGrid, weekDays, range, step, title as viewTitle, byDay, whenOn, repeatWords, reminderWords, draftFor, setAllDay, today, parts, addDays } from '../../lib/calendar.js';
+  import { askToNotify } from '../../lib/reminders.js';
   import SectionFrame from '../SectionFrame.svelte';
   import Notice from '../Notice.svelte';
 
@@ -90,6 +91,8 @@
     try {
       const kept = await source.calendarSave(person, $state.snapshot(editing));
       store.toast(editing.id ? 'Saved' : `${kept.title} added`);
+      // A reminder can show outside Castle too: ask once, from this click (lib/reminders.js).
+      if (kept.reminders?.length) askToNotify();
       editing = null;
       await load();
     } catch (err) {

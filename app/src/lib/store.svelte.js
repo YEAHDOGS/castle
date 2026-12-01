@@ -1290,14 +1290,15 @@ class DriveStore {
     return true;
   }
 
-  toast(msg) {
+  /** A short note at the bottom; `ms` keeps it longer (a calendar reminder stays 12 s). */
+  toast(msg, ms = 2600) {
     // A refused call toasts by itself and its caller often toasts the error again: once is enough.
     if (msg === REFUSED && this.toasts.some((t) => t.msg === msg)) return;
     const id = uid();
     this.toasts = [...this.toasts, { id, msg }];
     setTimeout(() => {
       this.toasts = this.toasts.filter((t) => t.id !== id);
-    }, 2600);
+    }, ms);
   }
 
   async setQuery(q) {

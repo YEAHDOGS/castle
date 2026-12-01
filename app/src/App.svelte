@@ -41,6 +41,7 @@
   import { watchForShares } from './lib/share.js';
   import { watchBack } from './lib/back.js';
   import { listenForMonitor } from './lib/monitor.js';
+  import { watchReminders, notifyDevice, AHEAD_DAYS } from './lib/reminders.js';
   import UpdateNotice from './components/UpdateNotice.svelte';
   import YourPassword from './components/YourPassword.svelte';
 
@@ -52,6 +53,22 @@
     store.boxUrl;
     store.isDemo;
     shell.loadPeople();
+  });
+
+  // Calendar reminders pop up while Castle is open, for whoever is signed in (lib/reminders.js).
+  // Not in the demo: its sample events are no one's.
+  $effect(() => {
+    const source = shell.calendarSource;
+    const person = shell.user?.id;
+    if (store.isDemo || !source || !person || !shell.sections.some((s) => s.id === 'calendar')) return;
+    return watchReminders({
+      load: () => source.calendarUpcoming(person, AHEAD_DAYS, 50),
+      show: (text, r) => {
+        store.toast(text, 12000);
+        notifyDevice(text, { body: r.occurrence.place, tag: r.key });
+      },
+      storage: globalThis.localStorage,
+    });
   });
 
   onMount(() => {
