@@ -27,6 +27,8 @@ COPY castled/src ./src
 COPY castled/audits ./audits
 # The built-in deployments the daemon carries inside it (castled/src/deployments.rs).
 COPY castled/deployments ./deployments
+# The inventory scripts the daemon carries inside it (castled/src/inventory.rs).
+COPY castled/inventory ./inventory
 # The example script the daemon carries inside it (castled/src/clones.rs).
 COPY app/clonewars/automation/examples /src/app/clonewars/automation/examples
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
