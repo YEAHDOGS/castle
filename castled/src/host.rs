@@ -673,7 +673,8 @@ mod tests {
         ] });
         std::fs::write(&file, serde_json::to_vec(&types).unwrap()).unwrap();
         let host = Host::new(&dir.join("vault"), Arc::new(Rules::open(Some(file), &dir.join("vault"))));
-        let photo = dir.join("archive/album/photo.jpg");
+        // Joined the way a listing joins it, so the path reads the same on Windows.
+        let photo = dir.join("archive/album").join("photo.jpg");
 
         // Sealed: listed, read and starred; never added to, renamed, moved, binned or deleted.
         let listed = host.list(&dir.join("archive/album")).unwrap();
