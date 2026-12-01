@@ -191,6 +191,7 @@ fn test_box(root: &Path) -> Shared {
         dns: Mutex::new(None),
         ai: crate::ai::Ai::new(addr, &meta),
         phoenix: crate::phoenix::Phoenix::new(&meta),
+        deployments: Arc::new(crate::deployments::Deployments::open(meta.join("deployments"))),
         policy: crate::content_policy(addr),
         relays: Arc::new(crate::relay::Relays::new(meta.join("no-console.sock"), meta.join("no-screen.sock"))),
         listen: addr.to_string(),
