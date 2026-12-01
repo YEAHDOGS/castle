@@ -1,5 +1,6 @@
 <!-- WheelMenu: the section switcher. A dial centred on the top-right corner of the screen;
-     only its lower-left quarter is visible. Sections repeat around the rim so it turns
+     only its lower-left quarter is visible. On a phone it sits in the bottom-right corner,
+     under the thumb, and is the same dial turned upside down (PHONE, below). Sections repeat around the rim so it turns
      forever in either direction. Scroll, drag, arrow keys or click to turn it; the section
      under the beam is the one Enter (or a click) opens.
 
@@ -28,6 +29,9 @@
   const SCROLL_THRESHOLD = 40; // wheel delta that counts as one notch
   const CONFIRM_DELAY_MS = 260; // lets the dial finish turning before the section changes
   const DRAG_CLICK_DEG = 4; // a drag shorter than this is treated as a click
+  // A phone: the dial and its button move to the bottom-right corner. Kept in step with the
+  // `max-width: 767px` rules in the style below, which mirror the dial top to bottom.
+  const PHONE = typeof window !== 'undefined' ? window.matchMedia('(max-width: 767px)') : null;
   const HOLD_HOME_MS = 550; // how long the corner button is held before it goes Home
   const SLOTS = Array.from({ length: SLOT_COUNT }, (_, k) => ({
     k,
@@ -176,9 +180,13 @@
     e.stopPropagation();
   }
 
-  /** Angle of the pointer around the dial's centre (the screen's top-right corner). */
+  /**
+   * Angle of the pointer around the dial's centre (the screen's top-right corner; on a
+   * phone the bottom-right one, measured upward, as the dial there is mirrored).
+   */
   function pointerAngle(e) {
-    return (Math.atan2(e.clientY, e.clientX - window.innerWidth) * 180) / Math.PI;
+    const down = PHONE?.matches ? window.innerHeight - e.clientY : e.clientY;
+    return (Math.atan2(down, e.clientX - window.innerWidth) * 180) / Math.PI;
   }
 
   function onPointerDown(e) {
@@ -318,6 +326,8 @@
         <p class="micro mt-3 text-text-faint">STICK OR D-PAD TO TURN · {input.padKind === 'playstation' ? '✕' : 'A'} TO OPEN · {input.padKind === 'playstation' ? '○' : 'B'} TO CLOSE</p>
       {:else if input.mode === 'keys'}
         <p class="micro mt-3 text-text-faint">PRESS A SECTION'S LETTER · ARROWS TO TURN · ENTER TO OPEN · SHIFT+ENTER TO CLOSE</p>
+      {:else if input.mode === 'pointer' && PHONE?.matches}
+        <p class="micro mt-3 text-text-faint">DRAG TO TURN · TAP A SECTION TO OPEN IT · TAP OUTSIDE TO CLOSE</p>
       {:else}
         <p class="micro mt-3 text-text-faint">SCROLL OR DRAG TO TURN · ENTER TO OPEN · HOLD THE CORNER FOR HOME</p>
       {/if}
@@ -540,5 +550,39 @@
      moves beside the dial instead. */
   @media (max-height: 520px) {
     .readout { top: auto; bottom: 16px; right: calc(var(--d) / 2 + 18px); }
+  }
+
+  /* ---- a phone: the dial in the bottom-right corner, under the thumb ----
+     The same dial turned upside down: everything inside mirrors with it, and each slot's
+     face mirrors back so its icon and name read the right way up. The button clears the
+     music bar and the demo's strip. Behind the dial the page is blurred and darkened
+     enough that its words do not fight the dial's. */
+  @media (max-width: 767px) {
+    .trigger {
+      top: auto;
+      bottom: calc(var(--strip) + var(--music, 0px) + 0.75rem);
+    }
+    .wheel {
+      top: auto;
+      bottom: 0;
+      transform: translate(50%, 50%) scale(1, -1);
+      animation-name: wheel-in-phone;
+    }
+    .slot-face { scale: 0.86 -0.86; }
+    .slot-face.active { scale: 1.18 -1.18; }
+    .backdrop {
+      background: radial-gradient(circle at 100% 100%, rgba(0, 0, 0, 0.72), rgba(0, 0, 0, 0.94) 70%);
+      backdrop-filter: blur(5px);
+      -webkit-backdrop-filter: blur(5px);
+    }
+    .readout {
+      top: max(16px, env(safe-area-inset-top));
+      bottom: auto;
+      right: 20px;
+      left: 20px;
+    }
+  }
+  @keyframes wheel-in-phone {
+    from { transform: translate(50%, 50%) scale(1, -1) scale(0.55) rotate(-60deg); opacity: 0; }
   }
 </style>

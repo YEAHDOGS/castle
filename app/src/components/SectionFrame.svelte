@@ -54,8 +54,9 @@
   </div>
 
   <div class="flex min-w-0 flex-1 flex-col">
-    <!-- pr-16 keeps the header clear of the wheel button in the corner -->
-    <header class="flex min-h-16 shrink-0 items-center gap-3 border-b border-hairline bg-black/40 py-2 pl-3 pr-16 md:pl-6" data-tour="topbar">
+    <!-- pr-16 keeps the header clear of the wheel button in the corner. On a phone the header
+         is at the bottom, under the thumb, with the wheel button (WheelMenu) beside it. -->
+    <header class="order-last flex min-h-16 shrink-0 items-center gap-3 border-t border-hairline bg-black/40 py-2 pb-[calc(0.5rem+var(--music,0px))] pl-3 pr-16 md:order-none md:border-b md:border-t-0 md:pb-2 md:pl-6" data-tour="topbar">
       <button class="md:hidden" onclick={() => (shell.userMenuOpen = true)} aria-label={`Signed in as ${shell.user.name}. Change person`}>
         <Avatar person={shell.user} />
       </button>

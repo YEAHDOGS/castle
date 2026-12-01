@@ -26,8 +26,9 @@
   }
 </script>
 
-<!-- pr-16 keeps the bar clear of the section wheel button in the corner -->
-<header class="flex h-16 shrink-0 items-center gap-2 border-b border-hairline bg-black/40 pl-3 pr-16 md:gap-3 md:pl-5" data-tour="topbar">
+<!-- pr-16 keeps the bar clear of the section wheel button in the corner. On a phone the bar
+     is at the bottom, under the thumb, beside the wheel button (WheelMenu). -->
+<header class="order-last flex min-h-16 shrink-0 items-center gap-2 border-t border-hairline bg-black/40 pb-[var(--music,0px)] pl-3 pr-16 md:order-none md:h-16 md:gap-3 md:border-b md:border-t-0 md:pb-0 md:pl-5" data-tour="topbar">
   <button class="md:hidden" onclick={() => (shell.userMenuOpen = true)} aria-label={`Signed in as ${shell.user.name}. Change person`}>
     <Avatar person={shell.user} />
   </button>
