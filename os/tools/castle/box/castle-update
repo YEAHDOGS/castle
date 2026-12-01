@@ -17,6 +17,11 @@
 # it is back up (castle-update-verify.service); if that check fails it rolls back and
 # restarts once more.
 #
+# Money24's update is only a request: its supervisor builds the new release in the
+# background and switches to it minutes later. A restart in the middle cuts that short, and
+# after the restart nothing asks again. So when the box is about to restart, Money24 is
+# asked once the box is back and answering, not before.
+#
 # Outgoing connections are closed to everything but Castle, Money24 and Tailscale
 # (castle-egress.nft). This script opens them to the package manager for the window and
 # closes them again when it ends, however it ends.
@@ -38,6 +43,7 @@ HEALTH_WAIT_SECONDS=120
 CASTLE_BIN=/opt/castle/bin/castled
 CASTLE_WEB=/opt/castle/web
 MONEY24_USER=money24
+MONEY24_LATER=$STATE/money24-after-restart   # ask Money24 once the box is back from its restart
 
 started=$(date +%s)
 say() { printf '%s  %s\n' "$(date '+%H:%M:%S')" "$*"; }
@@ -153,7 +159,13 @@ case "${1:-}" in
     mkdir -p "$STATE" "$LOGS"; exec >> "$LOGS/$(date +%Y%m%d)-verify.log" 2>&1
     [ -f "$STATE/pending-verify" ] || exit 0
     rm -f "$STATE/pending-verify"
-    if wait_healthy; then result ok "updated and restarted"; exit 0; fi
+    if wait_healthy; then
+      if [ -f "$MONEY24_LATER" ]; then
+        rm -f "$MONEY24_LATER"
+        update_money24 || { result failed "updated and restarted, but asking Money24 for its release failed"; exit 1; }
+      fi
+      result ok "updated and restarted"; exit 0
+    fi
     if [ -f "$STATE/rolled-back-once" ]; then rm -f "$STATE/rolled-back-once"; result failed "still not answering after a rollback and restart; left as it is"; exit 1; fi
     trap close_egress EXIT
     rollback_all; touch "$STATE/rolled-back-once" "$STATE/pending-verify"
@@ -167,7 +179,7 @@ esac
 mkdir -p "$STATE" "$INCOMING" "$LOGS"
 exec > >(tee -a "$LOGS/$(date +%Y%m%d-%H%M).log") 2>&1
 trap close_egress EXIT
-rm -f "$STATE/rolled-back-once"
+rm -f "$STATE/rolled-back-once" "$MONEY24_LATER"
 
 before=$(unhealthy)
 [ -n "$before" ] && say "not answering before the update: $before"
@@ -177,15 +189,18 @@ open_egress
 failed=""
 update_os || failed+="os "
 if in_window; then update_castle || failed+="castle "; else say "out of time: Castle left for the next window"; fi
-if in_window; then update_money24 || failed+="money24 "; else say "out of time: Money24 left for the next window"; fi
 
 if needs_restart; then
   say "a new kernel is installed: restarting, and checking again once the box is back"
+  if in_window; then say "Money24: will be asked for its release once the box is back"; touch "$MONEY24_LATER"
+  else say "out of time: Money24 left for the next window"; fi
   touch "$STATE/pending-verify"
   close_egress
   systemctl reboot
   exit 0
 fi
+
+if in_window; then update_money24 || failed+="money24 "; else say "out of time: Money24 left for the next window"; fi
 
 if wait_healthy; then
   [ -z "$failed" ] && result ok "updated" || result failed "everything answers, but a step failed: $failed"
