@@ -199,9 +199,10 @@ impl Entry {
         matches!(self.status, 401 | 403)
     }
 
-    /// Two successful reads that differ only in time fold into one entry.
+    /// Two successful reads that differ only in time fold into one entry. So do the posts
+    /// that carry typing to the box's terminal or screen (relay.rs): one each few keys.
     fn folds_with(&self, other: &Entry) -> bool {
-        self.method == "GET"
+        (self.method == "GET" || self.path.ends_with("/host/relay/in"))
             && self.status < 400
             && self.note.is_empty()
             && (&self.method, &self.path, &self.query, self.status, &self.peer, &self.client, &self.tailnet_login, &self.agent, &self.caller, &self.session, &self.person)
