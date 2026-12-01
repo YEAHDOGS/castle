@@ -282,6 +282,9 @@ class DriveStore {
    * Throws with a message fit to show when they do not match.
    */
   async signInAs(url, name, password) {
+    // The session this device had is being replaced on purpose: the adapter that holds it
+    // must not read the change as a sign-out (box.js, stillHeld) and empty the page.
+    this.adapter.guarded = false;
     const adapter = await signInPerson(url, name, password);
     if (this.isDemo) history.replaceState(null, '', '/');
     this.useAdapter(adapter);
@@ -293,6 +296,7 @@ class DriveStore {
 
   /** Switch to a real box. Throws (with a message fit to show) if the address or token is wrong. */
   async connect(url, token, { quiet = false } = {}) {
+    this.adapter.guarded = false; // replaced on purpose, as in signInAs
     const adapter = await connectBox(url, token);
     try {
       localStorage.removeItem(STAY_OUT_KEY); // connecting is the way back in after Sign out

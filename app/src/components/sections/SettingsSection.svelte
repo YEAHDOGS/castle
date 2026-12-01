@@ -53,7 +53,8 @@
     adding = true;
     try {
       const person = await store.adapter.peopleAdd(newName.trim(), newPassword, newRole);
-      store.toast(`${person.name} can sign in now, with the name ${person.name} and the password you chose. Their folder is People/${person.id}.`);
+      const added = person.person || person;
+      store.toast(`${added.name} can sign in now with that name and password. On first sign-in they choose their own password, which locks People/${added.id} so only they can open it.`);
       newName = '';
       newPassword = '';
       await shell.loadPeople();
@@ -236,7 +237,7 @@
             <li class="flex items-center gap-3 border-b border-hairline-faint px-3 py-2.5 last:border-0">
               <div class="min-w-0 flex-1">
                 <p class="truncate text-[14px] font-semibold text-white">{person.name}{#if person.id === shell.me?.id}<span class="micro ml-2 text-live">YOU</span>{/if}</p>
-                <p class="micro text-text-faint">{person.role.toUpperCase()} · PEOPLE/{person.id.toUpperCase()}{person.hasPassword ? '' : ' · SIGNS IN WITH THE BOX TOKEN'}</p>
+                <p class="micro text-text-faint">{person.role.toUpperCase()} · PEOPLE/{person.id.toUpperCase()}{person.sealed ? ' · ENCRYPTED' : ''}{person.firstPassword ? ' · HAS NOT CHOSEN A PASSWORD YET' : ''}{person.hasPassword ? '' : ' · SIGNS IN WITH THE BOX TOKEN'}</p>
               </div>
               {#if shell.isAdmin && person.id !== shell.me?.id && person.id !== 'owner'}
                 <button class="micro expo t-hover h-8 shrink-0 border border-hairline px-3 text-text-dim hover:border-red-400/60 hover:text-red-400" onclick={() => removePerson(person)}>REMOVE</button>
@@ -254,7 +255,7 @@
             </select>
             <button type="submit" disabled={adding || !newName.trim() || newPassword.length < 8} class="micro expo t-hover h-10 bg-chiral px-4 font-bold text-black disabled:opacity-40">{adding ? 'ADDING' : 'ADD'}</button>
           </form>
-          <p class="mt-2 text-[12px] text-text-dim">Give them the name and password; they change the password themselves once signed in. Nobody, an admin included, can change someone else's.</p>
+          <p class="mt-2 text-[12px] text-text-dim">Give them the name and this temporary password. When they first sign in they choose their own, which encrypts their folder with a key only they hold, and they get a recovery key to write down. Nobody, an admin included, can change someone else's password or open their folder.</p>
         {/if}
       </section>
       <section class="glass mb-4 p-5" aria-label="Your password">

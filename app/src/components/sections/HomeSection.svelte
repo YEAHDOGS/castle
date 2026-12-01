@@ -179,7 +179,9 @@
 
   $effect(() => {
     const from = source;
-    if (!from) return;
+    // The box's health and the sections' states are an admin's to read; a member's Home is
+    // their own tiles only.
+    if (!from || !shell.isAdmin) return;
     untrack(() => {
       vitals = null;
       statuses = {};

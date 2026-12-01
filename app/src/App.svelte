@@ -37,6 +37,7 @@
   import { watchForShares } from './lib/share.js';
   import { watchBack } from './lib/back.js';
   import UpdateNotice from './components/UpdateNotice.svelte';
+  import YourPassword from './components/YourPassword.svelte';
 
   const SECTION_VIEWS = { home: HomeSection, storage: StorageSection, ai: AiSection, arcade: ArcadeSection, theater: TheaterSection, comms: CommsSection, contacts: ContactsSection, links: LinksSection, clones: ClonesSection, phoenix: PhoenixSection, network: NetworkSection, security: SecuritySection, settings: SettingsSection };
   const Section = $derived(SECTION_VIEWS[shell.section] || StorageSection);
@@ -80,6 +81,7 @@
 <AskDialog />
 <Toasts />
 <UpdateNotice />
+<YourPassword />
 <PadHints />
 <TvStrip />
 {#if SHOWCASE}<ShowcaseBanner />{/if}

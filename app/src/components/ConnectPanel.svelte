@@ -8,7 +8,7 @@
   import { onMount } from 'svelte';
   import { Server, Plus, Radar, X, LoaderCircle, RefreshCw } from '@lucide/svelte';
   import { store } from '../lib/store.svelte.js';
-  import { DEFAULT_BOX_URL, knownBoxes, forgetKnownBox, probeBox, scanForBoxes, canScan, secretOf } from '../lib/box.js';
+  import { DEFAULT_BOX_URL, knownBoxes, forgetKnownBox, probeBox, scanForBoxes, canScan, secretOf, recoverPerson } from '../lib/box.js';
   import { fmtDate } from '../lib/format.js';
 
   /** down: the connected box has stopped answering (Home says so above the list). */
@@ -33,6 +33,9 @@
   let byName = $state(true);
   let name = $state('');
   let password = $state('');
+  // A forgotten password: the recovery key sets a new one.
+  let forgot = $state(false);
+  let recoveryKey = $state('');
   let busy = $state(false);
   let tokenInput = $state(null);
 
@@ -95,7 +98,13 @@
     busy = true;
     error = '';
     try {
-      if (byName) {
+      if (byName && forgot) {
+        await recoverPerson(url, name, recoveryKey, password);
+        await store.signInAs(url, name, password);
+        password = '';
+        recoveryKey = '';
+        forgot = false;
+      } else if (byName) {
         await store.signInAs(url, name, password);
         password = '';
       } else {
@@ -206,17 +215,24 @@
           <span class="micro mb-1.5 block text-text-faint">YOUR NAME</span>
           <input bind:value={name} type="text" autocomplete="username" autocapitalize="words" spellcheck="false" class="expo t-hover h-11 w-full border border-hairline bg-white/[0.03] px-3 text-[14px] text-white focus:border-chiral/60 focus:outline-none" />
         </label>
+        {#if forgot}
+          <label class="block">
+            <span class="micro mb-1.5 block text-text-faint">YOUR RECOVERY KEY</span>
+            <input bind:value={recoveryKey} type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-…" class="expo t-hover h-11 w-full border border-hairline bg-white/[0.03] px-3 font-mono text-[13px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
+          </label>
+        {/if}
         <label class="block">
-          <span class="micro mb-1.5 block text-text-faint">PASSWORD</span>
-          <input bind:value={password} type="password" autocomplete="current-password" class="expo t-hover h-11 w-full border border-hairline bg-white/[0.03] px-3 text-[14px] text-white focus:border-chiral/60 focus:outline-none" />
+          <span class="micro mb-1.5 block text-text-faint">{forgot ? 'A NEW PASSWORD (8 OR MORE)' : 'PASSWORD'}</span>
+          <input bind:value={password} type="password" autocomplete={forgot ? 'new-password' : 'current-password'} class="expo t-hover h-11 w-full border border-hairline bg-white/[0.03] px-3 text-[14px] text-white focus:border-chiral/60 focus:outline-none" />
         </label>
+        <button type="button" class="text-[12px] text-bridge underline" onclick={() => (forgot = !forgot)}>{forgot ? 'I remember my password' : 'Forgot your password?'}</button>
       {:else}
         <label class="block">
           <span class="micro mb-1.5 block text-text-faint">BOX TOKEN</span>
           <input bind:this={tokenInput} bind:value={token} type="password" autocomplete="off" spellcheck="false" placeholder="printed when the box starts" class="expo t-hover h-11 w-full border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
         </label>
       {/if}
-      <button type="submit" disabled={busy} class="expo t-hover micro h-11 w-full bg-chiral font-bold text-black hover:brightness-110 disabled:opacity-50">{busy ? 'SIGNING IN' : byName ? 'SIGN IN' : 'CONNECT'}</button>
+      <button type="submit" disabled={busy} class="expo t-hover micro h-11 w-full bg-chiral font-bold text-black hover:brightness-110 disabled:opacity-50">{busy ? 'SIGNING IN' : byName && forgot ? 'SET MY NEW PASSWORD' : byName ? 'SIGN IN' : 'CONNECT'}</button>
     </form>
   {/if}
 

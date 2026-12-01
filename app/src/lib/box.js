@@ -159,6 +159,34 @@ export async function signInPerson(rawUrl, name, password) {
 }
 
 /**
+ * A forgotten password: the person's recovery key sets a new one (castled/src/people.rs).
+ * Throws with a message fit to show.
+ */
+export async function recoverPerson(rawUrl, name, recovery, password) {
+  const url = cleanBoxUrl(rawUrl);
+  let res;
+  try {
+    res = await fetch(url + API_BASE + '/people/recover', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: (name || '').trim(), recovery: (recovery || '').trim(), password: password || '' }),
+      cache: 'no-store',
+    });
+  } catch {
+    throw new Error(UNREACHABLE);
+  }
+  if (!res.ok) {
+    let message = `Box error ${res.status}`;
+    try {
+      message = (await res.json()).error || message;
+    } catch {
+      /* no JSON body */
+    }
+    throw new Error(message.charAt(0).toUpperCase() + message.slice(1));
+  }
+}
+
+/**
  * Tells a box to end a session. Resolves to whether the box heard it: one that does not
  * answer ends it by itself after IDLE unused (sessions.rs), or from Security elsewhere.
  */
