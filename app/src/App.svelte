@@ -37,6 +37,7 @@
   import { SHOWCASE } from './lib/showcase.js';
   import { watchForShares } from './lib/share.js';
   import { watchBack } from './lib/back.js';
+  import { listenForMonitor } from './lib/monitor.js';
   import UpdateNotice from './components/UpdateNotice.svelte';
   import YourPassword from './components/YourPassword.svelte';
 
@@ -59,9 +60,16 @@
     fullScreen.listen();
     const stopShares = watchForShares();
     const stopBack = watchBack();
+    // The monitor's Screen and Terminal buttons land here (lib/monitor.js).
+    const stopMonitor = listenForMonitor((view) => {
+      if (!view) return;
+      shell.setSection('box');
+      shell.focus = { section: 'box', view };
+    });
     return () => {
       stopShares?.();
       stopBack();
+      stopMonitor();
     };
   });
 </script>

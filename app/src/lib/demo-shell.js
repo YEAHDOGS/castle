@@ -834,6 +834,56 @@ export class DemoBox {
     return { terminal: false, screen: false, reason: 'The demo has no machine behind it. On a real box, this is its live screen and its own sign-in prompt.' };
   }
 
+  /** What the pretend box is doing: a news collector writes to the SSD about once a second, the big drive idles. Numbers drift so the bars move. */
+  async hostActivity() {
+    const t = Date.now();
+    const wave = Math.sin((t / DEMO_CPU_WAVE_MS) * 2 * Math.PI);
+    const tick = (t / 1000) % 1 < 0.5 ? 1 : 0.15; // the once-a-second write
+    const KB = 1024;
+    const disk = (name, model, connection, kind, size, reads, writes, readBytes, writtenBytes, busy) => ({
+      name, model, connection, kind, size, readsPerSec: reads, writesPerSec: writes, readBytesPerSec: readBytes, writtenBytesPerSec: writtenBytes, busyPercent: busy,
+    });
+    const proc = (pid, name, account, cpuPercent, memory) => ({ pid, name, account, cpuPercent, memory });
+    return {
+      at: t,
+      host: 'castle',
+      intervalMs: 2000,
+      cores: 4,
+      cpuPercent: 22 + 14 * wave,
+      load: [0.9 + 0.4 * wave, 0.8, 0.7],
+      memoryUsed: (2.6 + 0.3 * wave) * GB,
+      memoryTotal: 8 * GB,
+      uptimeSeconds: Math.round((t - DEMO_BOX_STARTED) / 1000),
+      disks: [
+        disk('nvme0n1', 'Samsung SSD 980 1TB', 'NVMe', 'SSD', 1000 * GB, 0.5, 2 * tick, 2 * KB, (18 + 6 * wave) * KB * tick, 3 * tick),
+        disk('sda', 'WDC WD100EMAZ', 'USB', 'HDD', 10000 * GB, 0, 0, 0, 0, 0),
+      ],
+      netInPerSec: (180 + 120 * wave) * KB,
+      netOutPerSec: (40 + 25 * wave) * KB,
+      busiest: {
+        cpu: [proc(1812, 'news-collector', 'trader', 9 + 4 * wave, 310 * 1024 ** 2), proc(902, 'castled', 'castle', 2.1, 96 * 1024 ** 2), proc(744, 'tailscaled', 'root', 0.6, 48 * 1024 ** 2), proc(1, 'systemd', 'root', 0.1, 14 * 1024 ** 2), proc(655, 'sshd', 'root', 0, 9 * 1024 ** 2)],
+        memory: [proc(1812, 'news-collector', 'trader', 9 + 4 * wave, 310 * 1024 ** 2), proc(1290, 'ollama', 'ollama', 0, 220 * 1024 ** 2), proc(902, 'castled', 'castle', 2.1, 96 * 1024 ** 2), proc(744, 'tailscaled', 'root', 0.6, 48 * 1024 ** 2), proc(1, 'systemd', 'root', 0.1, 14 * 1024 ** 2)],
+      },
+      failedUnits: [],
+      signedIn: 1,
+    };
+  }
+
+  /** Who is writing, as the box's root helper would say. */
+  async hostActivityWriters() {
+    const wave = Math.sin((Date.now() / DEMO_CPU_WAVE_MS) * 2 * Math.PI);
+    return {
+      available: true,
+      at: Date.now(),
+      sampledMs: 1000,
+      writers: [
+        { pid: 1812, name: 'news-collector', account: 'trader', command: '/opt/news/bin/news-collector --feeds /etc/news/feeds.json --every 1s', writeBytesPerSec: Math.round((20 + 5 * wave) * 1024), readBytesPerSec: 0 },
+        { pid: 412, name: 'systemd-journal', account: 'root', command: '/usr/lib/systemd/systemd-journald', writeBytesPerSec: 2048, readBytesPerSec: 0 },
+        { pid: 902, name: 'castled', account: 'castle', command: '/opt/castle/bin/castled --data /var/lib/castle/vault', writeBytesPerSec: 512, readBytesPerSec: 4096 },
+      ],
+    };
+  }
+
   async boxInfo() {
     return {
       version: '0.1.0',

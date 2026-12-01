@@ -1,0 +1,26 @@
+# One report: `castled activity` reads every process's disk counters twice, a second apart,
+# writes the busiest ones as JSON and exits (castled/src/writers.rs). It reads nothing from
+# the connection. Root, because /proc/<pid>/io of other accounts is closed to everyone
+# else; it keeps only the two powers needed to read those files.
+[Unit]
+Description=Castle activity: one report of who is using the disks
+
+[Service]
+ExecStart=/opt/castle/bin/castled activity
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=20
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+MemoryDenyWriteExecute=yes
+LockPersonality=yes

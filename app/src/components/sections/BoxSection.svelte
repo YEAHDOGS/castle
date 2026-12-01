@@ -5,7 +5,7 @@
      the terminal and the screen reach the machine itself. -->
 <script>
   import { untrack } from 'svelte';
-  import { Server, Monitor, TerminalSquare, Package, Cog, Activity, Cpu, HardDrive, Network, Thermometer, LogIn, TriangleAlert, Gauge } from '@lucide/svelte';
+  import { Server, Monitor, TerminalSquare, Package, Cog, Activity, Cpu, HardDrive, Network, Thermometer, LogIn, TriangleAlert, Gauge, HeartPulse, PictureInPicture2 } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { fmtSize } from '../../lib/format.js';
@@ -14,6 +14,8 @@
   import InventoryTable from '../box/InventoryTable.svelte';
   import HostScreen from '../box/HostScreen.svelte';
   import HostTerminal from '../box/HostTerminal.svelte';
+  import HostActivity from '../box/HostActivity.svelte';
+  import { canOpenMonitor, toggleMonitor } from '../../lib/monitor.js';
 
   const ADMIN = 'Admin';
   const REPORT_ICONS = { packages: Package, services: Cog, processes: Activity, hardware: Cpu, disks: HardDrive, network: Network, sensors: Thermometer, logins: LogIn, problems: TriangleAlert };
@@ -48,25 +50,28 @@
   const reports = $derived((list?.reports || []).filter((r) => r.id !== 'overview'));
   const views = $derived([
     { id: 'overview', label: 'Overview', icon: Server },
+    { id: 'activity', label: 'Activity', icon: HeartPulse },
     { id: 'screen', label: 'Screen', icon: Monitor },
     { id: 'terminal', label: 'Terminal', icon: TerminalSquare },
     ...reports.map((r) => ({ id: r.id, label: r.label, icon: REPORT_ICONS[r.id] || Gauge })),
   ]);
   const current = $derived(reports.find((r) => r.id === view));
-  const subtitle = $derived(
-    view === 'overview'
-      ? 'The machine Castle runs on, and everything on it'
-      : view === 'screen'
-        ? 'Its screen, live: mouse and keyboard go to it'
-        : view === 'terminal'
-          ? 'Its own sign-in prompt, as if at its keyboard'
-          : current?.about || '',
-  );
+  const SUBTITLES = {
+    overview: 'The machine Castle runs on, and everything on it',
+    activity: 'What it is doing right now: disks, programs, processor',
+    screen: 'Its screen, live: mouse and keyboard go to it',
+    terminal: 'Its own sign-in prompt, as if at its keyboard',
+  };
+  const subtitle = $derived(SUBTITLES[view] || current?.about || '');
 
   // Open the view named in a link (/?section=box&view=packages) or by another section.
   $effect(() => {
     const focus = shell.focus;
-    if (focus?.section === 'box' && focus.view) untrack(() => (view = focus.view));
+    if (focus?.section === 'box' && focus.view)
+      untrack(() => {
+        view = focus.view;
+        shell.focus = null; // read: going back to Box later opens where it was left
+      });
   });
 
   $effect(() => {
@@ -103,7 +108,16 @@
   </div>
 {/snippet}
 
-<SectionFrame title="Box" {subtitle} tag={store.isDemo ? 'SAMPLE DATA' : ''} items={views} active={view} onselect={(id) => (view = id)}>
+<!-- The monitor: a small window that stays on top with these numbers (lib/monitor.js). -->
+{#snippet actions()}
+  {#if allowed && source && canOpenMonitor()}
+    <button class="micro flex h-10 items-center gap-2 border border-hairline px-3 font-bold text-white hover:border-chiral/60" title="A small window with the box's numbers that stays above the others" onclick={() => toggleMonitor().catch(() => {})}>
+      <PictureInPicture2 class="h-3.5 w-3.5 text-chiral" /> MONITOR
+    </button>
+  {/if}
+{/snippet}
+
+<SectionFrame title="Box" {subtitle} tag={store.isDemo ? 'SAMPLE DATA' : ''} items={views} active={view} onselect={(id) => (view = id)} {actions}>
   {#if !allowed}
     <Notice icon={Server} title="ADMINS ONLY">
       Box reaches the machine itself: its screen, a terminal and everything installed on it. Only an admin can use this section.
@@ -167,6 +181,10 @@
     {:else if list}
       <p class="micro mt-4 text-text-faint">READING THE BOX…</p>
     {/if}
+  {:else if view === 'activity'}
+    {#key source}
+      <HostActivity {source} />
+    {/key}
   {:else if view === 'screen' || view === 'terminal'}
     {#if !consoleState}
       <p class="micro text-text-faint">ASKING THE BOX…</p>

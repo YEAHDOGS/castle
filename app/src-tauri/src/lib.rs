@@ -10,12 +10,20 @@
 //! `box.json` names it under `tunnel`, the app starts `castle-tunnel` next to it, opens the
 //! one time Tailscale sign-in page for a new device, and the window talks to a door on
 //! 127.0.0.1 that carries everything to that box. No Tailscale app is needed.
+//!
+//! The monitor is a second, small window (label `widget`) with the box's numbers: the app's
+//! own page opened with `?widget=1` (app/src/lib/monitor.js), kept above other windows,
+//! without a frame or a taskbar button. The tray's Monitor entry and the app's Monitor
+//! button show and hide it. Hidden means closed, so it asks the box for nothing while it is
+//! away. Where it was, its size and whether it was open are kept in `monitor.json` in the
+//! app's config folder. Closing the main window still quits Castle, monitor and all.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -43,6 +51,17 @@ const TUNNEL_STATE_FOLDER: &str = "tunnel"; // inside the app's config folder: t
 const TUNNEL_JOIN_TIMEOUT: Duration = Duration::from_secs(600);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000; // no console window flashes up
+const MONITOR_LABEL: &str = "widget";
+const MONITOR_FILE: &str = "monitor.json";
+/// The monitor's first size, its smallest, and its distance from the screen's corner, in
+/// the screen's own points (scaled for a high-resolution screen).
+const MONITOR_SIZE: f64 = 320.0;
+const MONITOR_MIN: f64 = 240.0;
+const MONITOR_MARGIN: f64 = 16.0;
+/// Moving the monitor writes where it is at most this often (and once more when it closes).
+const MONITOR_SAVE_EVERY: Duration = Duration::from_millis(500);
+/// The views of the Box section the monitor may send the main window to.
+const MONITOR_VIEWS: [&str; 3] = ["screen", "terminal", "activity"];
 
 /// What `box.json` in the app's config folder may set. Every field is optional.
 #[derive(Deserialize, Default)]
@@ -106,6 +125,24 @@ struct Tunnel {
 struct Daemon {
   child: Mutex<Option<Child>>,
   connected: Mutex<Option<(u16, String)>>,
+}
+
+/// Where the monitor was and whether it was open, in the screen's pixels (monitor.json).
+#[derive(Serialize, Deserialize, Default, Clone, Copy)]
+struct MonitorPlace {
+  x: Option<i32>,
+  y: Option<i32>,
+  width: Option<u32>,
+  height: Option<u32>,
+  open: bool,
+}
+
+#[derive(Default)]
+struct MonitorState {
+  place: Mutex<Option<MonitorPlace>>,
+  saved_at: Mutex<Option<Instant>>,
+  /// Set while Castle quits: the monitor goes with it but stays "open" for next time.
+  quitting: AtomicBool,
 }
 
 fn is_listening(port: u16) -> bool {
@@ -352,6 +389,178 @@ fn show_window(app: &tauri::AppHandle) {
   }
 }
 
+fn monitor_file(app: &tauri::AppHandle) -> Option<PathBuf> {
+  app.path().app_config_dir().ok().map(|dir| dir.join(MONITOR_FILE))
+}
+
+/// The monitor's place as last kept: in memory, else from monitor.json.
+fn monitor_place(app: &tauri::AppHandle) -> MonitorPlace {
+  let state = app.state::<MonitorState>();
+  let mut place = state.place.lock().unwrap_or_else(|e| e.into_inner());
+  *place.get_or_insert_with(|| {
+    monitor_file(app)
+      .and_then(|file| std::fs::read(file).ok())
+      .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+      .unwrap_or_default()
+  })
+}
+
+/// Keeps the monitor's place; `now` writes it at once, otherwise at most every half second.
+fn keep_monitor_place(app: &tauri::AppHandle, place: MonitorPlace, now: bool) {
+  let state = app.state::<MonitorState>();
+  *state.place.lock().unwrap_or_else(|e| e.into_inner()) = Some(place);
+  let mut saved_at = state.saved_at.lock().unwrap_or_else(|e| e.into_inner());
+  if !now && saved_at.is_some_and(|at| at.elapsed() < MONITOR_SAVE_EVERY) {
+    return;
+  }
+  *saved_at = Some(Instant::now());
+  if let (Some(file), Ok(bytes)) = (monitor_file(app), serde_json::to_vec_pretty(&place)) {
+    if let Some(dir) = file.parent() {
+      let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(file, bytes);
+  }
+}
+
+/// Where a monitor window is now, with `open` as given.
+#[cfg(desktop)]
+fn monitor_place_of(window: &tauri::Window, open: bool) -> Option<MonitorPlace> {
+  let at = window.outer_position().ok()?;
+  let size = window.inner_size().ok()?;
+  Some(MonitorPlace { x: Some(at.x), y: Some(at.y), width: Some(size.width), height: Some(size.height), open })
+}
+
+/// Whether a saved place is still on one of the screens (a screen may have been unplugged).
+#[cfg(desktop)]
+fn on_a_screen(app: &tauri::AppHandle, x: i32, y: i32) -> bool {
+  let (px, py) = (x + 40, y + 10); // a little way into the window, so its edge is not enough
+  app.available_monitors().unwrap_or_default().iter().any(|m| {
+    let (mx, my) = (m.position().x, m.position().y);
+    px >= mx && py >= my && px < mx + m.size().width as i32 && py < my + m.size().height as i32
+  })
+}
+
+/// Shows the monitor where it was, or in the top-right corner of the main screen.
+#[cfg(desktop)]
+fn monitor_show(app: &tauri::AppHandle) -> tauri::Result<()> {
+  use tauri::{PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder};
+  if let Some(window) = app.get_webview_window(MONITOR_LABEL) {
+    window.show()?;
+    return window.set_focus();
+  }
+  let window = WebviewWindowBuilder::new(app, MONITOR_LABEL, WebviewUrl::App("index.html?widget=1".into()))
+    .title("Castle monitor")
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(true)
+    .maximizable(false)
+    .minimizable(false)
+    .inner_size(MONITOR_SIZE, MONITOR_SIZE)
+    .min_inner_size(MONITOR_MIN, MONITOR_MIN)
+    .visible(false)
+    .build()?;
+  let place = monitor_place(app);
+  match (place.x, place.y, place.width, place.height) {
+    (Some(x), Some(y), Some(width), Some(height)) if on_a_screen(app, x, y) => {
+      window.set_size(PhysicalSize::new(width, height))?;
+      window.set_position(PhysicalPosition::new(x, y))?;
+    }
+    _ => {
+      if let Some(screen) = app.primary_monitor()?.or(window.current_monitor()?) {
+        let scale = screen.scale_factor();
+        let area = screen.work_area();
+        let width = (MONITOR_SIZE * scale).round() as i32;
+        let margin = (MONITOR_MARGIN * scale).round() as i32;
+        window.set_position(PhysicalPosition::new(area.position.x + area.size.width as i32 - width - margin, area.position.y + margin))?;
+      }
+    }
+  }
+  window.show()?;
+  keep_monitor_place(app, MonitorPlace { open: true, ..place }, true);
+  Ok(())
+}
+
+/// Closes the monitor, keeping where it was. Closed rather than hidden, so it stops asking
+/// the box. `open` is what is kept for next time: false when someone closed it, true when
+/// it only goes because Castle is quitting.
+#[cfg(desktop)]
+fn monitor_close(app: &tauri::AppHandle, open: bool) {
+  if let Some(window) = app.get_webview_window(MONITOR_LABEL) {
+    if open {
+      app.state::<MonitorState>().quitting.store(true, Ordering::SeqCst);
+    }
+    let kept = window.as_ref().window();
+    let place = monitor_place_of(&kept, open).unwrap_or(MonitorPlace { open, ..monitor_place(app) });
+    keep_monitor_place(app, place, true);
+    let _ = window.destroy();
+  }
+}
+
+/// Shows the monitor if it is closed, closes it if it is open. Answers whether it is open now.
+#[cfg(desktop)]
+fn monitor_flip(app: &tauri::AppHandle) -> Result<bool, String> {
+  if app.get_webview_window(MONITOR_LABEL).is_some() {
+    monitor_close(app, false);
+    Ok(false)
+  } else {
+    monitor_show(app).map_err(|e| format!("The monitor could not open: {e}"))?;
+    Ok(true)
+  }
+}
+
+/// The app's Monitor button and the monitor's own close button.
+#[tauri::command(async)]
+fn monitor_toggle(app: tauri::AppHandle) -> Result<bool, String> {
+  #[cfg(desktop)]
+  {
+    monitor_flip(&app)
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = app;
+    Err("The monitor is for the desktop app".into())
+  }
+}
+
+/// The monitor's Screen and Terminal buttons: the main window comes to the front at Box >
+/// that view (the window is told with the `castle-open` event). No view just brings it forward.
+#[tauri::command(async)]
+fn monitor_open_main(app: tauri::AppHandle, view: Option<String>) -> Result<(), String> {
+  let view = view.filter(|v| MONITOR_VIEWS.contains(&v.as_str()));
+  #[cfg(desktop)]
+  show_window(&app);
+  app.emit_to("main", "castle-open", serde_json::json!({ "view": view })).map_err(|e| e.to_string())
+}
+
+/// Keeps the monitor's place as it moves, and lets it go with the main window.
+#[cfg(desktop)]
+fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+  use tauri::WindowEvent;
+  let app = window.app_handle();
+  match (window.label(), event) {
+    (MONITOR_LABEL, WindowEvent::Moved(_) | WindowEvent::Resized(_)) => {
+      if app.state::<MonitorState>().quitting.load(Ordering::SeqCst) {
+        return;
+      }
+      if let Some(place) = monitor_place_of(window, true) {
+        keep_monitor_place(app, place, false);
+      }
+    }
+    // Closed some other way (Alt+F4): closed next time too.
+    (MONITOR_LABEL, WindowEvent::CloseRequested { .. }) => {
+      if !app.state::<MonitorState>().quitting.load(Ordering::SeqCst) {
+        let place = monitor_place_of(window, false).unwrap_or(MonitorPlace { open: false, ..monitor_place(app) });
+        keep_monitor_place(app, place, true);
+      }
+    }
+    // The main window closing quits Castle, as it always has: the monitor goes too, and opens
+    // again next time if it was open.
+    ("main", WindowEvent::CloseRequested { .. }) => monitor_close(app, true),
+    _ => {}
+  }
+}
+
 /// The tray icon: a click opens the window; its menu opens it or quits Castle.
 #[cfg(desktop)]
 fn tray(app: &tauri::App) -> tauri::Result<()> {
@@ -359,15 +568,22 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
   use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
   let open = MenuItem::with_id(app, "open", "Open Castle", true, None::<&str>)?;
+  let monitor = MenuItem::with_id(app, "monitor", "Monitor", true, None::<&str>)?;
   let quit = MenuItem::with_id(app, "quit", "Quit Castle (stops the box)", true, None::<&str>)?;
-  let menu = Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &quit])?;
+  let menu = Menu::with_items(app, &[&open, &monitor, &PredefinedMenuItem::separator(app)?, &quit])?;
   let mut builder = TrayIconBuilder::with_id(TRAY_ID)
     .tooltip("Castle")
     .menu(&menu)
     .show_menu_on_left_click(false)
     .on_menu_event(|app, event| match event.id.as_ref() {
       "open" => show_window(app),
-      "quit" => app.exit(0),
+      "monitor" => {
+        let _ = monitor_flip(app);
+      }
+      "quit" => {
+        monitor_close(app, true); // it opens again next time
+        app.exit(0)
+      }
       _ => {}
     })
     .on_tray_icon_event(|tray, event| {
@@ -387,10 +603,20 @@ pub fn run() {
   tauri::Builder::default()
     .manage(Daemon::default())
     .manage(Tunnel::default())
-    .invoke_handler(tauri::generate_handler![local_box])
+    .manage(MonitorState::default())
+    .invoke_handler(tauri::generate_handler![local_box, monitor_toggle, monitor_open_main])
+    .on_window_event(|_window, _event| {
+      #[cfg(desktop)]
+      on_window_event(_window, _event);
+    })
     .setup(|app| {
       #[cfg(desktop)]
       tray(app)?;
+      // The monitor opens again if it was open when Castle last closed.
+      #[cfg(desktop)]
+      if monitor_place(app.handle()).open {
+        let _ = monitor_show(app.handle());
+      }
       if cfg!(debug_assertions) {
         app.handle().plugin(
           tauri_plugin_log::Builder::default()

@@ -1030,6 +1030,16 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/host/console')).json();
   }
 
+  /** What the box is doing now: processor, memory, each disk's reads and writes, network, busiest processes, failed units (castled/src/activity.rs). */
+  async hostActivity() {
+    return (await this.call('/host/activity')).json();
+  }
+
+  /** Which programs are reading and writing the disks: { available, reason?, writers: [{ pid, name, account, command, writeBytesPerSec, readBytesPerSec }] } */
+  async hostActivityWriters() {
+    return (await this.call('/host/activity/writers')).json();
+  }
+
   /** Connects to the box's terminal or screen; answers the connection's id. */
   async relayOpen(kind) {
     const { id } = await (await this.post(`/host/${kind === 'screen' ? 'screen' : 'terminal'}/open`, {})).json();
