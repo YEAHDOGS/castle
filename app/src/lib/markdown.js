@@ -20,7 +20,7 @@ const TABLE_RULE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
 export function inline(text, hooks = {}) {
   const held = [];
   const hold = (html) => `\u0000${held.push(html) - 1}\u0000`;
-  let s = text.replace(/(`+)([\s\S]*?[^`])\1(?!`)/g, (_, _ticks, code) => hold(`<code>${esc(code.trim() || code)}</code>`));
+  let s = codeSpans(text, (code) => hold(`<code>${esc(code.trim() || code)}</code>`));
   s = s.replace(/\\([\\`*_{}[\]()#+\-.!|>])/g, (_, c) => hold(esc(c)));
   s = esc(s);
   s = s.replace(/\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;([^"]*?)&quot;)?\)/g, (_, label, href, title) => {
@@ -30,6 +30,42 @@ export function inline(text, hooks = {}) {
   });
   s = emphasis(s);
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => held[Number(i)]).replace(/\u0000(\d+)\u0000/g, (_, i) => held[Number(i)]);
+}
+
+/**
+ * Code spans: a run of backticks up to the next run of the same length. Done by hand: the
+ * regex this replaces took seconds on a long line of backticks (security gate 7). One pass
+ * finds the runs, and each length keeps its place in its own list, so the whole is linear.
+ */
+function codeSpans(text, code) {
+  const runs = [];
+  for (let i = text.indexOf('`'); i !== -1; i = text.indexOf('`', i)) {
+    let j = i;
+    while (text[j] === '`') j++;
+    runs.push([i, j - i]);
+    i = j;
+  }
+  const byLength = new Map();
+  runs.forEach(([, n], k) => (byLength.get(n) || byLength.set(n, []).get(n)).push(k));
+  const place = new Map();
+  let out = '';
+  let at = 0;
+  for (let k = 0; k < runs.length; ) {
+    const [start, n] = runs[k];
+    const same = byLength.get(n);
+    let p = place.get(n) || 0;
+    while (p < same.length && same[p] <= k) p++;
+    place.set(n, p);
+    if (p === same.length) {
+      k++;
+      continue;
+    }
+    const [end] = runs[same[p]];
+    out += text.slice(at, start) + code(text.slice(start + n, end));
+    at = end + n;
+    k = same[p] + 1;
+  }
+  return out + text.slice(at);
 }
 
 function emphasis(s) {
