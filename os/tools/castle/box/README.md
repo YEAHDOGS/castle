@@ -10,6 +10,7 @@ almost nothing out, and a daily update window that undoes itself when it breaks 
 | `castle-egress.nft`, `castle-egress.service` | `/etc/castle/`, `/etc/systemd/system/` | Refuses every outgoing connection except those of the `castle` and `money24` accounts, Tailscale, name lookups and the clock. |
 | `castle-egress-tunnel`, `tailscaled-castle-egress.conf` | `/opt/castle/bin/`, `/etc/systemd/system/tailscaled.service.d/castle-egress.conf` | Lets the Tailscale service itself connect out (sign-in, relays, its HTTPS certificate). Rewritten each time tailscaled starts, because the rule names the service's control group. |
 | `castle-adb.service` | `/etc/systemd/system/` | The box's one adb server, for Android phones docked by USB. Castle reads docked phones through it (Automation Stable, Docked phones). Only root, `castle` and `castle-tether` may reach its port. |
+| `70-castle-fastboot.rules` | `/etc/udev/rules.d/` | Lets the `castle` account open a docked phone in bootloader mode (any phone with a fastboot interface), for the unlock check in Deployments. adb needs no rule: its server runs as root. |
 | `castle-tether.service` | `/etc/systemd/system/` | Gives each docked phone the box's internet through its cable, so the phone needs no Wi-Fi. It runs gnirehtet (`/opt/castle/tether/gnirehtet` and `gnirehtet.apk`, from the project's release, checked against its published SHA-256) as the `castle-tether` account; what a docked phone may reach is what the outgoing rules allow that account. The phone asks once to allow the connection. |
 | `castle-checksums` | `/opt/castle/bin/` | Lists every file in a folder with its SHA-256, resumes after a stop, and tells added, removed, moved and changed files apart between two lists. Read-only; lists are kept off the drive they describe. |
 | `castle-update`, `castle-update.service`, `castle-update.timer` | `/opt/castle/bin/`, `/etc/systemd/system/` | The 06:20 update window: system packages, a waiting Castle build, Money24's signed release. Rolls back when sshd, Castle or Money24 stops answering. |
@@ -93,6 +94,15 @@ systemctl daemon-reload
 systemctl enable --now castle-console.socket castle-screen@<account>.socket castle-activity.socket
 usermod -aG systemd-journal castle   # lets Security's sign-ins and Box > Problems read the journal
 ```
+
+The fastboot rule, for Deployments' unlock check (as root):
+
+```sh
+install -m 644 70-castle-fastboot.rules /etc/udev/rules.d/
+udevadm control --reload && udevadm trigger -s usb
+```
+
+With the phone in bootloader mode, `sudo -u castle fastboot devices` then lists it as `fastboot`, not `no permissions`.
 
 Nothing runs until someone opens one in the app: systemd holds the sockets. The activity
 helper runs for about a second each time Box > Activity or the monitor asks who is writing

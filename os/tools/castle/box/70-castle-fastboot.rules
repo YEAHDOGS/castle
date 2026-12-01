@@ -1,0 +1,11 @@
+# Castle box: a docked phone in bootloader mode (fastboot) may be opened by the castle
+# account, so Deployments can ask it whether its bootloader can be unlocked (fastboot oem
+# get_unlock_data). Nothing else: adb runs as root in castle-adb.service and needs no rule.
+#
+# Matched by what the phone says it is, not by maker: a fastboot interface is class 0xff,
+# subclass 0x42, protocol 0x03, whichever company made the phone (Motorola, MediaTek,
+# Google, ...). ID_USB_INTERFACES comes from udev's usb_id, run by 50-udev-default.rules.
+#
+# Goes to /etc/udev/rules.d/ (see README.md); it applies the next time a phone enters
+# bootloader mode, or at once after: udevadm control --reload && udevadm trigger -s usb
+ACTION=="add|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:ff4203:*", MODE="0660", GROUP="castle"

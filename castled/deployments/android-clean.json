@@ -34,7 +34,7 @@
       "id": "compare",
       "kind": "person",
       "title": "Look for anything uninvited",
-      "text": "Read the list from the last step. The next step removes the carrier's installers and the preloads below; packages that are not on this phone are skipped.\n\n- Digital Turbine: `com.LogiaGroup.LogiaDeck`, `com.dti.folderlauncher`, `com.digitalturbine.ignite`, `com.digitalturbine.toolbar`\n- ironSource Aura: `com.aura.oobe.dish`\n- Facebook's preloaded pieces: `com.facebook.appmanager`, `com.facebook.services`, `com.facebook.system`, `com.facebook.katana`\n\nThe carrier's installer names differ from phone to phone. If something that arrived uninvited is on the list and not above, stop here, copy this deployment, and add it to the next step.",
+      "text": "Read the list from the last step. The next step removes the carrier's installers and the preloads below; packages that are not on this phone are skipped.\n\n- The carrier's installer: `com.dish.wireless.installer`\n- ironSource Aura (installs apps during and after set-up): `com.aura.oobe.dish`, `com.aura.oobe.motorola`, `com.aura.oobe.solutions`, `com.aura.jet.att`, `com.ironsrc.aura.tmo`, `com.aura.news.hashtag.news`\n- Digital Turbine's news app: `com.digitalturbine.android.apps.news.uscellular`\n- Facebook's preloaded pieces: `com.facebook.katana`, `com.facebook.appmanager`, `com.facebook.services`, `com.facebook.system`\n\nThis is what a Moto G on Boost really had (December 2026).\n\nThe carrier's installer names differ from phone to phone. If something that arrived uninvited is on the list and not above, stop here, copy this deployment, and add it to the next step.",
       "ask": "Anything uninvited that is not on the removal list?"
     },
     {
@@ -44,15 +44,18 @@
       "action": "android.uninstall",
       "params": {
         "packages": [
-          "com.LogiaGroup.LogiaDeck",
-          "com.dti.folderlauncher",
-          "com.digitalturbine.ignite",
-          "com.digitalturbine.toolbar",
+          "com.dish.wireless.installer",
           "com.aura.oobe.dish",
+          "com.aura.oobe.motorola",
+          "com.aura.oobe.solutions",
+          "com.aura.jet.att",
+          "com.ironsrc.aura.tmo",
+          "com.aura.news.hashtag.news",
+          "com.digitalturbine.android.apps.news.uscellular",
+          "com.facebook.katana",
           "com.facebook.appmanager",
           "com.facebook.services",
-          "com.facebook.system",
-          "com.facebook.katana"
+          "com.facebook.system"
         ],
         "forUserOnly": true
       },

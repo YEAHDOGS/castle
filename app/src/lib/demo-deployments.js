@@ -58,7 +58,7 @@ const DEMO_INSTALLED = [
   'com.android.chrome', 'com.android.settings', 'com.android.vending', 'com.facebook.appmanager', 'com.facebook.services', 'com.facebook.system',
   'com.google.android.apps.maps', 'com.google.android.apps.photos', 'com.google.android.apps.messaging', 'com.google.android.dialer', 'com.google.android.gm',
   'com.google.android.gms', 'com.google.android.gsf', 'com.google.android.googlequicksearchbox', 'com.google.android.inputmethod.latin', 'com.google.android.safetycore',
-  'com.google.android.webview', 'com.google.android.youtube', 'com.LogiaGroup.LogiaDeck', 'com.dti.folderlauncher', 'com.motorola.launcher3', 'com.motorola.camera3',
+  'com.google.android.webview', 'com.google.android.youtube', 'com.dish.wireless.installer', 'com.aura.oobe.motorola', 'com.motorola.launcher3', 'com.motorola.camera3',
 ];
 
 /** Fills in what the box fills in on save: step ids, defaults, careful marks. */
