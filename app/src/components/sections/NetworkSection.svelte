@@ -3,7 +3,7 @@
      only its own traffic; per-device traffic and ad blocking arrive when Castle is. -->
 <script>
   import { untrack } from 'svelte';
-  import { Activity, Gauge, Globe, ShieldBan, MonitorSmartphone, ArrowDown, ArrowUp, Play, Search, Tv, Laptop, Smartphone } from '@lucide/svelte';
+  import { Activity, Gauge, Globe, ShieldBan, MonitorSmartphone, ArrowDown, ArrowUp, Play, Search, Tv, Laptop, Smartphone, Cable } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { prefs } from '../../lib/prefs.svelte.js';
@@ -14,6 +14,7 @@
 
   const VIEWS = [
     { id: 'live', label: 'Live', icon: Activity },
+    { id: 'device', label: 'This device', icon: Cable },
     { id: 'speed', label: 'Speed test', icon: Gauge },
     { id: 'provider', label: 'Provider', icon: Globe },
     { id: 'dns', label: 'DNS and ad block', icon: ShieldBan },
@@ -29,6 +30,9 @@
   const SPEED_HISTORY_MAX = 20;
   const DEVICE_ICONS = { tv: Tv, laptop: Laptop, phone: Smartphone };
   const PERCENT = 100;
+  const LINK_HISTORY_KEY = 'castle-link-history';
+  const LINK_HISTORY_MAX = 20;
+  const STEP_WORDS = { ping: 'TIMING THE ROUND TRIP', down: 'BOX TO THIS DEVICE', up: 'THIS DEVICE TO THE BOX' };
 
   let view = $state('live');
   let reading = $state(null); // newest counters from the box
@@ -40,6 +44,46 @@
   let provider = $state(null);
   let lookingUp = $state(false);
   let previous = null; // the reading before `reading`, to turn counters into rates
+  let linkStep = $state(''); // what the device-to-box test is measuring now
+  let links = $state(readLinkHistory()); // this device's link tests, newest first
+  const lastLink = $derived(links[0] || null);
+  const route = $derived(routeOf(store.boxUrl));
+
+  function readLinkHistory() {
+    try {
+      return JSON.parse(localStorage.getItem(LINK_HISTORY_KEY)) || [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** How this device reaches the box, from the address it uses. */
+  function routeOf(url) {
+    if (store.isDemo) return { label: 'Home network', about: 'The sample box, across your own Wi-Fi.' };
+    if (!url) return null;
+    let host = '';
+    try {
+      host = new URL(url).hostname;
+    } catch {
+      return null;
+    }
+    if (['127.0.0.1', 'localhost', '[::1]'].includes(host)) return { label: 'This computer', about: 'The box answers on the device you are using (or through a tunnel that ends here).' };
+    if (/\.ts\.net$/i.test(host) || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)) return { label: 'Through Tailscale', about: `Encrypted, from wherever this device is, to the box at home (${host}).` };
+    if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)) return { label: 'Home network', about: `Straight across your own network (${host}).` };
+    return { label: 'Over the internet', about: host };
+  }
+
+  async function runLinkTest() {
+    linkStep = 'ping';
+    try {
+      const result = await source.deviceLinkTest((step) => (linkStep = step));
+      links = [{ ...result, route: route?.label || '' }, ...links].slice(0, LINK_HISTORY_MAX);
+      if (!source.isDemo) localStorage.setItem(LINK_HISTORY_KEY, JSON.stringify(links));
+    } catch (err) {
+      store.toast(err?.message || 'The test did not finish');
+    }
+    linkStep = '';
+  }
 
   const source = $derived(shell.networkSource);
   const main = $derived(rates[0] || null);
@@ -163,6 +207,53 @@
     </Notice>
   {:else if problem && !reading}
     <Notice icon={Globe} title="NETWORK UNAVAILABLE">{problem}</Notice>
+  {:else if view === 'device'}
+    <div class="glass flex items-start gap-3 p-4">
+      <Cable class="mt-0.5 h-5 w-5 shrink-0 text-bridge" strokeWidth={1.75} />
+      <div class="min-w-0">
+        <p class="micro text-text-faint">HOW THIS DEVICE REACHES THE BOX</p>
+        <p class="mt-1 text-[17px] font-bold text-white">{route?.label || 'Unknown'}</p>
+        <p class="mt-0.5 break-all text-[12px] text-text-dim">{route?.about || ''}</p>
+      </div>
+    </div>
+    <div class="mt-3 grid gap-3 sm:grid-cols-3">
+      {@render stat('ROUND TRIP', lastLink ? lastLink.pingMs.toFixed(lastLink.pingMs < 10 ? 1 : 0) : '—', 'MS', 'text-white')}
+      {@render stat('BOX → HERE', lastLink ? fmtMbps(lastLink.downBps) : '—', 'MBPS', 'text-bridge')}
+      {@render stat('HERE → BOX', lastLink ? fmtMbps(lastLink.upBps) : '—', 'MBPS', 'text-chiral')}
+    </div>
+    <button
+      disabled={!!linkStep}
+      onclick={runLinkTest}
+      class="expo t-hover hud-corners micro mt-4 flex h-12 w-full items-center justify-center gap-2 bg-chiral font-bold text-black transition-all hover:brightness-110 active:scale-[0.99] disabled:opacity-50 sm:w-72"
+    >
+      <Play class="h-4 w-4 fill-black" strokeWidth={2} /> {linkStep ? STEP_WORDS[linkStep] : 'TEST THIS DEVICE TO THE BOX'}
+    </button>
+    <p class="mt-3 max-w-2xl text-[12px] leading-relaxed text-text-dim">
+      Measured between this device and the box, not the internet: the round trip is the middle of five quick hellos, and the box
+      sends and takes filler that cannot be squeezed smaller, growing until each direction takes over a second. Through Tailscale or a
+      phone's data this is the speed you will get opening files away from home.
+    </p>
+    {#if links.length}
+      <div class="glass mt-5 overflow-x-auto p-4">
+        <p class="micro mb-3 text-text-faint">EARLIER TESTS FROM THIS DEVICE</p>
+        <table class="w-full text-left text-[13px]">
+          <thead class="micro text-text-faint">
+            <tr><th class="pb-2 font-normal">WHEN</th><th class="pb-2 font-normal">ROUTE</th><th class="pb-2 text-right font-normal">ROUND TRIP</th><th class="pb-2 text-right font-normal">BOX → HERE</th><th class="pb-2 text-right font-normal">HERE → BOX</th></tr>
+          </thead>
+          <tbody>
+            {#each links as link (link.at)}
+              <tr class="border-t border-hairline-faint">
+                <td class="py-2 text-white">{when(link.at)}</td>
+                <td class="py-2 text-text-dim">{link.route}</td>
+                <td class="py-2 text-right tabular-nums text-text-dim">{link.pingMs.toFixed(link.pingMs < 10 ? 1 : 0)} ms</td>
+                <td class="py-2 text-right tabular-nums text-bridge">{fmtMbps(link.downBps)}</td>
+                <td class="py-2 text-right tabular-nums text-chiral">{fmtMbps(link.upBps)}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {/if}
   {:else if view === 'live'}
     <div class="grid gap-3 sm:grid-cols-2">
       {@render stat('DOWN NOW', main ? fmtMbps(main.down) : '0.00', 'MBPS', 'text-bridge')}

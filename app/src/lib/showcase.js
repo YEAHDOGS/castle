@@ -43,7 +43,7 @@ const READS = new Set([
   // Theater (a demo "play" opens the sample picture; nothing is streamed)
   'theater', 'theaterItems', 'theaterArt', 'theaterDetails', 'theaterPlay', 'theaterFolders',
   // Network, the box, Settings and Security
-  'network', 'networkProvider', 'system', 'settings', 'boxInfo', 'storagePlaces',
+  'network', 'networkProvider', 'deviceLinkTest', 'system', 'settings', 'boxInfo', 'storagePlaces',
   'security', 'securityLog', 'securityVerify', 'securityAudits', 'record', 'sessions',
   // Presence (radar nodes) and the spec card
   'presence', 'specs',

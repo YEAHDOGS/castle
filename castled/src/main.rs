@@ -886,6 +886,56 @@ where
 }
 
 // ---------------------------------------------------------------------------------------
+// The link between a device and the box: how fast it is (Network > This device)
+// ---------------------------------------------------------------------------------------
+
+/** The most a link test sends or takes in one go. */
+const LINK_TEST_MAX: u64 = 128 * 1024 * 1024;
+const LINK_TEST_DEFAULT: u64 = 16 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct LinkDownQuery {
+    bytes: Option<u64>,
+}
+
+/// Sends `bytes` of filler for the device to time. Random-looking, so nothing on the way
+/// can squeeze it smaller and flatter the result.
+async fn link_down(Query(q): Query<LinkDownQuery>) -> Response {
+    let total = q.bytes.unwrap_or(LINK_TEST_DEFAULT).clamp(1, LINK_TEST_MAX);
+    let mut block = vec![0u8; 64 * 1024];
+    let _ = getrandom::fill(&mut block);
+    let block = axum::body::Bytes::from(block);
+    let chunks = total.div_ceil(block.len() as u64);
+    let last = total - (chunks - 1) * block.len() as u64;
+    let stream = futures_util::stream::iter((0..chunks).map(move |i| {
+        let piece = if i + 1 == chunks { block.slice(..last as usize) } else { block.clone() };
+        Ok::<_, std::io::Error>(piece)
+    }));
+    let mut res = Response::new(Body::from_stream(stream));
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    res.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(total));
+    res
+}
+
+/// Takes what the device sends and throws it away, saying how much arrived and how long it
+/// took from the first byte to the last.
+async fn link_up(body: Body) -> ApiResult<Json<serde_json::Value>> {
+    let mut stream = body.into_data_stream();
+    let mut got: u64 = 0;
+    let mut first: Option<std::time::Instant> = None;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| ApiError::bad("the upload broke off"))?;
+        first.get_or_insert_with(std::time::Instant::now);
+        got += chunk.len() as u64;
+        if got > LINK_TEST_MAX {
+            return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "too much for a link test".into()));
+        }
+    }
+    let ms = first.map_or(0, |at| at.elapsed().as_millis() as u64);
+    Ok(Json(serde_json::json!({ "bytes": got, "ms": ms })))
+}
+
+// ---------------------------------------------------------------------------------------
 // Downloads: files, several at once, whole folders (see download.rs)
 // ---------------------------------------------------------------------------------------
 
@@ -2605,7 +2655,7 @@ const MAX_LOG_ENTRIES: usize = 2000;
 /// A call's JSON body is read to record what it acted on; anything larger is refused.
 const MAX_RECORDED_BODY: usize = 1024 * 1024;
 /// Calls whose body is a file: passed on untouched, not read into the record.
-const STREAMED_BODIES: [&str; 6] = ["/upload", "/host/upload", "/bucket/upload", "/comms/import", "/contacts/import", "/contacts/photo"];
+const STREAMED_BODIES: [&str; 7] = ["/upload", "/host/upload", "/bucket/upload", "/comms/import", "/contacts/import", "/contacts/photo", "/link/up"];
 /// Body fields worth recording. Never the whole body: a login's password must not land in the record.
 const RECORDED_FIELDS: [&str; 8] = ["id", "name", "parent", "to", "system", "hash", "path", "target"];
 
@@ -2924,8 +2974,8 @@ async fn checked_call(st: Shared, mut req: Request, next: Next) -> Response {
         return ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()).into_response();
     };
     req.extensions_mut().insert(caller);
-    // Reads are not recorded; neither is re-checking the record itself.
-    if req.method() == Method::GET || path == "/security/verify" {
+    // Reads are not recorded, nor re-checking the record, nor a link test's filler.
+    if req.method() == Method::GET || path == "/security/verify" || path == "/link/up" {
         return next.run(req).await;
     }
 
@@ -3282,6 +3332,8 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/sessions", get(sessions_list))
         .route("/sessions/end", post(sessions_end))
         .route("/download", post(download_link))
+        .route("/link/down", get(link_down))
+        .route("/link/up", post(link_up).layer(DefaultBodyLimit::disable()))
         .route("/security/audits", get(security_audits))
         .route("/security/audits/run", post(security_audit_run))
         .route("/presence", get(presence_overview))

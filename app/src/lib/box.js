@@ -849,6 +849,50 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/network')).json();
   }
 
+  /**
+   * The link between this device and the box: the round trip (the median of a few hellos)
+   * and how fast data goes each way, measured from here. Grows the test until it takes long
+   * enough to mean something. `onStep` hears 'ping', 'down', 'up'.
+   * @returns {Promise<{ pingMs: number, downBps: number, upBps: number, at: number }>}
+   */
+  async deviceLinkTest(onStep = () => {}) {
+    const ENOUGH_MS = 1500;
+    const PINGS = 5;
+    onStep('ping');
+    const times = [];
+    for (let i = 0; i < PINGS; i++) {
+      const start = performance.now();
+      await fetch(`${this.url}${API_BASE}/hello`, { cache: 'no-store' });
+      times.push(performance.now() - start);
+    }
+    times.sort((a, b) => a - b);
+    const pingMs = times[Math.floor(times.length / 2)];
+
+    onStep('down');
+    let downBps = 0;
+    for (let bytes = 2 * 1024 * 1024; bytes <= 128 * 1024 * 1024; bytes *= 4) {
+      const start = performance.now();
+      const res = await this.call(`/link/down?bytes=${bytes}`);
+      const got = (await res.arrayBuffer()).byteLength;
+      const ms = performance.now() - start;
+      downBps = (got / ms) * 1000;
+      if (ms >= ENOUGH_MS) break;
+    }
+
+    onStep('up');
+    let upBps = 0;
+    for (let bytes = 1024 * 1024; bytes <= 64 * 1024 * 1024; bytes *= 4) {
+      const body = new Uint8Array(bytes);
+      for (let i = 0; i < bytes; i += 65536) crypto.getRandomValues(body.subarray(i, Math.min(bytes, i + 65536)));
+      const start = performance.now();
+      await this.call('/link/up', { method: 'POST', body, headers: { 'Content-Type': 'application/octet-stream' } });
+      const ms = performance.now() - start;
+      upBps = (bytes / ms) * 1000;
+      if (ms >= ENOUGH_MS) break;
+    }
+    return { pingMs, downBps, upBps, at: Date.now() };
+  }
+
   /** Takes 10 to 30 seconds: the box downloads and uploads test data. */
   async networkSpeedTest() {
     return (await this.call('/network/speedtest', { method: 'POST' })).json();

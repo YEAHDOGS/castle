@@ -624,6 +624,16 @@ const DEMO_START_TX = 22 * GB;
 export class DemoNetwork {
   isDemo = true;
 
+  /** This device to the pretend box: a phone on the home Wi-Fi. */
+  async deviceLinkTest(onStep = () => {}) {
+    for (const step of ['ping', 'down', 'up']) {
+      onStep(step);
+      await new Promise((done) => setTimeout(done, 500));
+    }
+    const wobble = () => 0.9 + Math.random() * 0.2;
+    return { pingMs: 4.2 * wobble(), downBps: 38_000_000 * wobble(), upBps: 21_000_000 * wobble(), at: Date.now() };
+  }
+
   constructor() {
     this.startedAt = Date.now();
     this.tests = 0;
