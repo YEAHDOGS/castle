@@ -359,3 +359,8 @@ the shape of their output.
 ```powershell
 cargo test
 ```
+
+Working in several git worktrees at once: give each its own build folder (the default
+`castled/target` inside each worktree, or its own `CARGO_TARGET_DIR`). One folder shared
+between worktrees lets cargo treat them as the same build and run another worktree's test
+binary, which reports the wrong tests passing. The same goes for `app/src-tauri`.
