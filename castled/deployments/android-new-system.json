@@ -1,0 +1,82 @@
+{
+  "id": "android-new-system",
+  "name": "Put another system on an unlocked Android phone",
+  "purpose": "The way to another system, such as LineageOS or a generic Android image, on a phone whose bootloader is already unlocked. The box checks the phone and restarts it; choosing, checking and flashing the system are done by you, because Castle does not flash phones yet.",
+  "target": "android",
+  "requires": "android-unlock-check",
+  "steps": [
+    {
+      "id": "read-first",
+      "kind": "person",
+      "title": "Read this first",
+      "text": "- **Flashing is not automated.** Castle checks the phone and restarts it; the system itself is put on by you, following that system's own instructions.\n- **Many phones have no official LineageOS**, this kind of carrier Motorola among them. The fallback is a generic system image (a *GSI*), which runs on most phones made for Android 9 or later but may leave some hardware (camera, fingerprint reader, calls over Wi-Fi) not working.\n- **Unlocking erased the phone**, and an unlocked phone is easier for someone holding it to get into: its startup is no longer checked.\n- **Never lock the bootloader again with another system on it.** On many phones that leaves a phone that will not start at all.",
+      "warning": "Back up anything on the phone you want to keep. Putting on another system usually erases it."
+    },
+    {
+      "id": "seen",
+      "kind": "check",
+      "title": "The phone answers the box",
+      "action": "android.seen"
+    },
+    {
+      "id": "unlocked",
+      "kind": "check",
+      "title": "The bootloader is unlocked",
+      "text": "If this fails, the phone is still locked and nothing below can be done. Run *Can this phone's bootloader be unlocked?* and follow Motorola's answer.",
+      "action": "android.bootloader",
+      "params": { "expect": "unlocked" }
+    },
+    {
+      "id": "info",
+      "kind": "action",
+      "title": "Read what the phone can take",
+      "text": "The model, the Android version it came with, its chip and whether it supports generic system images (Treble). These decide which system files fit it.",
+      "action": "android.info"
+    },
+    {
+      "id": "choose",
+      "kind": "person",
+      "title": "Choose the system",
+      "text": "1. Look for the exact model on [LineageOS's device list](https://wiki.lineageos.org/devices/). If it is there, use that build and its install guide.\n2. If not, choose a generic system image for this phone's chip type (almost always *arm64*), with or without Google apps as you prefer. Android's own [generic system images page](https://developer.android.com/topic/generic-system-image) explains them, and the Treble community's *GSI list* names the main ones.\n3. Read the chosen system's install guide to the end before going on.",
+      "ask": "Which system and which file did you choose?"
+    },
+    {
+      "id": "check-file",
+      "kind": "person",
+      "title": "Download it and check it",
+      "text": "On a computer, download the files the guide names from the system's own site. Compare each file's SHA-256 with the one the site publishes. Do not use a file that does not match."
+    },
+    {
+      "id": "to-bootloader",
+      "kind": "action",
+      "title": "Restart into the bootloader",
+      "action": "android.reboot",
+      "params": { "to": "bootloader" }
+    },
+    {
+      "id": "flash",
+      "kind": "person",
+      "title": "Put the system on, by hand",
+      "text": "Unplug the phone from the box and plug it into the computer with the files. Follow the system's install guide step by step.\n\nCastle runs none of these commands. Do **not** run `fastboot flashing lock` or `fastboot oem lock`.",
+      "warning": "A wrong file or a skipped step in the guide can leave the phone not starting. Stop and ask before guessing."
+    },
+    {
+      "id": "first-start",
+      "kind": "person",
+      "title": "Set up the new system",
+      "text": "Let the phone start the new system and go through its set-up. Then turn on USB debugging again (**Settings > About phone**, tap **Build number** seven times; **Developer options > USB debugging**), plug it into the box and allow it."
+    },
+    {
+      "id": "seen-again",
+      "kind": "check",
+      "title": "The phone answers the box again",
+      "action": "android.seen"
+    },
+    {
+      "id": "info-after",
+      "kind": "action",
+      "title": "Record the new system",
+      "action": "android.info"
+    }
+  ]
+}

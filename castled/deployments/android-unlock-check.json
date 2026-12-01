@@ -1,0 +1,83 @@
+{
+  "id": "android-unlock-check",
+  "name": "Can this phone's bootloader be unlocked?",
+  "purpose": "Finds out, Motorola's way, whether this phone may have its bootloader unlocked: the OEM unlocking switch, then the unlock data read in the bootloader and checked on Motorola's page. Nothing is unlocked and nothing is erased.",
+  "target": "android",
+  "steps": [
+    {
+      "id": "debugging",
+      "kind": "person",
+      "title": "Turn on USB debugging and allow this box",
+      "text": "1. **Settings > About phone**: tap **Build number** seven times.\n2. **Settings > System > Developer options**: turn on **USB debugging**.\n3. Plug the phone into the box, unlock it, tick **Always allow from this computer** and tap **Allow**."
+    },
+    {
+      "id": "seen",
+      "kind": "check",
+      "title": "The phone answers the box",
+      "action": "android.seen"
+    },
+    {
+      "id": "info",
+      "kind": "action",
+      "title": "Read what the phone says about unlocking",
+      "text": "Shows whether the bootloader is locked, whether the phone says unlocking is supported at all, and whether the OEM unlocking switch is on.",
+      "action": "android.info"
+    },
+    {
+      "id": "oem-unlocking",
+      "kind": "person",
+      "title": "Look for OEM unlocking",
+      "text": "**Settings > System > Developer options**: look for **OEM unlocking**.\n\n- If it is there and can be turned on, turn it on.\n- If it is greyed out or missing: on some carrier models it only appears after the phone has been online for days or months, and some carrier models never allow it. You can still read the unlock data below and ask Motorola.",
+      "ask": "What does OEM unlocking show: on, greyed out, or missing?"
+    },
+    {
+      "id": "to-bootloader",
+      "kind": "action",
+      "title": "Restart into the bootloader",
+      "text": "The phone restarts into its bootloader (a screen with *Fastboot* on it). Nothing is changed or erased.",
+      "action": "android.reboot",
+      "params": { "to": "bootloader" }
+    },
+    {
+      "id": "in-bootloader",
+      "kind": "person",
+      "title": "Check the phone's screen",
+      "text": "The phone should show its bootloader screen. Leave it there and do not press its buttons. If it started Android instead, skip the next step and restart it into the bootloader by holding **Power** and **Volume down** while it starts."
+    },
+    {
+      "id": "unlock-data",
+      "kind": "action",
+      "title": "Read the unlock data",
+      "text": "The box asks the bootloader for Motorola's unlock data. On a box whose account may not use the phone over USB in this mode, this says so instead.",
+      "action": "android.unlock-data"
+    },
+    {
+      "id": "ask-motorola",
+      "kind": "person",
+      "title": "Ask Motorola's page",
+      "text": "On a computer, open [Motorola's bootloader unlock page](https://en-us.support.motorola.com/app/standalone/bootloader/unlock-your-device-a) (if it has moved, search motorola.com for *unlock bootloader*). Sign in, paste the unlock data from the last step as **one line**, and ask whether the device can be unlocked.\n\nIf it can, Motorola emails a code. This deployment stops there: unlocking erases the phone, so it is never done from here.",
+      "ask": "What did Motorola's page say?"
+    },
+    {
+      "id": "back-to-android",
+      "kind": "action",
+      "title": "Start Android again",
+      "action": "android.reboot",
+      "params": { "to": "system" }
+    },
+    {
+      "id": "starting",
+      "kind": "action",
+      "title": "Give Android a minute to start",
+      "action": "wait",
+      "params": { "seconds": 60 }
+    },
+    {
+      "id": "seen-again",
+      "kind": "check",
+      "title": "The phone is back",
+      "text": "Android takes a minute to start. If this fails, wait and try it again.",
+      "action": "android.seen"
+    }
+  ]
+}
