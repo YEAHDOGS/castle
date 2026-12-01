@@ -614,10 +614,10 @@ mod tests {
 
     #[test]
     fn the_device_list_gives_serial_state_and_a_readable_model() {
-        let text = "* daemon started successfully\nList of devices attached\nZT4228 device usb:3-3 product:kansas_g_sys model:moto_g___2025 device:kansas transport_id:1\nR58M unauthorized usb:1-2 transport_id:2\n\n";
+        let text = "* daemon started successfully\nList of devices attached\nTEST28 device usb:3-3 product:kansas_g_sys model:moto_g___2025 device:kansas transport_id:1\nR58M unauthorized usb:1-2 transport_id:2\n\n";
         assert_eq!(
             parse_devices(text),
-            [("ZT4228".to_string(), "device".to_string(), "moto g 2025".to_string()), ("R58M".to_string(), "unauthorized".to_string(), String::new())]
+            [("TEST28".to_string(), "device".to_string(), "moto g 2025".to_string()), ("R58M".to_string(), "unauthorized".to_string(), String::new())]
         );
         assert!(parse_devices("List of devices attached\n\n").is_empty());
     }
@@ -667,7 +667,7 @@ mod tests {
 
     #[test]
     fn only_adb_style_serials_are_taken() {
-        for good in ["ZT4228", "emulator-5554", "adb-ZT42-x._adb-tls-connect._tcp", "phone:5555", "a.b_c-d", "R58M123ABC"] {
+        for good in ["TEST28", "emulator-5554", "adb-TEST-x._adb-tls-connect._tcp", "phone:5555", "a.b_c-d", "R58M123ABC"] {
             assert!(valid_serial(good), "{good:?}");
         }
         let long = "x".repeat(65);
@@ -870,12 +870,12 @@ mod tests {
     #[test]
     fn the_activity_record_never_holds_what_was_typed() {
         let password = "hunter2-correct-horse";
-        let body = serde_json::json!({ "serial": "ZT4228AB", "action": "text", "text": password }).to_string();
+        let body = serde_json::json!({ "serial": "TEST28AB", "action": "text", "text": password }).to_string();
         let said = recorded(body.as_bytes());
         assert_eq!(said, format!("text, {} characters on …28AB", password.chars().count()));
         assert!(!said.contains("hunter"));
-        assert_eq!(recorded(br#"{"serial":"ZT4228AB","action":"key","name":"home"}"#), "key home on …28AB");
-        assert_eq!(recorded(br#"{"serial":"ZT4228AB","action":"key","name":"my secret"}"#), "key on …28AB");
+        assert_eq!(recorded(br#"{"serial":"TEST28AB","action":"key","name":"home"}"#), "key home on …28AB");
+        assert_eq!(recorded(br#"{"serial":"TEST28AB","action":"key","name":"my secret"}"#), "key on …28AB");
         assert_eq!(recorded(br#"{"serial":"$(x)","action":"tap","x":1,"y":2}"#), "tap");
         assert_eq!(recorded(br#"{"action":"swipe"}"#), "swipe");
         assert_eq!(recorded(b"not json"), "");

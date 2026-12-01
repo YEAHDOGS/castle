@@ -36,7 +36,7 @@ use std::{
 use serde::Serialize;
 
 /// The time between the two readings.
-pub const GAP: Duration = Duration::from_millis(1000);
+pub const GAP: Duration = Duration::from_millis(5000);
 /// How many programs the report lists.
 pub const MOST: usize = 15;
 /// How much of a command line is shown.

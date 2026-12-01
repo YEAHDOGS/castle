@@ -4650,7 +4650,7 @@ mod tests {
 
     #[test]
     fn what_is_typed_on_a_docked_phone_never_reaches_the_activity_record() {
-        let body = br#"{"serial":"ZT4228AB","action":"text","text":"my-pin-1234","name":"also-secret","path":"x"}"#;
+        let body = br#"{"serial":"TEST28AB","action":"text","text":"my-pin-1234","name":"also-secret","path":"x"}"#;
         for admin in [true, false] {
             let said = recorded_for("/docked/input", admin, Some("q=1"), body);
             assert_eq!(said, "text, 11 characters on …28AB");
