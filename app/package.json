@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "daemon": "node scripts/daemon.js",
-    "desktop": "node scripts/daemon.js && tauri build --bundles nsis"
+    "tunnel": "node scripts/tunnel.js",
+    "desktop": "node scripts/daemon.js && node scripts/tunnel.js && tauri build --bundles nsis"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.0",

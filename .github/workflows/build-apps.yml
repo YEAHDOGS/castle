@@ -6,7 +6,8 @@ name: Build apps
 # same version replaces that release's files.
 #
 # The desktop apps carry the box daemon (castled) inside them, built from castled/ in this
-# repo by app/scripts/daemon.js.
+# repo by app/scripts/daemon.js, and the tunnel (castle-tunnel, Go), built from tunnel/ by
+# app/scripts/tunnel.js.
 # Android and iOS reuse android.yml and ios.yml, so there is one recipe for each.
 on:
   workflow_dispatch:
@@ -85,8 +86,14 @@ jobs:
       - name: Install Linux dependencies
         if: matrix.platform == 'linux'
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev librsvg2-dev patchelf
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: tunnel/go.mod
+          cache-dependency-path: tunnel/go.sum
       - name: Build the box daemon
         run: node scripts/daemon.js
+      - name: Build the tunnel
+        run: node scripts/tunnel.js
       - name: Build the desktop app
         run: npx tauri build --bundles ${{ matrix.bundles }}
       - name: Collect into build/

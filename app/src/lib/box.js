@@ -1523,11 +1523,23 @@ export function isDesktopApp() {
 
 /**
  * Desktop app only: asks the shell for the box it runs on this computer, starting it if needed.
- * @returns {Promise<{ url: string, token: string }>}
+ * With a tunnel named in the app's box.json it is the box at home instead, through the door
+ * the tunnel opens on this computer; then there is no token (`tunnel` true) and the device
+ * signs in once with the box token for a session of its own.
+ * @returns {Promise<{ url: string, token: string, tunnel: boolean }>}
  */
 export async function localBox() {
   const { invoke } = await import('@tauri-apps/api/core');
   return invoke('local_box');
+}
+
+/**
+ * Desktop app only: calls `heard({ event, url })` while the tunnel joins (`login`: the sign-in
+ * page the app just opened in the browser). Returns a function that stops listening.
+ */
+export async function onTunnel(heard) {
+  const { listen } = await import('@tauri-apps/api/event');
+  return listen('castle-tunnel', (e) => heard(e.payload));
 }
 
 /** The fixed sample drive behind /demo: same files every visit, nothing saved. */

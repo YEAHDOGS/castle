@@ -2,7 +2,7 @@
 // The UI is a thin skin over this. Keyboard shortcuts call these directly,
 // so everything here must feel instant: no awaits that block the first paint.
 
-import { startingAdapter, fixedDemoAdapter, connectBox, takeConnectLink, isDesktopApp, localBox, whenSignedOut, dropSession, upgradeKnownBoxes } from './box.js';
+import { startingAdapter, fixedDemoAdapter, connectBox, takeConnectLink, isDesktopApp, localBox, onTunnel, whenSignedOut, dropSession, upgradeKnownBoxes } from './box.js';
 import { SvelteSet } from 'svelte/reactivity';
 import { uid } from './format.js';
 import { ask } from './ask.svelte.js';
@@ -80,6 +80,8 @@ class DriveStore {
   boxUrl = $state(this.adapter.isBox ? this.adapter.url : null); // null = not on a box
   isDemo = $state(!!this.adapter.isDemo); // true on /demo: fixed sample files, nothing saved
   connectOpen = $state(false);
+  /** The address the Connect form starts with (the tunnel's door when it needs the token). */
+  connectUrl = $state('');
 
   view = $state('drive');
   path = $state([{ id: 'root', name: 'My Drive' }]);
@@ -232,15 +234,28 @@ class DriveStore {
    */
   async connectLocalBox() {
     if (this.isDemo || !isDesktopApp()) return false;
+    const stop = await onTunnel(({ event }) => {
+      if (event === 'login') this.toast('Sign this computer in to Tailscale in the page that just opened. Castle connects by itself when you are done.');
+    }).catch(() => null);
+    let box = null;
     try {
-      const box = await localBox();
+      box = await localBox();
       if (this.boxUrl && this.boxUrl !== box.url) return false;
       if (localStorage.getItem(STAY_OUT_KEY) === box.url) return false;
       await this.connect(box.url, box.token, { quiet: true });
       return true;
     } catch (err) {
+      if (box?.tunnel && !box.token && err?.message === 'The box token is required') {
+        // Through the tunnel the app holds no token: the box token is typed once, for a session.
+        this.connectUrl = box.url;
+        this.connectOpen = true;
+        this.toast('The tunnel is up. Enter the box token once to sign this computer in.');
+        return false;
+      }
       this.toast(typeof err === 'string' ? err : err?.message || GENERIC_ERROR);
       return false;
+    } finally {
+      stop?.();
     }
   }
 

@@ -1,5 +1,5 @@
 {
   "bundle": {
-    "externalBin": ["binaries/castled"]
+    "externalBin": ["binaries/castled", "binaries/castle-tunnel"]
   }
 }

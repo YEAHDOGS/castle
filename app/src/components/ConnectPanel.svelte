@@ -23,8 +23,9 @@
   let connecting = $state('');
   let error = $state('');
 
-  let formOpen = $state(false);
-  let url = $state(DEFAULT_BOX_URL);
+  // Opened by the desktop app's tunnel with its door's address: the form is ready for the token.
+  let formOpen = $state(!!store.connectUrl);
+  let url = $state(store.connectUrl || DEFAULT_BOX_URL);
   let token = $state('');
   let busy = $state(false);
   let tokenInput = $state(null);
