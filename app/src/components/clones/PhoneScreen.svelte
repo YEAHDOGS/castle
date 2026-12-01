@@ -132,7 +132,7 @@
         sendProblem = '';
         if (action.action === 'text') skipped = done?.skipped || '';
       } catch (err) {
-        if (!err?.showcase) sendProblem = err?.message || 'The phone did not take that';
+        sendProblem = err?.message || 'The phone did not take that';
       }
     });
     return queue;
@@ -177,8 +177,10 @@
   // ---- Touch and mouse: tap, hold, swipe ----
 
   let touch = null; // { id, start, startAt, last, moved, held, timer }
+  let lastPointer = 'mouse'; // a held finger fires the context menu too; only a mouse's means Back
 
   function down(e) {
+    lastPointer = e.pointerType;
     if (!frame || (e.pointerType === 'mouse' && e.button !== 0)) return;
     const at = onPhone(e);
     if (!at.inside) return;
@@ -225,7 +227,7 @@
   // The right mouse button is Back, as on most ways of driving a phone from a computer.
   function context(e) {
     e.preventDefault();
-    if (frame && e.pointerType !== 'touch') key('back');
+    if (frame && lastPointer === 'mouse' && (e.pointerType ?? 'mouse') === 'mouse') key('back');
   }
 
   // ---- The mouse wheel: short swipes ----
@@ -309,6 +311,14 @@
 
   onMount(() => area?.focus());
 
+  // Moved to the page itself: a section slides in with a transform, and a fixed view inside
+  // a transformed one is fixed to it, not to the screen. It sits above the wheel button and
+  // the toasts (z 70 and 60), which would cover Done and the buttons; it says its own errors.
+  function onPage(node) {
+    document.body.append(node);
+    return { destroy: () => node.remove() };
+  }
+
   const BUTTONS = [
     { name: 'back', label: 'Back', icon: ChevronLeft },
     { name: 'home', label: 'Home', icon: Circle },
@@ -322,7 +332,7 @@
 
 <svelte:window onkeydown={keydown} />
 
-<div class="fixed inset-0 z-50 flex flex-col bg-black/95 p-2 sm:p-3" style="height: 100dvh" role="dialog" aria-modal="true" aria-label={`The screen of ${phone.name || 'the phone'}`}>
+<div use:onPage class="fixed inset-0 z-[72] flex flex-col bg-black p-2 sm:p-3" style="height: 100dvh" role="dialog" aria-modal="true" aria-label={`The screen of ${phone.name || 'the phone'}`}>
   <header class="mb-2 flex items-center gap-2">
     <Smartphone class="h-4 w-4 shrink-0 text-chiral" />
     <p class="micro min-w-0 flex-1 truncate text-white">

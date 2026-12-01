@@ -103,16 +103,16 @@
             <p class="micro truncate text-text-faint">{phone.android ? `ANDROID ${phone.android} · ` : ''}…{phone.id.slice(-4)}</p>
           </div>
           <span class="micro shrink-0 {state.tone}">{state.label}</span>
-          {#if phone.state === 'ready' && typeof source.dockedScreen === 'function'}
-            <button
-              class="expo t-hover micro flex h-8 shrink-0 items-center gap-1.5 border border-chiral/60 px-2.5 font-bold text-chiral transition-colors hover:bg-chiral-dim"
-              onclick={() => (screenOf = phone.id)}
-              title="See its screen and use it from here"
-            >
-              <MonitorSmartphone class="h-3.5 w-3.5" /> SCREEN
-            </button>
-          {/if}
         </header>
+        {#if phone.state === 'ready' && typeof source.dockedScreen === 'function'}
+          <button
+            class="expo t-hover micro mb-3 flex h-10 w-full items-center justify-center gap-2 border border-chiral/60 px-3 font-bold text-chiral transition-colors hover:bg-chiral-dim sm:w-auto"
+            onclick={() => (screenOf = phone.id)}
+            title="See its screen and use it from here"
+          >
+            <MonitorSmartphone class="h-4 w-4" /> SCREEN
+          </button>
+        {/if}
         {#if phone.state === 'locked'}
           <p class="text-[13px] leading-relaxed text-text-dim">
             The phone has not accepted this box. Unlock it and accept the "Allow USB debugging?" question with <span class="text-white">Always allow</span> ticked.
