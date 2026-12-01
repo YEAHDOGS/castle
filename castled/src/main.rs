@@ -53,6 +53,7 @@ mod steam;
 mod stream;
 mod system;
 mod theater;
+mod wallet;
 mod wiki;
 mod writers;
 
@@ -3263,7 +3264,8 @@ const MEMBER_CALLS: [&str; 36] = [
 ];
 
 fn member_may_call(path: &str) -> bool {
-    MEMBER_CALLS.contains(&path)
+    // A member's own wallet is theirs to use (wallet.rs lists its calls).
+    MEMBER_CALLS.contains(&path) || wallet::CALLS.contains(&path)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -3795,7 +3797,10 @@ async fn checked_call(st: Shared, mut req: Request, next: Next) -> Response {
     let action = path.trim_start_matches('/').replace('/', ".");
     let query = req.uri().query().map(str::to_string);
     // An upload's body is the file itself and is streamed, not read here.
-    let (req, body) = if STREAMED_BODIES.contains(&path.as_str()) {
+    // A wallet call's body (card numbers, passwords) is never read here nor recorded: only
+    // that the call happened, and its status.
+    let quiet = wallet::is_wallet(&path);
+    let (req, body) = if quiet || STREAMED_BODIES.contains(&path.as_str()) {
         (req, Vec::new())
     } else {
         let (parts, body) = req.into_parts();
@@ -3808,7 +3813,8 @@ async fn checked_call(st: Shared, mut req: Request, next: Next) -> Response {
     let response = next.run(req).await;
     // A member's calls are recorded without what they touched: names in someone's private
     // space are not for the admin's record.
-    let what = recorded_for(&path, admin, query.as_deref(), &body);
+    // A wallet call is recorded as having happened, never with what it carried.
+    let what = if quiet { String::new() } else { recorded_for(&path, admin, query.as_deref(), &body) };
     let detail = format!("{} {}{by}", response.status().as_u16(), what);
     let recorder = st.clone();
     let _ = tokio::task::spawn_blocking(move || recorder.security.record(&action, detail.trim())).await;
@@ -4199,6 +4205,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/presence/node/update", post(presence_node_update))
         .route("/presence/node/remove", post(presence_node_remove))
         .route("/presence/node/rekey", post(presence_node_rekey))
+        .merge(wallet::routes())
         // Uploads are streamed straight to disk, so the usual in-memory body cap is lifted
         // for this one route only.
         .route("/upload", put(upload).layer(DefaultBodyLimit::disable()))

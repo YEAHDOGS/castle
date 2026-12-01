@@ -337,7 +337,8 @@ pub async fn watch(State(log): State<Arc<Access>>, mut req: Request, next: Next)
     log.record(Entry {
         at,
         count: 1,
-        query: redact_query(&query, seen.member),
+        // A wallet call's query keeps only its field names, whoever made it.
+        query: redact_query(&query, seen.member || crate::wallet::is_wallet(&path)),
         status: res.status().as_u16(),
         ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
         bytes,

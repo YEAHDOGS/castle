@@ -3,7 +3,7 @@
 // is a letter of the section's name, and no two share one. The digits 1 to 9 also work, in
 // wheel order.
 
-import { House, HardDrive, BrainCircuit, Gamepad2, Clapperboard, MessagesSquare, BookUser, Bookmark, Boxes, Flame, Globe, Server, ShieldCheck, Settings } from '@lucide/svelte';
+import { House, HardDrive, BrainCircuit, Gamepad2, Clapperboard, MessagesSquare, BookUser, Bookmark, Boxes, Flame, Globe, Server, ShieldCheck, Settings, Wallet } from '@lucide/svelte';
 
 export const SECTIONS = [
   { id: 'home', key: 'h', label: 'Home', tagline: 'The box at a glance', icon: House },
@@ -13,6 +13,7 @@ export const SECTIONS = [
   { id: 'theater', key: 't', label: 'Theater', tagline: 'Films, shows, music and photos', icon: Clapperboard },
   { id: 'comms', key: 'm', label: 'Comms', tagline: 'Texts, calls, email and chats, kept', icon: MessagesSquare },
   { id: 'contacts', key: 'o', label: 'Contacts', tagline: 'Everyone you know, backed up', icon: BookUser },
+  { id: 'wallet', key: 'w', label: 'Wallet', tagline: 'Cards, keys, accounts and receipts', icon: Wallet },
   { id: 'links', key: 'l', label: 'Links', tagline: 'Pages you saved, read and searchable', icon: Bookmark },
   // Was "Clones". The id stays `clones`: it is in saved settings, links and the box's own routes.
   { id: 'clones', key: 'c', label: 'Automation Stable', tagline: 'Machines, docked phones and automations', icon: Boxes },

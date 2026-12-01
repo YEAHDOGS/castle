@@ -9,6 +9,7 @@ import { DemoContacts } from './demo-contacts.js';
 import { DemoComms } from './demo-comms.js';
 import { DemoLinks } from './demo-links.js';
 import { DemoPhoenix } from './demo-phoenix.js';
+import { DemoWallet } from './demo-wallet.js';
 import { prefs } from './prefs.svelte.js';
 import { SHOWCASE, readOnly } from './showcase.js';
 
@@ -34,7 +35,7 @@ function readSection() {
 }
 
 /** Sections a member (not an admin) may open; the box refuses them the rest anyway. */
-const MEMBER_SECTIONS = ['home', 'storage', 'settings'];
+const MEMBER_SECTIONS = ['home', 'storage', 'wallet', 'settings'];
 const TONES = ['chiral', 'bridge', 'violet', 'live'];
 const ROLE_WORDS = { admin: 'Admin', member: 'Member' };
 
@@ -63,6 +64,7 @@ class Shell {
   demoComms = readOnly(new DemoComms());
   demoLinks = readOnly(new DemoLinks());
   demoPhoenix = readOnly(new DemoPhoenix());
+  demoWallet = readOnly(new DemoWallet());
 
   /**
    * What a section was opened to show, when another section sent the person there:
@@ -85,7 +87,7 @@ class Shell {
     return this.users.find((u) => u.id === this.userId) || this.users[0];
   }
 
-  /** An admin sees every section; a member Home, Storage and Settings. */
+  /** An admin sees every section; a member Home, Storage, Wallet and Settings. */
   get isAdmin() {
     if (store.isDemo || !store.boxUrl) return true;
     if (!this.peopleKnown) return false;
@@ -212,6 +214,12 @@ class Shell {
   /** Where Phoenix reads from, by the same rule. */
   get phoenixSource() {
     if (store.isDemo) return this.demoPhoenix;
+    return store.boxUrl ? store.adapter : null;
+  }
+
+  /** Where Wallet reads from, by the same rule. The box opens only the signed-in person's own. */
+  get walletSource() {
+    if (store.isDemo) return this.demoWallet;
     return store.boxUrl ? store.adapter : null;
   }
 
