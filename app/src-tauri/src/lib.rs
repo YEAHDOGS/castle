@@ -149,12 +149,17 @@ fn ask_box_to_stop(port: u16, token: &str) -> bool {
   answer.starts_with(b"HTTP/1.1 200")
 }
 
-/// Stops the box this app is connected to, and waits until it has stopped everything it
-/// started. A box the app started itself that does not stop in time is ended.
+/// Stops the box this app started, and waits until it has stopped everything it started. A
+/// box that was already answering when the app opened is not this app's to stop: another
+/// copy of Castle runs it, or it is a box elsewhere reached through a tunnel on the same
+/// port (quitting the laptop's app used to stop the box at home). It is left running.
 fn stop_box(app: &tauri::AppHandle) {
   let daemon = app.state::<Daemon>();
-  let connected = daemon.connected.lock().ok().and_then(|c| c.clone());
   let ours = daemon.child.lock().ok().and_then(|mut c| c.take());
+  if ours.is_none() {
+    return;
+  }
+  let connected = daemon.connected.lock().ok().and_then(|c| c.clone());
   let deadline = Instant::now() + STOP_TIMEOUT;
   let asked = connected.is_some_and(|(port, token)| {
     let asked = ask_box_to_stop(port, &token);
@@ -233,7 +238,7 @@ pub fn run() {
     .expect("error while building tauri application")
     .run(|app, event| {
       if let RunEvent::Exit = event {
-        // For now everything stops with the app: the box, whoever started it, and all it runs.
+        // The box this app started stops with it, and all it runs; a box it found running stays.
         #[cfg(desktop)]
         if let Some(tray) = app.tray_by_id(TRAY_ID) {
           let _ = tray.set_tooltip(Some("Castle: stopping the box"));
