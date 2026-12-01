@@ -98,6 +98,75 @@ pub async fn file(path: &Path, range: Option<&HeaderValue>, mime: &str, offer: O
     Ok(res)
 }
 
+/// The same for a file kept encrypted (space.rs): the range asked for is opened chunk by
+/// chunk and sent as plain bytes, so a player seeks through it as through any file.
+pub async fn sealed(path: &Path, key: crate::space::Key, range: Option<&HeaderValue>, mime: &str, offer: Offer) -> std::io::Result<Response> {
+    let path = path.to_path_buf();
+    let opener = tokio::task::spawn_blocking(move || crate::space::Opener::new(std::fs::File::open(&path)?, &key))
+        .await
+        .map_err(|_| std::io::Error::other("storage error"))??;
+    let size = opener.len();
+    let wanted = byte_range(range.and_then(|v| v.to_str().ok()), size);
+    let (start, end, partial) = match wanted {
+        Err(()) => {
+            let mut res = Response::new(Body::empty());
+            *res.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                res.headers_mut().insert(header::CONTENT_RANGE, v);
+            }
+            return Ok(res);
+        }
+        Ok(Some((start, end))) => (start, end, true),
+        Ok(None) => (0, size.saturating_sub(1), false),
+    };
+    let length = if size == 0 { 0 } else { end - start + 1 };
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<std::io::Result<axum::body::Bytes>>(4);
+    tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Seek};
+        let mut opener = opener;
+        if let Err(e) = opener.seek(SeekFrom::Start(start)) {
+            let _ = tx.blocking_send(Err(e));
+            return;
+        }
+        let mut left = length;
+        let mut buf = vec![0u8; crate::space::CHUNK];
+        while left > 0 {
+            let want = (left as usize).min(buf.len());
+            match opener.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    left -= n as u64;
+                    if tx.blocking_send(Ok(axum::body::Bytes::copy_from_slice(&buf[..n]))).is_err() {
+                        return; // the player went away
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    return;
+                }
+            }
+        }
+    });
+    let mut res = Response::new(Body::from_stream(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))));
+    res.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    if partial {
+        *res.status_mut() = StatusCode::PARTIAL_CONTENT;
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")) {
+            res.headers_mut().insert(header::CONTENT_RANGE, v);
+        }
+    }
+    let headers = res.headers_mut();
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(v) = HeaderValue::from_str(mime) {
+        headers.insert(header::CONTENT_TYPE, v);
+    }
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    if offer == Offer::Download {
+        headers.insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("attachment"));
+    }
+    Ok(res)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -41,6 +41,7 @@ mod saves;
 mod script;
 mod security;
 mod sessions;
+mod space;
 mod steam;
 mod stream;
 mod system;
@@ -399,7 +400,11 @@ fn list_dir(st: &AppState, who: &Who, id: &str) -> ApiResult<Vec<Node>> {
         if !may_see(who, &child) {
             continue;
         }
-        out.push(node_from(st, &child, &meta));
+        let mut node = node_from(st, &child, &meta);
+        if node.kind == "file" && in_sealed_space(who, &child) && space::is_sealed_file(&entry.path()) {
+            node.size = space::plain_len(node.size);
+        }
+        out.push(node);
     }
     Ok(out)
 }
@@ -623,6 +628,11 @@ fn relocate(st: &AppState, who: &Who, from: &str, to: &str) -> ApiResult<Node> {
     if from == PEOPLE_DIR || from == SHARED_DIR || parent_of(from) == PEOPLE_DIR {
         return Err(ApiError(StatusCode::FORBIDDEN, "that folder stays where it is".into()));
     }
+    // Into or out of an encrypted space, a file must be sealed or opened on the way: a copy
+    // does that. A move would leave it the wrong way.
+    if in_sealed_space(who, from) != in_sealed_space(who, to) {
+        return Err(ApiError(StatusCode::CONFLICT, "into or out of your private space, copy it (then delete the original)".into()));
+    }
     st.rules.may_change(&src)?;
     if parent_of(from) != parent_of(to) {
         st.rules.may_add(dst.parent().unwrap_or(&st.root))?;
@@ -737,6 +747,43 @@ async fn delete(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The same, sealing it on the way (space.rs): nothing of it is ever on disk as it was sent.
+async fn receive_sealed(body: Body, tmp: &Path, key: space::Key) -> ApiResult<()> {
+    let tmp_path = tmp.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<axum::body::Bytes>(8);
+    let writer = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut sealer = space::Sealer::new(std::io::BufWriter::new(std::fs::File::create(&tmp_path)?), &key)?;
+        while let Ok(chunk) = rx.recv() {
+            sealer.write_all(&chunk)?;
+        }
+        sealer.finish()?.into_inner().map_err(|e| e.into_error())?.sync_all()
+    });
+    let mut stream = body.into_data_stream();
+    let mut broke = false;
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(bytes) => {
+                if tx.send(bytes).is_err() {
+                    broke = true;
+                    break;
+                }
+            }
+            Err(_) => {
+                broke = true;
+                break;
+            }
+        }
+    }
+    drop(tx);
+    let written = writer.await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
+    if broke || written.is_err() {
+        let _ = tokio::fs::remove_file(tmp).await;
+        return Err(ApiError::bad("the upload broke off"));
+    }
+    Ok(())
+}
+
 /// Streams a request body into `tmp`, all of it on disk before this returns. A dropped
 /// connection removes what had arrived.
 async fn receive(body: Body, tmp: &Path) -> ApiResult<()> {
@@ -774,10 +821,14 @@ async fn upload(
         return Err(ApiError::not_found());
     }
     st.rules.may_add(&dir)?;
+    let key = space_key_for(&who, &join_id(&q.parent, &q.name))?;
     let tmp_dir = st.root.join(META_DIR).join("tmp");
     tokio::fs::create_dir_all(&tmp_dir).await?;
     let tmp = tmp_dir.join(random_hex(16));
-    receive(body, &tmp).await?;
+    match key {
+        Some(key) => receive_sealed(body, &tmp, key).await?,
+        None => receive(body, &tmp).await?,
+    }
 
     let name = free_name(&dir, &q.name);
     if let Err(e) = tokio::fs::rename(&tmp, dir.join(&name)).await {
@@ -796,7 +847,10 @@ async fn file(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q)
         return Err(ApiError::not_found());
     }
     let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
-    Ok(stream::file(&path, headers.get(header::RANGE), &mime, stream::Offer::Download).await?)
+    match space_key_for(&who, &q.path)?.filter(|_| space::is_sealed_file(&path)) {
+        Some(key) => Ok(stream::sealed(&path, key, headers.get(header::RANGE), &mime, stream::Offer::Download).await?),
+        None => Ok(stream::file(&path, headers.get(header::RANGE), &mime, stream::Offer::Download).await?),
+    }
 }
 
 /// What may be done in a folder, for the app to offer only what will work.
@@ -838,7 +892,15 @@ async fn copy_items(State(st): State<Shared>, Extension(who): Extension<Who>, Js
         std::fs::symlink_metadata(&path)?;
         items.push(path);
     }
-    Ok(Json(st.jobs.copy(items, target, &who.person)))
+    let from_key = match b.ids.first() {
+        Some(first) => space_key_for(&who, first)?,
+        None => None,
+    };
+    if b.ids.iter().any(|id| in_sealed_space(&who, id) != from_key.is_some()) {
+        return Err(ApiError::bad("copy from inside your private space and from outside it separately"));
+    }
+    let to_key = space_key_for(&who, &join_id(&b.target, "x"))?;
+    Ok(Json(st.jobs.copy_between(items, target, &who.person, from_key, to_key)))
 }
 
 /// Copies that are running or ended a short while ago.
@@ -875,6 +937,9 @@ async fn convert_start(State(st): State<Shared>, Extension(who): Extension<Who>,
             let host = st2.host.as_ref().ok_or_else(|| ApiError(StatusCode::FORBIDDEN, HOST_OFF.into()))?;
             host.readable_file(&host::parse(&b.host)?)?
         } else {
+            if in_sealed_space(&who, &b.id) {
+                return Err(ApiError(StatusCode::CONFLICT, "converting a file in your private space is not here yet".into()));
+            }
             let path = resolve_for(&st2, &who, &b.id)?;
             if b.id.is_empty() || !path.is_file() {
                 return Err(ApiError::not_found());
@@ -1081,7 +1146,7 @@ async fn download_link(State(st): State<Shared>, Extension(caller): Extension<Ca
             if !path.exists() || id.is_empty() {
                 return Err(ApiError::not_found());
             }
-            items.push(download::Item { path, host: false });
+            items.push(download::Item { path, host: false, key: space_key_for(&who, &join_id(id, "x"))? });
         }
         if !b.host.is_empty() {
             let host = st2.host.as_ref().ok_or_else(|| ApiError(StatusCode::FORBIDDEN, HOST_OFF.into()))?;
@@ -1093,7 +1158,7 @@ async fn download_link(State(st): State<Shared>, Extension(caller): Extension<Ca
                 } else {
                     host.readable_file(&path)?;
                 }
-                items.push(download::Item { path, host: true });
+                items.push(download::Item { path, host: true, key: None });
             }
         }
         let single_file = items.len() == 1 && items[0].path.is_file();
@@ -1130,7 +1195,10 @@ async fn download_get(State(st): State<Shared>, UrlPath(ticket): UrlPath<String>
     let mut res = if !zip {
         let path = items[0].path.clone();
         let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
-        stream::file(&path, headers.get(header::RANGE), &mime, stream::Offer::Download).await?
+        match items[0].key.filter(|_| space::is_sealed_file(&path)) {
+            Some(key) => stream::sealed(&path, key, headers.get(header::RANGE), &mime, stream::Offer::Download).await?,
+            None => stream::file(&path, headers.get(header::RANGE), &mime, stream::Offer::Download).await?,
+        }
     } else {
         let st2 = st.clone();
         let files = tokio::task::spawn_blocking(move || {
@@ -1562,7 +1630,41 @@ async fn thumb_file(State(st): State<Shared>, Extension(who): Extension<Who>, Qu
     if !std::fs::symlink_metadata(&path)?.is_file() {
         return Err(ApiError::not_found());
     }
+    if let Some(key) = space_key_for(&who, &q.path)?.filter(|_| space::is_sealed_file(&path)) {
+        return sealed_picture(path, key).await;
+    }
     small_picture(st, path).await
+}
+
+/// The biggest photo in an encrypted space shown whole as its own thumbnail.
+const SEALED_PICTURE_MAX: u64 = 16 * 1024 * 1024;
+
+/// A photo in an encrypted space: opened in memory and sent whole, never made small on disk
+/// (a thumbnail kept in the cache would be the photo, readable). Not for videos.
+async fn sealed_picture(path: PathBuf, key: space::Key) -> ApiResult<Response> {
+    let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
+    if !mime.starts_with("image/") {
+        return Err(ApiError::not_found());
+    }
+    let bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+        use std::io::Read as _;
+        let mut opener = space::Opener::new(std::fs::File::open(&path)?, &key)?;
+        if opener.len() > SEALED_PICTURE_MAX {
+            return Err(std::io::Error::other("too big for a thumbnail"));
+        }
+        let mut out = Vec::with_capacity(opener.len() as usize);
+        opener.read_to_end(&mut out)?;
+        Ok(out)
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
+    .map_err(|_| ApiError::not_found())?;
+    let mut res = Response::new(Body::from(bytes));
+    if let Ok(v) = HeaderValue::from_str(&mime) {
+        res.headers_mut().insert(header::CONTENT_TYPE, v);
+    }
+    private_answer(res.headers_mut());
+    Ok(res)
 }
 
 /// The same for a file elsewhere on the computer.
@@ -1581,6 +1683,9 @@ async fn play_file(State(st): State<Shared>, Extension(caller): Extension<Caller
     let path = resolve_for(&st, &who, &q.path)?;
     if !std::fs::symlink_metadata(&path)?.is_file() {
         return Err(ApiError::not_found());
+    }
+    if let Some(key) = space_key_for(&who, &q.path)?.filter(|_| space::is_sealed_file(&path)) {
+        return theater_call(st, move |st| st.theater.play_sealed(path, caller.session(), key)).await.map(Json);
     }
     theater_call(st, move |st| st.theater.play_file(path, caller.session())).await.map(Json)
 }
@@ -1629,7 +1734,10 @@ async fn media(State(st): State<Shared>, UrlPath(ticket): UrlPath<String>, heade
     }
     let path = st.theater.ticket_file(&ticket).ok_or_else(ApiError::not_found)?;
     let mime = theater::media_type(&path.to_string_lossy());
-    Ok(stream::file(&path, headers.get(header::RANGE), &mime, stream::Offer::Inline).await?)
+    match st.theater.ticket_key(&ticket).filter(|_| space::is_sealed_file(&path)) {
+        Some(key) => Ok(stream::sealed(&path, key, headers.get(header::RANGE), &mime, stream::Offer::Inline).await?),
+        None => Ok(stream::file(&path, headers.get(header::RANGE), &mime, stream::Offer::Inline).await?),
+    }
 }
 
 async fn media_subtitle(State(st): State<Shared>, UrlPath((ticket, n)): UrlPath<(String, usize)>) -> ApiResult<Response> {
@@ -2939,6 +3047,38 @@ impl Caller {
 struct Who {
     person: String,
     admin: bool,
+    /// Their private space is encrypted (people.rs).
+    sealed: bool,
+    /// What opens it, when this device signed in with their password (sessions.rs).
+    space: Option<space::Key>,
+    /// Still on the password an admin gave them: nothing goes into their space until they
+    /// choose their own (that is when it is made, encrypted).
+    first: bool,
+}
+
+const LOCKED: &str = "your private space is locked: sign in on this device with your name and password to open it";
+
+/// The key for the encrypted space `id` is in, when it is the asker's own: Some(key) to
+/// read and write there through space.rs, None for anywhere kept as it is. A sealed space
+/// on a device that did not sign in with the password is locked.
+fn space_key_for(who: &Who, id: &str) -> ApiResult<Option<space::Key>> {
+    let mut parts = id.split('/');
+    if parts.next() != Some(PEOPLE_DIR) {
+        return Ok(None);
+    }
+    let own = id.split('/').nth(1).is_some_and(|p| p.eq_ignore_ascii_case(&who.person));
+    if own && who.first {
+        return Err(ApiError(StatusCode::FORBIDDEN, "choose your own password first: that is what locks your private space".into()));
+    }
+    match parts.next() {
+        Some(person) if person.eq_ignore_ascii_case(&who.person) && who.sealed => who.space.map(Some).ok_or_else(|| ApiError(StatusCode::FORBIDDEN, LOCKED.into())),
+        _ => Ok(None),
+    }
+}
+
+/// Whether `id` is inside the asker's own encrypted space (no key needed to ask).
+fn in_sealed_space(who: &Who, id: &str) -> bool {
+    who.sealed && id.split('/').next() == Some(PEOPLE_DIR) && id.split('/').nth(1).is_some_and(|p| p.eq_ignore_ascii_case(&who.person))
 }
 
 /// Each person's private folder lives here: `People/<id>/`.
@@ -3010,10 +3150,10 @@ struct SignInBody {
 /// someone without the box token gets in. Wrong answers slow the account down (people.rs).
 async fn session_signin(State(st): State<Shared>, Json(b): Json<SignInBody>) -> ApiResult<Json<serde_json::Value>> {
     let st2 = st.clone();
-    let person = tokio::task::spawn_blocking(move || st2.people.sign_in(&b.name, &b.password))
+    let signed = tokio::task::spawn_blocking(move || st2.people.sign_in(&b.name, &b.password))
         .await
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
-    let person = match person {
+    let (person, key) = match signed {
         Ok(p) => p,
         Err(people::SignInError::Wait(wait)) => {
             st.security.note_denied("/session/signin");
@@ -3026,16 +3166,44 @@ async fn session_signin(State(st): State<Shared>, Json(b): Json<SignInBody>) -> 
     };
     let device = b.device;
     security_call(st, move |st| {
-        let started = st.sessions.start(&device, &person.id)?;
+        let started = st.sessions.start(&device, &person.id, key.as_ref())?;
         st.security.record("session.signin", &format!("200 by={}", person.id));
         Ok(serde_json::json!({ "session": started.secret, "id": started.view.id, "ends": started.view.ends, "person": person }))
     })
     .await
 }
 
+#[derive(Deserialize)]
+struct RecoverBody {
+    name: String,
+    recovery: String,
+    password: String,
+}
+
+/// A forgotten password: the person's recovery key sets a new one, and their private space
+/// opens with it as before. Needs no token. Wrong keys slow the account down.
+async fn people_recover(State(st): State<Shared>, Json(b): Json<RecoverBody>) -> ApiResult<Json<serde_json::Value>> {
+    let st2 = st.clone();
+    let done = tokio::task::spawn_blocking(move || st2.people.recover(&b.name, &b.recovery, &b.password))
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
+    match done {
+        Ok(person) => {
+            st.security.record("people.recover", &format!("200 by={}", person.id));
+            Ok(Json(serde_json::json!({ "ok": true })))
+        }
+        Err(people::SignInError::Wait(wait)) => Err(ApiError(StatusCode::TOO_MANY_REQUESTS, format!("too many wrong tries: try again in {} min", wait.as_secs().div_ceil(60)))),
+        Err(people::SignInError::Wrong) => {
+            st.security.note_denied("/people/recover");
+            Err(ApiError(StatusCode::UNAUTHORIZED, "that name and recovery key do not match (a new password needs 8 characters)".into()))
+        }
+    }
+}
+
 /// Who is asking, and everyone on the box (names and roles only).
 async fn people_list(State(st): State<Shared>, Extension(who): Extension<Who>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "me": st.people.get(&who.person), "people": st.people.list() }))
+    // "unlocked": this device can open the person's encrypted space.
+    Json(serde_json::json!({ "me": st.people.get(&who.person), "unlocked": who.space.is_some(), "people": st.people.list() }))
 }
 
 #[derive(Deserialize)]
@@ -3047,7 +3215,7 @@ struct PersonAddBody {
 }
 
 /// An admin adds a person with a first password; their private folder is made with them.
-async fn people_add(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<PersonAddBody>) -> ApiResult<Json<people::Person>> {
+async fn people_add(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<PersonAddBody>) -> ApiResult<Json<serde_json::Value>> {
     if !who.admin {
         return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
     }
@@ -3055,7 +3223,7 @@ async fn people_add(State(st): State<Shared>, Extension(who): Extension<Who>, Js
         let role = if b.role.is_empty() { people::MEMBER } else { b.role.as_str() };
         let person = st.people.add(&b.name, &b.password, role)?;
         std::fs::create_dir_all(st.root.join(PEOPLE_DIR).join(&person.id)).map_err(|_| "their folder could not be made".to_string())?;
-        Ok(person)
+        Ok(serde_json::json!({ "person": person }))
     })
     .await
 }
@@ -3071,8 +3239,10 @@ struct PasswordBody {
 /// would hold the key to that person's private space.
 async fn people_password(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<PasswordBody>) -> ApiResult<Json<serde_json::Value>> {
     security_call(st, move |st| {
-        st.people.set_password(&who.person, &b.old, &b.new)?;
-        Ok(serde_json::json!({ "ok": true }))
+        // A first own password makes their encrypted space: its recovery key is in this answer
+        // and nowhere else, ever. It is theirs to write down.
+        let recovery = st.people.set_password(&who.person, &b.old, &b.new)?;
+        Ok(serde_json::json!({ "ok": true, "recovery": recovery }))
     })
     .await
 }
@@ -3121,7 +3291,7 @@ async fn session_start(State(st): State<Shared>, Extension(caller): Extension<Ca
         return Err(ApiError(StatusCode::FORBIDDEN, "only the box token can sign a device in".into()));
     }
     security_call(st, move |st| {
-        let started = st.sessions.start(&b.device, people::OWNER)?;
+        let started = st.sessions.start(&b.device, people::OWNER, None)?;
         Ok(serde_json::json!({ "session": started.secret, "id": started.view.id, "ends": started.view.ends }))
     })
     .await
@@ -3279,13 +3449,13 @@ fn recorded_detail(query: Option<&str>, body: &[u8]) -> String {
 }
 
 /// The person behind a caller: the owner for the box token, a session's person otherwise.
-fn who_of(st: &AppState, caller: &Caller) -> Option<Who> {
+fn who_of(st: &AppState, caller: &Caller, space: Option<space::Key>) -> Option<Who> {
     let id = match caller {
         Caller::Owner => people::OWNER.to_string(),
         Caller::Session(session) => st.sessions.get(session)?.person,
     };
     let person = st.people.get(&id)?;
-    Some(Who { admin: person.is_admin(), person: person.id })
+    Some(Who { admin: person.is_admin(), sealed: person.sealed, first: person.first_password, space, person: person.id })
 }
 
 /// What the box says to a device whose session has ended, or that never had one.
@@ -3308,10 +3478,10 @@ fn private_answer(headers: &mut HeaderMap) {
 
 /// The box token, or a session the box still knows. The session is checked here, on the
 /// box, on every request: nothing a device keeps or changes can sign it back in.
-fn caller_of(st: &AppState, given: &str) -> Option<Caller> {
+fn caller_of(st: &AppState, given: &str) -> Option<(Caller, Option<space::Key>)> {
     // Constant-time, so response timing does not reveal how much of a guess was right.
     let owner: bool = !given.is_empty() && st.token.read().is_ok_and(|token| given.as_bytes().ct_eq(token.as_bytes()).into());
-    if owner { Some(Caller::Owner) } else { st.sessions.check(given).map(|(id, _)| Caller::Session(id)) }
+    if owner { Some((Caller::Owner, None)) } else { st.sessions.check(given).map(|(id, _, key)| (Caller::Session(id), key)) }
 }
 
 async fn checked_call(st: Shared, mut req: Request, next: Next) -> Response {
@@ -3323,11 +3493,11 @@ async fn checked_call(st: Shared, mut req: Request, next: Next) -> Response {
         .unwrap_or("")
         .to_string();
     let path = req.uri().path().trim_start_matches("/api/v1").to_string();
-    let Some(caller) = caller_of(&st, &given) else {
+    let Some((caller, space_key)) = caller_of(&st, &given) else {
         st.security.note_denied(&path);
         return ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()).into_response();
     };
-    let Some(who) = who_of(&st, &caller) else {
+    let Some(who) = who_of(&st, &caller, space_key) else {
         // The account behind the session is gone.
         return ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()).into_response();
     };
@@ -3732,6 +3902,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/clones/report", post(clones_report).layer(DefaultBodyLimit::max(CLONES_REPORT_MAX)))
         .route("/download/{ticket}", get(download_get))
         .route("/session/signin", post(session_signin))
+        .route("/people/recover", post(people_recover))
         .merge(
             Router::new()
                 .route("/media/{ticket}", get(media))
@@ -4012,8 +4183,15 @@ mod tests {
 
     #[test]
     fn a_private_space_opens_for_its_person_alone_an_admin_included() {
-        let owner = Who { person: "owner".into(), admin: true };
-        let mom = Who { person: "mom".into(), admin: false };
+        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false };
+        let mom = Who { person: "mom".into(), admin: false, sealed: true, space: None, first: false };
+        // Her sealed space on a device that did not sign in with her password is locked.
+        assert!(space_key_for(&mom, "People/mom/a.jpg").is_err());
+        assert!(space_key_for(&mom, "Shared/a.jpg").unwrap().is_none());
+        let key = space::random_key();
+        let mom_signed_in = Who { space: Some(key), ..mom.clone() };
+        assert_eq!(space_key_for(&mom_signed_in, "People/mom/a.jpg").unwrap(), Some(key));
+        assert_eq!(space_key_for(&owner, "People/owner/a.jpg").unwrap(), None, "a space without keys is kept as it is");
         // Mom's folder: hers, not the admin's.
         assert!(may_open(&mom, "People/mom/photos/a.jpg"));
         assert!(!may_open(&owner, "People/mom"));

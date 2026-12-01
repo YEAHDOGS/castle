@@ -6,6 +6,10 @@
 //! and password. Each person gets a session of their own (sessions.rs), and the box decides
 //! what each may reach on every request (main.rs, `may_open`).
 //!
+//! Each person also has a private-space key (space.rs), kept here only sealed: under a key
+//! made from their password, and under a recovery key they are shown once. Signing in opens
+//! it; nobody else, an admin included, has what opens it.
+//!
 //! Passwords are kept only as Argon2id hashes, in `.castle/people.json`. A wrong password
 //! slows the next try down: after a few in a row the account waits before it answers again,
 //! longer each time, so a password cannot be guessed by trying many.
@@ -37,7 +41,62 @@ struct Stored {
     #[serde(default)]
     hash: String,
     created: u64,
+    /// The private-space key, sealed (space.rs). None until the person has chosen their own
+    /// password: the one an admin gives them is only for signing in the first time.
+    #[serde(default)]
+    space: Option<SpaceKeys>,
+    /// Signed in only with the password an admin gave them so far: they choose their own next.
+    #[serde(default)]
+    first: bool,
 }
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SpaceKeys {
+    /// Salt for the key made from the password, hex.
+    salt: String,
+    /// The space key sealed under the password's key, hex.
+    by_password: String,
+    /// The space key sealed under the recovery key, hex.
+    by_recovery: String,
+}
+
+/// What a recovery key looks like when shown: 64 hex digits in groups of four.
+pub fn show_recovery(key: &crate::space::Key) -> String {
+    to_hex(key).as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).to_uppercase()).collect::<Vec<_>>().join("-")
+}
+
+/// A new space key, sealed under `password` and a new recovery key. Returns the keys kept
+/// and the recovery key to show once.
+fn new_space(password: &str) -> Result<(SpaceKeys, crate::space::Key, String), String> {
+    use crate::space;
+    let key = space::random_key();
+    let recovery = space::random_key();
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).map_err(|_| "no randomness".to_string())?;
+    let by_password = space::seal(&space::key_from_password(password, &salt).ok_or("the password could not be used")?, &key);
+    let by_recovery = space::seal(&recovery, &key);
+    Ok((SpaceKeys { salt: to_hex(&salt), by_password: to_hex(&by_password), by_recovery: to_hex(&by_recovery) }, key, show_recovery(&recovery)))
+}
+
+fn open_space(keys: &SpaceKeys, password: &str) -> Option<crate::space::Key> {
+    use crate::space;
+    let pass_key = space::key_from_password(password, &from_hex(&keys.salt)?)?;
+    space::open(&pass_key, &from_hex(&keys.by_password)?)?.try_into().ok()
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let clean: String = text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if clean.len() % 2 != 0 {
+        return None;
+    }
+    (0..clean.len()).step_by(2).map(|i| u8::from_str_radix(&clean[i..i + 2], 16).ok()).collect()
+}
+
 
 /// A person as anyone signed in may see them. Never the hash.
 #[derive(Clone, Serialize, Debug, PartialEq)]
@@ -48,6 +107,10 @@ pub struct Person {
     pub role: String,
     pub has_password: bool,
     pub created: u64,
+    /// Their private space is encrypted: it opens only on a device signed in with their password.
+    pub sealed: bool,
+    /// They still have the password an admin gave them, and choose their own on signing in.
+    pub first_password: bool,
 }
 
 impl Person {
@@ -76,7 +139,7 @@ fn now_ms() -> u64 {
 }
 
 fn view(s: &Stored) -> Person {
-    Person { id: s.id.clone(), name: s.name.clone(), role: s.role.clone(), has_password: !s.hash.is_empty(), created: s.created }
+    Person { id: s.id.clone(), name: s.name.clone(), role: s.role.clone(), has_password: !s.hash.is_empty(), created: s.created, sealed: s.space.is_some(), first_password: s.first }
 }
 
 /// "Mom", "Ana María" -> "mom", "ana-maria": a person's id, also their folder's name.
@@ -127,7 +190,7 @@ impl People {
     pub fn open(file: PathBuf) -> Self {
         let mut list: Vec<Stored> = std::fs::read(&file).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
         if !list.iter().any(|p| p.id == OWNER) {
-            list.insert(0, Stored { id: OWNER.into(), name: "Owner".into(), role: ADMIN.into(), hash: String::new(), created: now_ms() });
+            list.insert(0, Stored { id: OWNER.into(), name: "Owner".into(), role: ADMIN.into(), hash: String::new(), created: now_ms(), space: None, first: false });
         }
         Self { file, list: Mutex::new(list), misses: Mutex::new(HashMap::new()) }
     }
@@ -140,7 +203,9 @@ impl People {
         self.list.lock().ok()?.iter().find(|p| p.id == id).map(view)
     }
 
-    /// Adds a person with a first password. Their id comes from their name.
+    /// Adds a person with a first password, for signing in the first time only. Their id
+    /// comes from their name. Their encrypted space is made when they choose their own
+    /// password, so the admin who added them never holds what opens it.
     pub fn add(&self, name: &str, password: &str, role: &str) -> Result<Person, String> {
         let name = name.trim();
         let id = slug(name);
@@ -151,7 +216,7 @@ impl People {
             return Err("a person is an admin or a member".into());
         }
         check_password(password)?;
-        let stored = Stored { id: id.clone(), name: name.to_string(), role: role.to_string(), hash: hash(password)?, created: now_ms() };
+        let stored = Stored { id: id.clone(), name: name.to_string(), role: role.to_string(), hash: hash(password)?, created: now_ms(), space: None, first: true };
         let mut list = self.lock()?;
         if list.iter().any(|p| p.id == id) {
             return Err(format!("there is already someone called {name}"));
@@ -161,8 +226,9 @@ impl People {
         Ok(view(&stored))
     }
 
-    /// Checks a name (or id) and password. A wrong one counts against the account.
-    pub fn sign_in(&self, who: &str, password: &str) -> Result<Person, SignInError> {
+    /// Checks a name (or id) and password, and opens their space key with it. A wrong one
+    /// counts against the account.
+    pub fn sign_in(&self, who: &str, password: &str) -> Result<(Person, Option<crate::space::Key>), SignInError> {
         let id = slug(who);
         if let Some(wait) = self.waiting(&id) {
             return Err(SignInError::Wait(wait));
@@ -173,7 +239,8 @@ impl People {
                 if let Ok(mut misses) = self.misses.lock() {
                     misses.remove(&id);
                 }
-                Ok(view(&p))
+                let key = p.space.as_ref().and_then(|keys| open_space(keys, password));
+                Ok((view(&p), key))
             }
             _ => {
                 // Hashing anyway for an unknown name keeps the answer as slow as a real one.
@@ -203,16 +270,76 @@ impl People {
         }
     }
 
-    /// A person changes their own password. The old one is needed once there is one.
-    pub fn set_password(&self, id: &str, old: &str, new: &str) -> Result<(), String> {
+    /// A person changes their own password. The old one is needed once there is one; their
+    /// space key is sealed again under the new one. A first password (the owner's) makes their
+    /// encrypted space: the recovery key comes back, to show once.
+    pub fn set_password(&self, id: &str, old: &str, new: &str) -> Result<Option<String>, String> {
         check_password(new)?;
         let mut list = self.lock()?;
         let person = list.iter_mut().find(|p| p.id == id).ok_or("no such person")?;
         if !person.hash.is_empty() && !matches(old, &person.hash) {
             return Err("the current password is not right".into());
         }
+        let mut shown = None;
+        match &person.space {
+            Some(keys) => {
+                let key = open_space(keys, old).ok_or("the current password is not right")?;
+                let mut salt = [0u8; 16];
+                getrandom::fill(&mut salt).map_err(|_| "no randomness".to_string())?;
+                let pass_key = crate::space::key_from_password(new, &salt).ok_or("the password could not be used")?;
+                person.space = Some(SpaceKeys { salt: to_hex(&salt), by_password: to_hex(&crate::space::seal(&pass_key, &key)), by_recovery: keys.by_recovery.clone() });
+            }
+            None => {
+                let (keys, _, recovery) = new_space(new)?;
+                person.space = Some(keys);
+                shown = Some(recovery);
+            }
+        }
         person.hash = hash(new)?;
-        self.save(&list)
+        person.first = false;
+        self.save(&list)?;
+        Ok(shown)
+    }
+
+    /// A forgotten password: the recovery key sets a new one and opens the same space.
+    /// A wrong recovery key counts against the account like a wrong password.
+    pub fn recover(&self, who: &str, recovery: &str, new: &str) -> Result<Person, SignInError> {
+        let id = slug(who);
+        if let Some(wait) = self.waiting(&id) {
+            return Err(SignInError::Wait(wait));
+        }
+        if check_password(new).is_err() {
+            return Err(SignInError::Wrong);
+        }
+        let Ok(mut list) = self.list.lock() else { return Err(SignInError::Wrong) };
+        let opened = list.iter_mut().find(|p| p.id == id).and_then(|person| {
+            let keys = person.space.as_ref()?;
+            let recovery_key: crate::space::Key = from_hex(recovery)?.try_into().ok()?;
+            let key: crate::space::Key = crate::space::open(&recovery_key, &from_hex(&keys.by_recovery)?)?.try_into().ok()?;
+            let mut salt = [0u8; 16];
+            getrandom::fill(&mut salt).ok()?;
+            let pass_key = crate::space::key_from_password(new, &salt)?;
+            let by_recovery = keys.by_recovery.clone();
+            person.space = Some(SpaceKeys { salt: to_hex(&salt), by_password: to_hex(&crate::space::seal(&pass_key, &key)), by_recovery });
+            person.hash = hash(new).ok()?;
+            person.first = false;
+            Some(view(person))
+        });
+        match opened {
+            Some(person) => {
+                let _ = self.save(&list);
+                drop(list);
+                if let Ok(mut misses) = self.misses.lock() {
+                    misses.remove(&id);
+                }
+                Ok(person)
+            }
+            None => {
+                drop(list);
+                self.missed(&id);
+                Err(SignInError::Wrong)
+            }
+        }
     }
 
     /// Renames a person; their id and folder stay.
@@ -275,9 +402,10 @@ mod tests {
         let file = scratch();
         let people = People::open(file.clone());
         let mom = people.add("Mom", "correct horse", MEMBER).unwrap();
+        assert!(mom.first_password && !mom.sealed, "her space is made when she chooses her own password");
         assert_eq!((mom.id.as_str(), mom.role.as_str()), ("mom", MEMBER));
-        assert_eq!(people.sign_in("mom", "correct horse").unwrap().id, "mom");
-        assert_eq!(people.sign_in("Mom", "correct horse").unwrap().id, "mom", "the name works as well as the id");
+        assert_eq!(people.sign_in("mom", "correct horse").unwrap().0.id, "mom");
+        assert_eq!(people.sign_in("Mom", "correct horse").unwrap().0.id, "mom", "the name works as well as the id");
         assert_eq!(people.sign_in("mom", "wrong one!").unwrap_err(), SignInError::Wrong);
         assert_eq!(people.sign_in("nobody", "correct horse").unwrap_err(), SignInError::Wrong);
         // The owner has no password yet: nothing signs in as them by password.
@@ -285,7 +413,7 @@ mod tests {
         // Kept across a restart, as a hash only.
         let raw = std::fs::read_to_string(&file).unwrap();
         assert!(!raw.contains("correct horse") && raw.contains("$argon2"));
-        assert_eq!(People::open(file.clone()).sign_in("mom", "correct horse").unwrap().id, "mom");
+        assert_eq!(People::open(file.clone()).sign_in("mom", "correct horse").unwrap().0.id, "mom");
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 

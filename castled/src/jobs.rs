@@ -58,6 +58,10 @@ pub struct JobView {
 struct Job {
     view: Mutex<JobView>,
     stop: AtomicBool,
+    /// The space key the items are kept under, when they are in an encrypted space.
+    from_key: Option<crate::space::Key>,
+    /// The space key to keep the copies under, when the folder is in an encrypted space.
+    to_key: Option<crate::space::Key>,
 }
 
 #[derive(Default)]
@@ -102,19 +106,36 @@ impl Job {
     }
 
     fn copy_file(&self, from: &Path, to: &Path) -> Result<(), Halt> {
-        let mut source = std::fs::File::open(from)?;
+        let source = std::fs::File::open(from)?;
         let mut made = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+        // Between two places kept the same way the bytes go across as they are; into an
+        // encrypted space they are sealed, out of one they are opened.
+        let same = self.from_key == self.to_key;
+        let mut reader: Box<dyn Read> = match self.from_key.filter(|_| !same && crate::space::is_sealed_file(from)) {
+            Some(key) => Box::new(crate::space::Opener::new(std::fs::File::open(from)?, &key)?),
+            None => Box::new(std::fs::File::open(from)?),
+        };
+        let mut sealer = match self.to_key.filter(|_| !same) {
+            Some(key) => Some(crate::space::Sealer::new(made.try_clone()?, &key)?),
+            None => None,
+        };
         let mut buffer = vec![0u8; BUFFER_BYTES];
         loop {
             if self.stop.load(Ordering::Relaxed) {
                 return Err(Halt::Stopped);
             }
-            let read = source.read(&mut buffer)?;
+            let read = reader.read(&mut buffer)?;
             if read == 0 {
                 break;
             }
-            made.write_all(&buffer[..read])?;
+            match sealer.as_mut() {
+                Some(s) => s.write_all(&buffer[..read])?,
+                None => made.write_all(&buffer[..read])?,
+            }
             self.update(|v| v.bytes += read as u64);
+        }
+        if let Some(s) = sealer {
+            s.finish()?;
         }
         made.sync_all()?;
         // The copy keeps the original's date, so sorting by date still means something.
@@ -294,6 +315,12 @@ impl Jobs {
     /// Starts copying `items` into the folder `target`. The caller has already checked that
     /// each may be read and that the folder may be added to.
     pub fn copy(&self, items: Vec<PathBuf>, target: PathBuf, owner: &str) -> JobView {
+        self.copy_between(items, target, owner, None, None)
+    }
+
+    /// A copy out of or into an encrypted space: `from_key` opens the items, `to_key` seals
+    /// the copies.
+    pub fn copy_between(&self, items: Vec<PathBuf>, target: PathBuf, owner: &str, from_key: Option<crate::space::Key>, to_key: Option<crate::space::Key>) -> JobView {
         let name = match items.as_slice() {
             [one] => one.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
             many => format!("{} items", many.len()),
@@ -313,7 +340,7 @@ impl Jobs {
             ended: 0,
             owner: owner.to_string(),
         };
-        let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false) });
+        let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false), from_key, to_key });
         {
             let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
             prune(&mut list);
@@ -341,7 +368,7 @@ impl Jobs {
             ended: 0,
             owner: owner.to_string(),
         };
-        let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false) });
+        let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false), from_key: None, to_key: None });
         {
             let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
             prune(&mut list);

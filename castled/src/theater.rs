@@ -291,6 +291,8 @@ struct Ticket {
     /// The session that asked for it (empty for the box token): signing that device out
     /// ends its links too.
     owner: String,
+    /// The file is in an encrypted space: the key that opens it, for as long as the link lives.
+    key: Option<crate::space::Key>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -855,7 +857,7 @@ impl Theater {
         };
         let captions_file = chosen.map(|n| subtitles.remove(n).1);
         let links = subtitles.iter().enumerate().map(|(n, (label, _))| SubtitleLink { label: label.clone(), url: format!("/api/v1/media/{ticket}/sub/{n}") }).collect();
-        tickets.insert(ticket.clone(), Ticket { path, subtitles: subtitles.into_iter().map(|(_, p)| p).collect(), captions: captions_file, made: Instant::now(), owner: owner.to_string() });
+        tickets.insert(ticket.clone(), Ticket { path, subtitles: subtitles.into_iter().map(|(_, p)| p).collect(), captions: captions_file, made: Instant::now(), owner: owner.to_string(), key: None });
         let probe = probe.unwrap_or(Probe { modified: 0, seconds: 0.0, width: 0, height: 0, video: String::new(), audio: String::new(), bitrate: 0 });
         Ok(PlayLink {
             url: format!("/api/v1/media/{ticket}"),
@@ -874,6 +876,27 @@ impl Theater {
         if let Ok(mut tickets) = self.tickets.lock() {
             tickets.retain(|_, t| t.owner != owner);
         }
+    }
+
+    /// A play link for a file in an encrypted space: no probing (the box cannot read it
+    /// without opening it), and the link carries the key.
+    pub fn play_sealed(&self, path: PathBuf, owner: &str, key: crate::space::Key) -> TheaterResult<PlayLink> {
+        let item = file_item(&path);
+        let mut link = self.open_ticket(path, media_type(&item.path), Vec::new(), None, owner)?;
+        let ticket = link.url.rsplit('/').next().unwrap_or_default().to_string();
+        if let Ok(mut tickets) = self.tickets.lock() {
+            if let Some(t) = tickets.get_mut(&ticket) {
+                t.key = Some(key);
+            }
+        }
+        link.captions.found = false;
+        Ok(link)
+    }
+
+    /// The key a play link opens its file with, when the file is in an encrypted space.
+    pub fn ticket_key(&self, ticket: &str) -> Option<crate::space::Key> {
+        let tickets = self.tickets.lock().ok()?;
+        tickets.get(ticket).filter(|t| t.made.elapsed() < TICKET_LIFE).and_then(|t| t.key)
     }
 
     /// Who asked for a play link (see `Ticket::owner`), if the link is still good.

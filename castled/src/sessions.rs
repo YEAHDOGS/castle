@@ -48,6 +48,10 @@ struct Stored {
     /// Who signed in on it (people.rs). Sessions from before accounts are the owner's.
     #[serde(default = "owner")]
     person: String,
+    /// The person's space key, sealed under a key made from this session (space.rs), hex.
+    /// Only the device holding the session can have it opened.
+    #[serde(default)]
+    space: String,
     device: String,
     created: u64,
     last_seen: u64,
@@ -149,10 +153,11 @@ impl Sessions {
 
     /// Signs a device in as `person`: with the box token (the owner) or a person's own
     /// password (see main.rs).
-    pub fn start(&self, device: &str, person: &str) -> Result<Started, String> {
+    pub fn start(&self, device: &str, person: &str, space_key: Option<&crate::space::Key>) -> Result<Started, String> {
         let now = now_ms();
         let secret = random_hex(SECRET_BYTES);
-        let stored = Stored { id: random_hex(8), hash: sha256_hex(&secret), person: person.to_string(), device: clean_device(device), created: now, last_seen: now };
+        let space = space_key.map(|key| crate::space::seal(&crate::space::key_from_session(&secret), key).iter().map(|b| format!("{b:02x}")).collect()).unwrap_or_default();
+        let stored = Stored { id: random_hex(8), hash: sha256_hex(&secret), person: person.to_string(), space, device: clean_device(device), created: now, last_seen: now };
         let shown = view(&stored, Some(&stored.id));
         let mut inner = self.lock()?;
         inner.by_hash.retain(|_, s| alive(s, now));
@@ -165,9 +170,9 @@ impl Sessions {
         Ok(Started { secret, view: shown })
     }
 
-    /// The id of the session `secret` names and who it belongs to, if it is still good.
-    /// Counts as a use.
-    pub fn check(&self, secret: &str) -> Option<(String, String)> {
+    /// The id of the session `secret` names, who it belongs to, and their space key when the
+    /// session carries one, if it is still good. Counts as a use.
+    pub fn check(&self, secret: &str) -> Option<(String, String, Option<crate::space::Key>)> {
         if secret.len() != SECRET_BYTES * 2 {
             return None;
         }
@@ -181,7 +186,12 @@ impl Sessions {
             return None;
         }
         session.last_seen = now;
-        let id = (session.id.clone(), session.person.clone());
+        let space = (!session.space.is_empty())
+            .then(|| (0..session.space.len()).step_by(2).map(|i| u8::from_str_radix(&session.space[i..i + 2], 16).ok()).collect::<Option<Vec<u8>>>())
+            .flatten()
+            .and_then(|sealed| crate::space::open(&crate::space::key_from_session(secret), &sealed))
+            .and_then(|key| key.try_into().ok());
+        let id = (session.id.clone(), session.person.clone(), space);
         if now.saturating_sub(inner.written) >= ms(SEEN_WRITE_EVERY) {
             let _ = self.write(&mut inner, now);
         }
@@ -278,9 +288,9 @@ mod tests {
     fn a_session_works_until_it_is_signed_out_and_never_again() {
         let file = scratch();
         let sessions = Sessions::open(file.clone());
-        let started = sessions.start("Pixel 8", "mom").unwrap();
+        let started = sessions.start("Pixel 8", "mom", None).unwrap();
         assert_eq!(started.secret.len(), 64);
-        assert_eq!(sessions.check(&started.secret), Some((started.view.id.clone(), "mom".to_string())));
+        assert_eq!(sessions.check(&started.secret), Some((started.view.id.clone(), "mom".to_string(), None)));
         assert!(sessions.end(&started.view.id).unwrap());
         assert_eq!(sessions.check(&started.secret), None);
         // Still ended after the box restarts.
@@ -291,11 +301,11 @@ mod tests {
     #[test]
     fn the_file_keeps_only_a_hash_and_survives_a_restart() {
         let file = scratch();
-        let started = Sessions::open(file.clone()).start("Laptop", "owner").unwrap();
+        let started = Sessions::open(file.clone()).start("Laptop", "owner", None).unwrap();
         let raw = std::fs::read_to_string(&file).unwrap();
         assert!(!raw.contains(&started.secret), "the session itself must not be written down");
         assert!(raw.contains(&sha256_hex(&started.secret)));
-        assert_eq!(Sessions::open(file.clone()).check(&started.secret), Some((started.view.id, "owner".to_string())));
+        assert_eq!(Sessions::open(file.clone()).check(&started.secret), Some((started.view.id, "owner".to_string(), None)));
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 
@@ -303,7 +313,7 @@ mod tests {
     fn guesses_and_the_wrong_shape_open_nothing() {
         let file = scratch();
         let sessions = Sessions::open(file.clone());
-        let started = sessions.start("Phone", "owner").unwrap();
+        let started = sessions.start("Phone", "owner", None).unwrap();
         let mut wrong = started.secret.clone();
         wrong.replace_range(0..1, if wrong.starts_with('0') { "1" } else { "0" });
         for bad in ["", "short", wrong.as_str(), &started.secret[..63], &format!("{}0", started.secret)] {
@@ -316,12 +326,12 @@ mod tests {
     fn signing_out_everywhere_keeps_only_the_device_asking() {
         let file = scratch();
         let sessions = Sessions::open(file.clone());
-        let me = sessions.start("This phone", "owner").unwrap();
-        let other = sessions.start("Old laptop", "owner").unwrap();
-        let third = sessions.start("Tablet", "mom").unwrap();
+        let me = sessions.start("This phone", "owner", None).unwrap();
+        let other = sessions.start("Old laptop", "owner", None).unwrap();
+        let third = sessions.start("Tablet", "mom", None).unwrap();
         assert_eq!(sessions.end_person("mom").unwrap(), vec![third.view.id.clone()]);
         assert!(sessions.check(&third.secret).is_none());
-        let third = sessions.start("Tablet", "mom").unwrap();
+        let third = sessions.start("Tablet", "mom", None).unwrap();
         let gone = sessions.end_all_but(Some(&me.view.id)).unwrap();
         assert_eq!(gone.len(), 2);
         assert!(sessions.check(&me.secret).is_some());
@@ -335,7 +345,7 @@ mod tests {
     #[test]
     fn an_idle_or_old_session_has_ended() {
         let now = now_ms();
-        let fresh = Stored { id: "a".into(), hash: "h".into(), person: "owner".into(), device: "d".into(), created: now, last_seen: now };
+        let fresh = Stored { id: "a".into(), hash: "h".into(), person: "owner".into(), space: String::new(), device: "d".into(), created: now, last_seen: now };
         assert!(alive(&fresh, now));
         let idle = Stored { last_seen: now - ms(IDLE) - 1, created: now - ms(IDLE) - 1, ..fresh.clone() };
         assert!(!alive(&idle, now));
@@ -350,6 +360,18 @@ mod tests {
     }
 
     #[test]
+    fn a_session_carries_its_persons_space_key_and_only_it_opens_it() {
+        let file = scratch();
+        let sessions = Sessions::open(file.clone());
+        let key = crate::space::random_key();
+        let started = sessions.start("Mom's iPhone", "mom", Some(&key)).unwrap();
+        assert_eq!(sessions.check(&started.secret).unwrap().2, Some(key));
+        let raw = std::fs::read(&file).unwrap();
+        assert!(!raw.windows(32).any(|w| w == key), "the space key is never written down as it is");
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn a_device_name_is_one_short_line() {
         assert_eq!(clean_device("  Pixel\n8\u{7}  "), "Pixel8");
         assert_eq!(clean_device(""), UNNAMED);
@@ -360,8 +382,8 @@ mod tests {
     fn the_list_never_shows_a_session_and_marks_the_one_asking() {
         let file = scratch();
         let sessions = Sessions::open(file.clone());
-        let a = sessions.start("A", "owner").unwrap();
-        let _b = sessions.start("B", "mom").unwrap();
+        let a = sessions.start("A", "owner", None).unwrap();
+        let _b = sessions.start("B", "mom", None).unwrap();
         let list = sessions.list(Some(&a.view.id));
         assert_eq!(list.len(), 2);
         assert_eq!(list.iter().filter(|s| s.current).count(), 1);

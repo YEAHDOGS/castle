@@ -32,6 +32,8 @@ pub const MAX_FILES: usize = 100_000;
 pub struct Item {
     pub path: PathBuf,
     pub host: bool,
+    /// The key of the encrypted space it is in, if it is in one.
+    pub key: Option<crate::space::Key>,
 }
 
 pub struct Link {
@@ -83,13 +85,13 @@ impl Downloads {
 /// Every file to put in the zip, with its name inside it: each item under its own name, a
 /// folder with everything in it. Symbolic links are skipped, and so is the vault's own
 /// folder. `allowed` says whether a file may be read (the computer's folder types).
-pub fn files_of(items: &[Item], meta_dir: &str, allowed: &dyn Fn(&Item) -> bool) -> Vec<(String, PathBuf, u64)> {
+pub fn files_of(items: &[Item], meta_dir: &str, allowed: &dyn Fn(&Item) -> bool) -> Vec<(String, PathBuf, u64, Option<crate::space::Key>)> {
     let mut out = Vec::new();
     let mut taken: HashMap<String, usize> = HashMap::new();
     for item in items {
         let base = item.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "files".into());
         let base = unique(&base, &mut taken);
-        walk(&item.path, &base, item.host, meta_dir, allowed, &mut out);
+        walk(&item.path, &base, item.host, item.key, meta_dir, allowed, &mut out);
         if out.len() >= MAX_FILES {
             out.truncate(MAX_FILES);
             break;
@@ -111,7 +113,7 @@ fn unique(name: &str, taken: &mut HashMap<String, usize>) -> String {
     }
 }
 
-fn walk(path: &Path, name: &str, host: bool, meta_dir: &str, allowed: &dyn Fn(&Item) -> bool, out: &mut Vec<(String, PathBuf, u64)>) {
+fn walk(path: &Path, name: &str, host: bool, key: Option<crate::space::Key>, meta_dir: &str, allowed: &dyn Fn(&Item) -> bool, out: &mut Vec<(String, PathBuf, u64, Option<crate::space::Key>)>) {
     if out.len() >= MAX_FILES {
         return;
     }
@@ -120,8 +122,8 @@ fn walk(path: &Path, name: &str, host: bool, meta_dir: &str, allowed: &dyn Fn(&I
         return;
     }
     if meta.is_file() {
-        if allowed(&Item { path: path.to_path_buf(), host }) {
-            out.push((name.to_string(), path.to_path_buf(), meta.len()));
+        if allowed(&Item { path: path.to_path_buf(), host, key }) {
+            out.push((name.to_string(), path.to_path_buf(), meta.len(), key));
         }
         return;
     }
@@ -136,7 +138,7 @@ fn walk(path: &Path, name: &str, host: bool, meta_dir: &str, allowed: &dyn Fn(&I
         if child == meta_dir {
             continue;
         }
-        walk(&entry.path(), &format!("{name}/{child}"), host, meta_dir, allowed, out);
+        walk(&entry.path(), &format!("{name}/{child}"), host, key, meta_dir, allowed, out);
     }
 }
 
@@ -166,7 +168,7 @@ impl Write for ChunkWriter {
 }
 
 /// A zip of `files`, written while it is sent.
-pub fn zip_body(files: Vec<(String, PathBuf, u64)>, pack: bool) -> Body {
+pub fn zip_body(files: Vec<(String, PathBuf, u64, Option<crate::space::Key>)>, pack: bool) -> Body {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(CHUNKS_AHEAD);
     tokio::task::spawn_blocking(move || {
         let sink = ChunkWriter { tx: tx.clone(), buf: Vec::with_capacity(CHUNK) };
@@ -178,14 +180,21 @@ pub fn zip_body(files: Vec<(String, PathBuf, u64)>, pack: bool) -> Body {
     Body::from_stream(stream)
 }
 
-fn write_zip<W: Write>(sink: W, files: &[(String, PathBuf, u64)], pack: bool) -> std::io::Result<()> {
+fn write_zip<W: Write>(sink: W, files: &[(String, PathBuf, u64, Option<crate::space::Key>)], pack: bool) -> std::io::Result<()> {
     use zip::write::SimpleFileOptions;
     let to_io = |e: zip::result::ZipError| std::io::Error::other(e.to_string());
     let mut zip = zip::ZipWriter::new_stream(sink);
     let method = if pack { zip::CompressionMethod::Deflated } else { zip::CompressionMethod::Stored };
     let mut buf = vec![0u8; CHUNK];
-    for (name, path, size) in files {
-        let Ok(mut file) = std::fs::File::open(path) else { continue }; // gone since the list was made
+    for (name, path, size, key) in files {
+        let Ok(raw) = std::fs::File::open(path) else { continue }; // gone since the list was made
+        let mut file: Box<dyn Read> = match key.filter(|_| crate::space::is_sealed_file(path)) {
+            Some(key) => match crate::space::Opener::new(raw, &key) {
+                Ok(opener) => Box::new(opener),
+                Err(_) => continue,
+            },
+            None => Box::new(raw),
+        };
         let options = SimpleFileOptions::default().compression_method(method).large_file(*size >= u32::MAX as u64);
         zip.start_file(name.as_str(), options).map_err(to_io)?;
         loop {
@@ -225,9 +234,9 @@ mod tests {
         std::fs::write(dir.join("Trip/day 1/b.jpg"), b"bb").unwrap();
         std::fs::write(dir.join("Trip/.castle/token"), b"secret").unwrap();
         std::fs::write(dir.join("note.txt"), b"n").unwrap();
-        let items = vec![Item { path: dir.join("Trip"), host: false }, Item { path: dir.join("note.txt"), host: false }];
+        let items = vec![Item { path: dir.join("Trip"), host: false, key: None }, Item { path: dir.join("note.txt"), host: false, key: None }];
         let files = files_of(&items, ".castle", &|_| true);
-        let names: Vec<&str> = files.iter().map(|(n, _, _)| n.as_str()).collect();
+        let names: Vec<&str> = files.iter().map(|(n, _, _, _)| n.as_str()).collect();
         assert_eq!(names, ["Trip/a.jpg", "Trip/day 1/b.jpg", "note.txt"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -237,7 +246,7 @@ mod tests {
         let dir = scratch();
         std::fs::write(dir.join("ok.txt"), b"1").unwrap();
         std::fs::write(dir.join("secret.txt"), b"2").unwrap();
-        let items = vec![Item { path: dir.clone(), host: true }];
+        let items = vec![Item { path: dir.clone(), host: true, key: None }];
         let files = files_of(&items, ".castle", &|i| !i.path.ends_with("secret.txt"));
         assert_eq!(files.len(), 1);
         assert!(files[0].0.ends_with("/ok.txt"));
@@ -249,7 +258,7 @@ mod tests {
         let dir = scratch();
         std::fs::write(dir.join("a.txt"), b"hello").unwrap();
         std::fs::write(dir.join("b.bin"), vec![7u8; 300_000]).unwrap();
-        let files = vec![("x/a.txt".to_string(), dir.join("a.txt"), 5), ("x/b.bin".to_string(), dir.join("b.bin"), 300_000)];
+        let files = vec![("x/a.txt".to_string(), dir.join("a.txt"), 5, None), ("x/b.bin".to_string(), dir.join("b.bin"), 300_000, None)];
         for pack in [false, true] {
             let mut out = Vec::new();
             write_zip(&mut out, &files, pack).unwrap();
