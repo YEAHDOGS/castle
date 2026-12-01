@@ -19,17 +19,22 @@ says what still needs a test.
 | 8 | JWT algorithm confusion | Not here yet: no JWTs. Sessions are random secrets kept as SHA-256 on the box. | `sessions.rs` | |
 | 9 | Request smuggling | Two servers in a row on the way in: `tailscale serve` or the tunnel's door (Go `httputil`), then castled (hyper). Both are mainstream parsers; whether they agree on CL+TE is not proven yet. | hyper, `tunnel/proxy.go` | needed: CL+TE probes at the box and the door |
 | 10 | Cache poisoning | Box answers carry `no-store`; castle.dogs.red is a static site with no per-request pages. | `main.rs` `harden` | needed: hostile X-Forwarded-Host, then a clean fetch |
-| 11 | Spoofed IP header | Pass: castled never reads X-Forwarded-For or X-Real-IP. The one use of an address (Steam cache counts) is the socket's own peer. | `steam.rs` `serve` | needed: forged header changes nothing (cheap) |
+| 11 | Spoofed IP header | Pass: castled never reads X-Forwarded-For or X-Real-IP. The one use of an address (Steam cache counts) is the socket's own peer. | `steam.rs` `serve` | tested: `a_forged_address_header_is_not_believed` |
 | 12 | Views that skip per-person rules | Not here yet: one owner, no per-person rows. Comes with People first. | | needed with People first |
 | 13 | Predictable tokens | Pass: box token, sessions, download and play tickets, presence keys, AI keys all come from the operating system's random source (`getrandom`). `Math.random` in the app only shuffles music and makes item ids, never a secret. | `main.rs`, `sessions.rs`, `download.rs`, `theater.rs`, `presence.rs` `random_hex` | |
 | 14 | Timing attacks | Pass: the box token and presence keys are compared in constant time (`subtle`). A session is found by the SHA-256 of what was sent, so its time says nothing about the secret. | `main.rs` auth, `presence.rs`, `sessions.rs` | needed: response time sanity check |
-| 15 | Padding oracle | The vault lock uses AES-256-CBC with HMAC-SHA256 over the ciphertext and checks the HMAC before decrypting, so a tampered file gets one error and no oracle. Moving to AES-GCM is optional. | `os/tools/castle/vault/vault_lock.py` | needed: tampered file gives the one generic error |
-| 16 | Prototype pollution | App: no deep merge of input found. To check: every `JSON.parse` that is spread into an object. | | needed |
+| 15 | Padding oracle | The vault lock uses AES-256-CBC with HMAC-SHA256 over the ciphertext and checks the HMAC before decrypting, so a tampered file gets one error and no oracle. Moving to AES-GCM is optional. | `os/tools/castle/vault/vault_lock.py` | tested: `test_vault_lock.py` (every byte of the last two blocks, cut or grown files, wrong key: one error, nothing decrypted) |
+| 16 | Prototype pollution | Pass: the app has no deep merge and no merge library. Its 11 `JSON.parse` calls read its own storage, a copy of a contact, a node list kept in a Map, or a music catalog that is rebuilt field by field. Spreads and `Object.assign` copy one level, so a `__proto__` key can only reach the one object it lands in. castled parses JSON in Rust (serde): no prototypes. | `catalog.js` `parseCatalog` | tested: `app/src/lib/prototype.test.js` |
 | 17 | Template injection | Not here yet: no template engine on the box. The app renders text through Svelte, which escapes it. | | |
 | 18 | XML external entities | Pass: quick-xml never fetches external entities or expands custom ones. The bucket listing drops them; the SMS backup import keeps them as plain text. | `bucket.rs`, `comms.rs` | tested: `*_with_its_own_entities_reads_no_file_and_does_not_grow` |
 | 19 | WebSocket hijack | Not here yet: castled has no WebSocket. The tunnel passes upgrades and now forwards Origin, so the box can refuse a foreign page when one is added. | `tunnel/proxy.go` | needed with the first WebSocket (VM screens) |
 | 20 | Unicode look-alike accounts | Not here yet: no accounts by name. Comes with People first. | | needed with People first |
 
 ## Found while checking
+
+- The vault's HMAC covers the ciphertext but not its header. A changed IV is still refused (the
+  tarball hash catches it after decrypting), and cannot work as a padding oracle, since the IV only
+  touches the first block. Covering the header too would need a new file format: worth doing with
+  the move to AES-GCM, not alone.
 
 - `os/tools/castle/vault/__pycache__/` holds compiled Python files in git. Harmless, but they should not be there.
