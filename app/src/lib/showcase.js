@@ -58,6 +58,9 @@ const READS = new Set([
   'phoenixStatus', 'phoenixDevices', 'phoenixScan', 'phoenixSetup', 'phoenixChoco', 'phoenixScript',
   // AI
   'aiStatus',
+  // Wallet (a reveal shows a made-up secret; nothing is saved)
+  'walletOverview', 'walletItems', 'walletItem', 'walletReveal', 'walletMoney', 'walletTransactions', 'walletBalances', 'walletRules',
+  'walletReceipts', 'walletCoupons', 'walletFile', 'walletImportPreview',
 ]);
 
 let notify = () => {};

@@ -1674,6 +1674,50 @@ export class HttpAdapter extends StorageAdapter {
     return items.filter((n) => n.kind === 'folder' && !n.hidden).map((n) => ({ path: hostPath(n.id), name: n.name }));
   }
 
+  // ---- Wallet: the signed-in person's own cards, keys, money and receipts (castled/src/wallet.rs) ----
+  // Only ids and months go in addresses: names, numbers and search words travel in bodies.
+
+  async walletOverview() { return (await this.call('/wallet')).json(); }
+  async walletItems() { return (await this.call('/wallet/items')).json(); }
+  async walletItem(id) { return (await this.call(`/wallet/item?id=${encodeURIComponent(id)}`)).json(); }
+  async walletSave(item) { return (await this.post('/wallet/item/save', item)).json(); }
+  async walletDelete(id) { await this.post('/wallet/item/delete', { id }); }
+  /** One secret field of one item or coupon: { value }. */
+  async walletReveal(id, field) { return (await this.post('/wallet/reveal', { id, field })).json(); }
+  async walletMoney(month = '') { return (await this.call(`/wallet/money${month ? `?month=${encodeURIComponent(month)}` : ''}`)).json(); }
+  async walletTransactions(account = '', month = '') {
+    return (await this.call(`/wallet/transactions?account=${encodeURIComponent(account)}&month=${encodeURIComponent(month)}`)).json();
+  }
+  async walletAccountSave(account) { return (await this.post('/wallet/account/save', account)).json(); }
+  async walletAccountDelete(id) { await this.post('/wallet/account/delete', { id }); }
+  async walletBalances(account) { return (await this.call(`/wallet/balances?account=${encodeURIComponent(account)}`)).json(); }
+  async walletBalanceAdd(account, date, amount) { return (await this.post('/wallet/balance/add', { account, date, amount })).json(); }
+  async walletBalanceDelete(id) { await this.post('/wallet/balance/delete', { id }); }
+  async walletImportPreview(account, text) { return (await this.post('/wallet/import/preview', { account, text })).json(); }
+  async walletImport(account, text, mapping = null) { return (await this.post('/wallet/import', { account, text, mapping })).json(); }
+  async walletCategory(id, category, all = false) { return (await this.post('/wallet/txn/category', { id, category, all })).json(); }
+  async walletRules() { return (await this.call('/wallet/rules')).json(); }
+  async walletRulesSave(rules) { return (await this.post('/wallet/rules', { rules })).json(); }
+  async walletDismiss(key, undo = false) { await this.post('/wallet/subscription/dismiss', { key, undo }); }
+  async walletReceipts() { return (await this.call('/wallet/receipts')).json(); }
+  async walletReceiptSave(receipt) { return (await this.post('/wallet/receipt/save', receipt)).json(); }
+  async walletReceiptDelete(id) { await this.post('/wallet/receipt/delete', { id }); }
+  async walletReceiptLink(id, txn) { return (await this.post('/wallet/receipt/link', { id, txn })).json(); }
+  async walletCoupons() { return (await this.call('/wallet/coupons')).json(); }
+  async walletCouponSave(coupon) { return (await this.post('/wallet/coupon/save', coupon)).json(); }
+  async walletCouponDelete(id) { await this.post('/wallet/coupon/delete', { id }); }
+  /** A receipt's or coupon's picture or PDF, kept encrypted on the box. */
+  async walletFileUpload(owner, file) {
+    const res = await this.call(`/wallet/file?for=${encodeURIComponent(owner)}`, { method: 'PUT', headers: { 'Content-Type': file.type || 'application/octet-stream' }, body: file });
+    return res.json();
+  }
+  /** An address for a receipt's or coupon's file. Not kept: the caller revokes it when it is done. */
+  async walletFile(owner) {
+    const blob = await (await this.call(`/wallet/file?for=${encodeURIComponent(owner)}`)).blob();
+    return URL.createObjectURL(blob);
+  }
+  async walletFileDelete(owner) { await this.post('/wallet/file/delete', { for: owner }); }
+
   dispose() {
     for (const url of this.thumbs.values()) URL.revokeObjectURL(url);
     for (const url of this.art.values()) if (url) URL.revokeObjectURL(url);
