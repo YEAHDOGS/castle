@@ -78,6 +78,8 @@ export const SETTINGS = [
   { id: 'network.speedTestDaily', group: 'network', where: 'box', type: 'toggle', default: false, label: 'Run a speed test every day', help: 'Builds a record of what the connection actually delivers.' },
   { id: 'network.livePollSeconds', group: 'network', where: 'device', type: 'choice', default: 2, live: true, label: 'Update live traffic every', help: 'How often the Network screen re-reads the box\'s counters.', options: [choice(1, '1 s'), choice(2, '2 s'), choice(5, '5 s')] },
 
+  { id: 'changes.folders', group: 'storage', where: 'box', type: 'text', default: '', live: true, label: 'Watch for changes', help: 'Folders on the box to compare every night, separated by ";". Empty watches the vault and every drive it may live on. Security > What changed shows the reports.', placeholder: '/srv/castle/drives/bigship; /srv/castle/drives/data' },
+
   // ---- look and feel ----
   { id: 'look.motion', group: 'look', where: 'device', type: 'choice', default: 'full', live: true, label: 'Motion', help: 'Reduced turns off animations and transitions.', options: [choice('full', 'Full'), choice('reduced', 'Reduced')] },
   { id: 'look.startSection', group: 'look', where: 'device', type: 'choice', default: 'last', live: true, label: 'Open Castle in', help: 'The section shown when the app starts.', options: [choice('last', 'Where I left off'), choice('storage', 'Storage'), choice('ai', 'AI'), choice('arcade', 'Arcade'), choice('theater', 'Theater'), choice('comms', 'Comms'), choice('contacts', 'Contacts'), choice('links', 'Links'), choice('clones', 'Automation Stable'), choice('network', 'Network')] },

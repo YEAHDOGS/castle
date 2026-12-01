@@ -44,7 +44,7 @@ const READS = new Set([
   'theater', 'theaterItems', 'theaterArt', 'theaterDetails', 'theaterPlay', 'theaterFolders',
   // Network, the box, Settings and Security
   'network', 'networkProvider', 'deviceLinkTest', 'system', 'settings', 'boxInfo', 'storagePlaces',
-  'security', 'securityLog', 'securityVerify', 'securityAudits', 'record', 'sessions',
+  'security', 'securityLog', 'securityVerify', 'securityAudits', 'record', 'sessions', 'changes',
   // Presence (radar nodes) and the spec card
   'presence', 'specs',
   // Contacts and Comms (exporting a .vcf is a download of a real file, so it is refused)

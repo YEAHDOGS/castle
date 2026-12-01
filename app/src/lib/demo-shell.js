@@ -814,6 +814,24 @@ export class DemoSecurity {
     ];
   }
 
+  /** What changed on the pretend drives, last night and the night before. */
+  async changes() {
+    const now = Date.now();
+    const item = (kind, path, ago, size) => ({ kind, path, size, modified: now - ago });
+    return {
+      folders: ['/srv/castle/drives/bigship', '/srv/castle/drives/data'],
+      running: false,
+      reports: [
+        { at: now - 5 * HOUR, folder: '/srv/castle/drives/data', first: false, files: 18_402, added: 3, removed: 1, changed: 1, items: [item('added', 'Castle/Photos/2026/beach-04.jpg', 9 * HOUR, 4_210_000), item('added', 'Castle/Photos/2026/beach-03.jpg', 9 * HOUR, 3_980_000), item('changed', 'Castle/Notes/groceries.txt', 20 * HOUR, 312), item('added', 'Open/flyer.pdf', 22 * HOUR, 880_000), item('removed', 'Open/old-flyer.pdf', 30 * DAY, 640_000)] },
+        { at: now - 29 * HOUR, folder: '/srv/castle/drives/bigship', first: false, files: 290_664, added: 0, removed: 0, changed: 2, items: [item('changed', 'LifeData/Taxes/2025.xlsx', 33 * HOUR, 48_000), item('changed', 'SHARE/readme.txt', 40 * HOUR, 900)] },
+      ],
+    };
+  }
+
+  async changesCheck() {
+    return { running: true };
+  }
+
   /** The devices signed in to the pretend box. */
   async sessions() {
     return this.devices.map((d) => ({ ...d, ends: Math.min(d.lastSeen + 30 * DAY, d.created + 180 * DAY) }));

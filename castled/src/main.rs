@@ -17,6 +17,7 @@
 mod ai;
 mod arcade;
 mod bucket;
+mod changes;
 mod clones;
 mod comms;
 mod contacts;
@@ -106,6 +107,8 @@ struct AppState {
     sessions: sessions::Sessions,
     /// Download links: files and zips a browser saves by itself (see download.rs).
     downloads: download::Downloads,
+    /// What changed in the watched folders, day by day (see changes.rs).
+    changes: changes::Changes,
     stars: Mutex<BTreeSet<String>>,
     /// Set when the daemon was started with --clonewars, or when Clones was turned on later.
     clones: RwLock<Option<Arc<clones::Clones>>>,
@@ -1308,6 +1311,68 @@ const THEATER_RESCAN: std::time::Duration = std::time::Duration::from_secs(60 * 
 const OPENSUBTITLES_SETTING: &str = "theater.opensubtitlesKey";
 /// The Ollama DOGS AI chats through, which it then uses in every copy on this computer.
 const OLLAMA_SETTING: &str = "ai.ollamaUrl";
+
+// ---------------------------------------------------------------------------------------
+// What changed: the watched folders, compared day by day (see changes.rs)
+// ---------------------------------------------------------------------------------------
+
+/// Folders to watch, separated by ";", from Settings; empty watches the vault and every
+/// place the vault may live in (the box's drives).
+const CHANGES_SETTING: &str = "changes.folders";
+/// The hour of the night the daily look runs, on the box's own clock.
+const CHANGES_HOUR: u32 = 4;
+
+fn watched_folders(st: &AppState) -> Vec<PathBuf> {
+    let named: Vec<PathBuf> = read_settings(&st.root)
+        .get(CHANGES_SETTING)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if !named.is_empty() {
+        return named;
+    }
+    let mut folders: Vec<PathBuf> = Vec::new();
+    if let Some(places) = &st.places {
+        if let Ok(entries) = std::fs::read_dir(&places.places) {
+            let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            dirs.sort();
+            folders.extend(dirs);
+        }
+    }
+    // The vault, unless a place being watched already holds it.
+    if !folders.iter().any(|f| st.root.starts_with(f)) {
+        folders.push(plain_path(&st.root));
+    }
+    folders
+}
+
+async fn changes_overview(State(st): State<Shared>) -> ApiResult<Json<changes::Overview>> {
+    let folders = watched_folders(&st);
+    Ok(Json(st.changes.overview(&folders)))
+}
+
+/// Looks now rather than at night. Answers at once; the look runs in the background.
+async fn changes_check(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    std::thread::spawn(move || {
+        let folders = watched_folders(&st);
+        st.changes.run(&folders, META_DIR);
+    });
+    Ok(Json(serde_json::json!({ "running": true })))
+}
+
+/// How long until the next daily look.
+fn until_changes_hour() -> std::time::Duration {
+    use chrono::{Local, Timelike};
+    let now = Local::now();
+    let seconds_now = now.num_seconds_from_midnight() as i64;
+    let target = (CHANGES_HOUR * 3600) as i64;
+    let wait = if seconds_now < target { target - seconds_now } else { 24 * 3600 - seconds_now + target };
+    std::time::Duration::from_secs(wait.max(60) as u64)
+}
 
 fn ollama_setting(root: &Path) -> Option<String> {
     read_settings(root).get(OLLAMA_SETTING).and_then(|v| v.as_str()).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string)
@@ -3397,6 +3462,8 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/sessions/end", post(sessions_end))
         .route("/download", post(download_link))
         .route("/convert", post(convert_start))
+        .route("/changes", get(changes_overview))
+        .route("/changes/check", post(changes_check))
         .route("/link/down", get(link_down))
         .route("/link/up", post(link_up).layer(DefaultBodyLimit::disable()))
         .route("/security/audits", get(security_audits))
@@ -3504,6 +3571,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         security,
         sessions: sessions::Sessions::open(root.join(META_DIR).join("sessions.json")),
         downloads: download::Downloads::default(),
+        changes: changes::Changes::open(root.join(META_DIR).join("changes")),
         stars: Mutex::new(stars),
         clones: RwLock::new(clones.map(|c| running_clones(c, addr.port()))),
         arcade: RwLock::new(arcade.map(Arc::new)),
@@ -3613,6 +3681,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(msg) = ai_state.ai.start(ollama_setting(&ai_state.root).as_deref()) {
                 eprintln!("[castled] {msg}");
             }
+        }
+    });
+
+    // What changed in the watched folders: looked at once a night, never during the day.
+    let watcher_of_changes = state.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(until_changes_hour()).await;
+            let state = watcher_of_changes.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let folders = watched_folders(&state);
+                state.changes.run(&folders, META_DIR);
+            })
+            .await;
         }
     });
 

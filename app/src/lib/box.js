@@ -976,6 +976,18 @@ export class HttpAdapter extends StorageAdapter {
     return token;
   }
 
+  // ---- What changed in the watched folders (castled/src/changes.rs) ----
+
+  /** { folders, running, reports: [{ at, folder, first, files, added, removed, changed, items }] } */
+  async changes() {
+    return (await this.call('/changes')).json();
+  }
+
+  /** Looks now instead of tonight; the look runs in the background. */
+  async changesCheck() {
+    return (await this.call('/changes/check', { method: 'POST' })).json();
+  }
+
   // ---- Sessions: the devices signed in to this box (castled/src/sessions.rs) ----
 
   /** [{ id, device, created, lastSeen, ends, current }], the one used most recently first. */

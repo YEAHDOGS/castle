@@ -6,7 +6,7 @@
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
   import { ask } from '../../lib/ask.svelte.js';
-  import { ShieldCheck, ScrollText, KeyRound, ScanSearch, Hammer, Check, TriangleAlert, Minus, CircleHelp, RefreshCw, Play, Link2, Radar, MonitorSmartphone, LogOut } from '@lucide/svelte';
+  import { ShieldCheck, ScrollText, KeyRound, ScanSearch, Hammer, Check, TriangleAlert, Minus, CircleHelp, RefreshCw, Play, Link2, Radar, MonitorSmartphone, LogOut, History } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { itemIn, viewIn } from '../../lib/motion.js';
@@ -19,6 +19,7 @@
   const VIEWS = [
     { id: 'overview', label: 'Overview', icon: ShieldCheck },
     { id: 'activity', label: 'Activity record', icon: ScrollText },
+    { id: 'changes', label: 'What changed', icon: History },
     { id: 'access', label: 'Access', icon: KeyRound },
     { id: 'audits', label: 'Audits', icon: ScanSearch },
     { id: 'presence', label: 'Presence', icon: Radar, wip: true },
@@ -77,7 +78,10 @@
   let devices = $state(null); // the devices signed in to the box, or null until read (or a box without sessions)
   let newToken = $state(''); // the token just made, shown once so another device can connect with it
   let signingOut = $state(''); // id of the device being signed out, or 'others'
-  let currentToken = $state(''); // the box token in use now: a device with a session needs it to replace it
+  let currentToken = $state('');
+  let changes = $state(null); // { folders, running, reports } from the box, or null (a box without it)
+  let openReport = $state(null); // `${at}:${folder}` of the report whose list is open
+  const KIND_TONE = { added: 'text-live', removed: 'text-red-400', changed: 'text-chiral' }; // the box token in use now: a device with a session needs it to replace it
 
   const source = $derived(shell.securitySource);
   const allowed = $derived(shell.user.role === ADMIN);
@@ -113,6 +117,7 @@
         from.securityLog(LOG_LIMIT),
         from.sessions ? from.sessions().catch(() => null) : null,
       ]);
+      if (from.changes) from.changes().then((c) => (changes = c)).catch(() => (changes = null));
       overview = nextOverview;
       entries = nextEntries;
       devices = nextDevices;
@@ -147,6 +152,16 @@
       store.toast(err?.message || 'Could not replace the token');
     } finally {
       rotating = false;
+    }
+  }
+
+  async function checkChangesNow() {
+    try {
+      await source.changesCheck();
+      changes = { ...(changes || { reports: [], folders: [] }), running: true };
+      store.toast('Looking now. A big drive takes a few minutes; the report appears here.');
+    } catch (err) {
+      store.toast(err?.message || 'Could not start the look');
     }
   }
 
@@ -380,6 +395,65 @@
             Refused calls are counted since the box last started. There are no per-person accounts yet: every device signed in can do
             everything the token can, except sign another device in.
           </p>
+        {:else if view === 'changes'}
+          {#if !changes}
+            <Notice icon={History} title="NOT ON THIS BOX YET">This box is older than What changed. Update it to see what changed on its drives, night by night.</Notice>
+          {:else}
+            <div class="glass flex flex-wrap items-start gap-3 p-4">
+              <div class="min-w-[14rem] flex-1">
+                <h2 class="text-[15px] font-bold text-white">Every night at 4, the box compares its drives with the night before</h2>
+                <p class="mt-1 max-w-2xl text-[13px] leading-relaxed text-text-dim">
+                  It lists every file's name, size and last change, without reading any file, and says what was added, removed or changed.
+                  Going back to how a file was needs a kept copy of it, which the box does not make yet.
+                </p>
+                <p class="micro mt-2 break-all text-text-faint">WATCHING {changes.folders.join(' · ').toUpperCase() || 'NOTHING'}</p>
+              </div>
+              <button
+                disabled={changes.running}
+                onclick={checkChangesNow}
+                class="expo t-hover micro flex h-10 shrink-0 items-center gap-2 border border-chiral/60 px-4 font-bold text-chiral transition-colors hover:bg-chiral hover:text-black disabled:opacity-50"
+              >
+                <RefreshCw class="h-4 w-4 {changes.running ? 'animate-spin' : ''}" /> {changes.running ? 'LOOKING' : 'LOOK NOW'}
+              </button>
+            </div>
+            {#if !changes.reports.length}
+              <p class="mt-4 text-[13px] text-text-dim">No report yet. The first look only writes down what is there; the next one says what changed.</p>
+            {/if}
+            <ul class="mt-3 space-y-2">
+              {#each changes.reports as report (`${report.at}:${report.folder}`)}
+                {@const key = `${report.at}:${report.folder}`}
+                <li class="border border-hairline bg-white/[0.02]">
+                  <button class="flex w-full flex-wrap items-center gap-x-4 gap-y-1 p-3 text-left" onclick={() => (openReport = openReport === key ? null : key)} aria-expanded={openReport === key}>
+                    <span class="text-[13px] font-semibold text-white">{when(report.at)}</span>
+                    <span class="micro min-w-0 flex-1 truncate text-text-faint">{report.folder}</span>
+                    {#if report.first}
+                      <span class="micro text-bridge">FIRST LOOK · {report.files.toLocaleString()} FILES WRITTEN DOWN</span>
+                    {:else}
+                      <span class="micro text-live">+{report.added}</span>
+                      <span class="micro text-red-400">−{report.removed}</span>
+                      <span class="micro text-chiral">~{report.changed}</span>
+                    {/if}
+                  </button>
+                  {#if openReport === key && report.items.length}
+                    <table class="w-full border-t border-hairline-faint text-left text-[12px]">
+                      <tbody>
+                        {#each report.items as item (item.kind + item.path)}
+                          <tr class="border-b border-hairline-faint last:border-0">
+                            <td class="micro w-20 px-3 py-1.5 {KIND_TONE[item.kind] || 'text-white'}">{item.kind.toUpperCase()}</td>
+                            <td class="break-all py-1.5 pr-3 text-white">{item.path}</td>
+                            <td class="whitespace-nowrap py-1.5 pr-3 text-right text-text-faint">{when(item.modified)}</td>
+                          </tr>
+                        {/each}
+                      </tbody>
+                    </table>
+                    {#if report.added + report.removed + report.changed > report.items.length}
+                      <p class="micro px-3 py-2 text-text-faint">SHOWING THE {report.items.length} MOST RECENT OF {report.added + report.removed + report.changed}</p>
+                    {/if}
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
         {:else if view === 'audits'}
           {#if audits && !audits.available}
             <div class="glass mb-3 flex gap-3 p-4">
