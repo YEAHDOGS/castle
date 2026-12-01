@@ -47,7 +47,7 @@ export function stepHtml(text) {
 
 /** Classes for Markdown from stepHtml, in the app's look. */
 export const PROSE =
-  'text-[14px] leading-relaxed text-text-dim [&_a]:text-bridge [&_a]:underline [&_code]:font-mono [&_code]:text-[12.5px] [&_code]:text-white [&_li]:mt-1 [&_ol]:list-decimal [&_ol]:pl-5 [&_p+p]:mt-2 [&_p+ul]:mt-2 [&_p+ol]:mt-2 [&_ul+p]:mt-2 [&_ol+p]:mt-2 [&_strong]:font-semibold [&_strong]:text-white [&_ul]:list-disc [&_ul]:pl-5';
+  'text-[14px] leading-relaxed text-text-dim [&_a]:text-bridge [&_a]:underline [&_code]:font-mono [&_code]:text-[12.5px] [&_code]:text-white [&_li]:mt-1 [&_ol]:list-decimal [&_ol]:pl-5 [&_p+p]:mt-2 [&_p+ul]:mt-2 [&_p+ol]:mt-2 [&_ul+p]:mt-2 [&_ol+p]:mt-2 [&_strong]:font-semibold [&_strong]:text-white [&_ul]:list-disc [&_ul]:pl-5 [&_pre]:my-2 [&_pre]:overflow-x-auto [&_pre]:border [&_pre]:border-hairline [&_pre]:bg-black/40 [&_pre]:p-3 [&_pre_code]:text-[12px]';
 
 /** "3 min ago", "2 h ago", or a date. */
 export function ago(ms) {

@@ -10,6 +10,7 @@ import androidClean from '../../../castled/deployments/android-clean.json';
 import androidUnlockCheck from '../../../castled/deployments/android-unlock-check.json';
 import androidNewSystem from '../../../castled/deployments/android-new-system.json';
 import windowsPhoenix from '../../../castled/deployments/windows-phoenix.json';
+import windowsEmergency from '../../../castled/deployments/windows-emergency.json';
 import androidBringBack from '../../../castled/deployments/android-bring-back.json';
 import { carefulByCatalog } from './deploy-ui.js';
 
@@ -81,7 +82,7 @@ function normalise(d, builtin) {
   return { id: d.id || '', name: d.name.trim(), purpose: d.purpose || '', target: d.target || '', requires: d.requires || '', builtin, steps };
 }
 
-const BUILT_IN = [androidClean, androidUnlockCheck, androidNewSystem, windowsPhoenix, androidBringBack].map((d) => normalise(d, true));
+const BUILT_IN = [androidClean, androidUnlockCheck, androidNewSystem, windowsPhoenix, windowsEmergency, androidBringBack].map((d) => normalise(d, true));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const now = () => Date.now();

@@ -1,0 +1,173 @@
+{
+  "id": "windows-emergency",
+  "name": "Back up, wipe and reinstall a PC you think is infected",
+  "purpose": "Phoenix's emergency runbook, step by step, from one Phoenix USB: prepare on a clean machine, look at the suspect disk without starting it, image it and check the image, quarantine it, wipe the disk the right way for its type, then reinstall and restore only your files. Nothing is wiped before a checked image exists. The steps run on the PC; this keeps track of where you are.",
+  "target": "pc",
+  "steps": [
+    {
+      "id": "media",
+      "kind": "person",
+      "title": "Gather the media, on a clean machine",
+      "text": "Everything until the analyse step happens on a machine you trust, never the suspect one.\n\n1. A USB stick of **64 GB or more** for the Phoenix USB (128 GB leaves room for caches).\n2. An external USB drive **at least as big as the suspect PC's disk**: the full image goes there.\n3. A second place for a data-only backup (another drive, or a folder on the external one).\n4. Optional: a spare stick for backup recovery media and installers.",
+      "warning": "Installing Ventoy on the stick wipes it. Copy off anything on it first."
+    },
+    {
+      "id": "isos",
+      "kind": "person",
+      "title": "Download the boot images and check them",
+      "text": "From the clean machine download: **Windows 11** (Microsoft), **Rescuezilla** 64-bit (2.6 or newer, for Secure Boot), **SystemRescue** (analyse), **ShredOS** (wipe).\n\nCheck each with Phoenix's checker before it touches the stick:\n\n```\n.\\scripts\\checksum\\check.ps1 -Path .\\Win11_x64.iso\n```\n\nor on Linux `./scripts/checksum/check.sh <iso> --out iso-manifest.csv`. Match the result with the hash the source publishes (the checker gives SHA-256).",
+      "warning": "Never skip the check: a tampered boot image defeats the whole runbook."
+    },
+    {
+      "id": "usb",
+      "kind": "person",
+      "title": "Build the Phoenix USB and try it once",
+      "text": "1. Install **Ventoy** on the stick.\n2. Run Phoenix's stager: `scripts\\tools\\Build-PhoenixUsb.ps1 -UsbDrive E: -IsoDir .\\iso-staging -ComputerName <name> -Username <user>` (or `Build-PhoenixUsb.sh` on Linux). It copies the images with hash checks, writes the Analyze / Backup / Nuke / Reinstall menu and the answer file, and stops if anything is missing.\n3. Put drivers the PC needs (network, storage) in `phoenix\\$WinPEDriver$` on the stick.\n4. Boot the stick on the **clean** machine once: the menu shows its entries and SystemRescue reaches its desktop. The first time, Secure Boot shows a blue key screen: **enroll the key**. Then shut down without imaging anything.",
+      "warning": "The stick carries install passwords that can be read back. Keep it on you, and never leave it in a machine."
+    },
+    {
+      "id": "veeam",
+      "kind": "person",
+      "title": "Put the backup agent installer on a USB",
+      "text": "Download the free **Veeam Agent for Microsoft Windows** installer on the clean machine and copy it to a USB, so it can be installed offline after the reinstall. (On the fresh install `winget install -e --id Veeam.VeeamAgent` also works.)\n\nNot Macrium Reflect Free (discontinued), and not Time Freeze (it rolls back on restart; it is not a backup)."
+    },
+    {
+      "id": "bitlocker",
+      "kind": "person",
+      "title": "BitLocker: save the recovery key first",
+      "text": "An image of an encrypted disk is useless without its recovery key.\n\nIf the suspect PC uses BitLocker: unplug Ethernet, turn Wi-Fi off, start its Windows **once**, and run\n\n```\nmanage-bde -protectors -get C:\n```\n\nWrite the 48-digit key on paper or a USB, then shut it down.\n\nNo BitLocker: skip this, and never start the suspect Windows again.",
+      "warning": "This is the only time the suspect Windows is started, fully offline.",
+      "ask": "BitLocker on, and the key saved? Or no BitLocker?"
+    },
+    {
+      "id": "accounts",
+      "kind": "person",
+      "title": "Write down what the fresh install will need",
+      "text": "Account passwords, the Wi-Fi password, licence keys: everything the fresh install will ask for. Write them down offline. The passwords on the Phoenix USB are throwaway: you change them right after the reinstall."
+    },
+    {
+      "id": "symptoms",
+      "kind": "person",
+      "title": "Write down what made you suspect it",
+      "text": "Pop-ups, unknown devices on your accounts, strange programs, slowness, network activity: with dates. This is the record of why, and the only one left if the disk is wiped.",
+      "ask": "What made you suspect it, and since when?"
+    },
+    {
+      "id": "analyse",
+      "kind": "person",
+      "title": "Boot ANALYZE (SystemRescue) and look",
+      "text": "Start the suspect PC from the Phoenix USB (one-time boot menu: F12, F9, Esc or Del depending on the maker) and pick **[1] ANALYZE: SystemRescue**. You get a Linux desktop with a file manager and disk tools to look at the disk without running anything on it.\n\nOptional: a bootable virus scanner (Windows Defender Offline, Kaspersky Rescue Disk, ESET SysRescue Live) dropped into `ISOs/` on the stick shows up in the menu with no rebuild.",
+      "warning": "Do not start Windows."
+    },
+    {
+      "id": "decide",
+      "kind": "person",
+      "title": "Decide: clean it or wipe it",
+      "text": "If you cannot name the infection and remove it with confidence, **wipe**. Targeted malware does not announce itself, and the backup coming next keeps everything, so wiping costs only time.\n\nList what must survive the wipe (licence keys, SSH keys, authenticator exports, project folders) and where the data backup will catch each.",
+      "ask": "Clean or wipe? And what must survive?"
+    },
+    {
+      "id": "air-gap",
+      "kind": "person",
+      "title": "Cut the PC off and go through the checklist",
+      "text": "Ethernet out, Wi-Fi off (or the radio off in the firmware). The PC talks to nothing in this phase, not even Castle. Image only to the drive plugged straight into it.\n\nSay these out loud before imaging or wiping:\n\n- Read the disk list with your own eyes: model, serial, size, bus. Match the serial to the drive's label or the firmware's storage page.\n- The boot USB is never the target. If the target looks like a USB stick, you picked the wrong disk.\n- Typed confirmations are exact: serial and model as printed, on a real keyboard.\n- Image before wipe, always.",
+      "warning": "Never image over the network from the suspect PC."
+    },
+    {
+      "id": "image",
+      "kind": "person",
+      "title": "Boot BACKUP (Rescuezilla) and image the whole disk",
+      "text": "Pick **[2] BACKUP: Rescuezilla**. Backup, choose the **whole disk** (not partitions: the boot and recovery parts come too), save to the external drive, turn on compression and the check after backup. Name it clearly, for example `laptop-fulldisk-<date>`. A failing disk can take hours.\n\nWithout the screens, the same from a shell: `./scripts/emergency/image_disk.sh --src /dev/sda --dest-dir /mnt/usb --label laptop-fulldisk-<date> --verify` (it refuses the boot disk and asks for the serial and model).",
+      "warning": "Do not start Windows. Make sure you are in Rescuezilla before you go on."
+    },
+    {
+      "id": "verify-image",
+      "kind": "person",
+      "title": "Check the image",
+      "text": "Let Rescuezilla's check finish. Then check yourself: the files are on the drive and their sizes make sense. Write a fingerprint of the image now, while the drive is still on this PC:\n\n```\n./scripts/checksum/check.sh /mnt/usb/laptop-fulldisk-<date> --out /mnt/usb/laptop-fulldisk-<date>.manifest.csv\n./scripts/checksum/compare.sh /mnt/usb/laptop-fulldisk-<date>.manifest.csv\n```\n\nThe end should read `N/N verified`. Keep the manifest next to the image. (`image_disk.sh` already wrote one: just check it.)",
+      "warning": "If the check fails, image again. A failed image means no wipe.",
+      "ask": "Did the image check pass?"
+    },
+    {
+      "id": "proof",
+      "kind": "person",
+      "title": "Write the image proof",
+      "text": "The wipe will not start without it. From the backup environment:\n\n```\n./scripts/tools/New-ImageProof.sh --image-name laptop-fulldisk-<date> --image-path <image folder> \\\n  --source-serial <serial of the imaged disk> --source-dev /dev/nvme0n1 \\\n  --sha256 <the image's checksum> --verified --verified-by <you> --out /media/phoenix-usb/phoenix-logs/\n```\n\n`--verified` says you saw the check pass. The serial ties the proof to this disk: a proof for one disk cannot start a wipe of another. Keep the `.proof` file on the Phoenix USB."
+    },
+    {
+      "id": "data-backup",
+      "kind": "person",
+      "title": "Take a separate data-only backup",
+      "text": "This is what you restore from later. Phoenix's tool opens the Windows partition **read-only**, skips programs, and fingerprints every file:\n\n```\n./scripts/tools/phoenix-data-backup.sh --source-dev /dev/nvme0n1p3 \\\n  --out /media/usb-target2/laptop-data-<date> --operator <you>\n```\n\nPer person it takes Documents, Desktop, Downloads, Pictures, Videos, Music and `.ssh`; add other folders with `--extra \"path:other path\"` (relative to the partition). On WinPE: `scripts\\tools\\New-PhoenixDataBackup.ps1 -Source C: -Out E:\\laptop-data-<date> -Operator <you>`.",
+      "warning": "Treat this backup as dirty: scan before restoring, and never restore programs from it."
+    },
+    {
+      "id": "quarantine",
+      "kind": "person",
+      "title": "Quarantine the image and copy it to the Castle box",
+      "text": "Rename the full image `QUARANTINE-INFECTED-<date>`. Move the external drive to the **clean** machine and copy the image to the Castle box from there with Phoenix's copy-and-check script:\n\n```\nexport PHOENIX_CASTLE_TARGET=<the box folder for it>\n./scripts/emergency/Send-ImageToCastle.sh -i /mnt/usb/laptop-fulldisk-<date>\n```\n\n(Windows: `Send-ImageToCastle.ps1 -ImageDir E:\\laptop-fulldisk-<date>`.) It asks you to type `CLEAN`, fingerprints before and after, and fails if they differ. Check the manifest against the copy too.\n\nThe quarantined image is never opened, mounted or started on an everyday machine. Keep it until the incident is understood.",
+      "warning": "Copy from the clean machine only, never over the network from the suspect PC. Put it on a drive of the box that takes new files: the big drive stays view only."
+    },
+    {
+      "id": "gate",
+      "kind": "person",
+      "title": "Confirm everything before the wipe",
+      "text": "- The full image is checked (the check step passed).\n- The image is quarantined and copied.\n- The image proof is on the Phoenix USB.\n- The data-only backup exists.\n- The BitLocker key is in hand (if it had BitLocker).\n- Account passwords are written down.\n- You know the disk type: spinning disk, SATA SSD or NVMe. When unsure, treat it as an SSD.",
+      "warning": "Everything after this cannot be undone.",
+      "ask": "Disk type: spinning disk, SATA SSD, or NVMe?"
+    },
+    {
+      "id": "wipe",
+      "kind": "person",
+      "title": "Boot NUKE (ShredOS) and wipe the right way for the disk",
+      "text": "Pick **[3] NUKE: ShredOS**. It starts in nwipe.\n\n- **Spinning disk:** nwipe.\n- **SSD or NVMe:** the drive's own erase **first** (`nvme sanitize` or `nvme format --ses=1`, the maker's Secure Erase, or `hdparm` ATA Secure Erase), then nwipe on top if you like. nwipe alone cannot reach all of an SSD.\n\nPhoenix's guarded wipe, `scripts/tools/Invoke-Nuke.sh`, only lists disks when run with no options: run that first and match the serial to the drive. To wipe it needs `--image-proof <file>`, and the proof's serial must be this disk's. Until it has been tried in Phoenix's test machine, ShredOS by hand is the wipe: match the serial to the drive with your own eyes, twice.",
+      "warning": "This destroys everything on the disk. Wiping without a checked image is refused unless you type NUKE WITHOUT BACKUP: true emergencies only, and it is logged."
+    },
+    {
+      "id": "wipe-check",
+      "kind": "person",
+      "title": "Check the disk is empty",
+      "text": "Boot **[2] BACKUP: Rescuezilla** again and confirm the disk reads as empty, with no partitions. A wipe you did not check is a wipe you did not do.",
+      "ask": "Does the disk read as empty?"
+    },
+    {
+      "id": "reinstall",
+      "kind": "person",
+      "title": "Boot REINSTALL and let Windows install itself",
+      "text": "**Unplug every USB drive except the Phoenix USB.** Pick **[4] REINSTALL: Windows 11 (unattended)**. Ventoy hands Windows the answer file: it wipes disk 0, installs Windows 11 Pro with an integrity check, adds the drivers from the stick, and goes straight to the desktop.",
+      "warning": "The answer file wipes disk 0 without asking. Only the Phoenix USB may be plugged in."
+    },
+    {
+      "id": "passwords",
+      "kind": "person",
+      "title": "Change the passwords and turn on BitLocker",
+      "text": "The install passwords were on the stick, so treat them as public. On first sign-in set real passwords or a PIN, and turn on BitLocker. This time keep the recovery key **off** the PC, somewhere safe."
+    },
+    {
+      "id": "apps",
+      "kind": "person",
+      "title": "Install the apps",
+      "text": "In the Phoenix app run the **user-online** phase (Runbook, stage 10). It installs Chocolatey from the stick's kit, then the apps chosen on its Apps screen, and closes the firewall's install window when done. Going online is fine now: the PC is clean."
+    },
+    {
+      "id": "backups",
+      "kind": "person",
+      "title": "Set up backups to the Castle box",
+      "text": "Install the backup agent from the USB, make its recovery media on a stick, and schedule a backup of the **whole computer** to the Castle box. This makes the next emergency a restore instead of a crisis."
+    },
+    {
+      "id": "restore",
+      "kind": "person",
+      "title": "Restore your files, not programs",
+      "text": "From the **data-only** backup, try it first, then restore:\n\n```\n.\\scripts\\tools\\New-PhoenixDataRestore.ps1 -BackupDir E:\\laptop-data-<date> -WhatIf\n.\\scripts\\tools\\New-PhoenixDataRestore.ps1 -BackupDir E:\\laptop-data-<date> -Profiles <user> -TargetRoot C:\n```\n\nIt scans the backup with Defender, re-checks every fingerprint before copying anything (one changed byte stops it), never copies programs, and keeps a record in the backup folder. Reinstall programs fresh from where they come from.",
+      "warning": "Never start or restore the quarantined full image, except on a separate machine kept for looking into it."
+    },
+    {
+      "id": "verify-clean",
+      "kind": "person",
+      "title": "Check it is clean",
+      "text": "A full Defender scan. Windows Update until nothing is left. Look through Task Scheduler, startup apps and installed programs for anything you do not know. Check your accounts' device pages (Microsoft, Google) for the unknown devices that started this.",
+      "ask": "Anything left that you do not recognise?"
+    }
+  ]
+}

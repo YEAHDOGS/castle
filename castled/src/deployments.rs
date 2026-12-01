@@ -175,11 +175,12 @@ pub struct Deployment {
 }
 
 /// The built-in deployments, in the order the app lists them.
-const BUILT_IN: [&str; 5] = [
+const BUILT_IN: [&str; 6] = [
     include_str!("../deployments/android-clean.json"),
     include_str!("../deployments/android-unlock-check.json"),
     include_str!("../deployments/android-new-system.json"),
     include_str!("../deployments/windows-phoenix.json"),
+    include_str!("../deployments/windows-emergency.json"),
     include_str!("../deployments/android-bring-back.json"),
 ];
 
