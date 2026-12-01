@@ -19,8 +19,10 @@
 //      Android installs it only if it is signed with the same key as the app running. The
 //      first time, Android asks (and asks once to let Castle install apps); from Android 12
 //      on, later updates need no answer. The page hears how it goes through
-//      window.__castleUpdate({ state, got, total, why }): downloading, installing, confirm
-//      (Android is asking), failed. The manifest gets the two permissions this needs and
+//      window.__castleUpdate({ state, got, total, why }): downloading, permission (Castle may
+//      not install apps yet: Android's switch for it is open), installing, confirm (Android
+//      is asking), failed. The finished download is kept until it is installed or a newer one
+//      is out, so it is never fetched twice; window.CastleShell.forget() throws it away. The manifest gets the two permissions this needs and
 //      the receiver Android reports to.
 //   5. Downloads go to Android's download manager: the WebView saves nothing by itself.
 
@@ -43,6 +45,7 @@ const IMPORTS = [
   'android.net.Uri',
   'android.os.Build',
   'android.os.Environment',
+  'android.provider.Settings',
   'android.view.ViewGroup',
   'android.webkit.JavascriptInterface',
   'android.webkit.URLUtil',
@@ -107,29 +110,64 @@ class ${MARK}(private val activity: MainActivity, private val webView: WebView) 
   }
 
   // Downloads a newer build of this app and hands it to Android's installer, in the app.
+  // The finished file is kept in the app's own files (updates/android-N.apk) until a newer
+  // one is out or this one is installed: tapping Install again, or after Castle was closed,
+  // uses it instead of downloading it all over again. It is kept only when its size is the
+  // size the release lists, so a cut-off download is never handed to Android.
   @JavascriptInterface
   fun update(url: String) {
     if (!url.startsWith(RELEASES) || !busy.compareAndSet(false, true)) return
     Thread {
       try {
-        val file = File(activity.cacheDir, "castle-update.apk")
         val tag = Uri.parse(url).pathSegments.getOrNull(4) ?: throw IOException("Missing release")
         if (!tag.matches(Regex("android-[0-9]+"))) throw IOException("Not a published Android release")
         val api = URL("https://api.github.com/repos/YEAHDOGS/castle/releases/tags/" + tag).openConnection() as HttpURLConnection
         api.connectTimeout = TIMEOUT_MS
         api.readTimeout = TIMEOUT_MS
+        var size = 0L
         try {
           val release = JSONObject(api.inputStream.bufferedReader().use { it.readText() })
           if (release.getBoolean("draft") || release.getBoolean("prerelease") || release.isNull("published_at")) throw IOException("Release is not public")
           val assets = release.getJSONArray("assets")
-          var listed = false
           for (i in 0 until assets.length()) {
             val asset = assets.getJSONObject(i)
-            if (asset.getString("browser_download_url") == url && asset.getString("state") == "uploaded" && asset.getLong("size") > 0) listed = true
+            if (asset.getString("browser_download_url") == url && asset.getString("state") == "uploaded" && asset.getLong("size") > 0) size = asset.getLong("size")
           }
-          if (!listed) throw IOException("APK is not on the public release")
+          if (size <= 0L) throw IOException("APK is not on the public release")
         } finally { api.disconnect() }
-        download(url, file)
+        val folder = File(activity.filesDir, UPDATES)
+        folder.mkdirs()
+        val file = File(folder, tag + ".apk")
+        // Anything else in the folder is an older build or a download that was cut off.
+        folder.listFiles()?.forEach { if (it.name != file.name) it.delete() }
+        File(activity.cacheDir, "castle-update.apk").delete()
+        if (file.length() == size) {
+          tell("downloading", size, size, "")
+        } else {
+          val part = File(folder, tag + ".part")
+          download(url, part)
+          if (part.length() != size) {
+            part.delete()
+            throw IOException("the download was cut short")
+          }
+          file.delete()
+          if (!part.renameTo(file)) throw IOException("the download could not be kept")
+        }
+        // Android 8 and later ask once whether Castle may install apps. Ask before the
+        // install instead of in the middle of it: the switch is in Android's settings, and
+        // an install started before it was turned on is lost on the way back. The page asks
+        // again when Castle is in front once more, and the kept file is used.
+        if (!canInstall()) {
+          tell("permission", 0L, 0L, "")
+          activity.runOnUiThread {
+            try {
+              activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + activity.packageName)))
+            } catch (e: Exception) {
+              // No such settings page on this phone: the notice still says what to turn on.
+            }
+          }
+          return@Thread
+        }
         tell("installing", 0L, 0L, "")
         install(file)
       } catch (e: Exception) {
@@ -138,6 +176,20 @@ class ${MARK}(private val activity: MainActivity, private val webView: WebView) 
         busy.set(false)
       }
     }.start()
+  }
+
+  // Whether Android lets Castle install apps now (always, before Android 8).
+  @JavascriptInterface
+  fun canInstall(): Boolean =
+    Build.VERSION.SDK_INT < Build.VERSION_CODES.O || activity.packageManager.canRequestPackageInstalls()
+
+  // Throws away a kept download: the page calls this when no newer build is out, so a
+  // file that was installed, or one a later build replaced, does not stay on the phone.
+  @JavascriptInterface
+  fun forget() {
+    if (busy.get()) return
+    File(activity.filesDir, UPDATES).listFiles()?.forEach { it.delete() }
+    File(activity.cacheDir, "castle-update.apk").delete()
   }
 
   private fun download(url: String, file: File) {
@@ -209,6 +261,7 @@ class ${MARK}(private val activity: MainActivity, private val webView: WebView) 
   companion object {
     private val GROUND = 0xFF050508.toInt()
     private const val RELEASES = "https://github.com/YEAHDOGS/castle/releases/download/"
+    private const val UPDATES = "updates"
     private const val TIMEOUT_MS = 30000
     private const val BUFFER_BYTES = 65536
     private const val TOLD_EVERY_BYTES = 262144L

@@ -17,6 +17,7 @@
   import SectionFrame from '../SectionFrame.svelte';
   import ConnectPanel from '../ConnectPanel.svelte';
   import SpecCard from '../SpecCard.svelte';
+  import UpdatesCard from '../UpdatesCard.svelte';
 
   const HOME = 'home';
   const VITALS_MS = 2000;
@@ -220,6 +221,7 @@
   {#if !source}
     <!-- no box: the way in comes first -->
     <div class="py-2 md:py-6"><ConnectPanel /></div>
+    <UpdatesCard />
   {:else}
     {#if problem && !vitals}
       <!-- the box this device remembers does not answer: say so, with the ways to reach one -->
@@ -271,6 +273,9 @@
         {/each}
       </button>
     {/if}
+
+    <!-- The app on this phone: which build, and a newer one to install (Android app only). -->
+    <UpdatesCard />
 
     <ul class="grid grid-cols-3 gap-2 sm:grid-cols-4 sm:gap-3 lg:grid-cols-6">
       {#each tiles as tile, i (tile.id)}
