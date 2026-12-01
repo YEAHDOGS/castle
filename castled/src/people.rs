@@ -271,8 +271,9 @@ impl People {
                 Ok((view(&p), key))
             }
             _ => {
-                // Hashing anyway for an unknown name keeps the answer as slow as a real one.
-                if found.is_none() {
+                // Hashing anyway for an unknown name, or a person with no password yet, keeps
+                // the answer as slow as a wrong password: its time says nothing about who exists.
+                if found.as_ref().is_none_or(|p| p.hash.is_empty()) {
                     let _ = hash(password);
                 }
                 self.missed(&id);
@@ -441,6 +442,35 @@ mod tests {
         assert!(people.set_password("mom", &huge, "a new password").is_err());
         assert_eq!(people.recover("mom", &huge, "a new password").unwrap_err(), SignInError::Wrong);
         assert!(started.elapsed() < Duration::from_millis(200), "nothing was hashed");
+    }
+
+    // Security gate 14: a wrong sign-in takes as long whether the name is a person with a
+    // password, a person without one yet (the owner at first) or nobody at all, so the time of
+    // the answer does not say who is on the box.
+    #[test]
+    fn a_wrong_sign_in_takes_as_long_whoever_the_name_is() {
+        let file = scratch();
+        let people = People::open(file.clone());
+        people.add("Mom", "correct horse", MEMBER).unwrap();
+        let fastest = |who: &dyn Fn(usize) -> String| {
+            (0..3)
+                .map(|i| {
+                    let started = Instant::now();
+                    assert_eq!(people.sign_in(&who(i), "not the password").unwrap_err(), SignInError::Wrong);
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        // Three tries each stays under FREE_TRIES, so no try is turned away by the wait.
+        let known = fastest(&|_| "mom".to_string());
+        let no_password = fastest(&|_| OWNER.to_string());
+        let nobody = fastest(&|i| format!("nobody-{i}"));
+        // An answer without an Argon2 run is thousands of times faster; a third is room for noise.
+        for (what, took) in [("a person with no password", no_password), ("an unknown name", nobody)] {
+            assert!(took * 3 >= known, "{what} answered in {took:?}, a person with a password in {known:?}");
+        }
+        std::fs::remove_dir_all(file.parent().unwrap()).ok();
     }
 
     // Security gate 20: a name cannot hide a look-alike letter or an invisible one.

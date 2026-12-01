@@ -5,7 +5,7 @@ reasoned check written here with the code it rests on. "Not here yet" means Cast
 surface today; the item comes back the day one is added. A failure becomes its own ticket.
 
 Last checked: 2026-12-01, against master dd05321 (items 2, 12, 19, 20 again, now that people
-sign in by name). The tests column says what still needs a test.
+sign in by name); item 14 against a781c9f. The tests column says what still needs a test.
 
 | # | Attack | Castle today | Rests on | Test |
 |---|--------|--------------|----------|------|
@@ -22,7 +22,7 @@ sign in by name). The tests column says what still needs a test.
 | 11 | Spoofed IP header | Pass: no decision rests on X-Forwarded-For or X-Real-IP. The one use of an address for counting (Steam cache) is the socket's own peer. The Access log writes the last X-Forwarded-For hop only when the call came from this computer (where `tailscale serve` hands it on), and only as a record. | `steam.rs` `serve`, `access.rs` `origin` | tested: `a_forged_address_header_is_not_believed`, `the_proxy_is_believed_only_from_this_computer` |
 | 12 | Views that skip per-person rules | Pass: a member may call only the routes on an allow list; every file path goes through `may_open`/`may_see`, so a private space opens for its person alone, an admin included. | `main.rs` `member_may_call`, `may_open`, `may_see` | tested: `a_private_space_opens_for_its_person_alone_an_admin_included` |
 | 13 | Predictable tokens | Pass: box token, sessions, download and play tickets, presence keys, AI keys all come from the operating system's random source (`getrandom`). `Math.random` in the app only shuffles music and makes item ids, never a secret. | `main.rs`, `sessions.rs`, `download.rs`, `theater.rs`, `presence.rs` `random_hex` | |
-| 14 | Timing attacks | Pass: the box token and presence keys are compared in constant time (`subtle`). A session is found by the SHA-256 of what was sent, so its time says nothing about the secret. | `main.rs` auth, `presence.rs`, `sessions.rs` | needed: response time sanity check |
+| 14 | Timing attacks | Pass: the box token and presence keys are compared in constant time (`subtle`). A session or share link is found by the SHA-256 of what was sent, so its time says nothing about the secret; download and play tickets are looked up in a map with a random hash seed, the same. A wrong sign-in runs Argon2 whoever the name is (a person, a person with no password yet, nobody), so its time does not say who is on the box: the no-password case answered in microseconds until 2026-12-01. Recovery keys fail in the AEAD tag check, which is constant-time. The TV door compares HMACs of both strings. | `main.rs` `is_box_token`, `people.rs` `sign_in`, `presence.rs`, `sessions.rs`, `spaces.rs`, `functions/d.js` `same` | tested: `a_nearly_right_token_takes_as_long_to_refuse_as_a_wrong_one`, `a_wrong_sign_in_takes_as_long_whoever_the_name_is` |
 | 15 | Padding oracle | The vault lock uses AES-256-CBC with HMAC-SHA256 over the ciphertext and checks the HMAC before decrypting, so a tampered file gets one error and no oracle. Moving to AES-GCM is optional. | `os/tools/castle/vault/vault_lock.py` | tested: `test_vault_lock.py` (every byte of the last two blocks, cut or grown files, wrong key: one error, nothing decrypted) |
 | 16 | Prototype pollution | Pass: the app has no deep merge and no merge library. Its 11 `JSON.parse` calls read its own storage, a copy of a contact, a node list kept in a Map, or a music catalog that is rebuilt field by field. Spreads and `Object.assign` copy one level, so a `__proto__` key can only reach the one object it lands in. castled parses JSON in Rust (serde): no prototypes. | `catalog.js` `parseCatalog` | tested: `app/src/lib/prototype.test.js` |
 | 17 | Template injection | Not here yet: no template engine on the box. The app renders text through Svelte, which escapes it. | | |
@@ -36,5 +36,13 @@ sign in by name). The tests column says what still needs a test.
   tarball hash catches it after decrypting), and cannot work as a padding oracle, since the IV only
   touches the first block. Covering the header too would need a new file format: worth doing with
   the move to AES-GCM, not alone.
+
+- A wrong sign-in for a person with no password yet (the owner, at first) skipped the password
+  hash and answered at once, so the clock told an outsider that name was on the box. Fixed with
+  item 14.
+
+- Every wrong sign-in name is remembered for its wait, and nothing forgets them. Names are capped
+  at 40 letters, so it grows slowly, but a flood of made-up names would keep growing it until the
+  box restarts. Worth a cap or an expiry.
 
 - `os/tools/castle/vault/__pycache__/` holds compiled Python files in git. Harmless, but they should not be there.

@@ -3079,7 +3079,7 @@ struct RotateBody {
 async fn security_rotate(State(st): State<Shared>, Extension(caller): Extension<Caller>, body: axum::body::Bytes) -> ApiResult<Json<serde_json::Value>> {
     let given: RotateBody = if body.is_empty() { RotateBody::default() } else { serde_json::from_slice(&body).map_err(|_| ApiError::bad("bad request"))? };
     let proven = matches!(caller, Caller::Owner)
-        || (!given.token.is_empty() && st.token.read().is_ok_and(|token| given.token.as_bytes().ct_eq(token.as_bytes()).into()));
+        || st.token.read().is_ok_and(|token| is_box_token(&token, &given.token));
     if !proven {
         st.security.note_denied("/security/token/rotate");
         return Err(ApiError(StatusCode::FORBIDDEN, "replacing the token takes the box token in use now".into()));
@@ -3693,11 +3693,16 @@ async fn api_private(req: Request, next: Next) -> Response {
     res
 }
 
+/// Whether `given` is the box token. Constant-time (security gate 14): the answer takes as
+/// long however much of a guess was right, so its timing cannot spell the token out.
+fn is_box_token(token: &str, given: &str) -> bool {
+    !given.is_empty() && bool::from(given.as_bytes().ct_eq(token.as_bytes()))
+}
+
 /// The box token, or a session the box still knows. The session is checked here, on the
 /// box, on every request: nothing a device keeps or changes can sign it back in.
 fn caller_of(st: &AppState, given: &str) -> Option<(Caller, Option<space::Key>)> {
-    // Constant-time, so response timing does not reveal how much of a guess was right.
-    let owner: bool = !given.is_empty() && st.token.read().is_ok_and(|token| given.as_bytes().ct_eq(token.as_bytes()).into());
+    let owner = st.token.read().is_ok_and(|token| is_box_token(&token, given));
     if owner { Some((Caller::Owner, None)) } else { st.sessions.check(given).map(|(id, _, key)| (Caller::Session(id), key)) }
 }
 
@@ -4451,6 +4456,39 @@ mod tests {
         // (hyper sees the preface and closes), or refuses in HTTP/1.1 text.
         assert!(answer.is_empty() || text.starts_with("HTTP/1.1 4"), "answered {text:?}");
         assert!(!text.contains("hello"), "no request inside the frames was served");
+    }
+
+    // Security gate 14: the box token check takes as long for a guess that is right up to its
+    // last letter as for one wrong from the first. A sanity check on the clock; the proof is
+    // that the compare is `subtle`'s constant-time one.
+    #[test]
+    fn a_nearly_right_token_takes_as_long_to_refuse_as_a_wrong_one() {
+        let token = super::random_hex(32);
+        let mut first_wrong = token.clone().into_bytes();
+        first_wrong[0] = if first_wrong[0] == b'0' { b'1' } else { b'0' };
+        let mut last_wrong = token.clone().into_bytes();
+        let end = last_wrong.len() - 1;
+        last_wrong[end] = if last_wrong[end] == b'0' { b'1' } else { b'0' };
+        let (first_wrong, last_wrong) = (String::from_utf8(first_wrong).unwrap(), String::from_utf8(last_wrong).unwrap());
+        assert!(super::is_box_token(&token, &token));
+        for refused in [first_wrong.as_str(), last_wrong.as_str(), "", &token[..63], &format!("{token}0")] {
+            assert!(!super::is_box_token(&token, refused), "{refused:?} is not the token");
+        }
+        // The fastest of many rounds, to leave out the moments the machine was busy elsewhere.
+        let fastest = |guess: &str| {
+            (0..15)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    for _ in 0..20_000 {
+                        std::hint::black_box(super::is_box_token(std::hint::black_box(&token), std::hint::black_box(guess)));
+                    }
+                    started.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (early, late) = (fastest(&first_wrong), fastest(&last_wrong));
+        assert!(late < early * 2 && early < late * 2, "wrong at the first letter: {early:?}; at the last: {late:?}");
     }
 
     // Security gate 10: a box answer is never left for a shared cache to keep.
