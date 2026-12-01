@@ -6,12 +6,13 @@
 <script>
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
-  import { IdCard, Tv } from '@lucide/svelte';
+  import { IdCard, Tv, CalendarDays } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { tv, setTv } from '../../lib/tv.svelte.js';
   import { SECTIONS } from '../../lib/sections.js';
   import { fmtSize } from '../../lib/format.js';
+  import { today, addDays, weekday, WEEKDAYS, whenOn } from '../../lib/calendar.js';
   import { itemIn, reducedMotion } from '../../lib/motion.js';
   import SectionFrame from '../SectionFrame.svelte';
   import ConnectPanel from '../ConnectPanel.svelte';
@@ -40,6 +41,9 @@
   let vitals = $state(null);
   let problem = $state('');
   let statuses = $state({}); // section id -> one line about its state now
+  let upcoming = $state([]); // the next few times on the calendar
+  // "Today", "Tomorrow" or the weekday, for a time in the coming week.
+  const dayWord = (day) => (day <= today() ? 'Today' : day === addDays(today(), 1) ? 'Tomorrow' : WEEKDAYS[weekday(day)]);
   let upMs = $state(null); // how long the box has been up, right now, in milliseconds
   let clock = null; // { base, at }: the uptime at one reading, and when this device took it
   let cardOpen = $state(false);
@@ -159,6 +163,11 @@
         const list = await shell.linksSource.links(shell.user.id);
         return `${list.length} ${list.length === 1 ? 'link' : 'links'}`;
       },
+      calendar: async () => {
+        const list = await shell.calendarSource.calendarUpcoming(shell.user.id, 7, 3);
+        upcoming = list;
+        return list.length ? `Next: ${list[0].title}` : 'Nothing this week';
+      },
       comms: async () => {
         const { conversations } = await shell.commsSource.comms(shell.user.id);
         return `${conversations.length} ${conversations.length === 1 ? 'thread' : 'threads'}`;
@@ -251,6 +260,17 @@
         {/each}
       </div>
     </div>
+
+    {#if upcoming.length}
+      <!-- What is on next, from the calendar: the coming week, three at most. -->
+      <button class="glass expo t-ui mb-3 flex w-full flex-wrap items-center gap-x-6 gap-y-2 px-5 py-3 text-left hover:border-chiral/60" onclick={() => shell.setSection('calendar')}>
+        <span class="micro flex items-center gap-2 text-text-faint"><CalendarDays class="h-3.5 w-3.5" />COMING UP</span>
+        {#each upcoming as o (o.id + o.start)}
+          {@const on = o.start.slice(0, 10) < today() ? today() : o.start.slice(0, 10)}
+          <span class="min-w-0 max-w-full truncate text-[13px] text-text-dim"><span class="micro mr-1.5 {on === today() ? 'text-chiral' : 'text-text-faint'}">{dayWord(on).toUpperCase()} · {whenOn(o, on).split(' to ')[0].toUpperCase()}</span><span class="text-white">{o.title}</span></span>
+        {/each}
+      </button>
+    {/if}
 
     <ul class="grid grid-cols-3 gap-2 sm:grid-cols-4 sm:gap-3 lg:grid-cols-6">
       {#each tiles as tile, i (tile.id)}
