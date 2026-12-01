@@ -17,6 +17,7 @@ almost nothing out, and a daily update window that undoes itself when it breaks 
 | `castle-update-verify.service` | `/etc/systemd/system/` | After an update restarted the box for a new kernel: checks again, rolls back and restarts once if it fails, and only then asks Money24 for its release (a restart would cut its update short). |
 | `castle-console.socket`, `castle-console@.service` | `/etc/systemd/system/` | Box > Terminal in the app: the box's own sign-in prompt. Each connection runs `castled console` as root, which makes a pseudo-terminal and runs `login` in it, so an account and its password are needed, checked by the system. Only `castle` may open `/run/castle/console.sock`. |
 | `castle-activity.socket`, `castle-activity@.service` | `/etc/systemd/system/` | Box > Activity and the monitor: which programs are reading and writing the disks. Each connection runs `castled activity` as root (only the powers to read other accounts' `/proc/<pid>/io`, no network), which samples every process twice a second apart, answers one JSON report and exits. It reads nothing from the connection. Only `castle` may open `/run/castle/activity.sock`. |
+| `castle-owner-password` | `/opt/castle/bin/` | Sets the Owner's first password at the box: `sudo castle-owner-password`. Asks for it twice without showing it, runs `castled owner-password` as the `castle` account with the unit's own settings, and prints the recovery key once. Never replaces a password that is set. See First sign-in below. |
 | `castle-screen@.socket`, `castle-screen@.service`, `castle-desktop@.service`, `desktop/` | `/etc/systemd/system/`, `/etc/castle/desktop/` | Box > Screen in the app: a desktop for one account (`castle-screen@<account>.socket`), started when someone connects and stopped a minute after the last viewer leaves. labwc draws it to memory (no monitor needed), wayvnc shows it on a socket only root reaches, and it opens locked (swaylock, the account's password). Needs the packages `labwc wayvnc swaylock`. Only `castle` may open `/run/castle/screen.sock`. |
 
 ## Layout on the box
@@ -37,6 +38,23 @@ Incoming connections are firewalld's job: its `block` zone with only `ssh` allow
 other devices reach it through an SSH tunnel or `tailscale serve --bg 8787`, never a port on
 the home network. The daemon refuses requests that arrive under a name it was not given,
 so the published name goes in `CASTLE_NAMES` in `castle.service`.
+
+## First sign-in
+
+The Owner starts with no password, so at first only the box token signs them in, and the
+token is a file in the vault on this box. A box that goes headless that way can only be
+reached by a device that already holds the token. So before the box leaves your sight, give
+the Owner a password at the box (or over ssh):
+
+```sh
+install -m 755 -o root -g root castle-owner-password /opt/castle/bin/castle-owner-password
+sudo castle-owner-password
+```
+
+Then any device that reaches the box (the tailnet address included) signs in with the name
+`Owner` and that password, no token needed. Write the recovery key down off the box: it is
+the only way back in when the password is forgotten. `castled` says at every start, in its
+log, while the Owner still has no password.
 
 ## Folder types
 

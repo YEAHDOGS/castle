@@ -37,6 +37,7 @@ mod links;
 mod lookup;
 mod media_tags;
 mod network;
+mod owner;
 mod people;
 mod phoenix;
 mod places;
@@ -4065,7 +4066,7 @@ struct Config {
 fn usage() -> ! {
     eprintln!(
         "castled -- the Castle box daemon\n\n\
-         usage: castled [--data DIR] [--bind ADDR:PORT] [--web DIR] [--clonewars DIR] [--arcade DIR] [--host-files]\n                [--steam-cache ADDR:PORT] [--steam-cache-dir DIR] [--dns ADDR:PORT]\n                [--places DIR --state DIR] [--folder-types FILE]\n\n\
+         usage: castled [--data DIR] [--bind ADDR:PORT] [--web DIR] [--clonewars DIR] [--arcade DIR] [--host-files]\n                [--steam-cache ADDR:PORT] [--steam-cache-dir DIR] [--dns ADDR:PORT]\n                [--places DIR --state DIR] [--folder-types FILE]\n       castled owner-password [the same --data, --bind, --places, --state]: the Owner's first password,\n                one line on stdin, set at the box without the token in hand\n\n\
          --data  the vault directory            (default {DEFAULT_DATA_DIR}, or CASTLE_DATA_DIR)\n\
          --bind  address to listen on           (default {DEFAULT_BIND}, or CASTLE_BIND)\n\
          --web   built Castle app to serve at / (optional, or CASTLE_WEB_DIR)
@@ -4083,7 +4084,22 @@ fn usage() -> ! {
     std::process::exit(2)
 }
 
-fn config() -> Config {
+/// Picks the vault: one chosen from the app (Settings > Storage) wins over the one named at
+/// start. Gives back the places to choose from, and the chosen one's name when it is missing.
+fn chosen_vault(cfg: &mut Config) -> Result<(Option<places::Places>, Option<String>), String> {
+    let places = match (cfg.places.take(), cfg.state.take()) {
+        (Some(places), Some(state)) => Some(places::Places { places, state, default: cfg.data.clone() }),
+        (None, None) => None,
+        _ => return Err("--places and --state go together".into()),
+    };
+    let mut missing_place = None;
+    if let Some(places) = &places {
+        (cfg.data, missing_place) = places.at_start();
+    }
+    Ok((places, missing_place))
+}
+
+fn config(args: impl Iterator<Item = String>) -> Config {
     let mut cfg = Config {
         data: std::env::var("CASTLE_DATA_DIR").unwrap_or_else(|_| DEFAULT_DATA_DIR.into()).into(),
         bind: std::env::var("CASTLE_BIND").unwrap_or_else(|_| DEFAULT_BIND.into()),
@@ -4099,7 +4115,7 @@ fn config() -> Config {
         state: std::env::var("CASTLE_STATE_DIR").ok().map(PathBuf::from),
         folder_types: std::env::var("CASTLE_FOLDER_TYPES").ok().map(PathBuf::from),
     };
-    let mut args = std::env::args().skip(1);
+    let mut args = args;
     while let Some(flag) = args.next() {
         if flag == "--host-files" {
             cfg.host_files = true;
@@ -4393,19 +4409,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("activity") {
         std::process::exit(writers::serve());
     }
-    let mut cfg = config();
-    // A vault chosen from the app (Settings > Storage) wins over the one named at start.
-    let places = match (cfg.places.take(), cfg.state.take()) {
-        (Some(places), Some(state)) => Some(places::Places { places, state, default: cfg.data.clone() }),
-        (None, None) => None,
-        _ => return Err("--places and --state go together".into()),
-    };
-    let mut missing_place = None;
-    if let Some(places) = &places {
-        (cfg.data, missing_place) = places.at_start();
-        if let Some(name) = &missing_place {
-            eprintln!("[castled] the chosen storage place \"{name}\" is not there (is the drive plugged in?); using {}", cfg.data.display());
-        }
+    // `castled owner-password`: the Owner's first password, set at the box without the token
+    // in hand (see owner.rs). Takes the same --data, --bind, --places and --state as the box.
+    if std::env::args().nth(1).as_deref() == Some("owner-password") {
+        let mut cfg = config(std::env::args().skip(2));
+        let code = match chosen_vault(&mut cfg) {
+            Ok(_) => owner::run(&cfg.data, &cfg.bind).await,
+            Err(e) => {
+                eprintln!("castled owner-password: {e}");
+                1
+            }
+        };
+        std::process::exit(code);
+    }
+    let mut cfg = config(std::env::args().skip(1));
+    let (places, missing_place) = chosen_vault(&mut cfg)?;
+    if let Some(name) = &missing_place {
+        eprintln!("[castled] the chosen storage place \"{name}\" is not there (is the drive plugged in?); using {}", cfg.data.display());
     }
     std::fs::create_dir_all(cfg.data.join(META_DIR).join("trash"))?;
     let root = cfg.data.canonicalize()?;
@@ -4491,6 +4511,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         stop: tokio::sync::Notify::new(),
     });
     state.access.spawn_writer();
+    // An Owner with no password can only come in with the box token, which lives on this box.
+    if !state.people.get(people::OWNER).is_some_and(|owner| owner.has_password) {
+        eprintln!("[castled] the Owner has no password yet, so only the box token signs them in. Set one here, before the box goes headless: castled owner-password (on a Linux box: sudo castle-owner-password)");
+    }
 
     // Windows canonical paths carry a verbatim prefix that only clutters the banner.
     let shown = root.display().to_string();
