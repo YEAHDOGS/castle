@@ -45,6 +45,7 @@ const READS = new Set([
   // Network, the box, Settings and Security
   'network', 'networkProvider', 'deviceLinkTest', 'system', 'settings', 'boxInfo', 'storagePlaces',
   'security', 'securityLog', 'securityVerify', 'securityAudits', 'record', 'sessions', 'changes',
+  'accessLog', 'accessSummary', 'accessVerify', 'boxLogins',
   // Presence (radar nodes) and the spec card
   'presence', 'specs',
   // Contacts and Comms (exporting a .vcf is a download of a real file, so it is refused)

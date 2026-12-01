@@ -69,6 +69,10 @@ export function readBox() {
 /** Only what is needed: the address and the session (or a session-less box's token). */
 const keptOf = (box) => (box.session ? { url: box.url, session: box.session } : { url: box.url, token: box.token });
 
+/** An access-log filter as a query string, without the empty fields. */
+const accessQuery = (filter) =>
+  new URLSearchParams(Object.entries(filter).filter(([, v]) => v !== '' && v != null && v !== false).map(([k, v]) => [k, String(v)])).toString();
+
 function writeBox(box) {
   try {
     localStorage.setItem(BOX_KEY, JSON.stringify(keptOf(box)));
@@ -1139,6 +1143,37 @@ export class HttpAdapter extends StorageAdapter {
 
   async securityAudits() {
     return (await this.call('/security/audits')).json();
+  }
+
+  // ---- The access log: every call the box answered (castled/src/access.rs) ----
+
+  /**
+   * One page of the access log, newest first: { entries, next }. `filter` takes from, to,
+   * person, device, addr, status ('denied', '4xx', ...), method, path, q, before (the
+   * `next` of the page before) and limit; empty values are left out.
+   */
+  async accessLog(filter = {}) {
+    return (await this.call(`/security/access?${accessQuery(filter)}`)).json();
+  }
+
+  /** { total, denied, errors, distinctAddresses, newAddresses, devices, hours, addresses, people } */
+  async accessSummary(hours = 24) {
+    return (await this.call(`/security/access/summary?hours=${hours}`)).json();
+  }
+
+  /** The matching entries as one CSV or JSONL file, as a Blob to save. */
+  async accessExport(filter = {}, format = 'csv') {
+    return (await this.call(`/security/access/export?${accessQuery({ ...filter, format })}`)).blob();
+  }
+
+  /** { intact, entries, files, head, prunedBefore, brokenAt, brokenFile, brokenLine } */
+  async accessVerify() {
+    return (await this.call('/security/access/verify', { method: 'POST' })).json();
+  }
+
+  /** The box's own sign-ins from its journal: { available, reason, since, entries, history } */
+  async boxLogins(days = 7) {
+    return (await this.call(`/security/logins?days=${days}`)).json();
   }
 
   async securityAudit(id) {
