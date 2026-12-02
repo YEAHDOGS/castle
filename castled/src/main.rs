@@ -36,6 +36,7 @@ mod jobs;
 mod landing;
 mod links;
 mod lookup;
+mod mcp;
 mod media_tags;
 mod network;
 mod owner;
@@ -3429,7 +3430,7 @@ fn resolve_for(st: &AppState, who: &Who, id: &str) -> ApiResult<PathBuf> {
 /// their calendar.
 /// Everything else (this computer's drives, the bucket, Security, settings, the other
 /// sections) is an admin's.
-const MEMBER_CALLS: [&str; 44] = [
+const MEMBER_CALLS: [&str; 45] = [
     "/list", "/tree", "/stat", "/stats", "/file", "/thumb", "/play", "/mkdir", "/rename", "/move", "/star", "/rules", "/copy",
     "/jobs", "/jobs/stop", "/trash", "/restore", "/delete", "/upload", "/download", "/convert", "/link/down", "/link/up",
     "/session", "/session/end", "/people", "/people/password", "/people/rename", "/hello",
@@ -3437,6 +3438,8 @@ const MEMBER_CALLS: [&str; 44] = [
     // A member's calendar is their own: the box picks it from who is signed in (calendar_person).
     "/calendar", "/calendar/events", "/calendar/upcoming", "/calendar/save", "/calendar/delete", "/calendar/skip",
     "/calendar/import", "/calendar/export",
+    // The MCP door: its tools go through the calls above, checked again one by one (mcp.rs).
+    "/mcp",
 ];
 
 fn member_may_call(path: &str) -> bool {
@@ -4207,7 +4210,7 @@ fn config(args: impl Iterator<Item = String>) -> Config {
 }
 
 fn router(state: Shared, web: Option<PathBuf>) -> Router {
-    let protected = Router::new()
+    let calls = Router::new()
         .route("/list", get(list))
         .route("/tree", get(tree))
         .route("/stat", get(stat))
@@ -4420,7 +4423,16 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         // for this one route only.
         .route("/upload", put(upload).layer(DefaultBodyLimit::disable()))
         .route("/host/upload", put(host_upload).layer(DefaultBodyLimit::disable()))
-        .route("/bucket/upload", put(bucket_upload).layer(DefaultBodyLimit::disable()))
+        .route("/bucket/upload", put(bucket_upload).layer(DefaultBodyLimit::disable()));
+    // The MCP door (mcp.rs) answers each tool with one of the calls above, through the same
+    // sign-in check, so an AI holds exactly the rights of the person who signed it in.
+    let tools = calls.clone().route_layer(middleware::from_fn_with_state(state.clone(), require_token)).with_state(state.clone());
+    let mcp_door = move |Extension(who): Extension<Who>, headers: HeaderMap, body: axum::body::Bytes| {
+        let tools = tools.clone();
+        async move { mcp::handle(tools, &headers, &body, &APP_ORIGINS, who.admin).await }
+    };
+    let protected = calls
+        .route(mcp::PATH, post(mcp_door).layer(DefaultBodyLimit::max(mcp::MAX_REQUEST)))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
 
     // Play links carry their own permission (see theater.rs), so a video player can use them.

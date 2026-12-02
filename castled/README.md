@@ -104,6 +104,20 @@ All under `/api/v1`. Ids are vault paths with `/` separators; the top folder is 
 | `POST /trash` `{id}` | Move to trash. |
 | `POST /restore` `{id}` | Restore a `trash:<key>` item. |
 | `POST /delete` `{id}` | Delete for good (a live item or a trash item). |
+| `POST /mcp` | The MCP door for an AI assistant (below). |
+
+### MCP: an AI assistant reads Castle
+
+`POST /api/v1/mcp` speaks MCP (JSON-RPC over HTTP, answered as plain JSON, no event
+stream). Point an MCP client at `http://<box>:<port>/api/v1/mcp` with a header
+`Authorization: Bearer <session>`, a session made for that AI like any device's. Its tools
+only read: `list_folder` (the vault), `list_drives`, `list_drive_folder`, `search_names`
+(names on a drive), `calendar_upcoming` and `box_health`. Each one is answered by the
+box's own GET call with the same session, checked again, so the AI holds exactly the
+rights of the person who signed it in: a member is offered and allowed only
+`list_folder` and `calendar_upcoming` on what is theirs. A request with an `Origin` that
+is not one of Castle's apps is refused, so no web page can use the door from a browser.
+Nothing that changes anything is offered yet.
 
 ## Phoenix
 
