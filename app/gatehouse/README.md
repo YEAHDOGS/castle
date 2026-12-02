@@ -76,6 +76,52 @@ The node sends when what it sees changes (at most every 150 ms) and every 2 s wh
 does. The box forgets a reading after 3 s and calls a node offline after 30 s of quiet.
 Readings live in memory only; a restart of the box forgets where everyone was.
 
+## Not crying wolf
+
+A security sense that goes off for a curtain is worse than none, so the box is slow to say
+someone is there and quick to show what it sees:
+
+- **A sighting has to last.** A node's blip shows on the sweep at once, but its room counts
+  as entered only after someone has been seen for **2 seconds** (gaps under 1.5 s do not
+  restart the count). The entry is dated from the first sighting. A flicker that ends
+  sooner is tallied on the node as a *brief blip not counted*, so a node that keeps
+  flickering is easy to spot.
+- **One missed reading does not empty a room.** The room stays occupied until the node has
+  seen nobody for 1.5 s.
+- **Reach.** *Edit* a node and give it a reach in metres: anything farther out is left out.
+  Use it when the node sees through drywall into the next room (24 GHz does).
+- **Areas to leave out.** With nobody in the room, press **Leave out** on a node: each blip
+  it sees right then becomes an 80 cm area it ignores from then on (a ceiling fan, a
+  curtain by a vent, a plant in a draught). Up to four per node; the x on an area counts it
+  again. Left-out targets still show on the sweep as small grey dots, and the areas as
+  dashed boxes, so you can see the tuning work.
+
+These are applied on the box, so they work the same for any sensor that sends positions.
+
+## Where this is going (the radar security layer)
+
+From the owner's spec (Wordsmith, Nov 20 2026): radar is the layer that covers the rooms
+where cameras are not wanted, for a family of four plus guests, and it must not raise false
+alarms. What the research found, and what Castle will build toward:
+
+- **One sensor does not track ten people.** The LD2450 tracks three moving targets and can
+  lose someone sitting still past about 2 m. House-wide, ten or more is a number for the
+  network of nodes, not for one sensor: a node in every room, and one high-count sensor in
+  the big open room where people gather.
+- **Per room:** LD2450 for movement; an LD2410 or LD2412 beside it, or the newer LD2460
+  (five moving, at least three still), where people sit or sleep.
+- **The big room:** a multi-target sensor. Cheapest first: bench test a Hi-Link LD6001A
+  (claims ten targets, untested by anyone independent), else an Aqara FP2 (five people),
+  else TI's IWR6843 board (rated for about ten people at 85%).
+- **Radar proposes, a camera confirms.** An alarm needs a confirmed radar sighting *and* a
+  camera agreeing. In a room with no camera, radar alone is a log entry, never an alarm.
+  (Castle has no camera layer yet; this is the rule when it does.)
+- **Heartbeat** is a different sensor (60 GHz, for example Seeed's MR60BHA2), one still
+  person within about 1.5 m: a bedside node, not a room tracker. None is built.
+
+Still open: reading an LD2460 or LD6001A (new firmware), still-presence nodes in bedrooms,
+and alarms themselves (nothing pages anyone today; the box only keeps the room list).
+
 ## Honest limits
 
 - **Presence is not identity.** It says something alive is there, not who. A person and a

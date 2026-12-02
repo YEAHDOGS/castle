@@ -5,7 +5,8 @@
 <script>
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
-  import { Radar, Plus, KeyRound, Trash2, Copy, Check, PenLine, DoorOpen, DoorClosed, CircleHelp, Wifi, WifiOff } from '@lucide/svelte';
+  import { Radar, Plus, KeyRound, Trash2, Copy, Check, PenLine, DoorOpen, DoorClosed, CircleHelp, Wifi, WifiOff, EyeOff, X } from '@lucide/svelte';
+  import { leaveOut } from '../../lib/presence-zones.js';
   import { ask } from '../../lib/ask.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { itemIn } from '../../lib/motion.js';
@@ -33,7 +34,7 @@
   let adding = $state(false);
   let shownKey = $state(null); // { name, key } just after a node is added or given a new key
   let copied = $state(false);
-  let editing = $state(null); // { id, name, room }
+  let editing = $state(null); // { id, name, room, reach } with reach in metres, '' for the whole range
   let busy = $state('');
 
   const nodes = $derived(overview?.nodes || []);
@@ -126,9 +127,11 @@
 
   async function saveEdit() {
     const { id, name, room } = editing;
+    const metresOut = Number(editing.reach);
+    const reach = editing.reach === '' || !metresOut ? 0 : Math.round(metresOut * 1000);
     busy = id;
     try {
-      await source.presenceNodeUpdate({ id, name, room });
+      await source.presenceNodeUpdate({ id, name, room, reach });
       editing = null;
       await load(source);
     } catch (err) {
@@ -136,6 +139,26 @@
     } finally {
       busy = '';
     }
+  }
+
+  /** Tuning: leave out what the node sees right now (run it with the room empty), or put one area back. */
+  async function setIgnore(node, ignore, done) {
+    busy = node.id;
+    try {
+      await source.presenceNodeUpdate({ id: node.id, ignore });
+      await load(source);
+      store.toast(done);
+    } catch (err) {
+      store.toast(err?.message || 'The change was not saved');
+    } finally {
+      busy = '';
+    }
+  }
+
+  async function leaveOutNow(node) {
+    const question = `Leave out what ${node.name} sees right now? Do this with nobody in the room: each blip becomes an 80 cm area it ignores from now on (a fan, a curtain, a plant in a draught).`;
+    if (!(await ask(question, { yes: 'Leave out' }))) return;
+    await setIgnore(node, leaveOut(node.ignore, node.targets), `${node.name} leaves ${node.targets.length === 1 ? 'that spot' : 'those spots'} out`);
   }
 
   async function copyKey() {
@@ -202,6 +225,13 @@
                   <input bind:value={editing.name} class="micro h-8 min-w-0 flex-1 border border-hairline bg-white/[0.03] px-2 normal-case text-white focus:border-chiral/60 focus:outline-none" aria-label="Node name" />
                   <input bind:value={editing.room} list="presence-rooms" class="micro h-8 min-w-0 flex-1 border border-hairline bg-white/[0.03] px-2 normal-case text-white focus:border-chiral/60 focus:outline-none" aria-label="Room" />
                 </div>
+                {#if node.sensor === 'ld2450'}
+                  <label class="micro mt-2 flex items-center gap-2 text-text-faint">
+                    REACH
+                    <input type="number" min="0.3" max="10" step="0.1" bind:value={editing.reach} placeholder="WHOLE RANGE" class="micro h-8 w-28 border border-hairline bg-white/[0.03] px-2 normal-case text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" aria-label="Reach in metres" />
+                    M <span class="normal-case tracking-normal">· farther out is the next room</span>
+                  </label>
+                {/if}
               {:else}
                 <h3 class="truncate text-[15px] font-bold text-white">{node.name}</h3>
                 <p class="micro mt-0.5 truncate text-text-faint">{node.room.toUpperCase()} · {node.sensor.toUpperCase()}</p>
@@ -212,7 +242,7 @@
 
           {#if node.sensor === 'ld2450'}
             <div class="mx-4 mt-2 aspect-[2/1.15]">
-              <RadarScope targets={node.targets} online={node.online} label={node.name} />
+              <RadarScope targets={node.targets} ignored={node.ignored || []} zones={node.ignore || []} reach={node.reach || 0} online={node.online} label={node.name} />
             </div>
           {:else}
             <div class="mx-4 mt-2 grid aspect-[2/1.15] place-items-center border border-hairline-faint">
@@ -225,20 +255,37 @@
 
           <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 px-4 text-[12px] text-text-dim">
             {#if node.online && node.targets.length}
-              <span class="text-chiral">{node.targets.length} seen · {node.targets.map(metres).join(', ')}</span>
+              <span class="text-chiral">{node.targets.length} seen · {node.targets.map(metres).join(', ')}{node.confirmed === false ? ' · checking' : ''}</span>
             {:else if node.online}
-              <span>{node.present ? 'Someone here' : 'Nothing moving'}</span>
+              <span>{node.present ? (node.confirmed === false ? 'Someone here? Checking' : 'Someone here') : 'Nothing moving'}</span>
             {/if}
+            {#if node.online && node.ignored?.length}<span class="text-text-faint">{node.ignored.length} left out</span>{/if}
             <span class="text-text-faint">Last report {ago(node.lastSeen)}</span>
+            {#if node.glimpses}<span class="text-text-faint" title="Sightings shorter than 2 seconds, which never counted as someone in the room">{node.glimpses} brief {node.glimpses === 1 ? 'blip' : 'blips'} not counted</span>{/if}
           </div>
+
+          {#if node.ignore?.length || node.reach}
+            <ul class="mt-2 flex flex-wrap gap-1.5 px-4" aria-label="What {node.name} leaves out">
+              {#if node.reach}<li class="micro border border-dashed border-hairline px-2 py-1 text-text-dim">PAST {(node.reach / 1000).toFixed(1)} M</li>{/if}
+              {#each node.ignore || [] as zone, z (z)}
+                <li class="micro flex items-center gap-1 border border-dashed border-hairline py-1 pl-2 pr-1 text-text-dim">
+                  AREA {z + 1} · {(((zone.x1 + zone.x2) / 2) / 1000).toFixed(1)}, {(((zone.y1 + zone.y2) / 2) / 1000).toFixed(1)} M
+                  <button class="t-hover p-0.5 hover:text-white disabled:opacity-50" onclick={() => setIgnore(node, node.ignore.filter((_, k) => k !== z), `Area ${z + 1} counts again`)} disabled={busy === node.id} aria-label="Count area {z + 1} again"><X class="h-3 w-3" /></button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
 
           <div class="mt-3 flex gap-1 border-t border-hairline-faint px-2 py-2">
             {#if editing?.id === node.id}
               <button class="micro expo t-hover h-8 bg-chiral px-3 font-bold text-black disabled:opacity-50" onclick={saveEdit} disabled={busy === node.id}>SAVE</button>
               <button class="micro expo t-hover h-8 px-3 text-text-dim hover:text-white" onclick={() => (editing = null)}>CANCEL</button>
             {:else}
-              <button class="micro expo t-hover flex h-8 items-center gap-1.5 px-2.5 text-text-dim hover:text-white" onclick={() => (editing = { id: node.id, name: node.name, room: node.room })}><PenLine class="h-3.5 w-3.5" />RENAME</button>
-              <button class="micro expo t-hover flex h-8 items-center gap-1.5 px-2.5 text-text-dim hover:text-white disabled:opacity-50" onclick={() => newKey(node)} disabled={busy === node.id}><KeyRound class="h-3.5 w-3.5" />NEW KEY</button>
+              <button class="micro expo t-hover flex h-8 items-center gap-1.5 px-2.5 text-text-dim hover:text-white" onclick={() => (editing = { id: node.id, name: node.name, room: node.room, reach: node.reach ? node.reach / 1000 : '' })}><PenLine class="h-3.5 w-3.5" />EDIT</button>
+              {#if node.sensor === 'ld2450' && node.online && node.targets.length}
+                <button class="micro expo t-hover flex h-8 items-center gap-1.5 px-2.5 text-text-dim hover:text-white disabled:opacity-50 whitespace-nowrap" onclick={() => leaveOutNow(node)} disabled={busy === node.id} title="With nobody in the room: ignore the spots it sees now"><EyeOff class="h-3.5 w-3.5 max-sm:hidden" />LEAVE OUT</button>
+              {/if}
+              <button class="micro expo t-hover flex h-8 items-center gap-1.5 whitespace-nowrap px-2.5 text-text-dim hover:text-white disabled:opacity-50" onclick={() => newKey(node)} disabled={busy === node.id}><KeyRound class="h-3.5 w-3.5 max-sm:hidden" />NEW KEY</button>
               <button class="micro expo t-hover ml-auto flex h-8 items-center gap-1.5 px-2.5 text-text-dim hover:text-chiral disabled:opacity-50" onclick={() => removeNode(node)} disabled={busy === node.id}><Trash2 class="h-3.5 w-3.5" />REMOVE</button>
             {/if}
           </div>
@@ -316,7 +363,8 @@
 
   <p class="mt-4 max-w-3xl text-[12px] leading-relaxed text-text-dim">
     Presence is not identity: a node says something alive is there, not who, and a big dog looks like a person. Fans, curtains and pets show up
-    until the sensor is tuned. Radar passes wood and drywall but not much brick or concrete, so this is an indoor sense, not a fence. Readings
+    until the sensor is tuned: give a node a reach, or press Leave out with the room empty. A sighting counts as someone in the room only after
+    2 seconds, so a passing flicker never does. Radar passes wood and drywall but not much brick or concrete, so this is an indoor sense, not a fence. Readings
     are kept in memory only; a restart forgets where everyone was.
   </p>
 {/if}

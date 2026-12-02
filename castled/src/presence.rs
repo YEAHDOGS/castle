@@ -18,6 +18,14 @@
 //! in memory only: the latest reading of each node, and a short list of rooms being
 //! entered and left. A restart forgets where everyone was.
 //!
+//! False alarms: a security sense that cries wolf is worthless, so a glimpse is not an
+//! entry. A node's sighting counts for its room only once it has lasted CONFIRM_MS (gaps
+//! shorter than HOLD_MS do not restart the count), and one missed reading does not empty
+//! a room either. Each node can also be given a reach (targets farther out are the next
+//! room through the drywall) and up to MAX_IGNORE areas to leave out (a ceiling fan, a
+//! curtain by the vent). Left-out targets are still shown, greyed, so tuning is easy; the
+//! brief sightings that never counted are tallied per node.
+//!
 //! Limits, said plainly: presence is not identity (it says something alive is there, not
 //! who); pets, fans and moving curtains show up until the sensor is tuned; and radar passes
 //! wood and drywall but not much brick or concrete, so this is an indoor sense, not a fence.
@@ -51,6 +59,13 @@ const TARGET_LIFE_MS: u64 = 3_000;
 const OFFLINE_AFTER_MS: u64 = 30_000;
 /// The least time between two reports from one node: about 12 a second at most.
 const MIN_REPORT_GAP_MS: u64 = 80;
+/// How long a node must keep seeing someone before its room counts as entered.
+const CONFIRM_MS: u64 = 2_000;
+/// A gap in a sighting shorter than this does not restart it, and does not empty a room.
+const HOLD_MS: u64 = 1_500;
+/// Areas left out per node, and the most a reach can be (the sensor's own range).
+const MAX_IGNORE: usize = 4;
+const MAX_REACH_MM: u32 = 10_000;
 const MAX_EVENTS: usize = 200;
 /// The largest report body the box reads. A full LD2450 report is about 200 bytes.
 pub const MAX_REPORT_BYTES: usize = 2048;
@@ -109,6 +124,41 @@ impl Placement {
     }
 }
 
+/// An area of a node's view to leave out, in millimetres from the sensor like a target:
+/// between `x1` and `x2` across and `y1` and `y2` out.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Zone {
+    pub x1: i32,
+    pub y1: i32,
+    pub x2: i32,
+    pub y2: i32,
+}
+
+impl Zone {
+    fn checked(self) -> PresenceResult<Self> {
+        let r = MAX_RANGE_MM;
+        if [self.x1, self.x2, self.y1, self.y2].iter().any(|v| v.abs() > r) {
+            return Err("an area to leave out is outside what the sensor sees".into());
+        }
+        let z = Self { x1: self.x1.min(self.x2), x2: self.x1.max(self.x2), y1: self.y1.min(self.y2), y2: self.y1.max(self.y2) };
+        if z.x2 - z.x1 < 100 || z.y2 - z.y1 < 100 {
+            return Err("an area to leave out has to be at least 10 cm each way".into());
+        }
+        Ok(z)
+    }
+
+    fn holds(&self, t: &Target) -> bool {
+        (self.x1..=self.x2).contains(&t.x) && (self.y1..=self.y2).contains(&t.y)
+    }
+}
+
+/// Whether a node counts a target: inside its reach (0 is the sensor's whole range) and
+/// outside every area it leaves out.
+fn counts(reach: u32, ignore: &[Zone], t: &Target) -> bool {
+    let near = reach == 0 || (t.x as f64).hypot(t.y as f64) <= reach as f64;
+    near && !ignore.iter().any(|z| z.holds(t))
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct Stored {
@@ -120,6 +170,11 @@ struct Stored {
     #[serde(default)]
     placement: Placement,
     added: u64,
+    /// How far out this node counts targets, in millimetres; 0 is the sensor's whole range.
+    #[serde(default)]
+    reach: u32,
+    #[serde(default)]
+    ignore: Vec<Zone>,
 }
 
 /// One thing a sensor sees: millimetres across (x, negative is left) and out (y) from the
@@ -134,7 +189,7 @@ pub struct Target {
 
 /// What a node sends. `present` defaults to "a target was seen", so an LD2450 can send
 /// only its targets and an LD2410 only `present`.
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 pub struct Report {
     #[serde(default)]
     pub present: Option<bool>,
@@ -154,6 +209,15 @@ struct Live {
     firmware: String,
     /// Whether the node was online at the last look, to note when it drops off or returns.
     online: bool,
+    /// Targets the node saw but leaves out (past its reach, or in an area it ignores).
+    ignored: Vec<Target>,
+    /// When the current sighting began (0 for none), and when someone was last seen.
+    sighted_since: u64,
+    last_sighted: u64,
+    /// Whether the current sighting has lasted long enough to count.
+    confirmed: bool,
+    /// Sightings that ended before they counted.
+    glimpses: u64,
 }
 
 impl Live {
@@ -163,6 +227,28 @@ impl Live {
 
     fn fresh(&self, now: u64) -> bool {
         self.last_seen > 0 && now.saturating_sub(self.last_seen) <= TARGET_LIFE_MS
+    }
+
+    /// Someone seen lately enough to still count (a missed reading or two is not "gone").
+    fn sighting(&self, now: u64) -> bool {
+        self.sighted_since > 0 && self.fresh(now) && now.saturating_sub(self.last_sighted) <= HOLD_MS
+    }
+
+    /// Brings the sighting up to `now`: one that ended is closed (and tallied as a glimpse
+    /// if it never counted), one in which someone has been seen for CONFIRM_MS counts.
+    fn age(&mut self, now: u64) {
+        if self.sighted_since == 0 {
+            return;
+        }
+        if !self.sighting(now) {
+            if !self.confirmed {
+                self.glimpses += 1;
+            }
+            self.sighted_since = 0;
+            self.confirmed = false;
+        } else if self.last_sighted.saturating_sub(self.sighted_since) >= CONFIRM_MS {
+            self.confirmed = true;
+        }
     }
 }
 
@@ -192,6 +278,14 @@ pub struct NodeView {
     pub targets: Vec<Target>,
     pub reports: u64,
     pub firmware: String,
+    /// Whether this node's sighting has lasted long enough to count for its room.
+    pub confirmed: bool,
+    /// Targets seen but left out, so the app can show them greyed.
+    pub ignored: Vec<Target>,
+    pub reach: u32,
+    pub ignore: Vec<Zone>,
+    /// Sightings that ended before they counted, since the box started.
+    pub glimpses: u64,
 }
 
 #[derive(Serialize)]
@@ -239,13 +333,17 @@ fn default_sensor() -> String {
     SENSORS[0].into()
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct UpdateBody {
     pub id: String,
     pub name: Option<String>,
     pub room: Option<String>,
     pub sensor: Option<String>,
     pub placement: Option<Placement>,
+    #[serde(default)]
+    pub reach: Option<u32>,
+    #[serde(default)]
+    pub ignore: Option<Vec<Zone>>,
 }
 
 /// Why a report was turned away.
@@ -349,7 +447,7 @@ impl Presence {
         }
         let id = random_hex(ID_BYTES);
         let secret = random_hex(SECRET_BYTES);
-        let stored = Stored { id: id.clone(), name, room, sensor: body.sensor, key_hash: hash_secret(&secret), placement, added: now_millis() };
+        let stored = Stored { id: id.clone(), name, room, sensor: body.sensor, key_hash: hash_secret(&secret), placement, added: now_millis(), reach: 0, ignore: Vec::new() };
         let mut nodes = inner.nodes.clone();
         nodes.push(stored.clone());
         self.save(&nodes)?;
@@ -379,6 +477,18 @@ impl Presence {
         }
         if let Some(placement) = body.placement {
             nodes[at].placement = placement.checked()?;
+        }
+        if let Some(reach) = body.reach {
+            if reach != 0 && !(300..=MAX_REACH_MM).contains(&reach) {
+                return Err("a reach is between 30 cm and 10 m (or 0 for the sensor's whole range)".into());
+            }
+            nodes[at].reach = reach;
+        }
+        if let Some(ignore) = body.ignore {
+            if ignore.len() > MAX_IGNORE {
+                return Err(format!("a node leaves out at most {MAX_IGNORE} areas"));
+            }
+            nodes[at].ignore = ignore.into_iter().map(Zone::checked).collect::<PresenceResult<_>>()?;
         }
         self.save(&nodes)?;
         inner.nodes = nodes;
@@ -433,15 +543,28 @@ impl Presence {
         if !matches {
             return Err(Refused::Key);
         }
+        let (reach, ignore) = (node.reach, node.ignore.clone());
         let report = read().map_err(Refused::Bad)?;
         check(&report).map_err(Refused::Bad)?;
         let live = inner.live.entry(id.to_string()).or_default();
         if live.last_seen > 0 && now.saturating_sub(live.last_seen) < MIN_REPORT_GAP_MS {
             return Err(Refused::TooSoon);
         }
+        live.age(now);
+        let (kept, ignored): (Vec<Target>, Vec<Target>) = report.targets.iter().partition(|t| counts(reach, &ignore, t));
         live.last_seen = now;
-        live.present = report.present.unwrap_or(!report.targets.is_empty());
-        live.targets = report.targets;
+        // A node that sent positions is present only if one of them counts; one that only
+        // says yes or no (an LD2410) is taken at its word.
+        live.present = if report.targets.is_empty() { report.present.unwrap_or(false) } else { !kept.is_empty() };
+        live.targets = kept;
+        live.ignored = ignored;
+        if live.present {
+            if live.sighted_since == 0 {
+                live.sighted_since = now;
+            }
+            live.last_sighted = now;
+        }
+        live.age(now);
         live.reports += 1;
         if let Some(firmware) = report.firmware {
             live.firmware = firmware.chars().filter(|c| !c.is_control()).take(MAX_FIRMWARE_LEN).collect();
@@ -482,6 +605,11 @@ fn view(node: &Stored, live: Option<&Live>, now: u64) -> NodeView {
         targets: if fresh { live.map(|l| l.targets.clone()).unwrap_or_default() } else { Vec::new() },
         reports: live.map_or(0, |l| l.reports),
         firmware: live.map(|l| l.firmware.clone()).unwrap_or_default(),
+        confirmed: live.is_some_and(|l| l.confirmed && l.sighting(now)),
+        ignored: if fresh { live.map(|l| l.ignored.clone()).unwrap_or_default() } else { Vec::new() },
+        reach: node.reach,
+        ignore: node.ignore.clone(),
+        glimpses: live.map_or(0, |l| l.glimpses),
     }
 }
 
@@ -499,6 +627,7 @@ fn settle(inner: &mut Inner, now: u64) {
     let mut events = Vec::new();
     for node in &inner.nodes {
         let Some(live) = inner.live.get_mut(&node.id) else { continue };
+        live.age(now);
         let online = live.online(now);
         if online != live.online {
             live.online = online;
@@ -515,7 +644,7 @@ fn settle(inner: &mut Inner, now: u64) {
     rooms.sort_unstable();
     rooms.dedup();
     for room in rooms {
-        let seeing = inner.nodes.iter().filter(|n| n.room == room).find(|n| inner.live.get(&n.id).is_some_and(|l| l.fresh(now) && l.present));
+        let seeing = inner.nodes.iter().filter(|n| n.room == room).find(|n| inner.live.get(&n.id).is_some_and(|l| l.confirmed && l.sighting(now)));
         let occupied = seeing.is_some();
         let (was, _) = inner.rooms.get(room).copied().unwrap_or((false, None));
         if occupied == was {
@@ -523,7 +652,12 @@ fn settle(inner: &mut Inner, now: u64) {
         }
         // Who noticed: the node that sees someone, or for an empty room the one that saw last.
         let by = seeing.or_else(|| inner.nodes.iter().filter(|n| n.room == room).max_by_key(|n| inner.live.get(&n.id).map_or(0, |l| l.last_seen)));
-        let at = if occupied { now } else { by.and_then(|n| inner.live.get(&n.id)).map_or(now, |l| (l.last_seen + TARGET_LIFE_MS).min(now)) };
+        let live = by.and_then(|n| inner.live.get(&n.id));
+        let at = if occupied {
+            live.map_or(now, |l| l.sighted_since.max(1))
+        } else {
+            live.map_or(now, |l| if l.last_sighted > 0 { (l.last_sighted + HOLD_MS).min(now) } else { (l.last_seen + TARGET_LIFE_MS).min(now) })
+        };
         events.push(Event {
             at,
             kind: if occupied { "entered" } else { "left" }.into(),
@@ -623,6 +757,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Reports from one node every `step` ms from `from` up to `to`, all seeing `report`.
+    fn keep_reporting(p: &Presence, key: &str, report: Report, from: u64, to: u64, step: u64) {
+        let mut t = from;
+        while t <= to {
+            p.report_at(key, report.clone(), t).unwrap();
+            t += step;
+        }
+    }
+
     #[test]
     fn rooms_are_entered_and_left_and_quiet_nodes_go_offline() {
         let (dir, p) = fixture("rooms");
@@ -631,31 +774,111 @@ mod tests {
         p.report_at(&a.key, seen(200, 1_200), 10_000).unwrap();
         p.report_at(&b.key, Report::default(), 10_000).unwrap();
         let o = p.overview_at(10_500).unwrap();
-        assert!(o.rooms[0].occupied && o.rooms[0].watched);
-        assert_eq!(o.nodes.iter().find(|n| n.id == a.node.id).unwrap().targets.len(), 1);
-        assert_eq!(o.events.iter().filter(|e| e.kind == "entered").count(), 1);
+        assert!(!o.rooms[0].occupied && o.rooms[0].watched, "seen for half a second is not yet an entry");
+        assert_eq!(o.nodes.iter().find(|n| n.id == a.node.id).unwrap().targets.len(), 1, "but the blip shows at once");
+        keep_reporting(&p, &a.key, seen(200, 1_200), 10_500, 12_000, 500);
+        let o = p.overview_at(12_000).unwrap();
+        assert!(o.rooms[0].occupied);
+        let entered: Vec<&Event> = o.events.iter().filter(|e| e.kind == "entered").collect();
+        assert_eq!(entered.len(), 1);
+        assert_eq!(entered[0].at, 10_000, "the entry is dated from the first sighting");
 
-        // Nobody seen any more: the targets fade, the room empties once, by the node that saw last.
-        p.report_at(&a.key, Report::default(), 12_000).unwrap();
-        let o = p.overview_at(12_100).unwrap();
+        // One missed reading does not empty the room; nobody for longer does, once.
+        p.report_at(&a.key, Report::default(), 12_500).unwrap();
+        assert!(p.overview_at(12_600).unwrap().rooms[0].occupied);
+        p.report_at(&a.key, Report::default(), 13_000).unwrap();
+        let o = p.overview_at(12_000 + HOLD_MS + 1).unwrap();
         assert!(!o.rooms[0].occupied);
         let left: Vec<&Event> = o.events.iter().filter(|e| e.kind == "left").collect();
         assert_eq!(left.len(), 1);
-        assert_eq!(left[0].room, "Hall");
+        assert_eq!((left[0].room.as_str(), left[0].at), ("Hall", 12_000 + HOLD_MS));
 
         // A stale reading stops counting even if it said someone was there.
-        p.report_at(&a.key, seen(0, 900), 13_000).unwrap();
-        assert!(p.overview_at(13_100).unwrap().rooms[0].occupied);
-        let o = p.overview_at(13_000 + TARGET_LIFE_MS + 1).unwrap();
+        keep_reporting(&p, &a.key, seen(0, 900), 14_000, 16_000, 500);
+        assert!(p.overview_at(16_100).unwrap().rooms[0].occupied);
+        let o = p.overview_at(16_000 + TARGET_LIFE_MS + 1).unwrap();
         assert!(!o.rooms[0].occupied && o.nodes.iter().all(|n| n.targets.is_empty()));
 
         // Quiet for long enough: offline, once each, and the room is no longer watched.
-        let o = p.overview_at(13_000 + OFFLINE_AFTER_MS + 1).unwrap();
+        let o = p.overview_at(16_000 + OFFLINE_AFTER_MS + 1).unwrap();
         assert!(o.nodes.iter().all(|n| !n.online));
         assert!(!o.rooms[0].watched);
         assert_eq!(o.events.iter().filter(|e| e.kind == "offline").count(), 2);
-        let o = p.overview_at(13_000 + OFFLINE_AFTER_MS + 5_000).unwrap();
+        let o = p.overview_at(16_000 + OFFLINE_AFTER_MS + 5_000).unwrap();
         assert_eq!(o.events.iter().filter(|e| e.kind == "offline").count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_glimpse_is_not_an_entry() {
+        let (dir, p) = fixture("glimpse");
+        let node = add(&p, "Den", "Den");
+        // A curtain flaps for a second, twice: never an entry, tallied as two glimpses.
+        keep_reporting(&p, &node.key, seen(900, 2_000), 1_000, 2_000, 250);
+        keep_reporting(&p, &node.key, Report::default(), 2_250, 5_000, 250);
+        keep_reporting(&p, &node.key, seen(900, 2_000), 5_250, 6_000, 250);
+        keep_reporting(&p, &node.key, Report::default(), 6_250, 9_000, 250);
+        let o = p.overview_at(9_000).unwrap();
+        assert!(!o.rooms[0].occupied);
+        assert!(o.events.iter().all(|e| e.kind != "entered"));
+        assert_eq!(o.nodes[0].glimpses, 2);
+        assert!(!o.nodes[0].confirmed);
+        // Short gaps do not restart the count: seen, missed, seen again for 2 s in all.
+        p.report_at(&node.key, seen(0, 1_500), 10_000).unwrap();
+        p.report_at(&node.key, Report::default(), 10_600).unwrap();
+        p.report_at(&node.key, seen(0, 1_500), 11_200).unwrap();
+        p.report_at(&node.key, seen(0, 1_500), 12_000).unwrap();
+        let o = p.overview_at(12_050).unwrap();
+        assert!(o.rooms[0].occupied && o.nodes[0].confirmed);
+        assert_eq!(o.nodes[0].glimpses, 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reach_and_areas_to_leave_out() {
+        let (dir, p) = fixture("zones");
+        let node = add(&p, "Living room", "Living room");
+        let fan = Zone { x1: 500, y1: 1_500, x2: 1_500, y2: 2_500 };
+        let set = |reach, ignore| p.update(UpdateBody { id: node.node.id.clone(), reach, ignore, ..UpdateBody::default() });
+        set(Some(4_000), Some(vec![fan])).unwrap();
+        // The fan and the next room through the wall are shown greyed, and never count.
+        let fan_and_beyond = Report { targets: vec![Target { x: 1_000, y: 2_000, speed: 0 }, Target { x: 0, y: 5_000, speed: 30 }], ..Report::default() };
+        keep_reporting(&p, &node.key, fan_and_beyond, 1_000, 6_000, 500);
+        let o = p.overview_at(6_000).unwrap();
+        assert!(!o.rooms[0].occupied && !o.nodes[0].present);
+        assert!(o.nodes[0].targets.is_empty());
+        assert_eq!(o.nodes[0].ignored.len(), 2);
+        assert_eq!(o.nodes[0].glimpses, 0, "left-out targets are not even glimpses");
+        // Someone by the sofa counts, beside the fan.
+        let sofa = Report { targets: vec![Target { x: 1_000, y: 2_000, speed: 0 }, Target { x: -800, y: 1_800, speed: 10 }], ..Report::default() };
+        keep_reporting(&p, &node.key, sofa, 6_500, 9_000, 500);
+        let o = p.overview_at(9_000).unwrap();
+        assert!(o.rooms[0].occupied);
+        assert_eq!((o.nodes[0].targets.len(), o.nodes[0].ignored.len()), (1, 1));
+        // Kept across a restart; corners given either way round are put in order.
+        let again = Presence::open(dir.clone());
+        let n = &again.overview_at(1).unwrap().nodes[0];
+        assert_eq!((n.reach, n.ignore.clone()), (4_000, vec![fan]));
+        let flipped = set(None, Some(vec![Zone { x1: 1_500, y1: 2_500, x2: 500, y2: 1_500 }])).unwrap();
+        assert_eq!(flipped.ignore, vec![fan]);
+        assert_eq!(flipped.reach, 4_000, "leaving reach out keeps it");
+        // What is refused: too many areas, a sliver, one off the sensor, a silly reach.
+        assert!(set(None, Some(vec![fan; MAX_IGNORE + 1])).is_err());
+        assert!(set(None, Some(vec![Zone { x1: 0, y1: 0, x2: 50, y2: 2_000 }])).is_err());
+        assert!(set(None, Some(vec![Zone { x1: 0, y1: 0, x2: 500, y2: 20_000 }])).is_err());
+        assert!(set(Some(100), None).is_err());
+        assert!(set(Some(MAX_REACH_MM + 1), None).is_err());
+        assert_eq!(set(Some(0), Some(vec![])).unwrap().reach, 0, "0 is the whole range again");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_here_or_not_node_is_taken_at_its_word() {
+        let (dir, p) = fixture("ld2410");
+        let node = p.add(AddBody { name: "Bath".into(), room: "Bath".into(), sensor: "ld2410".into(), placement: None }).unwrap();
+        let yes = Report { present: Some(true), ..Report::default() };
+        keep_reporting(&p, &node.key, yes, 1_000, 3_000, 500);
+        assert!(p.overview_at(3_000).unwrap().rooms[0].occupied);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -668,12 +891,12 @@ mod tests {
         assert!(p.add(AddBody { name: "".into(), room: "Hall".into(), sensor: "ld2450".into(), placement: None }).is_err());
         assert!(p.add(AddBody { name: "x".into(), room: "Hall".into(), sensor: "camera".into(), placement: None }).is_err());
         let moved = p
-            .update(UpdateBody { id: made.node.id.clone(), name: None, room: Some("Porch".into()), sensor: None, placement: Some(Placement { x: 2.5, y: 1.0, rotation: -90.0 }) })
+            .update(UpdateBody { id: made.node.id.clone(), name: None, room: Some("Porch".into()), sensor: None, placement: Some(Placement { x: 2.5, y: 1.0, rotation: -90.0 }), ..UpdateBody::default() })
             .unwrap();
         assert_eq!(moved.room, "Porch");
         assert_eq!(moved.placement.rotation, 270.0);
         let off = Placement { x: f64::NAN, y: 0.0, rotation: 0.0 };
-        assert!(p.update(UpdateBody { id: made.node.id.clone(), name: None, room: None, sensor: None, placement: Some(off) }).is_err());
+        assert!(p.update(UpdateBody { id: made.node.id.clone(), name: None, room: None, sensor: None, placement: Some(off), ..UpdateBody::default() }).is_err());
         p.remove(&made.node.id).unwrap();
         assert!(p.overview_at(1).unwrap().nodes.is_empty());
         assert!(p.remove(&made.node.id).is_err());

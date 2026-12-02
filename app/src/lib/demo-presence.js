@@ -2,6 +2,9 @@
 // around a pretend house, with people walking past them on loops, so Security > Presence
 // has blips to show. It answers the same calls as the box and keeps rooms and events the
 // same way: a room is occupied while one of its nodes saw someone in the last few seconds.
+// The living room shows tuning: a 4.5 m reach and the ceiling fan left out, drawn greyed.
+
+import { split, MAX_IGNORE } from './presence-zones.js';
 
 const TARGET_LIFE = 3000;
 const OFFLINE_AFTER = 30000;
@@ -26,7 +29,10 @@ const HOUSE = [
     id: 'demo-living',
     name: 'Living room',
     room: 'Living room',
-    walks: [walk([-900, 2600], [-700, 2500], 9000, 1, 0, 60), walk([1200, 900], [2200, 4300], 26000, 0.45, 4000)],
+    walks: [walk([-900, 2600], [-700, 2500], 9000, 1, 0, 60), walk([1200, 900], [2200, 4300], 26000, 0.45, 4000), walk([1000, 2000], [1050, 2050], 4000, 1, 0, 90)],
+    reach: 4500,
+    ignore: [{ x1: 600, y1: 1600, x2: 1400, y2: 2400 }],
+    glimpses: 7,
   },
   {
     id: 'demo-kitchen',
@@ -68,6 +74,9 @@ export class DemoPresence {
   constructor() {
     const now = Date.now();
     this.nodes = HOUSE.map((n, i) => ({
+      reach: 0,
+      ignore: [],
+      glimpses: 0,
       ...n,
       sensor: 'ld2450',
       placement: { x: i * 3, y: 0, rotation: 0 },
@@ -90,8 +99,8 @@ export class DemoPresence {
 
   reading(node, now) {
     const online = node.born != null && now >= node.born;
-    const targets = online ? targetsAt(node, now) : [];
-    return { online, targets, lastSeen: online ? now - 80 : node.lastSeen };
+    const { kept, ignored } = split(node.reach, node.ignore, online ? targetsAt(node, now) : []);
+    return { online, targets: kept, ignored, lastSeen: online ? now - 80 : node.lastSeen };
   }
 
   settle(now) {
@@ -124,7 +133,12 @@ export class DemoPresence {
         online: r.online,
         lastSeen: r.lastSeen,
         present: r.targets.length > 0,
+        confirmed: r.targets.length > 0,
         targets: n.sensor === 'ld2450' ? r.targets : [],
+        ignored: n.sensor === 'ld2450' ? r.ignored : [],
+        reach: n.reach,
+        ignore: n.ignore,
+        glimpses: n.glimpses,
         reports: r.online ? Math.round((now - n.born) / 150) : 0,
         firmware: r.online || r.lastSeen ? n.firmware : '',
       };
@@ -157,6 +171,9 @@ export class DemoPresence {
       room: clean(room),
       sensor,
       placement: { x: 0, y: 0, rotation: 0 },
+      reach: 0,
+      ignore: [],
+      glimpses: 0,
       added: now,
       firmware: 'gatehouse-ld2450/0.1',
       born: now + NEW_NODE_JOINS_AFTER,
@@ -168,9 +185,17 @@ export class DemoPresence {
     return { node: nodes.find((n) => n.id === id), key: this.newKey(id) };
   }
 
-  async presenceNodeUpdate({ id, name, room, sensor }) {
+  async presenceNodeUpdate({ id, name, room, sensor, reach, ignore }) {
     const node = this.nodes.find((n) => n.id === id);
     if (!node) throw new Error('No such node');
+    if (reach != null) {
+      if (reach !== 0 && !(reach >= 300 && reach <= 10000)) throw new Error("A reach is between 30 cm and 10 m (or 0 for the sensor's whole range)");
+      node.reach = reach;
+    }
+    if (ignore != null) {
+      if (ignore.length > MAX_IGNORE) throw new Error(`A node leaves out at most ${MAX_IGNORE} areas`);
+      node.ignore = ignore.map((z) => ({ x1: Math.min(z.x1, z.x2), x2: Math.max(z.x1, z.x2), y1: Math.min(z.y1, z.y2), y2: Math.max(z.y1, z.y2) }));
+    }
     if (name != null) node.name = name.trim() || node.name;
     if (room != null) node.room = room.trim() || node.room;
     if (sensor) node.sensor = sensor;

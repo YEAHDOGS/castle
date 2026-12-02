@@ -3,14 +3,19 @@
      runs out from the sensor over and over; each target is a blip that flares as the pulse
      passes it and fades until the next. Blips glide between readings rather than jump.
 
+     Tuning: targets the node leaves out are small grey dots with no halo, the areas it
+     leaves out are dashed boxes, and a reach shorter than the sensor's range is a dashed
+     arc; past it is the next room.
+
      With reduced motion there is no pulse and no glide: the fan is drawn once for each
      reading, every blip at full brightness. -->
 <script>
   import { onMount } from 'svelte';
   import { reducedMotion } from '../../lib/motion.js';
 
-  /** targets: [{ x, y, speed }] in millimetres; online: whether the node is reporting. */
-  let { targets = [], online = false, range = 6000, fov = 120, label = 'Radar' } = $props();
+  /** targets: [{ x, y, speed }] in millimetres; online: whether the node is reporting.
+   *  ignored: targets seen but left out; zones: [{ x1, y1, x2, y2 }] left out; reach: mm, 0 for all. */
+  let { targets = [], online = false, range = 6000, fov = 120, label = 'Radar', ignored = [], zones = [], reach = 0 } = $props();
 
   const PULSE_MS = 1600;
   const GLIDE_MS = 450;
@@ -51,6 +56,9 @@
 
   $effect(() => {
     online;
+    ignored;
+    zones;
+    reach;
     if (still) draw(performance.now());
   });
 
@@ -100,6 +108,39 @@
       ctx.moveTo(cx, oy);
       ctx.lineTo(cx + Math.sin(th) * R, oy - Math.cos(th) * R);
       ctx.stroke();
+    }
+
+    // What the node leaves out: its areas, and the room past its reach
+    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = `rgba(255, 255, 255, ${online ? 0.35 : 0.15})`;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.05)';
+    for (const z of zones || []) {
+      const x = cx + z.x1 * scale;
+      const y = oy - z.y2 * scale;
+      const zw = (z.x2 - z.x1) * scale;
+      const zh = (z.y2 - z.y1) * scale;
+      ctx.fillRect(x, y, zw, zh);
+      ctx.strokeRect(x, y, zw, zh);
+    }
+    if (reach > 0 && reach < range) {
+      ctx.beginPath();
+      ctx.arc(cx, oy, reach * scale, start, end);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(cx, oy);
+      ctx.arc(cx, oy, R, start, end);
+      ctx.arc(cx, oy, reach * scale, end, start, true);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.setLineDash([]);
+    if (online) {
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
+      for (const b of ignored || []) {
+        ctx.beginPath();
+        ctx.arc(cx + b.x * scale, oy - b.y * scale, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
     // The pulse
@@ -184,4 +225,4 @@
 </script>
 
 <canvas bind:this={canvas} class="block h-full w-full" aria-hidden="true"></canvas>
-<span class="sr-only">{label}: {online ? `${targets.length} ${targets.length === 1 ? 'target' : 'targets'} seen` : 'not reporting'}</span>
+<span class="sr-only">{label}: {online ? `${targets.length} ${targets.length === 1 ? 'target' : 'targets'} seen${ignored?.length ? `, ${ignored.length} left out` : ''}` : 'not reporting'}</span>
