@@ -25,6 +25,7 @@
   import { fmtStamp } from '../../lib/computer.js';
   import { KINDS, kindById, AUDIENCES, canSeeLibrary, SORTS, fmtLength, episodeCode, resolution } from '../../lib/theater.js';
   import { groupings, GROUP_LABELS } from '../../lib/theater-cards.js';
+  import { scrollRoot } from '../../lib/scroll-root.js';
   import { cardPager, everyCard, withItem } from '../../lib/theater-pager.js';
   import { modalIn, itemIn, reducedMotion } from '../../lib/motion.js';
   import SectionFrame from '../SectionFrame.svelte';
@@ -262,7 +263,7 @@
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) fetchMore();
       },
-      { rootMargin: ART_MARGIN }
+      { root: scrollRoot(node), rootMargin: ART_MARGIN }
     );
     watcher.observe(node);
     return { destroy: () => watcher.disconnect() };
@@ -276,7 +277,7 @@
         watcher.disconnect();
         pictureFor(card.lead, wantsPoster(card.lead)).then((url) => art.set(card.key, url));
       },
-      { rootMargin: ART_MARGIN }
+      { root: scrollRoot(node), rootMargin: ART_MARGIN }
     );
     watcher.observe(node);
     return { destroy: () => watcher.disconnect() };
@@ -291,7 +292,7 @@
         watcher.disconnect();
         source.theaterArt(item.id, 'thumb').then((url) => art.set(key, url));
       },
-      { rootMargin: ART_MARGIN }
+      { root: scrollRoot(node), rootMargin: ART_MARGIN }
     );
     watcher.observe(node);
     return { destroy: () => watcher.disconnect() };
