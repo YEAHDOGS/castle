@@ -176,7 +176,8 @@ impl Sites {
             return Err("Pick a folder in the vault, not the whole vault.".into());
         }
         let parts = crate::split_id(&folder).map_err(|_| "That is not a folder in the vault.".to_string())?;
-        if parts.first().is_some_and(|top| NEVER.contains(top)) {
+        // Any case: on Windows "people" is the same folder as "People".
+        if parts.first().is_some_and(|top| NEVER.iter().any(|n| n.eq_ignore_ascii_case(top))) {
             return Err("People's own folders and shared spaces cannot be a site.".into());
         }
         let path = crate::resolve(&self.root, &folder).map_err(|_| "That is not a folder in the vault.".to_string())?;
@@ -484,7 +485,7 @@ mod tests {
 
         // People's own folders and shared spaces, a file, the whole vault: never a site.
         std::fs::create_dir_all(st.root.join(crate::PEOPLE_DIR).join("p1")).unwrap();
-        for folder in ["People/p1", "Spaces", "", "Sites/recipes/index.html", "Sites/nothing", "../x", ".castle"] {
+        for folder in ["People/p1", "people/p1", "SPACES", "Spaces", "", "Sites/recipes/index.html", "Sites/nothing", "../x", ".castle"] {
             let a = call(&st, "POST", "/sites/save", &token, Some(json!({ "name": "x", "folder": folder, "port": free_port() }))).await;
             assert_eq!(a.status, StatusCode::CONFLICT, "{folder}: {}", a.text);
         }
