@@ -729,9 +729,9 @@ export class HttpAdapter extends StorageAdapter {
     const route = bucket ? '/bucket/upload' : host ? '/host/upload' : '/upload';
     for (const [index, file] of files.entries()) {
       const parent = bucket ? bucketKey(parentId) : host ? hostPath(parentId) : toBoxId(parentId);
-      // To a folder on the box, the size goes too: a file that arrives short is refused there
-      // and nothing is added (castled/src/landing.rs). An older box ignores it.
-      const size = host && Number.isFinite(file.size) ? `&size=${file.size}` : '';
+      // To the vault or a folder on the box, the size goes too: a file that arrives short is
+      // refused there and nothing is added (castled/src/landing.rs). An older box ignores it.
+      const size = !bucket && Number.isFinite(file.size) ? `&size=${file.size}` : '';
       const query = `parent=${encodeURIComponent(parent)}&name=${encodeURIComponent(file.name || 'untitled')}${size}`;
       onEach(index, 'running');
       try {

@@ -591,7 +591,7 @@ struct UploadQuery {
     parent: String,
     name: String,
     /// What the sender says it is sending, when it knows: a file that arrives otherwise is
-    /// refused (only uploads to a folder on the box look at these so far).
+    /// refused with 422 and nothing is added (vault and box folder uploads look at these).
     #[serde(default)]
     size: Option<u64>,
     #[serde(default)]
@@ -790,7 +790,8 @@ async fn delete(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b
 }
 
 /// The same, sealing it on the way (space.rs): nothing of it is ever on disk as it was sent.
-async fn receive_sealed(body: Body, tmp: &Path, key: space::Key) -> ApiResult<()> {
+/// Answers with the size and SHA-256 of what was sent, before sealing.
+async fn receive_sealed(body: Body, tmp: &Path, key: space::Key) -> ApiResult<landing::Landed> {
     let tmp_path = tmp.to_path_buf();
     let (tx, rx) = std::sync::mpsc::sync_channel::<axum::body::Bytes>(8);
     let writer = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
@@ -803,9 +804,11 @@ async fn receive_sealed(body: Body, tmp: &Path, key: space::Key) -> ApiResult<()
     });
     let mut stream = body.into_data_stream();
     let mut broke = false;
+    let mut counter = landing::Counter::default();
     while let Some(chunk) = stream.next().await {
         match chunk {
             Ok(bytes) => {
+                counter.add(&bytes);
                 if tx.send(bytes).is_err() {
                     broke = true;
                     break;
@@ -823,7 +826,7 @@ async fn receive_sealed(body: Body, tmp: &Path, key: space::Key) -> ApiResult<()
         let _ = tokio::fs::remove_file(tmp).await;
         return Err(ApiError::bad("the upload broke off"));
     }
-    Ok(())
+    Ok(counter.finish())
 }
 
 /// Streams a request body into `tmp`, all of it on disk before this returns. A dropped
@@ -869,19 +872,48 @@ async fn upload(
     let tmp_dir = st.root.join(META_DIR).join("tmp");
     tokio::fs::create_dir_all(&tmp_dir).await?;
     let tmp = tmp_dir.join(random_hex(16));
-    match key {
+    // What arrived is measured before any sealing, so the check is on what was sent.
+    let landed = match key {
         Some(key) => receive_sealed(body, &tmp, key).await?,
-        None => {
-            receive(body, &tmp).await?;
-        }
+        None => receive(body, &tmp).await?,
+    };
+    if let Err(msg) = landing::check(&landed, q.size, q.sha256.as_deref()) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, msg));
     }
 
     let name = free_name(&dir, &q.name);
-    if let Err(e) = tokio::fs::rename(&tmp, dir.join(&name)).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(e.into());
-    }
-    Ok(Json(stat_node(&st, &join_id(&q.parent, &name))?))
+    let target = dir.join(&name);
+    let sealed = key.is_some();
+    let kept = name.clone();
+    // The holding folder is in the vault, so this is a rename. A folder on another drive
+    // (one mounted inside the vault) cannot take a rename: there the file is copied, read
+    // back and checked like an upload to a box folder. A sealed file is checked as it lies
+    // on the disk, which is all the copy can be compared with.
+    let moved = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        match std::fs::rename(&tmp, &target) {
+            Ok(()) => Ok(()),
+            Err(e) if is_other_drive(&e) => {
+                let on_disk = if sealed { landing::measure(&tmp)? } else { landed };
+                let part = format!(".castle-upload-{}.part", random_hex(16));
+                landing::commit(&tmp, &on_disk, &dir, &part, &name).map(|_| ())
+            }
+            Err(e) => Err(e),
+        }
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
+    moved?;
+    Ok(Json(stat_node(&st, &join_id(&q.parent, &kept))?))
+}
+
+/// A rename that failed because the two places are on different drives.
+fn is_other_drive(e: &std::io::Error) -> bool {
+    // EXDEV on Linux, ERROR_NOT_SAME_DEVICE on Windows.
+    e.kind() == std::io::ErrorKind::CrossesDevices || e.raw_os_error() == Some(if cfg!(windows) { 17 } else { 18 })
 }
 
 async fn file(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PathQuery>, headers: HeaderMap) -> ApiResult<Response> {
@@ -5061,5 +5093,74 @@ break"))] {
         assert_eq!(holding(), 0, "nothing is left waiting");
         std::fs::remove_dir_all(&photos).unwrap();
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A file sent to the vault is checked against what the sender said before it is added,
+    // into a shared folder and into a person's sealed space alike (there the check is on what
+    // was sent, before sealing). A file that is not what was said adds nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_to_the_vault_is_checked_before_it_is_added() {
+        use crate::wallet::tests::{scratch, sign_in, test_box};
+        use axum::body::Body;
+        use axum::http::{Request, header};
+        use tower::ServiceExt;
+
+        let root = scratch();
+        let st = test_box(&root);
+        st.people.add("Mom", "first-password-1", people::MEMBER).unwrap();
+        std::fs::create_dir_all(st.root.join(PEOPLE_DIR).join("mom")).unwrap();
+        std::fs::create_dir_all(st.root.join(SHARED_DIR)).unwrap();
+        st.people.set_password("mom", "first-password-1", "mom-password-1").unwrap();
+        let mom = sign_in(&st, "mom", "mom-password-1").await;
+
+        let bytes = b"a letter for the family".to_vec();
+        let mut counter = landing::Counter::default();
+        counter.add(&bytes);
+        let good = counter.finish();
+        let put = |parent: &str, query: String| {
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/upload?parent={parent}&name=letter.txt{query}"))
+                .header(header::HOST, "127.0.0.1")
+                .header(header::AUTHORIZATION, format!("Bearer {mom}"))
+                .body(Body::from(bytes.clone()))
+                .unwrap()
+        };
+        let holding = || std::fs::read_dir(st.root.join(META_DIR).join("tmp")).map(|d| d.count()).unwrap_or(0);
+        let names = |dir: &str| {
+            let mut n: Vec<String> = std::fs::read_dir(st.root.join(dir)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            n.sort();
+            n
+        };
+
+        for (parent, dir) in [("Shared", "Shared"), ("People%2Fmom", "People/mom")] {
+            let damaged = router(st.clone(), None).oneshot(put(parent, format!("&size={}&sha256={}", good.size, "0".repeat(64)))).await.unwrap();
+            assert_eq!(damaged.status(), StatusCode::UNPROCESSABLE_ENTITY, "{dir}");
+            let short = router(st.clone(), None).oneshot(put(parent, "&size=5".into())).await.unwrap();
+            let code = short.status();
+            let why = axum::body::to_bytes(short.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{dir}");
+            assert!(String::from_utf8_lossy(&why).contains(&format!("{} bytes, not 5", good.size)), "{}", String::from_utf8_lossy(&why));
+            assert!(names(dir).is_empty(), "nothing was added to {dir}: {:?}", names(dir));
+            assert_eq!(holding(), 0, "the holding folder was cleared");
+
+            let sent = router(st.clone(), None).oneshot(put(parent, format!("&size={}&sha256={}", good.size, good.sha256))).await.unwrap();
+            assert_eq!(sent.status(), StatusCode::OK, "{dir}");
+            let plain = router(st.clone(), None).oneshot(put(parent, String::new())).await.unwrap();
+            assert_eq!(plain.status(), StatusCode::OK, "a sender that says nothing is still let in");
+            assert_eq!(names(dir), ["letter (2).txt", "letter.txt"]);
+            assert_eq!(holding(), 0, "nothing is left waiting");
+        }
+        assert_eq!(std::fs::read(st.root.join("Shared/letter.txt")).unwrap(), bytes);
+        let sealed = std::fs::read(st.root.join("People/mom/letter.txt")).unwrap();
+        assert!(!sealed.windows(bytes.len()).any(|w| w == bytes.as_slice()), "her copy is still sealed");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_rename_across_drives_is_told_apart() {
+        let other = std::io::Error::from_raw_os_error(if cfg!(windows) { 17 } else { 18 });
+        assert!(is_other_drive(&other));
+        assert!(!is_other_drive(&std::io::Error::from(std::io::ErrorKind::NotFound)));
     }
 }
