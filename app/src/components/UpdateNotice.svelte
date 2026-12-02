@@ -2,7 +2,8 @@
      how far it is, and hands it to Android's installer, which may ask once. The first time,
      Android's "install unknown apps" switch opens; back in Castle the install goes on with
      the file already downloaded. If that fails the notice says why and offers the phone's
-     browser instead. Shown only in the installed Android app. Home has the same, always. -->
+     browser instead. Shown only in the installed Android and Windows apps (Windows downloads,
+     checks and runs the installer, then Castle opens again). Home has the same, always. -->
 <script>
   import { onMount } from 'svelte';
   import { fly } from 'svelte/transition';

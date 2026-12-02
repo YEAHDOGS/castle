@@ -1,0 +1,98 @@
+name: Windows app
+
+# Every master push that touches the app, the box daemon or the tunnel builds the Windows
+# installer and publishes it as its own public release, windows-<run number>, with the file
+# castle-windows-latest.exe. The Windows app checks those releases and installs a newer one
+# itself (app/src/lib/release.js, app/src-tauri/src/update.rs), after checking the file's
+# SHA-256 against the digest GitHub keeps for the upload. These releases are never marked
+# latest: that stays the newest Android build, which the README's download button uses.
+# A newer push cancels an older build that has not finished; only the newest is published.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "app/**"
+      - "castled/**"
+      - "tunnel/**"
+      - ".github/workflows/windows-app.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: windows-app
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+env:
+  NODE_VERSION: "24"
+
+jobs:
+  build:
+    name: windows
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: node --test src/lib/release.test.js
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: tunnel/go.mod
+          cache-dependency-path: tunnel/go.sum
+      - name: Build the box daemon
+        run: node scripts/daemon.js
+      - name: Build the tunnel
+        run: node scripts/tunnel.js
+      # GITHUB_RUN_NUMBER becomes the app's build number (vite.config.js), the N of windows-N.
+      - name: Build the desktop app
+        run: npx tauri build --bundles nsis
+      - name: Collect into build/
+        run: node scripts/collect-builds.js windows
+      - uses: actions/upload-artifact@v7
+        with:
+          name: castle-windows
+          path: app/build/*.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: publish
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: castle-windows
+      - name: Publish windows-${{ github.run_number }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          EXE=$(find . -name "*.exe" | head -1)
+          if [ -z "$EXE" ]; then echo "No installer in the artifact."; exit 1; fi
+          cp "$EXE" castle-windows-latest.exe
+          TAG="windows-${{ github.run_number }}"
+          HEAD=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq '.object.sha')
+          if [ "$HEAD" != "$GITHUB_SHA" ] && ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "Superseded build: the current master build will publish instead."
+            exit 0
+          fi
+          gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1 || \
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" castle-windows-latest.exe \
+            --verify-tag --latest=false \
+            --title "Castle Windows build ${{ github.run_number }}" \
+            --notes "Windows installer built from $GITHUB_SHA. The Windows app installs this by itself from Home, Updates."
+          # The app only installs a file GitHub has a digest for.
+          gh api "repos/$GH_REPO/releases/tags/$TAG" --jq '.assets[] | select(.name == "castle-windows-latest.exe") | .digest'

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { releasedUpdate } from './release.js';
+import { releasedUpdate, newestUpdate } from './release.js';
 const url = 'https://github.com/YEAHDOGS/castle/releases/download/android-42/castle-android-latest.apk';
 const release = { tag_name: 'android-42', html_url: 'https://github.com/YEAHDOGS/castle/releases/tag/android-42', draft: false, prerelease: false, published_at: '2026-11-30T00:00:00Z', assets: [{ name: 'castle-android-latest.apk', state: 'uploaded', size: 100, browser_download_url: url }] };
 test('only newer public releases with the exact uploaded APK qualify', () => {
@@ -10,4 +10,32 @@ test('only newer public releases with the exact uploaded APK qualify', () => {
   }
   assert.equal(releasedUpdate(release, 42), null);
   assert.equal(releasedUpdate(release, 43), null);
+});
+
+const digest = 'sha256:' + 'ab'.repeat(32);
+function windows(n, extra = {}) {
+  const exe = `https://github.com/YEAHDOGS/castle/releases/download/windows-${n}/castle-windows-latest.exe`;
+  return { tag_name: `windows-${n}`, html_url: `https://github.com/YEAHDOGS/castle/releases/tag/windows-${n}`, draft: false, prerelease: false, published_at: '2026-12-01T00:00:00Z', assets: [{ name: 'castle-windows-latest.exe', state: 'uploaded', size: 5000, browser_download_url: exe, digest, ...extra }] };
+}
+
+test('a Windows build needs its own tag, file and GitHub digest', () => {
+  const found = releasedUpdate(windows(7), 6, 'windows');
+  assert.equal(found.url, 'https://github.com/YEAHDOGS/castle/releases/download/windows-7/castle-windows-latest.exe');
+  assert.equal(found.published, 7);
+  assert.equal(found.size, 5000);
+  assert.equal(found.sha256, 'ab'.repeat(32));
+  assert.equal(releasedUpdate(windows(7, { digest: undefined }), 6, 'windows'), null, 'no digest, no install');
+  assert.equal(releasedUpdate(windows(7, { digest: 'md5:00' }), 6, 'windows'), null);
+  assert.equal(releasedUpdate(windows(7), 7, 'windows'), null);
+  assert.equal(releasedUpdate(windows(7), 6), null, 'an Android app never takes a Windows build');
+  assert.equal(releasedUpdate(release, 41, 'windows'), null, 'a Windows app never takes an APK');
+  assert.equal(releasedUpdate(windows(7), 6, 'mac'), null);
+});
+
+test('the newest build of the right kind wins from a list of releases', () => {
+  const list = [release, windows(9, { state: 'starter' }), windows(8), windows(5)];
+  assert.equal(newestUpdate(list, 4, 'windows').published, 8);
+  assert.equal(newestUpdate(list, 8, 'windows'), null);
+  assert.equal(newestUpdate(list, 41, 'android').published, 42);
+  assert.equal(newestUpdate(null, 0, 'windows'), null);
 });

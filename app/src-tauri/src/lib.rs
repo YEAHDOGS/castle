@@ -24,6 +24,7 @@
 //! running is on (the monitor then stays where it is).
 
 mod server;
+mod update;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -540,6 +541,15 @@ fn stop_box(app: &tauri::AppHandle) {
   }
 }
 
+/// Stops the box and the tunnel this app started, as quitting does (an update's installer
+/// needs their files free). Run again at exit it finds nothing left to stop.
+fn stop_everything(app: &tauri::AppHandle) {
+  stop_box(app);
+  if let Ok(mut child) = app.state::<Tunnel>().child.lock() {
+    stop_child(&mut child);
+  }
+}
+
 #[cfg(desktop)]
 fn show_window(app: &tauri::AppHandle) {
   if let Some(window) = app.get_webview_window("main") {
@@ -789,7 +799,7 @@ pub fn run() {
     .manage(Tunnel::default())
     .manage(MonitorState::default())
     .manage(ServerState::default())
-    .invoke_handler(tauri::generate_handler![local_box, monitor_toggle, monitor_open_main])
+    .invoke_handler(tauri::generate_handler![local_box, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page])
     .on_window_event(|_window, _event| {
       #[cfg(desktop)]
       on_window_event(_window, _event);
@@ -847,11 +857,8 @@ pub fn run() {
         if let Some(tray) = app.tray_by_id(TRAY_ID) {
           let _ = tray.set_tooltip(Some("Castle: stopping the box"));
         }
-        stop_box(app);
         // The tunnel this app started goes with it; the box at home keeps running.
-        if let Ok(mut child) = app.state::<Tunnel>().child.lock() {
-          stop_child(&mut child);
-        }
+        stop_everything(app);
       }
     });
 }

@@ -1,12 +1,14 @@
-<!-- UpdatesCard: Home's place for updates to the app on this phone. It always says which
+<!-- UpdatesCard: Home's place for updates to the app on this device. It always says which
      build this is and whether a newer one is out, even after the notice at the top was
      closed with Not now, and installs it from here with how far it is. Only in the installed
-     Android app: elsewhere Castle is updated another way. -->
+     Android and Windows apps: elsewhere Castle is updated another way. -->
 <script>
   import { RefreshCw, Download, LoaderCircle } from '@lucide/svelte';
-  import { update, isAndroidApp, progressWords, progressPercent } from '../lib/update.svelte.js';
+  import { update, updateKind, progressWords, progressPercent } from '../lib/update.svelte.js';
 
-  const shown = isAndroidApp() && update.built > 0;
+  const kind = updateKind();
+  const shown = kind !== '';
+  const here = kind === 'windows' ? 'this PC' : 'this phone';
   const going = $derived(update.progress);
   const says = $derived(progressWords(going));
   /** Waiting on Android's switch for installing apps: no spinner, a button instead. */
@@ -33,7 +35,7 @@
           <div class="mt-2 h-0.5 w-full bg-white/[0.1]"><div class="h-full bg-chiral" style:width="{progressPercent(going)}%"></div></div>
         {/if}
       {:else if update.latest}
-        <p class="mt-1 text-[13px] text-white">Build {update.latest.published} is out <span class="text-text-dim">· this phone has {update.built}</span></p>
+        <p class="mt-1 text-[13px] text-white">Build {update.latest.published} is out <span class="text-text-dim">· {here} has {update.built}</span></p>
       {:else}
         <p class="mt-1 text-[13px] text-white">Up to date <span class="text-text-dim">· build {update.built}</span></p>
         {#if update.problem}

@@ -1,9 +1,12 @@
-// Android updates are immutable, published public GitHub releases.
+// Updates are immutable, published public GitHub releases: android-N for the Android app,
+// windows-N for the Windows app (the Windows shell downloads, checks and runs the installer).
 
 import { isDesktopApp } from './box.js';
-import { releasedUpdate } from './release.js';
+import { releasedUpdate, newestUpdate } from './release.js';
 
 const RELEASE = 'https://api.github.com/repos/YEAHDOGS/castle/releases/latest';
+/** Windows builds are never marked latest (Android's are), so Windows reads the newest few. */
+const RELEASES = 'https://api.github.com/repos/YEAHDOGS/castle/releases?per_page=30';
 
 const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
 /** How long Android's install question may be gone before the page offers Install again. */
@@ -12,9 +15,12 @@ const DISMISSED_KEY = 'castle-update-dismissed';
 const BUILT = typeof __CASTLE_BUILD_ID__ === 'number' ? __CASTLE_BUILD_ID__ : 0;
 
 export const isAndroidApp = () => isDesktopApp() && /Android/i.test(navigator.userAgent);
+export const isWindowsApp = () => isDesktopApp() && /Windows/i.test(navigator.userAgent);
+/** The installed app that updates itself here: 'android', 'windows', or '' (the browser, or a build made by hand). */
+export const updateKind = () => (!BUILT ? '' : isAndroidApp() ? 'android' : isWindowsApp() ? 'windows' : '');
 
 class Update {
-  /** This build's number (android-N), 0 for a build made by hand. */
+  /** This build's number (android-N or windows-N), 0 for a build made by hand. */
   built = BUILT;
   /** { url, published, page } when a newer build is out, dismissed or not (Home shows it). */
   latest = $state(null);
@@ -31,17 +37,21 @@ class Update {
    * was left off), installing, confirm (Android is asking) or failed. Null when none is.
    */
   progress = $state(null);
+  /** Stops listening to the Windows shell's castle-update events. */
+  unlisten = null;
 
   async check() {
-    if (!BUILT || !isAndroidApp()) return;
+    const kind = updateKind();
+    if (!kind) return;
     this.checking = true;
     try {
-      const res = await fetch(RELEASE, { cache: 'no-store', signal: AbortSignal.timeout(15000), headers: { Accept: 'application/vnd.github+json' } });
+      const res = await fetch(kind === 'windows' ? RELEASES : RELEASE, { cache: 'no-store', signal: AbortSignal.timeout(15000), headers: { Accept: 'application/vnd.github+json' } });
       if (!res.ok) {
         this.problem = `GitHub answered ${res.status}`;
         return;
       }
-      const candidate = releasedUpdate(await res.json(), BUILT);
+      const answer = await res.json();
+      const candidate = kind === 'windows' ? newestUpdate(answer, BUILT, kind) : releasedUpdate(answer, BUILT, kind);
       this.problem = '';
       this.checkedAt = Date.now();
       this.latest = candidate;
@@ -65,10 +75,30 @@ class Update {
   async install() {
     await this.check();
     if (!this.latest) return;
+    if (updateKind() === 'windows') return this.installOnWindows(this.latest);
     if (!window.CastleShell?.update) return this.installOutside();
     this.progress = { state: 'downloading', got: 0, total: 0, why: '' };
     window.__castleUpdate = (said) => (this.progress = said);
     window.CastleShell.update(this.latest.url);
+  }
+
+  /**
+   * Windows: the shell downloads the installer, checks its SHA-256 against GitHub's, stops
+   * the box, runs the installer and closes; the installer opens Castle again when it is done
+   * (src-tauri/src/update.rs). It says how far it is through castle-update events.
+   */
+  async installOnWindows(build) {
+    if (this.progress && this.progress.state !== 'failed') return;
+    this.progress = { state: 'downloading', got: 0, total: build.size, why: '' };
+    try {
+      const { listen } = await import('@tauri-apps/api/event');
+      const { invoke } = await import('@tauri-apps/api/core');
+      this.unlisten?.();
+      this.unlisten = await listen('castle-update', (e) => (this.progress = e.payload));
+      await invoke('install_update', { url: build.url, size: build.size, sha256: build.sha256 });
+    } catch (e) {
+      this.progress = { state: 'failed', got: 0, total: 0, why: String(e?.message || e) };
+    }
   }
 
   /** The old way, kept for when the in-app install fails: the browser downloads the file. */
@@ -76,6 +106,10 @@ class Update {
     await this.check();
     if (!this.latest) return;
     this.progress = null;
+    if (updateKind() === 'windows') {
+      const { invoke } = await import('@tauri-apps/api/core');
+      return invoke('open_update_page', { url: this.latest.url }).catch(() => {});
+    }
     if (window.CastleShell?.open) window.CastleShell.open(this.latest.url);
     else window.open(this.latest.url, '_blank', 'noopener');
   }
@@ -145,6 +179,8 @@ export function progressWords(going) {
   }
   if (going.state === 'permission') return 'TURN ON ALLOW FROM THIS SOURCE, THEN COME BACK';
   if (going.state === 'blocked') return 'CASTLE MAY NOT INSTALL APPS YET';
+  if (going.state === 'checking') return 'CHECKING THE DOWNLOAD';
+  if (going.state === 'restarting') return 'INSTALLING. CASTLE CLOSES AND OPENS AGAIN';
   if (going.state === 'installing') return 'INSTALLING. CASTLE WILL CLOSE: OPEN IT AGAIN';
   if (going.state === 'confirm') return 'ANDROID IS ASKING: TAP UPDATE';
   return '';
