@@ -789,6 +789,51 @@ export class DemoNetwork {
   async networkProvider() {
     return { address: '203.0.113.42', provider: 'Example Fiber', asn: 'AS64500', city: 'Springfield', region: 'Example State', country: 'US', timezone: 'America/New_York' };
   }
+
+  // Sites: two sample sites, one answering and one off. Changes last until a reload.
+  demoSites = demoSites();
+
+  async sites() {
+    return { sites: this.demoSites.map((s) => ({ ...s })) };
+  }
+
+  async siteSave(site) {
+    const folder = String(site.folder || '').replace(/^\/+|\/+$/g, '');
+    if (!folder) throw new Error('Pick a folder in the vault, not the whole vault.');
+    if (/^(People|Spaces)(\/|$)/.test(folder)) throw new Error("People's own folders and shared spaces cannot be a site.");
+    const old = this.demoSites.find((s) => s.id === site.id);
+    const port = site.port || old?.port || Math.max(8399, ...this.demoSites.map((s) => s.port)) + 1;
+    const on = site.on !== false;
+    const next = { ...(old || { id: `s${Date.now()}`, created: Date.now(), requests: 0, lastRequest: null }), name: site.name, folder, port, on, running: on, problem: null };
+    this.demoSites = old ? this.demoSites.map((s) => (s.id === old.id ? next : s)) : [...this.demoSites, next];
+    return { ...next };
+  }
+
+  async siteDelete(id) {
+    this.demoSites = this.demoSites.filter((s) => s.id !== id);
+  }
+
+  async siteRequests(id) {
+    const site = this.demoSites.find((s) => s.id === id);
+    if (!site?.requests) return { requests: [] };
+    const paths = ['/', '/css/site.css', '/soups/', '/soups/tortilla-soup.html', '/img/tortilla.jpg', '/favicon.ico', '/bread/', '/bread/no-knead.html'];
+    const from = ['100.82.14.7', '100.82.14.7', '100.91.3.22', '192.168.1.44'];
+    const now = Date.now();
+    return {
+      requests: Array.from({ length: Math.min(site.requests, 24) }, (_, i) => {
+        const path = paths[(i * 5) % paths.length];
+        return { at: now - i * 97_000, path, status: path === '/favicon.ico' ? 404 : 200, from: from[i % from.length] };
+      }),
+    };
+  }
+}
+
+function demoSites() {
+  const now = Date.now();
+  return [
+    { id: 'recipes', name: 'Family recipes', folder: 'Sites/recipes', port: 8400, on: true, running: true, problem: null, created: now - 40 * DAY, requests: 38, lastRequest: now - 4 * 60_000 },
+    { id: 'blog', name: 'Old blog', folder: 'Sites/old-blog', port: 8401, on: false, running: false, problem: null, created: now - 200 * DAY, requests: 0, lastRequest: null },
+  ];
 }
 
 /** Devices as the demo's Network section lists them. A real box cannot see these until it is the router. */

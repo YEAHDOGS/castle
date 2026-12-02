@@ -210,6 +210,7 @@ pub(crate) fn test_box(root: &Path) -> Shared {
         bucket: crate::bucket::Bucket::open(&meta),
         presence: crate::presence::Presence::open(meta.join("presence")),
         steam: Arc::new(crate::steam::SteamCache::open(meta.join("steam"))),
+        sites: Arc::new(crate::sites::Sites::open(meta.join("sites.json"), &root, addr)),
         dns: Mutex::new(None),
         ai: crate::ai::Ai::new(addr, &meta),
         phoenix: crate::phoenix::Phoenix::new(&meta),

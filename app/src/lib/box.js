@@ -1109,6 +1109,27 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/network/provider')).json();
   }
 
+  // ---- Sites: websites the box serves from vault folders (castled/src/sites.rs) ----
+
+  /** @returns {Promise<{ sites: object[] }>} */
+  async sites() {
+    return (await this.call('/sites')).json();
+  }
+
+  /** Adds a site, or changes one (with its id). Answers the site as it is now. */
+  async siteSave(site) {
+    return (await this.post('/sites/save', site)).json();
+  }
+
+  async siteDelete(id) {
+    await this.post('/sites/delete', { id });
+  }
+
+  /** The site's last requests, newest first. @returns {Promise<{ requests: object[] }>} */
+  async siteRequests(id) {
+    return (await this.call(`/sites/requests?id=${encodeURIComponent(id)}`)).json();
+  }
+
   // ---- Settings kept on the box, and facts about the box ----
 
   async settings() {

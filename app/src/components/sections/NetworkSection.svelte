@@ -3,7 +3,7 @@
      only its own traffic; per-device traffic and ad blocking arrive when Castle is. -->
 <script>
   import { untrack } from 'svelte';
-  import { Activity, Gauge, Globe, ShieldBan, MonitorSmartphone, ArrowDown, ArrowUp, Play, Search, Tv, Laptop, Smartphone, Cable } from '@lucide/svelte';
+  import { Activity, Gauge, Globe, ShieldBan, MonitorSmartphone, ArrowDown, ArrowUp, Play, Search, Tv, Laptop, Smartphone, Cable, PanelsTopLeft } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { prefs } from '../../lib/prefs.svelte.js';
@@ -11,6 +11,7 @@
   import { DEMO_DEVICES, DEMO_DNS } from '../../lib/demo-shell.js';
   import SectionFrame from '../SectionFrame.svelte';
   import Notice from '../Notice.svelte';
+  import SitesView from '../network/SitesView.svelte';
 
   const VIEWS = [
     { id: 'live', label: 'Live', icon: Activity },
@@ -19,6 +20,7 @@
     { id: 'provider', label: 'Provider', icon: Globe },
     { id: 'dns', label: 'DNS and ad block', icon: ShieldBan },
     { id: 'devices', label: 'Devices', icon: MonitorSmartphone },
+    { id: 'sites', label: 'Sites', icon: PanelsTopLeft },
   ];
   const SECOND_MS = 1000;
   const HISTORY_POINTS = 60; // samples kept for the live chart
@@ -205,6 +207,8 @@
       Network shows a Castle box's connection. Connect to one from Storage, or open the
       <a class="text-bridge underline" href="/demo">demo</a> to see it with sample traffic.
     </Notice>
+  {:else if view === 'sites'}
+    <SitesView {source} />
   {:else if problem && !reading}
     <Notice icon={Globe} title="NETWORK UNAVAILABLE">{problem}</Notice>
   {:else if view === 'device'}

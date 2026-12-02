@@ -52,6 +52,7 @@ mod saves;
 mod script;
 mod security;
 mod sessions;
+mod sites;
 mod space;
 mod spaces;
 mod steam;
@@ -171,6 +172,8 @@ struct AppState {
     presence: presence::Presence,
     /// Steam games kept for every PC in the home.
     steam: Arc<steam::SteamCache>,
+    /// Websites served from folders in the vault, each on its own port (see sites.rs).
+    sites: Arc<sites::Sites>,
     /// Where the box's DNS server listens, once it does.
     dns: Mutex<Option<SocketAddr>>,
     /// DOGS AI's server, which the AI section shows.
@@ -3851,6 +3854,44 @@ async fn security_audit_run(State(st): State<Shared>, Json(b): Json<IdBody>) -> 
 }
 
 // ---------------------------------------------------------------------------------------
+// Sites: websites served from folders in the vault (see sites.rs)
+// ---------------------------------------------------------------------------------------
+
+async fn sites_call<T, F>(st: Shared, action: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppState) -> sites::SitesResult<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || action(&st))
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
+        .map_err(|msg| ApiError::conflict(&msg))
+}
+
+async fn sites_list(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    let list = sites_call(st, |st| Ok(st.sites.list())).await?;
+    Ok(Json(serde_json::json!({ "sites": list })))
+}
+
+/// Adds or changes a site, then starts it (or stops it, when it is off).
+async fn sites_save(State(st): State<Shared>, Json(b): Json<sites::SaveBody>) -> ApiResult<Json<sites::SiteView>> {
+    let site = sites_call(st.clone(), move |st| st.sites.save(b)).await?;
+    st.sites.restart(&site.id).await;
+    let site = st.sites.site(&site.id).ok_or_else(ApiError::not_found)?;
+    Ok(Json(st.sites.view(site)))
+}
+
+async fn sites_delete(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<StatusCode> {
+    sites_call(st, move |st| st.sites.delete(&b.id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn sites_requests(State(st): State<Shared>, Query(q): Query<IdBody>) -> ApiResult<Json<serde_json::Value>> {
+    let hits = sites_call(st, move |st| st.sites.requests(&q.id)).await?;
+    Ok(Json(serde_json::json!({ "requests": hits })))
+}
+
+// ---------------------------------------------------------------------------------------
 // Presence: radar nodes on the walls (see presence.rs)
 // ---------------------------------------------------------------------------------------
 
@@ -4479,6 +4520,10 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/presence/node/update", post(presence_node_update))
         .route("/presence/node/remove", post(presence_node_remove))
         .route("/presence/node/rekey", post(presence_node_rekey))
+        .route("/sites", get(sites_list))
+        .route("/sites/save", post(sites_save))
+        .route("/sites/delete", post(sites_delete))
+        .route("/sites/requests", get(sites_requests))
         .merge(wallet::routes())
         // Uploads are streamed straight to disk, so the usual in-memory body cap is lifted
         // for this one route only.
@@ -4631,6 +4676,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bucket: bucket::Bucket::open(&root.join(META_DIR)),
         presence: presence::Presence::open(root.join(META_DIR).join("presence")),
         steam: Arc::new(steam::SteamCache::open(cfg.steam_cache_dir.clone().unwrap_or_else(|| root.join(META_DIR).join("steam")))),
+        sites: Arc::new(sites::Sites::open(root.join(META_DIR).join("sites.json"), &root, addr)),
         dns: Mutex::new(None),
         ai: ai::Ai::new(addr, &root.join(META_DIR)),
         phoenix: phoenix::Phoenix::new(&root.join(META_DIR)),
@@ -4681,6 +4727,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = tokio::task::spawn_blocking(move || state.drives.tick()).await;
         }
     });
+
+    // Sites that are on answer again, each on its own port.
+    state.sites.start_all().await;
 
     // The Steam cache and its DNS server, when asked for on the command line or turned on
     // from the app before (remembered in the box settings).
