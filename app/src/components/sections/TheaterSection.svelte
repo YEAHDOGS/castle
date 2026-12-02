@@ -23,8 +23,9 @@
   import { prefs } from '../../lib/prefs.svelte.js';
   import { fmtSize } from '../../lib/format.js';
   import { fmtStamp } from '../../lib/computer.js';
-  import { KINDS, kindById, AUDIENCES, canSeeLibrary, canSeeItem, matches, cardsFor, sortCards, SORTS, fmtLength, episodeCode, resolution } from '../../lib/theater.js';
-  import { arrange, groupings, GROUP_LABELS } from '../../lib/theater-cards.js';
+  import { KINDS, kindById, AUDIENCES, canSeeLibrary, SORTS, fmtLength, episodeCode, resolution } from '../../lib/theater.js';
+  import { groupings, GROUP_LABELS } from '../../lib/theater-cards.js';
+  import { cardPager, everyCard, withItem } from '../../lib/theater-pager.js';
   import { modalIn, itemIn, reducedMotion } from '../../lib/motion.js';
   import SectionFrame from '../SectionFrame.svelte';
   import Notice from '../Notice.svelte';
@@ -35,6 +36,7 @@
   const LIBRARIES = '@libraries';
   const CARDS_PER_PAGE = 60;
   const RECENT_PER_ROW = 12;
+  const SEARCH_PAUSE_MS = 250;
   const ART_MARGIN = '400px';
   const STAGGER_CAP = 24;
   const SCAN_POLL_MS = 2500;
@@ -45,7 +47,10 @@
   };
 
   let overview = $state(null); // { libraries, scanning, ffmpeg, suggestions }
-  let items = $state([]);
+  // The open kind's cards so far, a page at a time from the box: { total, cards, groups, group }.
+  let listed = $state.raw(null);
+  let counts = $state({}); // kind -> how many cards it has
+  let pager = null; // asks the box for a page (lib/theater-pager.js)
   let problem = $state('');
   let loading = $state(true);
   let view = $state(RECENT);
@@ -84,29 +89,22 @@
   const canManage = $derived(role === 'Admin');
   const libraries = $derived(overview ? overview.libraries.filter((l) => canSeeLibrary(role, l)) : []);
   const kindOf = $derived(new Map((overview?.libraries || []).map((l) => [l.id, l.kind])));
-  const visible = $derived(overview ? items.filter((i) => canSeeItem(role, i, overview.libraries)) : []);
-  const byKind = $derived(Object.fromEntries(KINDS.map((k) => [k.id, visible.filter((i) => kindOf.get(i.library) === k.id)])));
   const kindsShown = $derived(KINDS.filter((k) => libraries.some((l) => l.kind === k.id)));
-  // Sorted and grouped by the same rules as the box's pages (lib/theater-cards.js).
-  const arranged = $derived(view.startsWith('@') ? null : arrange(view, cardsFor(view, byKind[view].filter((i) => matches(i, query))), sort, groupBy));
-  const cards = $derived(arranged ? arranged.cards : []);
-  const groupCounts = $derived(new Map((arranged?.groups || []).map((g) => [g.name, g.count])));
+  // Sorted and grouped on the box; each page adds to the list as the end comes into view.
+  const cards = $derived(listed && listed.kind === view ? listed.cards : []);
+  const groupCounts = $derived(new Map((listed?.groups || []).map((g) => [g.name, g.count])));
   const groupsOffered = $derived(view.startsWith('@') ? [''] : groupings(view));
   const railItems = $derived([
     { id: RECENT, label: 'Recently added', icon: History },
-    ...kindsShown.map((k) => ({ id: k.id, label: k.label, icon: k.icon, count: cardsFor(k.id, byKind[k.id]).length })),
+    ...kindsShown.map((k) => ({ id: k.id, label: k.label, icon: k.icon, count: counts[k.id] })),
     ...(canManage ? [{ id: LIBRARIES, label: 'Libraries', icon: Library, count: overview?.libraries.length ?? 0 }] : []),
   ]);
-  const recentRows = $derived(
-    kindsShown
-      .map((k) => ({ kind: k, cards: sortCards(cardsFor(k.id, byKind[k.id].filter((i) => matches(i, query))), 'added').slice(0, RECENT_PER_ROW) }))
-      .filter((row) => row.cards.length)
-  );
+  const itemCount = $derived(libraries.reduce((n, l) => n + (l.count || 0), 0));
   const pageSeasons = $derived(page && page.lead.kind === 'episode' ? [...new Set(page.items.map((i) => i.season))].sort((a, b) => a - b) : []);
   const pageItems = $derived(page ? (pageSeasons.length > 1 ? page.items.filter((i) => i.season === season) : page.items) : []);
   const subtitle = $derived(
     overview
-      ? `${visible.length} ${visible.length === 1 ? 'item' : 'items'} in ${libraries.length} ${libraries.length === 1 ? 'library' : 'libraries'}${overview.scanning ? ' · scanning…' : ''}`
+      ? `${itemCount} ${itemCount === 1 ? 'item' : 'items'} in ${libraries.length} ${libraries.length === 1 ? 'library' : 'libraries'}${overview.scanning ? ' · scanning…' : ''}`
       : ''
   );
 
@@ -115,20 +113,98 @@
     problem = '';
     if (!from) {
       overview = null;
-      items = [];
+      listed = null;
+      latest = [];
+      found = null;
+      counts = {};
+      pager = null;
       loading = false;
       return;
     }
     try {
-      const [next, list] = await Promise.all([from.theater(), from.theaterItems()]);
+      const next = await from.theater();
       if (from !== source) return;
+      pager = cardPager(from);
       overview = next;
-      items = list;
       if (view !== LIBRARIES && view !== RECENT && !next.libraries.some((l) => l.kind === view)) view = RECENT;
+      // Recently added: the newest few of each kind, and how many each kind has for the rail.
+      const rows = await newest('');
+      if (from !== source) return;
+      counts = Object.fromEntries(rows.map((r) => [r.kind.id, r.total]));
+      latest = rows.filter((r) => r.cards.length);
+      fresh += 1;
     } catch (err) {
       problem = err?.message || 'Theater could not be read';
     }
     loading = false;
+  }
+
+  /** The newest cards of each kind shown, matching a search: [{ kind, total, cards }]. */
+  function newest(q) {
+    const shown = untrack(() => kindsShown);
+    const who = untrack(() => role);
+    return Promise.all(shown.map((k) => pager({ kind: k.id, q, sort: 'added', role: who, limit: RECENT_PER_ROW }).then((p) => ({ kind: k, total: p.total, cards: p.cards }))));
+  }
+
+  let fresh = $state(0); // goes up after every load, so the lists are asked for again
+  let latest = $state.raw([]); // the newest of each kind, no search
+  let found = $state.raw(null); // { q, rows }: the newest of each kind matching the search
+  const recentRows = $derived(query.trim() && found?.q === query.trim() ? found.rows : latest);
+  let asking = 0; // the newest list asked for; older answers are dropped
+  let more = false; // the next page is on its way
+
+  // The open kind's first page, again whenever the search, sort or grouping changes. A
+  // search waits for a pause in the typing.
+  $effect(() => {
+    const kind = view;
+    const ask = { kind, q: query.trim(), sort, group: groupBy, role };
+    if (!fresh || kind.startsWith('@')) return;
+    const ticket = ++asking;
+    const timer = setTimeout(async () => {
+      try {
+        const got = await pager({ ...ask, offset: 0, limit: CARDS_PER_PAGE });
+        if (ticket === asking) listed = { kind, ask, total: got.total, cards: got.cards, groups: got.groups };
+      } catch (err) {
+        if (ticket === asking) store.toast(err?.message || 'Theater could not be read');
+      }
+    }, ask.q ? SEARCH_PAUSE_MS : 0);
+    return () => clearTimeout(timer);
+  });
+
+  // Recently added, narrowed by a search.
+  let searching = 0;
+  $effect(() => {
+    const q = query.trim();
+    if (!fresh || view !== RECENT || !q) return;
+    const ticket = ++searching;
+    const timer = setTimeout(async () => {
+      try {
+        const rows = await newest(q);
+        if (ticket === searching) found = { q, rows: rows.filter((r) => r.cards.length) };
+      } catch (err) {
+        if (ticket === searching) store.toast(err?.message || 'Theater could not be read');
+      }
+    }, SEARCH_PAUSE_MS);
+    return () => clearTimeout(timer);
+  });
+
+  /** The next page of the open kind, as the end of the list comes into view. */
+  async function fetchMore() {
+    if (more || !listed || listed.cards.length >= listed.total) return;
+    more = true;
+    const ticket = asking;
+    const { ask, cards: have } = listed;
+    try {
+      const got = await pager({ ...ask, offset: have.length, limit: CARDS_PER_PAGE });
+      if (ticket === asking && listed.cards.length === have.length) {
+        const seen = new Set(have.map((c) => c.key));
+        listed = { ...listed, total: got.total, groups: got.groups, cards: [...listed.cards, ...got.cards.filter((c) => !seen.has(c.key))] };
+      }
+    } catch (err) {
+      store.toast(err?.message || 'More of Theater could not be read');
+    } finally {
+      more = false;
+    }
   }
 
   $effect(() => {
@@ -179,20 +255,12 @@
 
   const wantsPoster = (item) => item.kind === 'movie' || item.kind === 'episode' || item.kind === 'track';
 
-  // Cards are drawn a screenful at a time, and more as the end comes into view. A library
-  // of thousands used to be laid out whole on every change of category, which took seconds.
-  let drawn = $state(CARDS_PER_PAGE);
-  $effect(() => {
-    view;
-    query;
-    sort;
-    drawn = CARDS_PER_PAGE;
-  });
-
+  // The box sends a page of cards at a time, and the next as the end comes into view. A
+  // library of thousands used to come whole on every visit, and be laid out whole.
   function drawMore(node) {
     const watcher = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting)) drawn += CARDS_PER_PAGE;
+        if (entries.some((e) => e.isIntersecting)) fetchMore();
       },
       { rootMargin: ART_MARGIN }
     );
@@ -233,7 +301,7 @@
   async function refreshPoster(item) {
     const url = await source.theaterArt(item.id, 'poster', String(Date.now()));
     if (!url) return;
-    const owner = cardsFor(kindOf.get(item.library), byKind[kindOf.get(item.library)]).find((c) => c.items.some((i) => i.id === item.id));
+    const owner = [...cards, ...recentRows.flatMap((r) => r.cards)].find((c) => c.items.some((i) => i.id === item.id));
     if (owner) art.set(owner.key, url);
     art.set(`poster:${item.id}`, url);
   }
@@ -374,7 +442,11 @@
   async function saveEdit(changes) {
     try {
       const updated = await source.theaterEdit({ id: openItem.id, ...changes });
-      items = items.map((i) => (i.id === updated.id ? updated : i));
+      // Every card that shows it, in the list, Recently added and an open show or album.
+      if (listed) listed = { ...listed, cards: withItem(listed.cards, updated) };
+      latest = latest.map((r) => ({ ...r, cards: withItem(r.cards, updated) }));
+      if (found) found = { ...found, rows: found.rows.map((r) => ({ ...r, cards: withItem(r.cards, updated) })) };
+      if (page) page = withItem([page], updated)[0];
       openItem = updated;
       return updated;
     } catch (err) {
@@ -415,7 +487,14 @@
   /** Details for every title in the view, one after another, so the grid fills with posters. */
   async function fetchAll() {
     const seen = new Set();
-    const leads = cardsFor(view, byKind[view])
+    let all;
+    try {
+      all = await everyCard(pager, { kind: view, role });
+    } catch (err) {
+      store.toast(err?.message || 'Theater could not be read');
+      return;
+    }
+    const leads = all
       .map((c) => c.lead)
       .filter((i) => wantsPoster(i) && !seen.has(`${i.show}|${i.album}|${i.title}`) && seen.add(`${i.show}|${i.album}|${i.title}`));
     fetchingAll = { done: 0, total: leads.length };
@@ -758,7 +837,7 @@
           {SORTS.find((s) => s.id === sort).label}
         </button>
         {#if groupsOffered.length > 1}
-          {@const now = arranged?.group || ''}
+          {@const now = groupsOffered.includes(groupBy) ? groupBy : ''}
           <button class="micro expo t-hover h-9 border px-2.5 transition-colors {now ? 'border-chiral/60 text-chiral' : 'border-hairline text-text-dim hover:text-white'}" onclick={() => (groupBy = groupsOffered[(groupsOffered.indexOf(now) + 1) % groupsOffered.length])} title="Group" aria-label={`Group: ${GROUP_LABELS[now]}`}>
             {GROUP_LABELS[now]}
           </button>
@@ -774,9 +853,11 @@
           {/if}
       {/if}
       </div>
-      {#if cards.length}
+      {#if !listed || listed.kind !== view}
+        <div class="grid min-h-[30dvh] place-items-center"><LoaderCircle class="h-6 w-6 animate-spin text-text-faint" /></div>
+      {:else if cards.length}
         <ul class="grid gap-3 {SHAPES[kind.shape].grid}">
-          {#each cards.slice(0, drawn) as c, i (c.key)}
+          {#each cards as c, i (c.key)}
             {#if c.group && (i === 0 || cards[i - 1].group !== c.group)}
               <li class="col-span-full flex items-baseline gap-2 border-b border-hairline-faint pb-1.5 {i ? 'mt-4' : ''}">
                 <h3 class="micro text-chiral">{c.group.toUpperCase()}</h3>
@@ -786,10 +867,10 @@
             {@render card(c, i % CARDS_PER_PAGE, kind.shape)}
           {/each}
         </ul>
-        {#if drawn < cards.length}
+        {#if cards.length < listed.total}
           <!-- made again after each page, so it is asked afresh whether it is still in view -->
-          {#key drawn}
-            <p use:drawMore class="micro py-6 text-center text-text-faint">{drawn} OF {cards.length}</p>
+          {#key cards.length}
+            <p use:drawMore class="micro py-6 text-center text-text-faint">{cards.length} OF {listed.total}</p>
           {/key}
         {/if}
       {:else}
