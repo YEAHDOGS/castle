@@ -674,6 +674,44 @@ export class DemoClones {
     return { skipped: '' };
   }
 
+  /** A pretend phone's tasks: a short morning check that ran once, kept in memory only. */
+  async dockedTasks(serial) {
+    this.phoneTasks ??= {
+      tasks: [
+        { name: 'Wake the screen', command: 'input keyevent KEYCODE_WAKEUP' },
+        { name: 'Open the weather', command: 'monkey -p com.google.android.apps.weather -c android.intent.category.LAUNCHER 1' },
+        { name: 'Wait 5 seconds', command: 'sleep 5' },
+        { name: 'Go home', command: 'input keyevent KEYCODE_HOME' },
+      ],
+      restart: false,
+      running: false,
+      log: ['[castle] 07:30:00 Wake the screen', '[castle] 07:30:01 Open the weather', 'Events injected: 1', '## Network stats: elapsed time=31ms', '[castle] 07:30:02 Wait 5 seconds', '[castle] 07:30:07 Go home', '[castle] tasks done'],
+    };
+    return structuredClone({ serial, ...this.phoneTasks });
+  }
+
+  async dockedTasksSave(serial, tasks, restart) {
+    await this.dockedTasks(serial);
+    Object.assign(this.phoneTasks, { tasks: tasks.filter((t) => t.command.trim()), restart: Boolean(restart) });
+    return this.dockedTasks(serial);
+  }
+
+  async dockedTasksStart(serial) {
+    await this.dockedTasks(serial);
+    if (!this.phoneTasks.tasks.length) throw new Error('this phone has no tasks yet');
+    const at = new Date().toTimeString().slice(0, 8);
+    this.phoneTasks.running = true;
+    this.phoneTasks.log = this.phoneTasks.tasks.map((t) => `[castle] ${at} ${t.name || t.command}`);
+    return this.dockedTasks(serial);
+  }
+
+  async dockedTasksStop(serial) {
+    await this.dockedTasks(serial);
+    this.phoneTasks.running = false;
+    this.phoneTasks.log.push('[castle] stopped from Castle');
+    return this.dockedTasks(serial);
+  }
+
   async cloneMachines() {
     this.machines = this.machines.filter((m) => m.kind !== 'temporary' || m.state === 'running');
     const engine = (m) => {

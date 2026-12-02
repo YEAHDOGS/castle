@@ -39,7 +39,7 @@ const READS = new Set([
   'arcadeSystems', 'arcadeGames', 'arcadeArt', 'arcadeAbout', 'arcadeSaves', 'arcadeSaveHistory', 'demoSaves',
   'steamCache', 'steamArt', 'steamSearch', 'steamLocal', 'steamRefresh',
   // Automation Stable
-  'clones', 'cloneMachines', 'cloneScreen', 'botView', 'view', 'find', 'docked', 'dockedScreen', 'dockedWords',
+  'clones', 'cloneMachines', 'cloneScreen', 'botView', 'view', 'find', 'docked', 'dockedScreen', 'dockedWords', 'dockedTasks',
   // Theater (a demo "play" opens the sample picture; nothing is streamed)
   'theater', 'theaterCards', 'theaterItems', 'theaterArt', 'theaterDetails', 'theaterPlay', 'theaterFolders',
   // Network, the box, Settings and Security

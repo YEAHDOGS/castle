@@ -929,6 +929,26 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.post('/docked/input', { serial, ...action })).json();
   }
 
+  /** A docked phone's saved tasks and whether they run on it now (castled/src/docked/tasks.rs):
+   * { serial, tasks: [{ name, command }], restart, running: true|false|null, log: [line] }. */
+  async dockedTasks(serial) {
+    return (await this.call(`/docked/tasks?serial=${encodeURIComponent(serial)}`)).json();
+  }
+
+  /** Saves a phone's list (an empty one forgets it). A running list changes on its next Start. */
+  async dockedTasksSave(serial, tasks, restart) {
+    return (await this.post('/docked/tasks/save', { serial, tasks, restart: Boolean(restart) })).json();
+  }
+
+  /** Pushes the saved list to the phone and starts it there, unless it already runs. */
+  async dockedTasksStart(serial) {
+    return (await this.post('/docked/tasks/start', { serial })).json();
+  }
+
+  async dockedTasksStop(serial) {
+    return (await this.post('/docked/tasks/stop', { serial })).json();
+  }
+
   // ---- Deployments: plans of person steps and machine steps, and their runs (deployments.rs) ----
 
   async deployments() {

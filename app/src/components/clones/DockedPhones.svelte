@@ -6,9 +6,10 @@
      here changes a phone. Screen opens PhoneScreen, which does: it shows the phone's screen
      and sends taps and typing to it. source: where Automation Stable reads from. -->
 <script>
-  import { Smartphone, BatteryCharging, Battery, Thermometer, Sun, Moon, Hand, Wifi, Bluetooth, Cable, TriangleAlert, MonitorSmartphone } from '@lucide/svelte';
+  import { Smartphone, BatteryCharging, Battery, Thermometer, Sun, Moon, Hand, Wifi, Bluetooth, Cable, TriangleAlert, MonitorSmartphone, ListChecks } from '@lucide/svelte';
   import Notice from '../Notice.svelte';
   import PhoneScreen from './PhoneScreen.svelte';
+  import PhoneTasks from './PhoneTasks.svelte';
 
   const REFRESH_MS = 5000;
   // A game or a server draws more than a slow port gives: under this the phone drains while docked.
@@ -26,6 +27,7 @@
   let docked = $state(null); // { available, reason, phones } once read
   let problem = $state('');
   let screenOf = $state(''); // the serial of the phone whose screen is open
+  let tasksOf = $state(''); // the serial of the phone whose tasks are open
   // As the list last read it, so the open screen hears when the phone wakes or sleeps.
   // A list read that missed it once does not close the screen: that shows the phone not answering.
   const screenPhone = $derived(screenOf ? docked?.phones.find((p) => p.id === screenOf) || { id: screenOf } : null);
@@ -104,14 +106,28 @@
           </div>
           <span class="micro shrink-0 {state.tone}">{state.label}</span>
         </header>
-        {#if phone.state === 'ready' && typeof source.dockedScreen === 'function'}
-          <button
-            class="expo t-hover micro mb-3 flex h-10 w-full items-center justify-center gap-2 border border-chiral/60 px-3 font-bold text-chiral transition-colors hover:bg-chiral-dim sm:w-auto"
-            onclick={() => (screenOf = phone.id)}
-            title="See its screen and use it from here"
-          >
-            <MonitorSmartphone class="h-4 w-4" /> SCREEN
-          </button>
+        {#if (phone.state === 'ready' && typeof source.dockedScreen === 'function') || typeof source.dockedTasks === 'function'}
+          <div class="mb-3 grid grid-cols-2 gap-2 sm:flex">
+            {#if phone.state === 'ready' && typeof source.dockedScreen === 'function'}
+              <button
+                class="expo t-hover micro flex h-10 items-center justify-center gap-2 border border-chiral/60 px-3 font-bold text-chiral transition-colors hover:bg-chiral-dim"
+                onclick={() => (screenOf = phone.id)}
+                title="See its screen and use it from here"
+              >
+                <MonitorSmartphone class="h-4 w-4" /> SCREEN
+              </button>
+            {/if}
+            {#if typeof source.dockedTasks === 'function'}
+              <button
+                class="expo t-hover micro flex h-10 items-center justify-center gap-2 border px-3 font-bold transition-colors {tasksOf === phone.id ? 'border-chiral/60 bg-chiral-dim text-chiral' : 'border-hairline text-white hover:border-chiral/60'}"
+                onclick={() => (tasksOf = tasksOf === phone.id ? '' : phone.id)}
+                aria-expanded={tasksOf === phone.id}
+                title="Lines the phone runs on its own: open an app, tap, type, wait"
+              >
+                <ListChecks class="h-4 w-4" /> TASKS
+              </button>
+            {/if}
+          </div>
         {/if}
         {#if phone.state === 'locked'}
           <p class="text-[13px] leading-relaxed text-text-dim">
@@ -138,6 +154,9 @@
               <span>This port gives {phone.chargeMilliamps} mA. A phone running an app all day draws more than that and will slowly drain while docked. A blue USB 3 port or a powered hub gives more.</span>
             </p>
           {/if}
+        {/if}
+        {#if tasksOf === phone.id}
+          <PhoneTasks {source} {phone} />
         {/if}
       </article>
     {/each}
