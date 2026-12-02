@@ -33,6 +33,7 @@ mod drives;
 mod host;
 mod inventory;
 mod jobs;
+mod landing;
 mod links;
 mod lookup;
 mod media_tags;
@@ -589,6 +590,12 @@ struct UploadQuery {
     #[serde(default)]
     parent: String,
     name: String,
+    /// What the sender says it is sending, when it knows: a file that arrives otherwise is
+    /// refused (only uploads to a folder on the box look at these so far).
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    sha256: Option<String>,
 }
 
 async fn hello() -> Json<serde_json::Value> {
@@ -821,16 +828,18 @@ async fn receive_sealed(body: Body, tmp: &Path, key: space::Key) -> ApiResult<()
 
 /// Streams a request body into `tmp`, all of it on disk before this returns. A dropped
 /// connection removes what had arrived.
-async fn receive(body: Body, tmp: &Path) -> ApiResult<()> {
-    let written: ApiResult<()> = async {
+async fn receive(body: Body, tmp: &Path) -> ApiResult<landing::Landed> {
+    let written: ApiResult<landing::Landed> = async {
         let mut file = tokio::fs::File::create(tmp).await?;
         let mut stream = body.into_data_stream();
+        let mut counter = landing::Counter::default();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|_| ApiError::bad("upload interrupted"))?;
+            counter.add(&chunk);
             file.write_all(&chunk).await?;
         }
         file.sync_all().await?;
-        Ok(())
+        Ok(counter.finish())
     }
     .await;
     if written.is_err() {
@@ -862,7 +871,9 @@ async fn upload(
     let tmp = tmp_dir.join(random_hex(16));
     match key {
         Some(key) => receive_sealed(body, &tmp, key).await?,
-        None => receive(body, &tmp).await?,
+        None => {
+            receive(body, &tmp).await?;
+        }
     }
 
     let name = free_name(&dir, &q.name);
@@ -1356,22 +1367,34 @@ async fn host_delete(State(st): State<Shared>, Json(b): Json<HostPathBody>) -> A
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// A file from another device into a folder on this computer. It lands under a hidden
-/// temporary name in that folder and is renamed once whole, like a vault upload.
+/// A file from another device into a folder on this computer. It lands whole in the box's
+/// holding folder beside the vault (on the SSD), is checked against what the sender said, is
+/// copied into its folder under a hidden name, and gets its real name only once the copy
+/// reads back the same (landing.rs).
 async fn host_upload(State(st): State<Shared>, Query(q): Query<UploadQuery>, body: Body) -> ApiResult<Json<host::HostNode>> {
-    let name = q.name.clone();
-    let dir = host_call(st.clone(), move |_, host| host.folder_for_new(&host::parse(&q.parent)?, &q.name)).await?;
-    let tmp = dir.join(format!(".castle-upload-{}.part", random_hex(16)));
-    receive(body, &tmp).await?;
-    host_call(st, move |_, host| {
+    let UploadQuery { parent, name, size, sha256 } = q;
+    let wanted = name.clone();
+    let dir = host_call(st.clone(), move |_, host| host.folder_for_new(&host::parse(&parent)?, &wanted)).await?;
+    let holding = st.root.join(META_DIR).join("tmp");
+    tokio::fs::create_dir_all(&holding).await?;
+    let staged = holding.join(random_hex(16));
+    let landed = receive(body, &staged).await?;
+    if let Err(msg) = landing::check(&landed, size, sha256.as_deref()) {
+        let _ = tokio::fs::remove_file(&staged).await;
+        return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, msg));
+    }
+    let left = staged.clone();
+    let added = host_call(st, move |_, host| {
         let final_name = free_name(&dir, &name);
-        if let Err(e) = std::fs::rename(&tmp, dir.join(&final_name)) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-        host.stat(&dir.join(final_name)).map(Json)
+        let part = format!(".castle-upload-{}.part", random_hex(16));
+        let path = landing::commit(&staged, &landed, &dir, &part, &final_name)?;
+        host.stat(&path).map(Json)
     })
-    .await
+    .await;
+    if added.is_err() {
+        let _ = tokio::fs::remove_file(&left).await;
+    }
+    added
 }
 
 /// Times a drive. The write test puts one file on it and deletes it again.
@@ -2082,7 +2105,7 @@ async fn comms_import(State(st): State<Shared>, Query(q): Query<CommsImportQuery
     let tmp = tmp_dir.join(random_hex(16));
     let received = async {
         tokio::fs::create_dir_all(&tmp_dir).await?;
-        receive(body, &tmp).await
+        receive(body, &tmp).await.map(|_| ())
     }
     .await;
     if let Err(e) = received {
@@ -4981,6 +5004,62 @@ break"))] {
             let kept = std::fs::read(st.root.join("People/mom/Kept").join(name)).unwrap();
             assert!(!kept.windows(PLANTED.len()).any(|w| w == PLANTED.as_bytes()), "{name} is sealed");
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // A file sent to a folder on the box waits in the holding folder, is checked, is copied
+    // and read back, and only then shows up under its name. A damaged one adds nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upload_to_a_box_folder_is_checked_before_it_is_added() {
+        use crate::wallet::tests::{scratch, test_box};
+        use axum::body::Body;
+        use axum::http::{Request, header};
+        use tower::ServiceExt;
+
+        let root = scratch();
+        let mut st = test_box(&root);
+        let rules = st.rules.clone();
+        Arc::get_mut(&mut st).unwrap().host = Some(host::Host::new(&root, rules));
+        let photos = plain_path(&scratch().canonicalize().unwrap());
+        let parent: String = photos.to_string_lossy().bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+        let token = "t".repeat(64);
+        let bytes = b"beach photo bytes".to_vec();
+        let mut counter = landing::Counter::default();
+        counter.add(&bytes);
+        let good = counter.finish();
+        let put = |query: String| {
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/host/upload?parent={parent}&name=beach.jpg{query}"))
+                .header(header::HOST, "127.0.0.1")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(bytes.clone()))
+                .unwrap()
+        };
+        let holding = || std::fs::read_dir(st.root.join(META_DIR).join("tmp")).map(|d| d.count()).unwrap_or(0);
+        let names = || {
+            let mut n: Vec<String> = std::fs::read_dir(&photos).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            n.sort();
+            n
+        };
+
+        let damaged = router(st.clone(), None).oneshot(put(format!("&size={}&sha256={}", good.size, "0".repeat(64)))).await.unwrap();
+        let code = damaged.status();
+        let why = axum::body::to_bytes(damaged.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{}", String::from_utf8_lossy(&why));
+        let short = router(st.clone(), None).oneshot(put("&size=5".into())).await.unwrap();
+        assert_eq!(short.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(names().is_empty(), "nothing was added: {:?}", names());
+        assert_eq!(holding(), 0, "the holding folder was cleared");
+
+        let sent = router(st.clone(), None).oneshot(put(format!("&size={}&sha256={}", good.size, good.sha256.to_uppercase()))).await.unwrap();
+        assert_eq!(sent.status(), StatusCode::OK);
+        let plain = router(st.clone(), None).oneshot(put(String::new())).await.unwrap();
+        assert_eq!(plain.status(), StatusCode::OK, "a sender that says nothing is still checked by the read back");
+        assert_eq!(names(), ["beach (2).jpg", "beach.jpg"]);
+        assert_eq!(std::fs::read(photos.join("beach.jpg")).unwrap(), bytes);
+        assert_eq!(holding(), 0, "nothing is left waiting");
+        std::fs::remove_dir_all(&photos).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 }
