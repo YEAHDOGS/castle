@@ -173,7 +173,7 @@
     connectingAi = true;
     try {
       const name = aiName.trim() || 'AI';
-      const key = await connectAi(store.boxUrl, shell.me?.name || '', aiPassword, name);
+      const key = await connectAi(store.boxUrl, shell.me?.id || '', aiPassword, name);
       aiKey = { name, key, address: mcpAddress(store.boxUrl) };
       aiPassword = '';
     } catch (err) {
