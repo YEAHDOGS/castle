@@ -402,6 +402,158 @@ pub fn screen(serial: &str) -> Result<Vec<u8>, Refused> {
     screen_with(&Adb::from_env(), serial)
 }
 
+// ---------------------------------------------------------------------------------------
+// What is on the screen, in words
+// ---------------------------------------------------------------------------------------
+
+/// The most things one screen's words may list.
+const MAX_ITEMS: usize = 300;
+/// Characters kept of one thing's words.
+const ITEM_CHARS: usize = 300;
+
+/// One thing on a phone's screen a person could read or tap, from Android's own account of
+/// the screen (`uiautomator dump`): the same words a screen reader says.
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct OnScreen {
+    /// The words it shows.
+    pub text: String,
+    /// What a screen reader says for it: the name of an icon-only button or a picture.
+    pub label: String,
+    /// The app's own name for it, when it has one (`com.example:id/send`).
+    pub id: String,
+    /// Tapping it does something.
+    pub tappable: bool,
+    /// Its middle, in the screen's pixels: where a tap on it lands.
+    pub x: u32,
+    pub y: u32,
+}
+
+/// A phone's screen in words: the app in front and what it shows, top to bottom.
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenWords {
+    /// The app in front (its package name), or empty when Android did not say.
+    pub app: String,
+    pub items: Vec<OnScreen>,
+    /// More things were on the screen than are listed.
+    pub more: bool,
+}
+
+/// What is on the phone's screen right now, in words. Reads only: Android describes the
+/// screen to /dev/tty and nothing is written on the phone. A screen an app keeps secret
+/// (a bank app, a password box) comes back with fewer words, as it would to a screen reader.
+pub fn screen_words(serial: &str) -> Result<ScreenWords, Refused> {
+    screen_words_with(&Adb::from_env(), serial)
+}
+
+fn screen_words_with(adb: &Adb, serial: &str) -> Result<ScreenWords, Refused> {
+    checked(adb, serial)?;
+    let dump = adb.ask(&["-s", serial, "exec-out", "uiautomator", "dump", "/dev/tty"]).ok_or(Refused::NoAnswer)?;
+    read_screen(&dump).ok_or(Refused::NoAnswer)
+}
+
+/// Reads `uiautomator dump`'s XML: each `<node ...>` with words, or that can be tapped and has
+/// a name, becomes one `OnScreen`. Android writes its XML on one line with every value in
+/// double quotes and `<`, `>` and `"` escaped inside them, which is all this needs to know.
+fn read_screen(dump: &str) -> Option<ScreenWords> {
+    let start = dump.find("<hierarchy")?;
+    let mut words = ScreenWords { app: String::new(), items: Vec::new(), more: false };
+    let mut first_app = String::new();
+    for tag in dump[start..].split('<').skip(1) {
+        let Some(attrs) = tag.strip_prefix("node ") else { continue };
+        let attrs = attrs.split('>').next().unwrap_or(attrs);
+        let package = attribute(attrs, "package");
+        if first_app.is_empty() {
+            first_app.clone_from(&package);
+        }
+        // The status bar and the navigation bar belong to the system; the app in front is
+        // the first package that is not it.
+        if words.app.is_empty() && !package.is_empty() && package != "com.android.systemui" {
+            words.app = package;
+        }
+        let text = clip(attribute(attrs, "text"));
+        let label = clip(attribute(attrs, "content-desc"));
+        let id = clip(attribute(attrs, "resource-id"));
+        let tappable = attribute(attrs, "clickable") == "true" || attribute(attrs, "long-clickable") == "true";
+        if text.trim().is_empty() && label.trim().is_empty() && !(tappable && !id.is_empty()) {
+            continue;
+        }
+        let Some((x, y)) = middle(&attribute(attrs, "bounds")) else { continue };
+        if words.items.len() >= MAX_ITEMS {
+            words.more = true;
+            break;
+        }
+        words.items.push(OnScreen { text, label, id, tappable, x, y });
+    }
+    if words.app.is_empty() {
+        words.app = first_app;
+    }
+    Some(words)
+}
+
+/// The value of ` key="..."` in a tag's attributes, unescaped; empty when it is not there.
+fn attribute(attrs: &str, key: &str) -> String {
+    let needle = format!(" {key}=\"");
+    let padded = format!(" {attrs}");
+    let Some(at) = padded.find(&needle) else { return String::new() };
+    let rest = &padded[at + needle.len()..];
+    unescape(&rest[..rest.find('"').unwrap_or(rest.len())])
+}
+
+/// XML's escapes: the five named ones and numbered characters. Anything else is kept as is.
+fn unescape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let Some(end) = rest.find(';').filter(|e| *e <= 10) else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let name = &rest[1..end];
+        let ch = match name {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => name
+                .strip_prefix("#x")
+                .map(|hex| u32::from_str_radix(hex, 16).ok())
+                .unwrap_or_else(|| name.strip_prefix('#').and_then(|dec| dec.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match ch {
+            Some(ch) => {
+                out.push(ch);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn clip(text: String) -> String {
+    if text.chars().count() <= ITEM_CHARS { text } else { text.chars().take(ITEM_CHARS).chain(['…']).collect() }
+}
+
+/// The middle of Android's `[left,top][right,bottom]`.
+fn middle(bounds: &str) -> Option<(u32, u32)> {
+    let numbers: Vec<u32> = bounds.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(|s| s.parse().ok()).collect::<Option<_>>()?;
+    match numbers[..] {
+        [left, top, right, bottom] if right >= left && bottom >= top => Some(((left + right) / 2, (top + bottom) / 2)),
+        _ => None,
+    }
+}
+
 fn screen_with(adb: &Adb, serial: &str) -> Result<Vec<u8>, Refused> {
     checked(adb, serial)?;
     let picture = adb.run(&["-s", serial, "exec-out", "screencap", "-p"], MAX_PICTURE).ok_or(Refused::NoAnswer)?;
@@ -611,6 +763,51 @@ pub fn recorded(body: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_screen_is_read_as_words_with_where_to_tap() {
+        let dump = concat!(
+            "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation=\"0\">",
+            "<node index=\"0\" text=\"\" resource-id=\"\" class=\"android.widget.FrameLayout\" package=\"com.android.systemui\" content-desc=\"\" clickable=\"false\" bounds=\"[0,0][720,40]\">",
+            "<node index=\"0\" text=\"9:41\" resource-id=\"com.android.systemui:id/clock\" package=\"com.android.systemui\" content-desc=\"\" clickable=\"false\" bounds=\"[10,0][90,40]\" /></node>",
+            "<node index=\"1\" text=\"\" resource-id=\"\" class=\"android.widget.FrameLayout\" package=\"com.example.notes\" content-desc=\"\" clickable=\"false\" bounds=\"[0,40][720,1604]\">",
+            "<node index=\"0\" text=\"Milk &amp; bread &lt;2&gt; &quot;today&quot; &#233;t&#xE9;\" resource-id=\"\" package=\"com.example.notes\" content-desc=\"\" clickable=\"false\" bounds=\"[0,100][720,200]\" />",
+            "<node index=\"1\" text=\"\" resource-id=\"com.example.notes:id/send\" package=\"com.example.notes\" content-desc=\"Send\" clickable=\"true\" bounds=\"[600,1500][700,1580]\" />",
+            "<node index=\"2\" text=\"\" resource-id=\"com.example.notes:id/menu\" package=\"com.example.notes\" content-desc=\"\" clickable=\"true\" bounds=\"[0,1500][100,1580]\" />",
+            "<node index=\"3\" text=\"\" resource-id=\"\" package=\"com.example.notes\" content-desc=\"\" clickable=\"true\" bounds=\"[0,0][1,1]\" />",
+            "<node index=\"4\" text=\"broken\" resource-id=\"\" package=\"com.example.notes\" content-desc=\"\" clickable=\"false\" bounds=\"nonsense\" />",
+            "</node></hierarchy>UI hierchary dumped to: /dev/tty\n"
+        );
+        let words = read_screen(dump).unwrap();
+        assert_eq!(words.app, "com.example.notes", "the system bar is not the app in front");
+        assert!(!words.more);
+        let shown: Vec<(&str, &str, bool, u32, u32)> = words.items.iter().map(|i| (i.text.as_str(), i.label.as_str(), i.tappable, i.x, i.y)).collect();
+        assert_eq!(
+            shown,
+            [
+                ("9:41", "", false, 50, 20),
+                ("Milk & bread <2> \"today\" été", "", false, 360, 150),
+                ("", "Send", true, 650, 1540),
+                ("", "", true, 50, 1540),
+            ],
+            "a nameless tap target and one with no place are left out"
+        );
+        assert_eq!(words.items[3].id, "com.example.notes:id/menu");
+        assert_eq!(read_screen("ERROR: could not get idle state."), None);
+    }
+
+    #[test]
+    fn a_crowded_screen_is_cut_and_says_so() {
+        let node = "<node text=\"row\" package=\"p\" bounds=\"[0,0][10,10]\" />";
+        let dump = format!("<hierarchy>{}</hierarchy>", node.repeat(MAX_ITEMS + 5));
+        let words = read_screen(&dump).unwrap();
+        assert_eq!((words.items.len(), words.more), (MAX_ITEMS, true));
+        let long = format!("<hierarchy><node text=\"{}\" bounds=\"[0,0][2,2]\" /></hierarchy>", "y".repeat(400));
+        assert_eq!(read_screen(&long).unwrap().items[0].text.chars().count(), ITEM_CHARS + 1);
+        assert_eq!(unescape("a & b &bogus; &#xZZ; &;"), "a & b &bogus; &#xZZ; &;");
+        assert_eq!(middle("[0,0][10]"), None);
+        assert_eq!(middle("[10,10][0,0]"), None);
+    }
 
     #[test]
     fn the_device_list_gives_serial_state_and_a_readable_model() {

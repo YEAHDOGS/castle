@@ -55,7 +55,7 @@ struct Tool {
 
 const PATH_PARAM: Param = Param { name: "path", kind: Kind::Text, required: false, about: "The folder; empty for the top." };
 
-const TOOLS: [Tool; 8] = [
+const TOOLS: [Tool; 10] = [
     Tool {
         name: "list_folder",
         title: "List a vault folder",
@@ -123,6 +123,22 @@ const TOOLS: [Tool; 8] = [
             Param { name: "days", kind: Kind::Number, required: false, about: "How many days ahead to look (default 7, at most 60)." },
             Param { name: "limit", kind: Kind::Number, required: false, about: "At most this many events (default 5, at most 50)." },
         ],
+    },
+    Tool {
+        name: "list_phones",
+        title: "Phones docked to the box",
+        about: "The Android phones plugged into the box: serial, name, battery, whether the screen is on and locked, and how long ago a person last touched each one.",
+        call: "/docked",
+        members: false,
+        params: &[],
+    },
+    Tool {
+        name: "phone_screen_words",
+        title: "What a docked phone shows",
+        about: "What is on a docked phone's screen right now, in words, as a screen reader would say it: the app in front, then each piece of text, label and button top to bottom, with the x and y of its middle in screen pixels. Reads only; it taps nothing.",
+        call: "/docked/words",
+        members: false,
+        params: &[Param { name: "serial", kind: Kind::Text, required: true, about: "The phone's serial, from list_phones." }],
     },
     Tool {
         name: "box_health",

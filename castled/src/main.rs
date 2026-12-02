@@ -2775,6 +2775,15 @@ async fn docked_screen(Query(q): Query<SerialQuery>) -> ApiResult<Response> {
     Ok(res)
 }
 
+/// What is on a docked phone's screen, in words (docked::screen_words).
+async fn docked_words(Query(q): Query<SerialQuery>) -> ApiResult<Json<docked::ScreenWords>> {
+    tokio::task::spawn_blocking(move || docked::screen_words(&q.serial))
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "the phone could not be read".into()))?
+        .map(Json)
+        .map_err(docked_refused)
+}
+
 /// A tap, swipe, key or text on a docked phone. What is typed is never recorded (checked_call).
 async fn docked_input(Json(b): Json<docked::InputBody>) -> ApiResult<Json<docked::Done>> {
     tokio::task::spawn_blocking(move || docked::input(&b))
@@ -4370,6 +4379,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/phoenix/answerfile", post(phoenix_answer_file))
         .route("/docked", get(docked_list))
         .route("/docked/screen", get(docked_screen))
+        .route("/docked/words", get(docked_words))
         .route("/docked/input", post(docked_input))
         .route("/deployments", get(deployments::list).with_state(state.deployments.clone()))
         .route("/deployments/item", get(deployments::item).with_state(state.deployments.clone()))
