@@ -1,12 +1,13 @@
 <!-- SecuritySection: Castle Security. What protects the box and what does not yet, the
-     tamper-evident record of everything that changed, who holds the key, and read-only
-     audits of the box itself, and Presence: radar nodes that say which rooms have someone in
+     tamper-evident record of everything that changed, who holds the key, read-only audits of
+     the box itself, Machines (what was installed and changed on the box and every PC that
+     reports to it: when, where, how and why), and Presence: radar nodes that say which rooms have someone in
      them, with no camera. Protections that are not built are listed as such. -->
 <script>
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
   import { ask } from '../../lib/ask.svelte.js';
-  import { ShieldCheck, ScrollText, KeyRound, ScanSearch, Hammer, Check, TriangleAlert, Minus, CircleHelp, RefreshCw, Play, Link2, Radar, MonitorSmartphone, LogOut, History, Footprints } from '@lucide/svelte';
+  import { ShieldCheck, ScrollText, KeyRound, ScanSearch, Hammer, Check, TriangleAlert, Minus, CircleHelp, RefreshCw, Play, Link2, Radar, MonitorSmartphone, LogOut, History, Footprints, MonitorCog } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { itemIn, viewIn } from '../../lib/motion.js';
@@ -15,6 +16,7 @@
   import Notice from '../Notice.svelte';
   import PresenceView from '../security/PresenceView.svelte';
   import AccessLogView from '../security/AccessLogView.svelte';
+  import MachinesView from '../security/MachinesView.svelte';
 
   const ADMIN = 'Admin';
   const VIEWS = [
@@ -23,6 +25,7 @@
     { id: 'changes', label: 'What changed', icon: History },
     { id: 'access', label: 'Access', icon: KeyRound },
     { id: 'log', label: 'Access log', icon: Footprints },
+    { id: 'machines', label: 'Machines', icon: MonitorCog },
     { id: 'audits', label: 'Audits', icon: ScanSearch },
     { id: 'presence', label: 'Presence', icon: Radar, wip: true },
     { id: 'planned', label: 'Not built yet', icon: Hammer },
@@ -65,9 +68,16 @@
     'presence.node.update': 'Changed a presence node',
     'presence.node.remove': 'Removed a presence node',
     'presence.node.rekey': "Replaced a presence node's key",
+    'watch.check': 'Looked for installs and changes on the box',
+    'watch.verify': "Checked a machine's chain",
+    'watch.machine.add': 'Started watching a computer',
+    'watch.machine.remove': 'Stopped watching a computer',
+    'watch.machine.rekey': "Replaced a computer's key",
   };
 
-  let view = $state('overview');
+  // An address may open a view directly (?section=security&view=machines).
+  const linked = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('view');
+  let view = $state(VIEWS.some((v) => v.id === linked) ? linked : 'overview');
   let overview = $state(null);
   let entries = $state([]);
   let verdict = $state(null); // result of the last explicit re-check
@@ -512,6 +522,8 @@
           </p>
         {:else if view === 'log'}
           <AccessLogView {source} />
+        {:else if view === 'machines'}
+          <MachinesView {source} />
         {:else if view === 'presence'}
           <PresenceView source={shell.presenceSource} />
         {:else}

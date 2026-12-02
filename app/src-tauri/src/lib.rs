@@ -10,6 +10,9 @@
 //! has the sign-in start, the restarts of a box that stopped with an error, and the door
 //! that keeps a second copy from opening).
 //!
+//! When Security > Machines set it up, this computer also reports what it installs and
+//! changes to the box every 15 minutes while the app is open (see watch.rs).
+//!
 //! A box elsewhere (the one at home) is reached through the tunnel inside Castle instead:
 //! `box.json` names it under `tunnel`, the app starts `castle-tunnel` next to it, opens the
 //! one time Tailscale sign-in page for a new device, and the window talks to a door on
@@ -25,6 +28,7 @@
 
 mod server;
 mod update;
+mod watch;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -799,7 +803,7 @@ pub fn run() {
     .manage(Tunnel::default())
     .manage(MonitorState::default())
     .manage(ServerState::default())
-    .invoke_handler(tauri::generate_handler![local_box, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page])
+    .invoke_handler(tauri::generate_handler![local_box, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable])
     .on_window_event(|_window, _event| {
       #[cfg(desktop)]
       on_window_event(_window, _event);
@@ -834,6 +838,9 @@ pub fn run() {
       let _ = background;
       let watcher = app.handle().clone();
       std::thread::spawn(move || watch_box(watcher));
+      // This computer reports its installs and changes to a box, when it was set up to (watch.rs).
+      let reporter = app.handle().clone();
+      std::thread::spawn(move || watch::keep_reporting(reporter));
       // The monitor opens again if it was open when Castle last closed.
       #[cfg(desktop)]
       if monitor_place(app.handle()).open {

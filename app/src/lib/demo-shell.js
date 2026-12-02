@@ -1126,7 +1126,7 @@ export const PLANNED_PROTECTIONS = [
   { title: 'File fingerprints', what: 'A stored fingerprint of every file, re-checked on a schedule, so a file changed outside Castle is reported with when it was last known good.' },
   { title: 'Watching other devices', what: 'Seeing every device on the network and what it talks to. This needs Castle to be the router.' },
   { title: 'Emergency intake', what: 'Receiving a disk image from a machine you suspect is infected, and proving later that the image was not altered. Phoenix already has the sending side.' },
-  { title: 'Windows audits', what: 'The Phoenix listings for Windows machines (startup items, drivers, scheduled tasks, firewall rules), run from Castle against your PCs.' },
+  { title: 'Windows sign-ins and process starts', what: "Who signed in to each PC and which program started which, from Windows' Security log. Machines reads every other log already; this one needs Castle to run as an administrator." },
   { title: 'Alerts', what: 'Telling you when a check starts failing or the record breaks, instead of waiting for you to open this screen.' },
 ];
 
@@ -1239,6 +1239,61 @@ const DEMO_LOGINS = [
 ];
 
 /** A pretend box's security state: a fixed set of checks, a short record, canned audits. */
+/** The pretend machines Security > Machines watches: the box and two PCs that report to it. */
+const DEMO_WATCH_MACHINES = [
+  { id: 'box', name: 'This box (castle-box)', system: 'EndeavourOS 6.12.4-arch1-1', account: 'castle', this: true, ago: 4 * MINUTE, programs: 0, notes: ["Running without root: other accounts' crontabs and sudo rules were not read."] },
+  { id: 'a1b2c3d4e5f6', name: 'Desktop PC', system: 'Microsoft Windows 11 Pro 10.0.26100', account: 'DESKTOP\\owner', this: false, ago: 11 * MINUTE, programs: 214, notes: ['The Security log needs an administrator, so Windows sign-ins and process starts were not read.'] },
+  { id: '0f9e8d7c6b5a', name: 'Laptop', system: 'Microsoft Windows 11 Home 10.0.26100', account: 'LAPTOP\\owner', this: false, ago: 3 * DAY, programs: 131, notes: [] },
+];
+
+const GOOGLE_WHY = 'Started by its own timer (it wakes about every five hours, for every account (system-wide)). No Google Update policy is set on this PC, so it updates whenever it likes.';
+const NOTICED = (list) => `Noticed by comparing: it changed in the ${list} between two looks; nothing logged it`;
+
+/** The pretend events: [machine, ago, kind, source, what, from, to, how, why, who, where, detail, flag, routine, between]. */
+const DEMO_WATCH_EVENTS = [
+  ['a1b2c3d4e5f6', 22 * HOUR, 'update', 'Google Updater', 'Google Chrome', '158.0.8127.38', '158.0.8127.89', 'Google Updater downloaded it from edgedl.me.gvt1.com and ran 158.0.8127.89_chrome_installer_uncompressed.exe --verbose-logging --do-not-launch-chrome --channel=stable', GOOGLE_WHY, 'SYSTEM, as the Google Updater Windows service', 'C:\\Program Files (x86)\\Google\\GoogleUpdater\\updater.log.old', 'Installer exit code 0; download http://edgedl.me.gvt1.com/edgedl/diffgen-puffin/…', 'Changed by a background updater, without asking anyone.'],
+  ['a1b2c3d4e5f6', 3 * HOUR, 'install', 'Windows Installer', 'Tailscale', '', '1.104.7', 'winget, the Windows package manager, downloaded the package and ran Windows Installer', 'Someone or a script ran winget as DESKTOP\\owner', 'DESKTOP\\owner', 'C:\\Users\\owner\\AppData\\Local\\Temp\\WinGet\\Tailscale.Tailscale.1.104.7\\tailscale-setup-1.104.7-amd64.msi', 'Tailscale Inc.; status 0'],
+  ['a1b2c3d4e5f6', 3 * HOUR - 2000, 'service', 'Service Control Manager', 'Tailscale', '', '', 'A new service was registered: user mode service, auto start, runs as LocalSystem', 'Installed by DESKTOP\\owner', 'DESKTOP\\owner', '"C:\\Program Files\\Tailscale\\tailscaled.exe"', 'Starts: auto start; account: LocalSystem', 'A new service that starts with the computer and has full control of it.'],
+  ['a1b2c3d4e5f6', 2 * HOUR, 'update', 'Program list', 'Microsoft Edge', '143.0.3650.66', '143.0.3650.80', NOTICED('program list'), '', '', 'Microsoft Corporation | for every account | C:\\Program Files (x86)\\Microsoft\\Edge\\Application', '', 'Updated with nothing on the machine logging it.', false, 2 * HOUR + 15 * MINUTE],
+  ['a1b2c3d4e5f6', 2 * HOUR, 'startup', 'Startup entries', 'SyncHelper (HKCU\\Run)', '', 'C:\\Users\\owner\\AppData\\Roaming\\SyncHelper\\synchelper.exe --tray', NOTICED('startup entries'), '', '', 'HKCU:\\Run\\SyncHelper', '', 'Now starts by itself when someone signs in.', false, 2 * HOUR + 15 * MINUTE],
+  ['a1b2c3d4e5f6', 9 * HOUR, 'update', 'Windows Update', 'Security Intelligence Update for Microsoft Defender Antivirus - KB2267602 (Version 1.463.572.0)', '', '', 'Windows Update downloaded and installed it', 'Windows Update installs updates on its own schedule', 'SYSTEM', '', '', '', true],
+  ['a1b2c3d4e5f6', 26 * HOUR, 'update', 'Windows Update', '9NRZT3Q9R3DL-Microsoft.WindowsAppRuntime.2', '', '', 'Windows Update downloaded and installed it', 'Windows Update installs updates on its own schedule', 'SYSTEM', '', ''],
+  ['a1b2c3d4e5f6', 2 * DAY, 'task', 'Scheduled tasks', '\\GoogleUpdaterTaskSystem159.0.8140.0{0D4B1C6E}', '', '"C:\\Program Files (x86)\\Google\\GoogleUpdater\\159.0.8140.0\\updater.exe" --wake --system', NOTICED('scheduled tasks'), '', '', '\\GoogleUpdaterTaskSystem159.0.8140.0{0D4B1C6E}', 'Google LLC', 'A new scheduled task: it can run on its own.', false, 2 * DAY + 15 * MINUTE],
+  ['a1b2c3d4e5f6', 4 * DAY, 'system', 'Windows', 'Restarted without shutting down cleanly', '', '', 'The system stopped responding, crashed or lost power', 'Kernel-Power 41', '', '', '', 'The machine stopped without shutting down cleanly.'],
+  ['a1b2c3d4e5f6', 6 * DAY, 'failed', 'Windows Installer', 'Xbox Service', '', '', 'A Microsoft Store app package ran Windows Installer while it was being installed or updated', 'Part of a Store app install or update', 'NT AUTHORITY\\SYSTEM', 'C:\\Program Files\\WindowsApps\\Microsoft.GamingServices_39.118.30001.0_x64__8wekyb3d8bbwe\\XboxService.msi', 'Product: Xbox Service -- Installation failed.', 'It did not finish.'],
+  ['0f9e8d7c6b5a', 3 * DAY + HOUR, 'install', 'App packages', 'SpotifyAB.SpotifyMusic', '', '1.270.533.0', "Windows' app installer registered the package for an account", 'Asked for by LAPTOP\\owner (the Store, winget or an app\'s own updater)', 'LAPTOP\\owner', 'SpotifyAB.SpotifyMusic_1.270.533.0_x64__zpdnekdrzrea0', ''],
+  ['0f9e8d7c6b5a', 5 * DAY, 'security', 'Microsoft Defender', 'Threat found', '', '', '', '', '', '', 'Microsoft Defender Antivirus has detected malware or other potentially unwanted software. Name: PUA:Win32/Presenoker. Path: file:_C:\\Users\\owner\\Downloads\\free-converter-setup.exe', 'Microsoft Defender reported this.'],
+  ['0f9e8d7c6b5a', 5 * DAY - 40 * MINUTE, 'remove', 'Program list', 'Free Video Converter', '3.2.1', '', NOTICED('program list'), '', '', 'for only owner', '', ''],
+  ['box', 7 * HOUR, 'update', 'pacman', 'firefox', '161.0-2', '161.0.1-1', 'pacman ran: pacman -Su --noconfirm', 'Part of a whole-system update', 'root', '/var/log/pacman.log', 'upgraded'],
+  ['box', 7 * HOUR, 'update', 'pacman', 'linux', '6.12.1-arch1-1', '6.12.4-arch1-1', 'pacman ran: pacman -Su --noconfirm', 'Part of a whole-system update', 'root', '/var/log/pacman.log', 'upgraded'],
+  ['box', 7 * HOUR - 30_000, 'admin', 'sudo', '/usr/bin/pacman -Su --noconfirm', '', '', 'Ran as root with sudo', 'Typed by castle-update or run by their script', 'castle-update', '/', '', '', true],
+  ['box', 2 * DAY, 'install', 'pacman', 'wayvnc', '', '0.9.1-1', 'pacman ran: pacman -S labwc wayvnc swaylock', 'Asked for by name, or needed by what was', 'root', '/var/log/pacman.log', 'installed'],
+  ['box', 2 * DAY - MINUTE, 'admin', 'sudo', '/usr/bin/pacman -S labwc wayvnc swaylock', '', '', 'Ran as root with sudo', 'Typed by owner or run by their script', 'owner', '/home/owner', '', '', true],
+  ['box', 2 * DAY + HOUR, 'service', 'Unit files', '/etc/systemd/system/castle-screen@.socket', '', '412 bytes, changed 2026-11-30 22:14', NOTICED('unit files'), '', '', '/etc/systemd/system/castle-screen@.socket', '', 'A unit file was added or changed: it decides what runs on the box.', false, 2 * DAY + HOUR + 15 * MINUTE],
+  ['box', 3 * DAY, 'remove', 'pacman', 'ollama', '0.5.7-1', '', 'pacman ran: pacman -Rns ollama', 'Removed by name, or it depended on what was', 'root', '/var/log/pacman.log', 'removed'],
+];
+
+function demoWatchEvents(now) {
+  const seqs = {};
+  return DEMO_WATCH_EVENTS.map(([machine, ago, kind, source, what, from, to, how, why, who, where, detail, flag = '', routine = false, between = 0]) => {
+    seqs[machine] = (seqs[machine] || 0) + 1;
+    const m = DEMO_WATCH_MACHINES.find((x) => x.id === machine);
+    const seq = seqs[machine];
+    return { machine, machineName: m.name, seq, id: `demo${machine}${seq}`, at: now - ago, after: between ? now - between : 0, seen: now - ago + MINUTE, kind, source, what, from, to, how, why, who, where, detail, flag, routine, prev: demoHash(seq - 1), hash: demoHash(seq) };
+  });
+}
+
+function demoWatchMatches(e, f) {
+  if (f.machine && e.machine !== f.machine) return false;
+  if (f.kind && !String(f.kind).split(',').includes(e.kind)) return false;
+  if (f.flagged && (!e.flag || e.routine)) return false;
+  if (!f.routine && e.routine) return false;
+  if (f.from && e.at < Number(f.from)) return false;
+  const q = String(f.q || '').trim().toLowerCase();
+  if (q && ![e.what, e.from, e.to, e.how, e.why, e.who, e.where, e.detail, e.source, e.flag].some((v) => String(v).toLowerCase().includes(q))) return false;
+  return true;
+}
+
 export class DemoSecurity {
   isDemo = true;
 
@@ -1414,6 +1469,74 @@ export class DemoSecurity {
       `reboot   system boot  6.12.4-arch1-1   ${when(3 * DAY + 5 * MINUTE)}   still running`,
     ];
     return { available: true, reason: '', since: now - days * DAY, entries, history };
+  }
+
+  /** The pretend machines: the box and two PCs, with a month of changes per day. */
+  async watch() {
+    const now = Date.now();
+    const events = demoWatchEvents(now);
+    const week = now - 7 * DAY;
+    const machines = DEMO_WATCH_MACHINES.map(({ ago, ...m }) => {
+      const own = events.filter((e) => e.machine === m.id);
+      return { ...m, added: now - 60 * DAY, lastLook: now - ago, lastProblem: '', events: own.length * 37, flagged: own.filter((e) => e.at >= week && e.flag && !e.routine).length, newest: Math.max(...own.map((e) => e.at)) };
+    });
+    const first = (Math.floor(now / DAY) - 29) * DAY;
+    const days = Array.from({ length: 30 }, (_, i) => {
+      const at = first + i * DAY;
+      const wave = (i * 7) % 5;
+      return { at, install: i % 6 === 0 ? 2 : wave === 1 ? 1 : 0, update: 3 + wave, remove: i % 9 === 0 ? 1 : 0, other: wave % 2, flagged: i % 8 === 0 ? 1 : 0 };
+    });
+    for (const e of events) {
+      const day = days[Math.floor((e.at - first) / DAY)];
+      if (!day || e.routine) continue;
+      if (['install', 'update', 'remove'].includes(e.kind)) day[e.kind] += 1;
+      else day.other += 1;
+      if (e.flag) day.flagged += 1;
+    }
+    return { machines, days, looking: false, unavailable: '', lookEvery: 15 * MINUTE };
+  }
+
+  /** One page of the pretend events, newest first. */
+  async watchEvents(filter = {}) {
+    const limit = Math.min(Number(filter.limit) || 200, 1000);
+    const found = demoWatchEvents(Date.now())
+      .filter((e) => demoWatchMatches(e, filter))
+      .sort((a, b) => b.at - a.at);
+    return { events: found.slice(0, limit), next: null };
+  }
+
+  async watchExport(filter = {}, format = 'csv') {
+    const { events } = await this.watchEvents({ ...filter, limit: 1000 });
+    if (format === 'jsonl') return new Blob(events.map((e) => JSON.stringify(e) + '\n'), { type: 'application/x-ndjson' });
+    const cell = (v) => {
+      const text = String(v ?? '');
+      const safe = /^[=+\-@]/.test(text) ? `'${text}` : text;
+      return /[",\n]/.test(safe) || safe !== text ? `"${safe.replaceAll('"', '""')}"` : safe;
+    };
+    const columns = ['machineName', 'seq', 'at', 'kind', 'source', 'what', 'from', 'to', 'how', 'why', 'who', 'where', 'detail', 'flag', 'hash'];
+    const rows = events.map((e) => columns.map((c) => cell(c === 'at' ? new Date(e.at).toISOString() : e[c])).join(',') + '\n');
+    return new Blob([columns.join(',') + '\n', ...rows], { type: 'text/csv' });
+  }
+
+  async watchCheck() {
+    return { looking: true };
+  }
+
+  async watchVerify(id) {
+    await new Promise((done) => setTimeout(done, DEMO_AUDIT_MS));
+    const own = demoWatchEvents(Date.now()).filter((e) => e.machine === id);
+    return { intact: true, events: own.length * 37, head: own.at(-1)?.hash || '', brokenAt: null };
+  }
+
+  async watchMachineAdd(name) {
+    const id = 'demo' + Math.random().toString(16).slice(2, 10);
+    return { machine: { id, name, system: '', account: '', this: false, added: Date.now(), lastLook: 0, lastProblem: '', notes: [], events: 0, flagged: 0, programs: 0, newest: 0 }, key: `${id}.${'5eed'.repeat(12)}` };
+  }
+
+  async watchMachineRemove() {}
+
+  async watchMachineRekey(id) {
+    return { key: `${id}.${'c0de'.repeat(12)}` };
   }
 }
 

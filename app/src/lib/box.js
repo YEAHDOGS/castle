@@ -1425,6 +1425,52 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.post('/presence/node/rekey', { id })).json();
   }
 
+  // ---- Machines: what was installed and changed on the box and the PCs that report to it
+  //      (see castled/src/watch.rs) ----
+
+  /** { machines, days, looking, unavailable, lookEvery } */
+  async watch() {
+    return (await this.call('/watch')).json();
+  }
+
+  /**
+   * One page of events, newest first: { events, next }. `filter` takes machine, kind (one or
+   * several, comma-separated), q, from, to, flagged, routine, before (the `next` of the page
+   * before) and limit; empty values are left out.
+   */
+  async watchEvents(filter = {}) {
+    return (await this.call(`/watch/events?${accessQuery(filter)}`)).json();
+  }
+
+  /** The matching events (the newest 1000) as one CSV or JSONL file, as a Blob to save. */
+  async watchExport(filter = {}, format = 'csv') {
+    return (await this.call(`/watch/export?${accessQuery({ ...filter, format })}`)).blob();
+  }
+
+  /** The box looks at itself now. { looking } */
+  async watchCheck() {
+    return (await this.post('/watch/check', {})).json();
+  }
+
+  /** { intact, events, head, brokenAt } */
+  async watchVerify(id) {
+    return (await this.post('/watch/verify', { id })).json();
+  }
+
+  /** { machine, key }: the key is shown once and the box never gives it out again. */
+  async watchMachineAdd(name) {
+    return (await this.post('/watch/machine/add', { name })).json();
+  }
+
+  async watchMachineRemove(id) {
+    await this.post('/watch/machine/remove', { id });
+  }
+
+  /** A new key for a machine; the old one stops working. { key } */
+  async watchMachineRekey(id) {
+    return (await this.post('/watch/machine/rekey', { id })).json();
+  }
+
   // ---- Calendar: each person's events (see castled/src/calendar.rs) ----
   // Times are the house's clock time: '2026-12-24T19:00', or '2026-12-24' for a whole day.
 
@@ -2039,6 +2085,30 @@ export function isDesktopApp() {
 export async function localBox() {
   const { invoke } = await import('@tauri-apps/api/core');
   return invoke('local_box');
+}
+
+/**
+ * Desktop app only: this computer reports what it installs and changes to the box at
+ * `boxUrl` with a machine key from Security > Machines, every 15 minutes while Castle runs
+ * (app/src-tauri/src/watch.rs). Answers the reporting's state: { on, box, lastReport,
+ * lastProblem, added }.
+ */
+export async function reportThisComputer(boxUrl, key) {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke('watch_enable', { boxUrl, key });
+}
+
+/** Desktop app only: whether this computer reports to a box, or null outside the desktop app. */
+export async function reportingState() {
+  if (!isDesktopApp()) return null;
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke('watch_status');
+}
+
+/** Desktop app only: this computer stops reporting. */
+export async function stopReporting() {
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke('watch_disable');
 }
 
 /**

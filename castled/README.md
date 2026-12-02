@@ -373,6 +373,38 @@ swap. They only read. They need a Linux box; elsewhere the list is returned with
 ports, other accounts' crontabs). `bash castled/audits/test.sh` runs them all and checks
 the shape of their output.
 
+## Machines
+
+What was installed, updated, removed or set to run on the box itself and on every computer
+that reports to it, and when, where, how, by whom and (as far as the machine recorded it)
+why. Shown in Security > Machines. See [`src/watch.rs`](src/watch.rs).
+
+| Call | Does |
+|---|---|
+| `GET /watch` | The machines, a month of changes per day, whether a look is running. |
+| `GET /watch/events?machine=&kind=&q=&from=&to=&flagged=&routine=&before=&limit=` | Events across machines, newest first; `next` pages on. `kind` takes several, comma-separated. Routine events are left out unless `routine=true`. |
+| `GET /watch/export?…&format=csv\|jsonl` | The newest 1000 matching events as a file. |
+| `POST /watch/check` | The box looks at itself now. |
+| `POST /watch/verify` `{id}` | Re-reads a machine's events and checks their chain. |
+| `POST /watch/machine/add` `{name}` | A computer to watch; answers its key, once. |
+| `POST /watch/machine/rekey` `{id}`, `POST /watch/machine/remove` `{id}` | A new key (the old one stops at once); stop watching and delete what was kept. |
+| `POST /watch/report` | A watched computer's look, as text, with `Authorization: Machine <key>`. No box token; the key can do nothing else. At most one a minute. |
+
+**A look** is [`watch/windows.ps1`](watch/windows.ps1) (Windows PowerShell, no window) or
+[`watch/linux.sh`](watch/linux.sh) (bash), compiled in and fed on standard input. They only
+read: Windows Installer, Windows Update, app packages, new services, restarts and crashes,
+Defender and Google's updater log on Windows; pacman's and dpkg's logs and sudo on Linux.
+Then the lists (programs, apps, services, scheduled tasks, startup entries; on Linux
+services, timers, unit files, crontabs, accounts, sudo rules, SSH keys) are compared with
+the last look, and what changed is written with "between the last look and this one" as its
+time. The box looks at itself a minute after it starts and every 15 minutes. Another
+computer runs `castled watch-report --box <address> [--since <ms>]` with its key in
+`CASTLE_WATCH_KEY`; the desktop app does this every 15 minutes while it is open, once set up
+from the Machines screen. Events are kept per machine in
+`.castle/watch/events/<id>.jsonl`, chained by SHA-256 like the activity record, the newest
+20,000 per machine. Not seen: Windows sign-ins and process starts (the Security log needs an
+administrator), and anything that logs nothing and shows in no list. Phones are not watched.
+
 ## Tests
 
 ```powershell

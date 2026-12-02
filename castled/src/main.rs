@@ -7,9 +7,10 @@
 //!
 //! Safety rules this file keeps:
 //!   * Listens on this machine only unless told otherwise (--bind).
-//!   * Every call except /api/v1/hello, play links and presence reports needs the box token
-//!     (Authorization: Bearer ...). A presence node reports with its own key, which can do
-//!     nothing else (see presence.rs).
+//!   * Every call except /api/v1/hello, play links, presence reports and machine reports
+//!     needs the box token (Authorization: Bearer ...). A presence node reports with its own
+//!     key, and so does a watched machine; neither key can do anything else (see presence.rs
+//!     and watch.rs).
 //!   * A path can never leave the vault: names are validated and symlinks are refused.
 //!   * Uploads stream to a temp file and are renamed into place, so a dropped connection
 //!     never leaves half a file where a whole one is expected.
@@ -61,6 +62,7 @@ mod system;
 mod theater;
 mod totp;
 mod wallet;
+mod watch;
 mod wiki;
 mod writers;
 
@@ -178,6 +180,9 @@ struct AppState {
     steam: Arc<steam::SteamCache>,
     /// Websites served from folders in the vault, each on its own port (see sites.rs).
     sites: Arc<sites::Sites>,
+    /// What was installed, updated or set to run on the box and the machines that report to
+    /// it, and when, where, how and by whom (see watch.rs).
+    watch: Arc<watch::Watch>,
     /// Where the box's DNS server listens, once it does.
     dns: Mutex<Option<SocketAddr>>,
     /// DOGS AI's server, which the AI section shows.
@@ -4020,6 +4025,106 @@ async fn presence_report(State(st): State<Shared>, headers: HeaderMap, body: axu
 }
 
 // ---------------------------------------------------------------------------------------
+// Machines: what was installed and changed on the box and the PCs that report to it
+// (see watch.rs)
+// ---------------------------------------------------------------------------------------
+
+async fn watch_call<T, F>(st: Shared, action: F) -> ApiResult<Json<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppState) -> watch::WatchResult<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || action(&st))
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
+        .map(Json)
+        .map_err(|msg| ApiError::conflict(&msg))
+}
+
+async fn watch_overview(State(st): State<Shared>) -> ApiResult<Json<watch::Overview>> {
+    watch_call(st, |st| st.watch.overview()).await
+}
+
+async fn watch_events(State(st): State<Shared>, Query(f): Query<watch::Filter>) -> ApiResult<Json<watch::Page>> {
+    watch_call(st, move |st| st.watch.events(&f)).await
+}
+
+/// The matching events as one CSV or JSONL file (at most the newest 1000 of them).
+async fn watch_export(State(st): State<Shared>, Query(mut f): Query<watch::Filter>) -> ApiResult<Response> {
+    f.limit = Some(1000);
+    f.before.clear();
+    let format = if f.format == "jsonl" { "jsonl" } else { "csv" };
+    let Json(page) = watch_call(st, move |st| st.watch.events(&f)).await?;
+    let (text, kind) = watch::export(&page, format);
+    let name = format!("castle-machines-{}.{format}", chrono::Local::now().format("%Y%m%d-%H%M"));
+    Ok(([(header::CONTENT_TYPE, kind.to_string()), (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""))], text).into_response())
+}
+
+/// The box looks at itself now rather than at its next turn. Answers at once.
+async fn watch_check(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    if let Some(reason) = watch::unavailable() {
+        return Err(ApiError::conflict(reason));
+    }
+    if !st.watch.is_looking() {
+        std::thread::spawn(move || {
+            if let Err(msg) = st.watch.look_at_box() {
+                eprintln!("[castled] machines: {msg}");
+            }
+        });
+    }
+    Ok(Json(serde_json::json!({ "looking": true })))
+}
+
+async fn watch_verify(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<Json<watch::Verdict>> {
+    watch_call(st, move |st| st.watch.verify(&b.id)).await
+}
+
+#[derive(Deserialize)]
+struct WatchAddBody {
+    name: String,
+}
+
+/// A machine to watch. Its key is in this answer and nowhere else, ever.
+async fn watch_machine_add(State(st): State<Shared>, Json(b): Json<WatchAddBody>) -> ApiResult<Json<watch::Added>> {
+    watch_call(st, move |st| st.watch.add(&b.name)).await
+}
+
+async fn watch_machine_remove(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<StatusCode> {
+    let _ = watch_call(st, move |st| st.watch.remove(&b.id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn watch_machine_rekey(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiResult<Json<serde_json::Value>> {
+    watch_call(st, move |st| st.watch.rekey(&b.id).map(|key| serde_json::json!({ "key": key }))).await
+}
+
+/// What another machine's look saw. Needs that machine's own key (Authorization: Machine
+/// <key>), never the box token, and the key is checked before the body is read. Reports
+/// are not written to the activity record, which they would fill.
+async fn watch_report(State(st): State<Shared>, headers: HeaderMap, body: axum::body::Bytes) -> ApiResult<Json<watch::Taken>> {
+    let key = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Machine "))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let keeper = st.clone();
+    let answer = tokio::task::spawn_blocking(move || keeper.watch.report(&key, &body))
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
+    match answer {
+        Ok(taken) => Ok(Json(taken)),
+        Err(watch::Refused::Key) => {
+            st.security.note_denied("/watch/report");
+            Err(ApiError(StatusCode::UNAUTHORIZED, "this machine needs its own key".into()))
+        }
+        Err(watch::Refused::TooSoon) => Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too many reports; slow down".into())),
+        Err(watch::Refused::Bad(msg)) => Err(ApiError::bad(&msg)),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // Auth, and the record of what each call did
 // ---------------------------------------------------------------------------------------
 
@@ -4594,6 +4699,14 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/presence/node/update", post(presence_node_update))
         .route("/presence/node/remove", post(presence_node_remove))
         .route("/presence/node/rekey", post(presence_node_rekey))
+        .route("/watch", get(watch_overview))
+        .route("/watch/events", get(watch_events))
+        .route("/watch/export", get(watch_export))
+        .route("/watch/check", post(watch_check))
+        .route("/watch/verify", post(watch_verify))
+        .route("/watch/machine/add", post(watch_machine_add))
+        .route("/watch/machine/remove", post(watch_machine_remove))
+        .route("/watch/machine/rekey", post(watch_machine_rekey))
         .route("/sites", get(sites_list))
         .route("/sites/save", post(sites_save))
         .route("/sites/delete", post(sites_delete))
@@ -4617,10 +4730,12 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
 
     // Play links carry their own permission (see theater.rs), so a video player can use them.
     // Presence nodes report with their own key, which opens nothing else (see presence.rs).
+    // Watched machines report with their own key, which opens nothing else (see watch.rs).
     // Script runs report with their run's own secret, which opens nothing else (see clones.rs).
     let api = Router::new()
         .route("/hello", get(hello))
         .route("/presence/report", post(presence_report).layer(DefaultBodyLimit::max(presence::MAX_REPORT_BYTES)))
+        .route("/watch/report", post(watch_report).layer(DefaultBodyLimit::max(watch::MAX_REPORT_BYTES)))
         .route("/clones/report", post(clones_report).layer(DefaultBodyLimit::max(CLONES_REPORT_MAX)))
         .route("/download/{ticket}", get(download_get))
         .route("/session/signin", post(session_signin))
@@ -4665,6 +4780,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // connection (see writers.rs). It answers one report and exits.
     if std::env::args().nth(1).as_deref() == Some("activity") {
         std::process::exit(writers::serve());
+    }
+    // `castled watch-report --box <address>`: another computer's Castle app sends what this
+    // computer installed and changed to the box that watches it (see watch.rs), then exits.
+    if std::env::args().nth(1).as_deref() == Some("watch-report") {
+        // Its own thread: the blocking HTTP client may not run inside the async runtime.
+        let sent = std::thread::spawn(|| watch::report_command(std::env::args().skip(2))).join();
+        if let Err(msg) = sent.unwrap_or_else(|_| Err("the report stopped unexpectedly".into())) {
+            eprintln!("castled watch-report: {msg}");
+            std::process::exit(1);
+        }
+        return Ok(());
     }
     // `castled owner-password`: the Owner's first password, set at the box without the token
     // in hand (see owner.rs). Takes the same --data, --bind, --places and --state as the box.
@@ -4753,6 +4879,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         presence: presence::Presence::open(root.join(META_DIR).join("presence")),
         steam: Arc::new(steam::SteamCache::open(cfg.steam_cache_dir.clone().unwrap_or_else(|| root.join(META_DIR).join("steam")))),
         sites: Arc::new(sites::Sites::open(root.join(META_DIR).join("sites.json"), &root, addr)),
+        watch: Arc::new(watch::Watch::open(root.join(META_DIR).join("watch"))),
         dns: Mutex::new(None),
         ai: ai::Ai::new(addr, &root.join(META_DIR)),
         phoenix: phoenix::Phoenix::new(&root.join(META_DIR)),
@@ -4865,6 +4992,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+
+    // Machines: the box looks at what was installed and changed on itself a minute after it
+    // starts, then every LOOK_EVERY. Each look is a script with no window (see watch.rs).
+    if watch::unavailable().is_none() {
+        let watcher = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let mut every = tokio::time::interval(watch::LOOK_EVERY);
+            loop {
+                every.tick().await;
+                let state = watcher.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(msg) = state.watch.look_at_box() {
+                        eprintln!("[castled] machines: {msg}");
+                    }
+                })
+                .await;
+            }
+        });
+    }
 
     // What changed in the watched folders: looked at once a night, never during the day.
     let watcher_of_changes = state.clone();
