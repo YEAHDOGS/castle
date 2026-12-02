@@ -465,6 +465,24 @@ function drawDemoHomeScreen(g, now) {
   g.fill();
 }
 
+/** What drawDemoHomeScreen draws, in words, with the middle of each thing. */
+function demoHomeWords(now) {
+  const w = DEMO_PHONE_W;
+  const h = DEMO_PHONE_H;
+  const time = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const columns = [w * 0.14, w * 0.38, w * 0.62, w * 0.86].map(Math.round);
+  const item = (text, label, x, y, tappable = false) => ({ text, label, id: '', tappable, x, y });
+  return [
+    item(time, '', 70, 34),
+    item('87%', 'Battery 87 percent', w - 70, 34),
+    item(time, '', w / 2, 300),
+    item(now.toLocaleDateString([], { weekday: 'long', month: 'long', day: 'numeric' }), '', w / 2, 400),
+    ...DEMO_APPS.map(([label], i) => item(label, label, columns[i % 4], 860 + Math.floor(i / 4) * 220, true)),
+    item('Search', 'Search', w / 2, h - 282, true),
+    ...DEMO_APPS.slice(0, 4).map(([label], i) => item('', label, columns[i], h - 160, true)),
+  ];
+}
+
 /** A pretend box for Automation Stable: one example automation whose bots walk through a launch, a
     small catalogue, and machines that start and stop at once. Nothing real is started. */
 export class DemoClones {
@@ -644,6 +662,11 @@ export class DemoClones {
     drawDemoHomeScreen(canvas.getContext('2d'), new Date());
     const blob = await new Promise((done) => canvas.toBlob(done, 'image/png'));
     return URL.createObjectURL(blob);
+  }
+
+  /** The drawn home screen in words, as the box reads a real one (castled/src/docked.rs). */
+  async dockedWords() {
+    return { app: 'com.android.launcher', items: demoHomeWords(new Date()), more: false };
   }
 
   /** Taps and typing go nowhere: there is no phone. */

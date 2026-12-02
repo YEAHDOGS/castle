@@ -11,11 +11,15 @@
      Backspace, Tab, Escape and the arrows go as keys (Shift+Escape closes). On a phone, Keys
      opens its own keyboard on a hidden text box. The box never records what is typed.
 
+     Words: the screen as Android describes it to a screen reader (castled/src/docked.rs,
+     /docked/words), beside the picture or under it on a phone. Tapping a line taps the middle
+     of that thing on the phone: a way in for icon-only buttons and small text.
+
      source: where Automation Stable reads from. phone: the docked phone as the list last read
      it (its awake state comes from there). onclose: closes the view. -->
 <script>
   import { onMount, onDestroy } from 'svelte';
-  import { X, Smartphone, ChevronLeft, Circle, Square, Power, Volume1, Volume2, LockOpen, Keyboard, Sun, Unplug } from '@lucide/svelte';
+  import { X, Smartphone, ChevronLeft, Circle, Square, Power, Volume1, Volume2, LockOpen, Keyboard, Sun, Unplug, ListTree, RefreshCw } from '@lucide/svelte';
   import { backStep } from '../../lib/back.js';
 
   let { source, phone, onclose } = $props();
@@ -46,6 +50,10 @@
   let wokeAt = $state(0);
   let area; // the element the picture is fitted in
   let input; // the hidden text box a phone's keyboard types into
+  let wordsOpen = $state(false);
+  let words = $state(null); // { app, items, more } as the box last read the screen
+  let wordsProblem = $state('');
+  let readingWords = $state(false);
   let shown = null;
   let arrivals = [];
   let rippleId = 0;
@@ -137,6 +145,36 @@
     });
     return queue;
   }
+
+  // ---- The screen in words ----
+
+  async function readWords() {
+    if (readingWords || typeof source.dockedWords !== 'function') return;
+    readingWords = true;
+    try {
+      await queue; // after the taps already sent, so the words match what they did
+      words = await source.dockedWords(serial);
+      wordsProblem = '';
+    } catch (err) {
+      wordsProblem = err?.message || 'The phone did not say what is on its screen';
+    } finally {
+      readingWords = false;
+    }
+  }
+
+  function toggleWords() {
+    wordsOpen = !wordsOpen;
+    if (wordsOpen) readWords();
+  }
+
+  /** A tap on the middle of a thing the words listed, then the words again once it has had a moment. */
+  async function tapItem(item) {
+    flushText();
+    await send({ action: 'tap', x: item.x, y: item.y });
+    setTimeout(readWords, 700);
+  }
+
+  const wordsOf = (item) => item.text || item.label || item.id.split('/').pop() || 'A button with no name';
 
   function key(name) {
     flushText();
@@ -344,6 +382,7 @@
     </button>
   </header>
 
+  <div class="flex min-h-0 flex-1 flex-col gap-2 sm:flex-row">
   <div
     bind:this={area}
     class="relative min-h-0 flex-1 overflow-hidden border border-hairline bg-black outline-none select-none"
@@ -394,6 +433,41 @@
       oncompositionend={composed}
     ></textarea>
   </div>
+  {#if wordsOpen}
+    <section class="flex max-h-[40%] min-h-0 flex-col border border-hairline sm:max-h-none sm:w-72 sm:shrink-0" aria-label="What the screen shows, in words">
+      <header class="flex items-center gap-2 border-b border-hairline-faint px-3 py-2">
+        <p class="micro min-w-0 flex-1 truncate text-text-dim">{words?.app ? words.app.toUpperCase() : 'ON THE SCREEN'}</p>
+        <button class="expo t-hover flex h-7 w-7 items-center justify-center text-text-dim hover:text-white" onclick={readWords} title="Read the screen again" aria-label="Read the screen again">
+          <RefreshCw class="h-3.5 w-3.5 {readingWords ? 'animate-spin' : ''}" />
+        </button>
+      </header>
+      {#if wordsProblem}
+        <p class="px-3 py-2 text-[12px] leading-snug text-chiral">{wordsProblem}</p>
+      {/if}
+      {#if words}
+        <ul class="min-h-0 flex-1 overflow-y-auto py-1">
+          {#each words.items as item, i (i)}
+            <li>
+              {#if item.tappable}
+                <button class="t-hover flex w-full items-baseline gap-2 px-3 py-1.5 text-left text-[13px] text-white hover:bg-white/[0.05]" onclick={() => tapItem(item)} title="Tap it on the phone">
+                  <span class="micro shrink-0 text-chiral">TAP</span>
+                  <span class="min-w-0 break-words {item.text || item.label ? '' : 'text-text-faint'}">{wordsOf(item)}</span>
+                </button>
+              {:else}
+                <p class="px-3 py-1.5 pl-[3.1rem] text-[13px] break-words text-text-dim">{wordsOf(item)}</p>
+              {/if}
+            </li>
+          {:else}
+            <li class="px-3 py-2 text-[12px] text-text-faint">Nothing on this screen has words. A game or a video says nothing to a screen reader.</li>
+          {/each}
+          {#if words.more}<li class="px-3 py-2 text-[12px] text-text-faint">More is on the screen than is listed.</li>{/if}
+        </ul>
+      {:else if !wordsProblem}
+        <p class="micro px-3 py-3 text-text-faint">READING THE SCREEN</p>
+      {/if}
+    </section>
+  {/if}
+  </div>
 
   {#if sendProblem || skipped}
     <p class="mt-2 text-[12px] leading-snug text-chiral">
@@ -401,7 +475,7 @@
     </p>
   {/if}
 
-  <nav class="mt-2 grid grid-cols-8 gap-1" aria-label="The phone's buttons">
+  <nav class="mt-2 grid {typeof source.dockedWords === 'function' ? 'grid-cols-9' : 'grid-cols-8'} gap-1" aria-label="The phone's buttons">
     {#each BUTTONS as b (b.name)}
       <button
         class="expo t-hover flex h-11 items-center justify-center border border-hairline text-white hover:border-chiral/60 active:bg-chiral-dim"
@@ -420,6 +494,17 @@
     >
       <Keyboard class="h-4 w-4" />
     </button>
+    {#if typeof source.dockedWords === 'function'}
+      <button
+        class="expo t-hover flex h-11 items-center justify-center border text-white hover:border-chiral/60 {wordsOpen ? 'border-chiral bg-chiral-dim' : 'border-hairline'}"
+        onclick={toggleWords}
+        title="Words: what the screen shows, to read and tap"
+        aria-label="What the screen shows, in words"
+        aria-pressed={wordsOpen}
+      >
+        <ListTree class="h-4 w-4" />
+      </button>
+    {/if}
   </nav>
 </div>
 

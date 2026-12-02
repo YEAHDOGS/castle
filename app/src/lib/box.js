@@ -920,6 +920,11 @@ export class HttpAdapter extends StorageAdapter {
   }
 
   /** action: { action: tap|longPress|swipe|key|text, ... } in the phone's pixels. @returns { skipped } characters left out */
+  /** What a docked phone's screen shows, in words: { app, items: [{ text, label, id, tappable, x, y }], more }. */
+  async dockedWords(serial) {
+    return (await this.call(`/docked/words?serial=${encodeURIComponent(serial)}`)).json();
+  }
+
   async dockedInput(serial, action) {
     return (await this.post('/docked/input', { serial, ...action })).json();
   }
