@@ -217,7 +217,7 @@
           {#if act}<p class="text-text-faint">No disks to show on this box.</p>{/if}
         {/each}
         {#if act?.disks?.length}
-          <div class="mt-auto shrink-0" data-tauri-drag-region title="How much the disks wrote over the last two minutes, one bar per reading">
+          <div class="writes mt-auto shrink-0" data-tauri-drag-region title="How much the disks wrote over the last two minutes, one bar per reading">
             <p class="micro history-label text-text-faint" data-tauri-drag-region>WRITES · 2 MIN</p>
             <div class="history mt-[0.3em] flex items-end gap-px" data-tauri-drag-region>
               {#each Array.from({ length: HISTORY - history.length }, () => 0).concat(history) as level, i (i)}
@@ -266,11 +266,25 @@
   }
   .body {
     gap: 0.55em;
+    /* Shorter than everything in it: it scrolls, so nothing is drawn over the buttons. */
+    overflow-y: auto;
+    scrollbar-width: none;
   }
   .disks {
     display: flex;
     flex-direction: column;
     gap: 0.55em;
+    /* At least one disk row stays in sight however short the window is (it scrolls for the rest). */
+    min-height: 2.4em;
+  }
+  .disk {
+    flex-shrink: 0;
+  }
+  /* A short window gives the disks the room the two-minute strip would take. */
+  @media (max-height: 300px) {
+    .writes {
+      display: none;
+    }
   }
   .history {
     height: 2.2em;

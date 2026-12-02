@@ -423,7 +423,7 @@
   ticket shows as a short fingerprint, so one link used many times can still be followed. A member's searches and file names are not
   shown, only that they called. Repeated reads, like the app checking in, are kept as one line with a count. Each line carries the
   fingerprint of the one before it, so changing or removing one breaks the chain. Lines are kept 90 days; exports follow the filters
-  above.
+  above. Not written here: game downloads served by the Steam cache, which answers Steam on its own port without a sign-in.
 </p>
 
 <div class="glass mt-6 p-4">
