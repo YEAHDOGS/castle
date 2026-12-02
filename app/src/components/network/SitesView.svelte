@@ -1,5 +1,6 @@
-<!-- SitesView: websites the box serves from folders in the vault (castled/src/sites.rs).
-     Each site is a folder with an index.html, on a port of its own, reachable as far as
+<!-- SitesView: websites the box serves (castled/src/sites.rs): a folder in the vault with
+     an index.html, or an app already running on the box that requests are passed to. Each
+     site is on a port of its own, reachable as far as
      the box is (the tailnet) and no further. Lists each site, where it answers, and who
      asked it for what lately. Going public through a Cloudflare Tunnel comes later. -->
 <script>
@@ -20,8 +21,8 @@
   let sites = $state([]);
   let loaded = $state(false);
   let problem = $state('');
-  let draft = $state({ name: '', folder: '', port: '' });
-  let editing = $state(null); // { id, name, folder, port, on } while a site is being changed
+  let draft = $state({ kind: 'folder', name: '', folder: '', app: '', port: '' });
+  let editing = $state(null); // { id, kind, name, folder, app, port, on } while a site is being changed
   let busy = $state(false);
   let opened = $state(null); // the site whose requests show
   let requests = $state([]);
@@ -51,10 +52,16 @@
     return String(value).trim() === '' ? undefined : n;
   }
 
+  /** What the box takes: a folder, or an app's port. */
+  function body(site) {
+    const app = site.kind === 'app' ? portOf(site.app ?? '') : undefined;
+    return { id: site.id, name: site.name, on: site.on, port: portOf(site.port ?? ''), ...(app === undefined ? { folder: cleanFolder(site.folder) } : { app }) };
+  }
+
   async function save(site) {
     busy = true;
     try {
-      const saved = await source.siteSave({ ...site, folder: cleanFolder(site.folder), port: portOf(site.port ?? '') });
+      const saved = await source.siteSave(body(site));
       if (saved.on && !saved.running && saved.problem) store.toast(saved.problem);
       await load();
       return true;
@@ -67,14 +74,16 @@
   }
 
   async function add() {
-    if (await save({ name: draft.name.trim(), folder: draft.folder, port: draft.port, on: true })) draft = { name: '', folder: '', port: '' };
+    if (await save({ ...draft, name: draft.name.trim(), on: true })) draft = { kind: draft.kind, name: '', folder: '', app: '', port: '' };
   }
 
   async function keepEdit() {
     if (await save(editing)) editing = null;
   }
 
-  const toggle = (site) => save({ id: site.id, name: site.name, folder: site.folder, port: site.port, on: !site.on });
+  const kindOf = (site) => (site.app ? 'app' : 'folder');
+  const toggle = (site) => save({ id: site.id, kind: kindOf(site), name: site.name, folder: site.folder, app: site.app, port: site.port, on: !site.on });
+  const ready = (d) => !!d.name.trim() && (d.kind === 'app' ? /^[0-9]+$/.test(String(d.app).trim()) : !!cleanFolder(d.folder));
 
   async function remove(site) {
     if (!confirm(`Delete the site "${site.name}"? Its folder and files stay in the vault.`)) return;
@@ -110,9 +119,9 @@
   <Notice icon={PanelsTopLeft} title="SITES UNAVAILABLE">{problem} An older box has no Sites yet: update it to the newest Castle.</Notice>
 {:else}
   <p class="max-w-2xl text-[13px] leading-relaxed text-text-dim">
-    A site is a folder in the vault with an <span class="text-white">index.html</span> in it. The box shows it on a port of its own, to the
-    same devices that reach the box (your tailnet), never the open internet. Pages there only read files: they cannot sign in to the box
-    or change anything. People's own folders and shared spaces cannot be a site.
+    A site is a folder in the vault with an <span class="text-white">index.html</span> in it, or an app already running on the box. The box
+    shows it on a port of its own, to the same devices that reach the box (your tailnet), never the open internet. No page on a site can use
+    your sign in to the box, and a folder site only reads files. People's own folders and shared spaces cannot be a site.
   </p>
 
   <div class="mt-5 grid gap-3">
@@ -123,9 +132,13 @@
         {#if editing?.id === site.id}
           <form class="grid gap-2 md:grid-cols-[1fr_1.4fr_8rem_auto_auto]" onsubmit={(e) => (e.preventDefault(), keepEdit())}>
             <input bind:value={editing.name} class={INPUT} aria-label="Site name" />
-            <input bind:value={editing.folder} class={INPUT} aria-label="Folder in the vault" />
+            {#if editing.kind === 'app'}
+              <input bind:value={editing.app} inputmode="numeric" class={INPUT} aria-label="The app's port on the box" />
+            {:else}
+              <input bind:value={editing.folder} class={INPUT} aria-label="Folder in the vault" />
+            {/if}
             <input bind:value={editing.port} inputmode="numeric" class={INPUT} aria-label="Port" />
-            <button type="submit" disabled={busy || !editing.name.trim()} class="micro expo t-hover h-10 bg-chiral px-4 font-bold text-black hover:opacity-90 disabled:opacity-50">KEEP</button>
+            <button type="submit" disabled={busy || !ready(editing)} class="micro expo t-hover h-10 bg-chiral px-4 font-bold text-black hover:opacity-90 disabled:opacity-50">KEEP</button>
             <button type="button" onclick={() => (editing = null)} class="micro t-hover h-10 border border-hairline px-4 text-text-dim hover:text-white">CANCEL</button>
           </form>
         {:else}
@@ -143,7 +156,11 @@
                 {:else}
                   Port {site.port}
                 {/if}
-                · from <span class="text-white">{site.folder}</span>
+                {#if site.app}
+                  · passed to the app on <span class="text-white">port {site.app}</span> of the box
+                {:else}
+                  · from <span class="text-white">{site.folder}</span>
+                {/if}
               </p>
               {#if site.problem}<p class="mt-1 text-[12px] text-red-400">{site.problem}</p>{/if}
               <p class="micro mt-1 text-text-faint">
@@ -157,7 +174,7 @@
               <button onclick={() => showRequests(site)} class="micro t-hover flex h-9 items-center gap-1.5 border border-hairline px-3 text-text-dim hover:text-white" aria-label="Requests to {site.name}">
                 <List class="h-3.5 w-3.5" strokeWidth={2} /> REQUESTS
               </button>
-              <button onclick={() => (editing = { id: site.id, name: site.name, folder: site.folder, port: String(site.port), on: site.on })} class="micro t-hover flex h-9 items-center gap-1.5 border border-hairline px-3 text-text-dim hover:text-white" aria-label="Change {site.name}">
+              <button onclick={() => (editing = { id: site.id, kind: kindOf(site), name: site.name, folder: site.folder, app: site.app ? String(site.app) : '', port: String(site.port), on: site.on })} class="micro t-hover flex h-9 items-center gap-1.5 border border-hairline px-3 text-text-dim hover:text-white" aria-label="Change {site.name}">
                 <Pencil class="h-3.5 w-3.5" strokeWidth={2} />
               </button>
               <button onclick={() => remove(site)} class="micro t-hover flex h-9 items-center gap-1.5 border border-hairline px-3 text-text-dim hover:text-red-400" aria-label="Delete {site.name}">
@@ -201,17 +218,29 @@
     {/each}
   </div>
 
-  <p class="micro mt-6 mb-2 text-text-faint">ADD A SITE</p>
+  <div class="mt-6 mb-2 flex flex-wrap items-center gap-3">
+    <p class="micro text-text-faint">ADD A SITE</p>
+    <div class="flex border border-hairline" role="radiogroup" aria-label="What the site shows">
+      {#each [['folder', 'A FOLDER'], ['app', 'AN APP ON THE BOX']] as [kind, label] (kind)}
+        <button type="button" role="radio" aria-checked={draft.kind === kind} onclick={() => (draft.kind = kind)} class="micro t-hover h-8 px-3 {draft.kind === kind ? 'bg-chiral font-bold text-black' : 'text-text-dim hover:text-white'}">{label}</button>
+      {/each}
+    </div>
+  </div>
   <form class="grid gap-2 md:grid-cols-[1fr_1.4fr_8rem_auto]" onsubmit={(e) => (e.preventDefault(), add())}>
     <input bind:value={draft.name} placeholder="NAME, e.g. FAMILY RECIPES" class={INPUT} aria-label="Site name" />
-    <input bind:value={draft.folder} placeholder="FOLDER, e.g. Sites/recipes" class={INPUT} aria-label="Folder in the vault" />
+    {#if draft.kind === 'app'}
+      <input bind:value={draft.app} inputmode="numeric" placeholder="THE APP'S PORT ON THE BOX, e.g. 3000" class={INPUT} aria-label="The app's port on the box" />
+    {:else}
+      <input bind:value={draft.folder} placeholder="FOLDER, e.g. Sites/recipes" class={INPUT} aria-label="Folder in the vault" />
+    {/if}
     <input bind:value={draft.port} inputmode="numeric" placeholder="PORT (AUTO)" class={INPUT} aria-label="Port" />
-    <button type="submit" disabled={busy || !draft.name.trim() || !cleanFolder(draft.folder)} class="micro expo t-hover flex h-10 items-center justify-center gap-1.5 bg-chiral px-4 font-bold text-black hover:opacity-90 disabled:opacity-50">
+    <button type="submit" disabled={busy || !ready(draft)} class="micro expo t-hover flex h-10 items-center justify-center gap-1.5 bg-chiral px-4 font-bold text-black hover:opacity-90 disabled:opacity-50">
       <Plus class="h-4 w-4" strokeWidth={2.5} /> ADD
     </button>
   </form>
   <p class="mt-3 max-w-2xl text-[12px] leading-relaxed text-text-dim">
-    The folder is named as Storage shows it, from the top of My Drive. Leave the port empty and the box picks one from 8400 up. Going
-    public on a dogs.red address, through a Cloudflare Tunnel, is not built yet.
+    The folder is named as Storage shows it, from the top of My Drive. An app is anything already running on the box that listens on
+    127.0.0.1 (a container, a dev server): the site passes every request to it, so the app decides what may be changed. Leave the port
+    empty and the box picks one from 8400 up. Going public on a dogs.red address, through a Cloudflare Tunnel, is not built yet.
   </p>
 {/if}

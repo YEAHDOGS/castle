@@ -1,13 +1,16 @@
 //! Sites: websites the box serves from folders in the vault.
 //!
-//! A site is a folder of plain files (an `index.html` and whatever it links to). Each site
-//! has its own port, on the same address the box listens on, so it reaches exactly as far
+//! A site is a folder of plain files (an `index.html` and whatever it links to), or an app
+//! already running on this computer (a container, a dev server) that the box passes requests
+//! to, listening on 127.0.0.1 where nothing else can reach it. Each site has its own port, on the same address the box listens on, so it reaches exactly as far
 //! as the box does (the tailnet, or this computer only) and no further. Going public is a
 //! later step, through a Cloudflare Tunnel; nothing here opens anything to the internet.
 //!
 //! A site is a different origin from the box (another port), sends no token and gets none:
-//! a page on a site cannot call the box's API with the owner's sign-in. It only reads:
-//! GET and HEAD, nothing is ever written through a site.
+//! a page on a site cannot call the box's API with the owner's sign-in. A folder site only
+//! reads: GET and HEAD, nothing is ever written through it. An app site passes every request
+//! on as it came (the app decides), with the visitor's address in X-Forwarded-For, and only
+//! ever to 127.0.0.1: never to another computer, never to the box's own port.
 //!
 //! What a site may show: files under its folder, found the same way the vault finds them
 //! (`crate::resolve`), so a hidden name (a dot file, the box's own `.castle`), a `..`, or a
@@ -45,14 +48,23 @@ const MAX_LOGGED_PATH: usize = 300;
 const FIRST_PORT: u16 = 8400;
 /// Folders that can never be a site: each person's own, and shared spaces.
 const NEVER: [&str; 2] = [crate::PEOPLE_DIR, crate::SPACES_DIR];
+/// How long an app gets to take the connection; its answer may then take as long as it needs.
+const APP_CONNECT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Headers about one connection, never passed on (RFC 9110 7.6.1), and the Host the app gets
+/// from the box instead.
+const HOP: [&str; 9] = ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host"];
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Site {
     pub id: String,
     pub name: String,
-    /// A folder in the vault, as Storage names it ("Sites/recipes").
+    /// A folder in the vault, as Storage names it ("Sites/recipes"). Empty for an app site.
+    #[serde(default)]
     pub folder: String,
+    /// An app site: the port on 127.0.0.1 its requests are passed to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<u16>,
     pub port: u16,
     pub on: bool,
     pub created: u64,
@@ -87,7 +99,11 @@ pub struct SaveBody {
     #[serde(default)]
     pub id: Option<String>,
     pub name: String,
+    #[serde(default)]
     pub folder: String,
+    /// Instead of a folder: an app's port on this computer.
+    #[serde(default)]
+    pub app: Option<u16>,
     #[serde(default)]
     pub port: Option<u16>,
     #[serde(default = "yes")]
@@ -115,6 +131,8 @@ pub struct Sites {
     running: Mutex<HashMap<String, Running>>,
     problems: Mutex<HashMap<String, String>>,
     hits: Mutex<HashMap<String, VecDeque<Hit>>>,
+    /// For app sites. Never follows a redirect: the visitor's browser does that.
+    http: reqwest::Client,
 }
 
 fn now() -> u64 {
@@ -133,6 +151,12 @@ impl Sites {
             running: Mutex::new(HashMap::new()),
             problems: Mutex::new(HashMap::new()),
             hits: Mutex::new(HashMap::new()),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(APP_CONNECT)
+                .build()
+                .unwrap_or_default(),
         }
     }
 
@@ -198,8 +222,16 @@ impl Sites {
         if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(|c| c.is_control()) {
             return Err(format!("Give the site a name of up to {MAX_NAME} letters."));
         }
-        let folder = self.check_folder(&b.folder)?;
+        let folder = match b.app {
+            None => self.check_folder(&b.folder)?,
+            Some(app) if app == 0 || app == self.box_port => return Err("That is not an app's port.".into()),
+            Some(_) => String::new(),
+        };
         let mut list = self.list.lock().map_err(|_| "Sites are unavailable.".to_string())?;
+        // A site passing requests to itself, or to another site, would go round for ever.
+        if b.app.is_some_and(|app| app == b.port.unwrap_or(0) || list.iter().any(|s| s.port == app)) {
+            return Err("That port is a site's own; give the port the app listens on.".into());
+        }
         let port = match b.port {
             Some(p) if p < 1024 => return Err("Pick a port from 1024 up; lower ones need the administrator.".into()),
             Some(p) if p == self.box_port => return Err("That is the box's own port.".into()),
@@ -215,6 +247,7 @@ impl Sites {
                 let s = list.iter_mut().find(|s| &s.id == id).ok_or("There is no such site.")?;
                 s.name = name;
                 s.folder = folder;
+                s.app = b.app;
                 s.port = port;
                 s.on = b.on;
                 s.clone()
@@ -223,7 +256,7 @@ impl Sites {
                 if list.len() >= MAX_SITES {
                     return Err(format!("The box keeps at most {MAX_SITES} sites."));
                 }
-                let s = Site { id: crate::random_hex(8), name, folder, port, on: b.on, created: now() };
+                let s = Site { id: crate::random_hex(8), name, folder, app: b.app, port, on: b.on, created: now() };
                 list.push(s.clone());
                 s
             }
@@ -296,7 +329,7 @@ impl Sites {
         };
         let addr = listener.local_addr().unwrap_or(addr);
         let (tx, mut rx) = tokio::sync::watch::channel(false);
-        let served = Arc::new(Served { sites: self.clone(), id: site.id.clone(), folder: site.folder.clone() });
+        let served = Arc::new(Served { sites: self.clone(), id: site.id.clone(), folder: site.folder.clone(), app: site.app });
         let app = Router::new().fallback(serve).with_state(served).into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(async move {
             let _ = axum::serve(listener, app)
@@ -326,6 +359,7 @@ struct Served {
     sites: Arc<Sites>,
     id: String,
     folder: String,
+    app: Option<u16>,
 }
 
 /// "%20" and the like back to what they stand for. None when the result is not text.
@@ -369,7 +403,9 @@ async fn serve(State(s): State<Arc<Served>>, req: Request) -> Response {
     let from = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip().to_string()).unwrap_or_default();
     let path = req.uri().path().to_string();
     let head = req.method() == Method::HEAD;
-    let mut res = if req.method() != Method::GET && !head {
+    let mut res = if let Some(app) = s.app {
+        pass_on(&s.sites.http, app, &from, req).await
+    } else if req.method() != Method::GET && !head {
         let mut r = plain(StatusCode::METHOD_NOT_ALLOWED, "This site only shows pages.\n");
         r.headers_mut().insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
         r
@@ -382,6 +418,37 @@ async fn serve(State(s): State<Arc<Served>>, req: Request) -> Response {
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     let logged: String = path.chars().take(MAX_LOGGED_PATH).collect();
     s.sites.note(&s.id, Hit { at: now(), path: logged, status: res.status().as_u16(), from });
+    res
+}
+
+/// Hands a request to the app on 127.0.0.1:`app` and its answer back, both streamed.
+async fn pass_on(http: &reqwest::Client, app: u16, from: &str, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let target = format!("http://127.0.0.1:{app}{}", parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/"));
+    let mut call = http.request(parts.method.clone(), &target);
+    for (name, value) in &parts.headers {
+        if !HOP.contains(&name.as_str()) && !name.as_str().starts_with("x-forwarded-") {
+            call = call.header(name, value);
+        }
+    }
+    if let Some(host) = parts.headers.get(header::HOST) {
+        call = call.header("x-forwarded-host", host);
+    }
+    call = call.header("x-forwarded-for", from).header("x-forwarded-proto", "http");
+    let answer = match call.body(reqwest::Body::wrap_stream(body.into_data_stream())).send().await {
+        Ok(a) => a,
+        Err(e) if e.is_connect() => return plain(StatusCode::BAD_GATEWAY, "The app behind this site is not running.\n"),
+        Err(_) => return plain(StatusCode::BAD_GATEWAY, "The app behind this site did not answer.\n"),
+    };
+    let status = answer.status();
+    let headers = answer.headers().clone();
+    let mut res = Response::new(Body::from_stream(answer.bytes_stream()));
+    *res.status_mut() = status;
+    for (name, value) in &headers {
+        if !HOP.contains(&name.as_str()) {
+            res.headers_mut().append(name, value.clone());
+        }
+    }
     res
 }
 
@@ -464,6 +531,76 @@ mod tests {
 
     fn free_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn an_app_site_passes_requests_to_the_app_and_only_there() {
+        use crate::wallet::tests::{call, scratch, test_box};
+        use axum::routing::{get, post};
+        use serde_json::json;
+        // The app: echoes what it was asked, sets a cookie, redirects one path.
+        let app = Router::new()
+            .route(
+                "/hello",
+                get(|req: Request| async move {
+                    let h = req.headers();
+                    let read = |n: &str| h.get(n).and_then(|v| v.to_str().ok()).unwrap_or("-").to_string();
+                    let q = req.uri().query().unwrap_or("").to_string();
+                    ([(header::SET_COOKIE, "app=1")], format!("app saw q={q} xff={} conn={} auth={}", read("x-forwarded-for"), read("connection"), read("authorization")))
+                }),
+            )
+            .route("/form", post(|body: String| async move { format!("posted {body}") }))
+            .route("/away", get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/hello")]) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let dir = scratch();
+        let st = test_box(&dir);
+        let token = "t".repeat(64);
+        let port = free_port();
+
+        // Not the box's own port, not 0, not a site's own port.
+        for bad in [0u16, port] {
+            let a = call(&st, "POST", "/sites/save", &token, Some(json!({ "name": "x", "app": bad, "port": port }))).await;
+            assert_eq!(a.status, StatusCode::CONFLICT, "{bad}: {}", a.text);
+        }
+        let a = call(&st, "POST", "/sites/save", &token, Some(json!({ "name": "Notes app", "app": app_port, "port": port }))).await;
+        assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+        assert_eq!(a.body["running"], true, "{}", a.text);
+        assert_eq!(a.body["app"], app_port, "{}", a.text);
+        let id = a.body["id"].as_str().unwrap().to_string();
+        let other = free_port();
+        let a = call(&st, "POST", "/sites/save", &token, Some(json!({ "name": "Loop", "app": port, "port": other }))).await;
+        assert_eq!(a.status, StatusCode::CONFLICT, "{}", a.text);
+
+        let (code, text) = fetch(port, "GET", "/hello?x=1").await;
+        assert_eq!(code, 200, "{text}");
+        assert!(text.contains("app saw q=x=1 xff=127.0.0.1 conn=- auth=-"), "{text}");
+        assert!(text.to_lowercase().contains("set-cookie: app=1"), "{text}");
+        let (code, text) = fetch(port, "GET", "/away").await;
+        assert_eq!(code, 302, "{text}");
+        assert!(text.to_lowercase().contains("location: /hello"), "{text}");
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            s.write_all(b"POST /form HTTP/1.1\r\nHost: site\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello").await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            assert!(out.contains("posted hello"), "{out}");
+        }
+
+        // The app stops: the site says so instead of hanging.
+        let a = call(&st, "POST", "/sites/save", &token, Some(json!({ "id": id, "name": "Notes app", "app": free_port(), "port": port }))).await;
+        assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+        let (code, text) = fetch(port, "GET", "/hello").await;
+        assert_eq!(code, 502, "{text}");
+        assert!(text.contains("not running"), "{text}");
+
+        let a = call(&st, "GET", &format!("/sites/requests?id={id}"), &token, None).await;
+        assert_eq!(a.body["requests"].as_array().unwrap().len(), 4, "{}", a.text);
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

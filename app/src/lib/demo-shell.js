@@ -798,13 +798,13 @@ export class DemoNetwork {
   }
 
   async siteSave(site) {
-    const folder = String(site.folder || '').replace(/^\/+|\/+$/g, '');
-    if (!folder) throw new Error('Pick a folder in the vault, not the whole vault.');
+    const folder = site.app ? '' : String(site.folder || '').replace(/^\/+|\/+$/g, '');
+    if (!folder && !site.app) throw new Error('Pick a folder in the vault, not the whole vault.');
     if (/^(People|Spaces)(\/|$)/.test(folder)) throw new Error("People's own folders and shared spaces cannot be a site.");
     const old = this.demoSites.find((s) => s.id === site.id);
     const port = site.port || old?.port || Math.max(8399, ...this.demoSites.map((s) => s.port)) + 1;
     const on = site.on !== false;
-    const next = { ...(old || { id: `s${Date.now()}`, created: Date.now(), requests: 0, lastRequest: null }), name: site.name, folder, port, on, running: on, problem: null };
+    const next = { ...(old || { id: `s${Date.now()}`, created: Date.now(), requests: 0, lastRequest: null }), name: site.name, folder, app: site.app, port, on, running: on, problem: null };
     this.demoSites = old ? this.demoSites.map((s) => (s.id === old.id ? next : s)) : [...this.demoSites, next];
     return { ...next };
   }
@@ -832,6 +832,7 @@ function demoSites() {
   const now = Date.now();
   return [
     { id: 'recipes', name: 'Family recipes', folder: 'Sites/recipes', port: 8400, on: true, running: true, problem: null, created: now - 40 * DAY, requests: 38, lastRequest: now - 4 * 60_000 },
+    { id: 'photos', name: 'Photo frame app', folder: '', app: 3000, port: 8402, on: true, running: true, problem: null, created: now - 9 * DAY, requests: 112, lastRequest: now - 40_000 },
     { id: 'blog', name: 'Old blog', folder: 'Sites/old-blog', port: 8401, on: false, running: false, problem: null, created: now - 200 * DAY, requests: 0, lastRequest: null },
   ];
 }
