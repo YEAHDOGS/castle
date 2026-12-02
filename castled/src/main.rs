@@ -638,15 +638,19 @@ async fn find_text(State(st): State<Shared>, Extension(who): Extension<Who>, Que
     let answer = tokio::task::spawn_blocking(move || -> ApiResult<inside::Answer> {
         let mut nodes = Vec::new();
         walk(&st, &who, &q.path, &mut nodes)?;
+        // The walk stops at MAX_TREE_NODES: the files past it were never looked at.
+        let cut = nodes.len() >= MAX_TREE_NODES;
         let candidates = nodes.into_iter().filter(|n| n.kind == "file").map(|n| inside::Candidate { path: n.id, name: n.name, size: n.size, modified: n.modified });
-        Ok(inside::search(candidates, &words, |c| {
+        let mut answer = inside::search(candidates, &words, |c| {
             let path = resolve_for(&st, &who, &c.path).map_err(|_| std::io::Error::other("not yours"))?;
             let key = space_key_for(&who, &c.path).map_err(|_| std::io::Error::other("locked"))?;
             match key.filter(|_| space::is_sealed_file(&path)) {
                 Some(key) => inside::read_capped(space::Opener::new(std::fs::File::open(&path)?, &key)?),
                 None => inside::read_capped(std::fs::File::open(&path)?),
             }
-        }))
+        });
+        answer.complete &= !cut;
+        Ok(answer)
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))??;

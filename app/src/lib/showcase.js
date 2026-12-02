@@ -33,7 +33,7 @@ export const WARNING = "test development, don't hurt yourself.";
 /** Methods that only read. Every demo source shares the list; names are unique enough. */
 const READS = new Set([
   // Storage (the demo drive and its pretend computer)
-  'listChildren', 'get', 'all', 'search', 'recent', 'stats', 'objectUrl', 'download', 'hostDrives',
+  'listChildren', 'get', 'all', 'search', 'searchText', 'hostSearchText', 'recent', 'stats', 'objectUrl', 'download', 'hostDrives',
   'attachPreviews', 'loadPreviews', 'fileUrl', 'toNode', 'toHostNode', 'dispose',
   // Arcade and the Steam cache
   'arcadeSystems', 'arcadeGames', 'arcadeArt', 'arcadeAbout', 'arcadeSaves', 'arcadeSaveHistory', 'demoSaves',

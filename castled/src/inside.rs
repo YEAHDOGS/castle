@@ -173,10 +173,16 @@ pub fn search(candidates: impl IntoIterator<Item = Candidate>, words: &[String],
     let mut answer = Answer { complete: true, ..Answer::default() };
     let mut bytes = 0u64;
     for c in candidates {
+        // The clock is checked for every file, read or not: a drive of films and photos
+        // has few text files and would otherwise be walked to the end.
+        if started.elapsed() > MAX_TIME {
+            answer.complete = false;
+            break;
+        }
         if !may_hold_text(&c.name, c.size) {
             continue;
         }
-        if answer.read >= MAX_FILES || bytes + c.size > MAX_BYTES || started.elapsed() > MAX_TIME {
+        if answer.read >= MAX_FILES || bytes + c.size > MAX_BYTES {
             answer.complete = false;
             break;
         }
@@ -276,5 +282,21 @@ mod tests {
         let answer = search(many, &w("cat"), |_| Ok(b"cat".to_vec()));
         assert!(!answer.complete && answer.more);
         assert_eq!((answer.read, answer.results.len()), (MAX_FILES, MAX_HITS));
+    }
+
+    #[test]
+    fn the_clock_stops_a_walk_through_files_that_are_never_read() {
+        // Films only: nothing is read, but the time limit still ends the search.
+        let started = Instant::now();
+        let films = (0..).map(|i| {
+            if i == 3 {
+                std::thread::sleep(MAX_TIME + Duration::from_millis(50));
+            }
+            Candidate { path: format!("{i}.mkv"), name: format!("{i}.mkv"), size: 3, modified: 0 }
+        });
+        let answer = search(films, &w("cat"), |_| Ok(b"cat".to_vec()));
+        assert!(!answer.complete);
+        assert_eq!(answer.read, 0);
+        assert!(started.elapsed() < MAX_TIME + Duration::from_secs(2));
     }
 }
