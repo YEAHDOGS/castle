@@ -2,6 +2,8 @@
 #
 #   docker compose up -d --build      build and start it (and start it again after a reboot)
 #   docker compose logs castle        the line "open: http://0.0.0.0:8787/#connect=<token>"
+#                                     (the image sets CASTLE_SHOW_LINK=1 for this; a box run
+#                                     any other way without a terminal never prints the token)
 #   docker compose down               stop it
 #
 # Open that link from any device at home with the computer's own address in place of

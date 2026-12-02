@@ -4022,6 +4022,16 @@ fn write_token(root: &Path, token: &str) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
+/// The startup line about the box token: the link (or the bare token) when `show`, else only
+/// where the token file is, so a log never holds the token.
+fn token_line(addr: &str, web: bool, show: bool, token: &str, file: &Path) -> String {
+    match (show, web) {
+        (true, true) => format!("open:  http://{addr}/#connect={token}"),
+        (true, false) => format!("token: {token}   (paste into the Castle app's Connect screen)"),
+        (false, _) => format!("token: in {} (not printed: this output may be kept in a log)", file.display().to_string().trim_start_matches(r"\\?\")),
+    }
+}
+
 /// The box token: made once, kept in the vault's private folder, reused on every start.
 fn load_or_create_token(root: &Path) -> std::io::Result<String> {
     let path = root.join(META_DIR).join("token");
@@ -4523,10 +4533,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !addr.ip().is_loopback() {
         println!("NOTE: reachable from other machines, over plain HTTP. Use only on a network you trust.");
     }
-    match &cfg.web {
-        Some(_) => println!("open:  http://{addr}/#connect={token}"),
-        None => println!("token: {token}   (paste into the Castle app's Connect screen)"),
-    }
+    // The link holds the box token. A log keeps whatever is printed for anyone who can read
+    // it (under systemd, the system journal), so the token is printed only to a person at a
+    // terminal, or where the log is the way in (the Docker image sets CASTLE_SHOW_LINK=1).
+    let show = {
+        use std::io::IsTerminal;
+        std::io::stdout().is_terminal() || std::env::var("CASTLE_SHOW_LINK").is_ok_and(|v| v == "1")
+    };
+    println!("{}", token_line(&addr.to_string(), cfg.web.is_some(), show, &token, &root.join(META_DIR).join("token")));
 
     // Watches for drives going in and out, so each one's plug-in time is right even when
     // no one has Storage open.
@@ -4665,6 +4679,19 @@ fn stop_everything(st: &AppState) {
 
 #[cfg(test)]
 mod tests {
+    // The startup banner gives the token only to someone watching, never to a log.
+    #[test]
+    fn the_token_is_printed_only_when_shown() {
+        let token = "ab".repeat(32);
+        let file = std::path::Path::new("/vault/.castle/token");
+        let hidden = super::token_line("0.0.0.0:8787", true, false, &token, file);
+        assert!(!hidden.contains(&token), "{hidden}");
+        assert!(hidden.contains("/vault/.castle/token"), "{hidden}");
+        assert!(!super::token_line("127.0.0.1:8787", false, false, &token, file).contains(&token));
+        assert_eq!(super::token_line("0.0.0.0:8787", true, true, &token, file), format!("open:  http://0.0.0.0:8787/#connect={token}"));
+        assert!(super::token_line("127.0.0.1:8787", false, true, &token, file).starts_with(&format!("token: {token}")));
+    }
+
     // Security gate 1: castled speaks no HTTP/2 at all (no h2 in its build), so a stream of
     // HTTP/2 openings and resets (rapid reset) is one malformed HTTP/1.1 request, refused once.
     #[tokio::test]

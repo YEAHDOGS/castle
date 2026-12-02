@@ -53,7 +53,8 @@ ENV CASTLE_DATA_DIR=/vault \
     CASTLE_BIND=0.0.0.0:8787 \
     CASTLE_WEB_DIR=/opt/castle/web \
     CASTLE_PLACES=/drives \
-    CASTLE_STATE_DIR=/state
+    CASTLE_STATE_DIR=/state \
+    CASTLE_SHOW_LINK=1
 VOLUME ["/vault", "/state"]
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \

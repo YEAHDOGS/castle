@@ -16,6 +16,11 @@ It prints a link ending in `#connect=<token>`. Open it and the app is connected.
 `--web` is optional: without it the daemon prints the token, and you paste that into the
 app's Connect screen (the server icon in the top bar).
 
+Both are printed only to a terminal. Run as a service (systemd, the desktop app) the
+output may be kept in a log, so it says where the token file is instead
+(`<vault>/.castle/token`). `CASTLE_SHOW_LINK=1` prints it anyway; the Docker image sets
+that, because `docker compose logs` is how a Docker box is joined.
+
 | Flag | Default | Environment |
 |---|---|---|
 | `--data` vault directory | `../app/data/castle` (app/data/castle, git-ignored) | `CASTLE_DATA_DIR` |
