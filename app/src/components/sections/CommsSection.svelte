@@ -21,6 +21,7 @@
   import { fly, fade } from 'svelte/transition';
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import { shell } from '../../lib/shell.svelte.js';
+  import { scrollRoot } from '../../lib/scroll-root.js';
   import { store } from '../../lib/store.svelte.js';
   import { backStep } from '../../lib/back.js';
   import { ask } from '../../lib/ask.svelte.js';
@@ -402,7 +403,7 @@
         seen.disconnect();
         fetchIt();
       }
-    }, { rootMargin: FILE_MARGIN });
+    }, { root: scrollRoot(node), rootMargin: FILE_MARGIN });
     seen.observe(node);
     return { destroy: () => seen.disconnect() };
   }

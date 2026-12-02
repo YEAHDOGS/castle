@@ -14,6 +14,7 @@
   import { fly, fade } from 'svelte/transition';
   import { SvelteMap } from 'svelte/reactivity';
   import { shell } from '../../lib/shell.svelte.js';
+  import { scrollRoot } from '../../lib/scroll-root.js';
   import { store } from '../../lib/store.svelte.js';
   import { backStep } from '../../lib/back.js';
   import { ask } from '../../lib/ask.svelte.js';
@@ -162,7 +163,7 @@
         const url = await from.linkPicture(who, card.id);
         if (from === source && who === person) pictures.set(card.id, url);
       },
-      { rootMargin: PICTURE_MARGIN },
+      { root: scrollRoot(node), rootMargin: PICTURE_MARGIN },
     );
     watcher.observe(node);
     return { destroy: () => watcher.disconnect() };

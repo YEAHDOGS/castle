@@ -25,6 +25,7 @@
   import { fmtSize } from '../../lib/format.js';
   import { prefs } from '../../lib/prefs.svelte.js';
   import { modalIn, itemIn, reducedMotion } from '../../lib/motion.js';
+  import { scrollRoot } from '../../lib/scroll-root.js';
   import SectionFrame from '../SectionFrame.svelte';
   import Notice from '../Notice.svelte';
   import SteamCache from '../arcade/SteamCache.svelte';
@@ -240,7 +241,7 @@
         watcher.disconnect();
         from.arcadeArt(forSystem, game.id, 'boxart').then((url) => art.set(key, url));
       },
-      { rootMargin: ART_MARGIN }
+      { root: scrollRoot(node), rootMargin: ART_MARGIN }
     );
     watcher.observe(node);
     return { destroy: () => watcher.disconnect() };
