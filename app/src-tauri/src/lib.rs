@@ -67,7 +67,7 @@ const MONITOR_MIN: f64 = 240.0;
 const MONITOR_MARGIN: f64 = 16.0;
 /// Moving the monitor writes where it is at most this often (and once more when it closes).
 const MONITOR_SAVE_EVERY: Duration = Duration::from_millis(500);
-/// The views of the Box section the monitor may send the main window to.
+/// The views of Home > Specs (once the Box section) the monitor may send the main window to.
 const MONITOR_VIEWS: [&str; 3] = ["screen", "terminal", "activity"];
 
 /// What `box.json` in the app's config folder may set. Every field is optional.

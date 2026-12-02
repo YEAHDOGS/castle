@@ -47,8 +47,8 @@ const READS = new Set([
   'hostInventory', 'hostInventoryReport', 'hostConsole', 'hostActivity', 'hostActivityWriters',
   'security', 'securityLog', 'securityVerify', 'securityAudits', 'record', 'sessions', 'changes',
   'accessLog', 'accessSummary', 'accessVerify', 'boxLogins',
-  // Presence (radar nodes) and the spec card
-  'presence', 'specs',
+  // Presence (radar nodes)
+  'presence',
   // Contacts and Comms (exporting a .vcf is a download of a real file, so it is refused)
   'contacts', 'contactDuplicates', 'contactHistory', 'contactPhoto',
   // Calendar (exporting an .ics is a download of a real file, so it is refused)

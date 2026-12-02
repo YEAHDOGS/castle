@@ -30,6 +30,11 @@ const THUMB_MAX_BYTES = 3 * 1024 * 1024; // images up to this size get a grid th
 const TEXT_MAX_BYTES = 20000; // text files up to this size get an inline preview
 const TEXT_MIMES = ['application/json'];
 const UNREACHABLE = "Can't reach the box";
+// Reads that should be quick get a time limit (`within` on call): a box that has stopped
+// answering then shows a message instead of leaving the screen waiting for good.
+const QUICK_MS = 10_000;
+const REPORT_MS = 30_000;
+const slowWords = (ms) => `The box did not answer within ${Math.round(ms / 1000)} seconds. It may be busy or stuck; try again in a minute.`;
 const LOCAL_HOSTS = ['127.0.0.1', 'localhost']; // a connect link may only name a box on this computer
 // A folder on the computer can hold thousands of pictures: only this many get a thumbnail.
 // The box makes them small (a frame of a video, a photo shrunk), so this can be generous.
@@ -432,10 +437,24 @@ export class HttpAdapter extends StorageAdapter {
   }
 
   /** One request to the box. Throws an Error whose message is fit to show in a toast. */
-  async call(path, init = {}) {
+  async call(path, { within = 0, ...init } = {}) {
     if (!this.token || !this.stillHeld()) {
       this.lost();
       throw new Error(SIGNED_OUT);
+    }
+    // `within` (ms): give up on an answer that takes longer, and say so.
+    let timer = null;
+    let late = false;
+    if (within > 0) {
+      const stop = new AbortController();
+      const outer = init.signal;
+      if (outer?.aborted) stop.abort();
+      else outer?.addEventListener('abort', () => stop.abort(), { once: true });
+      timer = setTimeout(() => {
+        late = true;
+        stop.abort();
+      }, within);
+      init = { ...init, signal: stop.signal };
     }
     let res;
     try {
@@ -445,7 +464,9 @@ export class HttpAdapter extends StorageAdapter {
         headers: { ...init.headers, Authorization: `Bearer ${this.token}` },
       });
     } catch {
-      throw new Error(UNREACHABLE);
+      throw Object.assign(new Error(late ? slowWords(within) : UNREACHABLE), { slow: late });
+    } finally {
+      clearTimeout(timer);
     }
     if (res.ok) return res;
     if (res.status === 401) {
@@ -1085,39 +1106,34 @@ export class HttpAdapter extends StorageAdapter {
 
   /** Processor, memory, disk and uptime of the machine the box runs on. */
   async system() {
-    return (await this.call('/system')).json();
-  }
-
-  /** The box in a few numbers for the spec card: { processor, drives: { disks, total, oldestHours, ... } } */
-  async specs() {
-    return (await this.call('/specs')).json();
+    return (await this.call('/system', { within: QUICK_MS })).json();
   }
 
   // ---- The box itself: its inventory, terminal and screen (castled/src/inventory.rs, relay.rs) ----
 
   /** The reports about the machine: { available, reason, reports: [{ id, label, about }] } */
   async hostInventory() {
-    return (await this.call('/host/inventory')).json();
+    return (await this.call('/host/inventory', { within: QUICK_MS })).json();
   }
 
   /** One report: { id, at, columns, rows, limited } */
   async hostInventoryReport(id) {
-    return (await this.call(`/host/inventory/report?id=${encodeURIComponent(id)}`)).json();
+    return (await this.call(`/host/inventory/report?id=${encodeURIComponent(id)}`, { within: REPORT_MS })).json();
   }
 
   /** Whether this box has its terminal and screen set up: { terminal, screen, reason } */
   async hostConsole() {
-    return (await this.call('/host/console')).json();
+    return (await this.call('/host/console', { within: QUICK_MS })).json();
   }
 
   /** What the box is doing now: processor, memory, each disk's reads and writes, network, busiest processes, failed units (castled/src/activity.rs). */
   async hostActivity() {
-    return (await this.call('/host/activity')).json();
+    return (await this.call('/host/activity', { within: QUICK_MS })).json();
   }
 
   /** Which programs are reading and writing the disks: { available, reason?, writers: [{ pid, name, account, command, writeBytesPerSec, readBytesPerSec }] } */
   async hostActivityWriters() {
-    return (await this.call('/host/activity/writers')).json();
+    return (await this.call('/host/activity/writers', { within: QUICK_MS })).json();
   }
 
   /** Connects to the box's terminal or screen; answers the connection's id. */

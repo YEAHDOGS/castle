@@ -1,12 +1,15 @@
 <!-- HomeSection: the box at a glance. A running uptime clock, one card of live meters for
      the machine it runs on, and a square tile for every other section with a few words on
-     its state right now. A tile opens its section. Two tiles are not sections: Spec card makes
-     a picture of the box's numbers, to post, and TV remote switches TV remote mode on and off
-     (lib/tv.svelte.js), big enough to hit with a TV's cursor. -->
+     its state right now. A tile opens its section. Two tiles are not sections: Specs opens the
+     machine itself (below), and TV remote switches TV remote mode on and off
+     (lib/tv.svelte.js), big enough to hit with a TV's cursor.
+     For an admin, the rail also has Specs: the machine Castle runs on, all of it (vitals,
+     activity, its screen, a terminal and every report; components/home/SpecsView.svelte).
+     It was the Box section, and old links to Box (?section=box&view=...) open it here. -->
 <script>
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
-  import { IdCard, Tv, CalendarDays } from '@lucide/svelte';
+  import { Tv, CalendarDays, House, Server } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { tv, setTv } from '../../lib/tv.svelte.js';
@@ -16,10 +19,12 @@
   import { itemIn, reducedMotion } from '../../lib/motion.js';
   import SectionFrame from '../SectionFrame.svelte';
   import ConnectPanel from '../ConnectPanel.svelte';
-  import SpecCard from '../SpecCard.svelte';
+  import SpecsView, { specViews, SPEC_SUBTITLES } from '../home/SpecsView.svelte';
   import UpdatesCard from '../UpdatesCard.svelte';
 
   const HOME = 'home';
+  const GLANCE = 'home'; // the view with the clock, the meters and the tiles
+  const SPECS = '@specs'; // the rail's Specs heading, not a view
   const VITALS_MS = 2000;
   const STATUS_MS = 15_000;
   const PERCENT = 100;
@@ -47,9 +52,46 @@
   const dayWord = (day) => (day <= today() ? 'Today' : day === addDays(today(), 1) ? 'Tomorrow' : WEEKDAYS[weekday(day)]);
   let upMs = $state(null); // how long the box has been up, right now, in milliseconds
   let clock = null; // { base, at }: the uptime at one reading, and when this device took it
-  let cardOpen = $state(false);
+  // Which view is open: the glance, or one of Specs. A link can name one:
+  // /?section=home&view=packages, and an old Box link /?section=box&view=packages.
+  const linked = typeof location === 'undefined' ? null : new URLSearchParams(location.search);
+  const linkedSection = linked?.get('section');
+  const startView = linkedSection === 'box' ? linked.get('view') || 'overview' : (linkedSection === HOME && linked.get('view')) || GLANCE;
+  let view = $state(startView);
+  let specsOpen = $state(startView !== GLANCE);
+  let reports = $state([]); // the box's reports, for the rail (SpecsView fills it in)
+  const glance = $derived(view === GLANCE || !shell.isAdmin);
 
   const source = $derived(shell.boxSource);
+  // The rail: only an admin with a box has Specs; everyone else has the glance alone.
+  const items = $derived(
+    shell.isAdmin && source
+      ? [
+          { id: GLANCE, label: 'At a glance', icon: House },
+          { id: SPECS, label: 'Specs', icon: Server, expanded: specsOpen },
+          ...(specsOpen ? specViews(reports).map((v) => ({ ...v, indent: true })) : []),
+        ]
+      : [],
+  );
+  function pick(id) {
+    if (id === SPECS) {
+      specsOpen = !specsOpen;
+      return;
+    }
+    view = id;
+    if (id !== GLANCE) specsOpen = true;
+  }
+  const subtitle = $derived(glance ? vitals?.host || 'Castle' : SPEC_SUBTITLES[view] || reports.find((r) => r.id === view)?.about || '');
+
+  // Another part of the app can open a view of Specs (the monitor window's buttons).
+  $effect(() => {
+    const focus = shell.focus;
+    if (focus?.section === HOME && focus.view)
+      untrack(() => {
+        pick(focus.view);
+        shell.focus = null;
+      });
+  });
   const tiles = $derived(shell.sections.filter((s) => s.id !== HOME));
   const gauges = $derived(
     vitals
@@ -91,7 +133,10 @@
   });
   const since = $derived(vitals ? new Date(vitals.at - uptimeOf(vitals)).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '');
 
+  let reading = false; // a vitals reading is on its way: a slow box is not asked again meanwhile
   async function readVitals(from) {
+    if (reading) return;
+    reading = true;
     try {
       const reading = await from.system();
       const base = uptimeOf(reading);
@@ -101,6 +146,8 @@
       problem = '';
     } catch (err) {
       problem = err?.message || 'The box did not answer';
+    } finally {
+      reading = false;
     }
   }
 
@@ -191,7 +238,7 @@
     const from = source;
     // The box's health and the sections' states are an admin's to read; a member's Home is
     // their own tiles only.
-    if (!from || !shell.isAdmin) return;
+    if (!from || !shell.isAdmin || !glance) return;
     untrack(() => {
       vitals = null;
       statuses = {};
@@ -211,14 +258,12 @@
   });
 </script>
 
-<SpecCard open={cardOpen} onclose={() => (cardOpen = false)} />
-
-<SectionFrame
-  title="Home"
-  subtitle={vitals?.host || 'Castle'}
-  tag={store.isDemo ? 'SAMPLE DATA' : ''}
->
-  {#if !source}
+<SectionFrame title={glance ? 'Home' : 'Specs'} {subtitle} tag={store.isDemo ? 'SAMPLE DATA' : ''} {items} active={view} onselect={pick}>
+  {#if source && !glance}
+    {#key source}
+      <SpecsView {source} {view} onview={pick} bind:reports />
+    {/key}
+  {:else if !source}
     <!-- no box: the way in comes first -->
     <div class="py-2 md:py-6"><ConnectPanel /></div>
     <UpdatesCard />
@@ -293,19 +338,21 @@
           </button>
         </li>
       {/each}
-      <!-- Not a section: a picture of the box's numbers, to post. -->
-      <li in:fly={itemIn(tiles.length)}>
-        <button
-          class="expo t-ui group flex aspect-square w-full flex-col justify-between border border-bridge/40 bg-bridge/[0.05] p-3 text-left hover:border-bridge hover:bg-bridge/[0.1] active:scale-[0.97]"
-          onclick={() => (cardOpen = true)}
-        >
-          <IdCard class="h-7 w-7 text-bridge" strokeWidth={1.25} />
-          <span class="min-w-0">
-            <span class="block truncate text-[14px] font-bold text-white">Spec card</span>
-            <span class="mt-0.5 block truncate text-[11px] text-bridge">Make one</span>
-          </span>
-        </button>
-      </li>
+      {#if shell.isAdmin}
+        <!-- Not a section: the machine itself, Home's Specs views. -->
+        <li in:fly={itemIn(tiles.length)}>
+          <button
+            class="expo t-ui group flex aspect-square w-full flex-col justify-between border border-bridge/40 bg-bridge/[0.05] p-3 text-left hover:border-bridge hover:bg-bridge/[0.1] active:scale-[0.97]"
+            onclick={() => pick('overview')}
+          >
+            <Server class="h-7 w-7 text-bridge" strokeWidth={1.25} />
+            <span class="min-w-0">
+              <span class="block truncate text-[14px] font-bold text-white">Specs</span>
+              <span class="mt-0.5 block truncate text-[11px] text-bridge">Screen, terminal, everything</span>
+            </span>
+          </button>
+        </li>
+      {/if}
       <!-- Not a section either: the pointer becomes arrow keys, for a TV's remote. -->
       <li in:fly={itemIn(tiles.length + 1)}>
         <button

@@ -21,7 +21,6 @@
   import PhoenixSection from './components/sections/PhoenixSection.svelte';
   import NetworkSection from './components/sections/NetworkSection.svelte';
   import SecuritySection from './components/sections/SecuritySection.svelte';
-  import BoxSection from './components/sections/BoxSection.svelte';
   import SettingsSection from './components/sections/SettingsSection.svelte';
   import WalletSection from './components/sections/WalletSection.svelte';
   import TransfersSection from './components/sections/TransfersSection.svelte';
@@ -45,7 +44,7 @@
   import UpdateNotice from './components/UpdateNotice.svelte';
   import YourPassword from './components/YourPassword.svelte';
 
-  const SECTION_VIEWS = { home: HomeSection, storage: StorageSection, ai: AiSection, arcade: ArcadeSection, theater: TheaterSection, comms: CommsSection, contacts: ContactsSection, links: LinksSection, clones: ClonesSection, phoenix: PhoenixSection, network: NetworkSection, box: BoxSection, security: SecuritySection, settings: SettingsSection, wallet: WalletSection, transfers: TransfersSection, calendar: CalendarSection };
+  const SECTION_VIEWS = { home: HomeSection, storage: StorageSection, ai: AiSection, arcade: ArcadeSection, theater: TheaterSection, comms: CommsSection, contacts: ContactsSection, links: LinksSection, clones: ClonesSection, phoenix: PhoenixSection, network: NetworkSection, security: SecuritySection, settings: SettingsSection, wallet: WalletSection, transfers: TransfersSection, calendar: CalendarSection };
   const Section = $derived(SECTION_VIEWS[shell.section] || StorageSection);
 
   // Who this device is signed in as decides which sections show (shell.sections).
@@ -83,8 +82,8 @@
     // The monitor's Screen and Terminal buttons land here (lib/monitor.js).
     const stopMonitor = listenForMonitor((view) => {
       if (!view) return;
-      shell.setSection('box');
-      shell.focus = { section: 'box', view };
+      shell.setSection('home');
+      shell.focus = { section: 'home', view };
     });
     return () => {
       stopShares?.();

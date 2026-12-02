@@ -24,6 +24,7 @@ function readSection() {
   // A link can name the section to open, e.g. /demo?section=security.
   const linked = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('section');
   if (SECTIONS.some((s) => s.id === linked)) return linked;
+  if (linked === 'box') return 'home'; // Box moved into Home > Specs: old links still land there
   // Settings > Look and feel > Open Castle in: a named section wins over "where I left off".
   const start = prefs.get('look.startSection');
   if (SECTIONS.some((s) => s.id === start)) return start;

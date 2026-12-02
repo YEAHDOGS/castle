@@ -10,7 +10,7 @@
   import { fmtSize } from '../lib/format.js';
   import { fmtStamp, fmtSince } from '../lib/computer.js';
   import { itemIn } from '../lib/motion.js';
-  import { healthWords, fmtHours, fmtYearsOn, VETERAN_HOURS } from '../lib/spec-card.js';
+  import { healthWords, fmtHours, fmtYearsOn, VETERAN_HOURS } from '../lib/drive-health.js';
 
   const TEST_SIZE_MB = 256;
   const CLOCK_TICK_MS = 1000;

@@ -79,11 +79,11 @@ export async function openInCastle(view = null) {
     }
   }
   const base = location.pathname;
-  window.open(wanted ? `${base}?section=box&view=${wanted}` : base, '_blank');
+  window.open(wanted ? `${base}?section=home&view=${wanted}` : base, '_blank');
 }
 
 /**
- * In the main app: calls `heard(view)` when the monitor asks to show Box > view.
+ * In the main app: calls `heard(view)` when the monitor asks to show Home > Specs > view.
  * Returns a function that stops listening.
  */
 export function listenForMonitor(heard) {
