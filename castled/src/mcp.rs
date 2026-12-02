@@ -55,7 +55,7 @@ struct Tool {
 
 const PATH_PARAM: Param = Param { name: "path", kind: Kind::Text, required: false, about: "The folder; empty for the top." };
 
-const TOOLS: [Tool; 10] = [
+const TOOLS: [Tool; 11] = [
     Tool {
         name: "list_folder",
         title: "List a vault folder",
@@ -137,6 +137,14 @@ const TOOLS: [Tool; 10] = [
         title: "What a docked phone shows",
         about: "What is on a docked phone's screen right now, in words, as a screen reader would say it: the app in front, then each piece of text, label and button top to bottom, with the x and y of its middle in screen pixels. Reads only; it taps nothing.",
         call: "/docked/words",
+        members: false,
+        params: &[Param { name: "serial", kind: Kind::Text, required: true, about: "The phone's serial, from list_phones." }],
+    },
+    Tool {
+        name: "phone_tasks",
+        title: "A docked phone's tasks",
+        about: "The tasks a docked phone runs on its own (Automation Stable > Docked phones > Tasks): each task's name and its line for the phone's shell, whether they start again when done, whether they run on the phone now, and the last lines they printed. Reads only; it starts and stops nothing.",
+        call: "/docked/tasks",
         members: false,
         params: &[Param { name: "serial", kind: Kind::Text, required: true, about: "The phone's serial, from list_phones." }],
     },

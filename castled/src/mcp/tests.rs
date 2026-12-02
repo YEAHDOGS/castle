@@ -53,7 +53,7 @@ async fn an_ai_reads_castle_with_the_rights_of_whoever_signed_it_in() {
     // The owner sees every tool, each one marked as a read.
     let a = call(&st, "POST", "/mcp", &owner, Some(rpc(3, "tools/list", json!({})))).await;
     let names = tool_names(&a.body);
-    assert_eq!(names, ["list_folder", "list_drives", "list_drive_folder", "search_names", "search_text", "search_drive_text", "calendar_upcoming", "list_phones", "phone_screen_words", "box_health"]);
+    assert_eq!(names, ["list_folder", "list_drives", "list_drive_folder", "search_names", "search_text", "search_drive_text", "calendar_upcoming", "list_phones", "phone_screen_words", "phone_tasks", "box_health"]);
     for tool in a.body["result"]["tools"].as_array().unwrap() {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         assert_eq!(tool["inputSchema"]["type"], "object");
@@ -86,6 +86,14 @@ async fn an_ai_reads_castle_with_the_rights_of_whoever_signed_it_in() {
     let a = call(&st, "POST", "/mcp", &owner, Some(rpc(9, "tools/call", json!({ "name": "phone_screen_words", "arguments": { "serial": "x; reboot" } })))).await;
     assert_eq!(a.body["result"]["isError"], true);
     assert!(text_of(&a.body).starts_with("Castle answered 400"), "{}", a.text);
+    // A phone's tasks too: an admin's, and a bad serial is refused.
+    let a = call(&st, "POST", "/mcp", &mom, Some(rpc(10, "tools/call", json!({ "name": "phone_tasks", "arguments": { "serial": "TEST28" } })))).await;
+    assert!(text_of(&a.body).starts_with("Castle answered 403"), "{}", a.text);
+    let a = call(&st, "POST", "/mcp", &owner, Some(rpc(11, "tools/call", json!({ "name": "phone_tasks", "arguments": { "serial": "x; reboot" } })))).await;
+    assert!(text_of(&a.body).starts_with("Castle answered 400"), "{}", a.text);
+    let a = call(&st, "POST", "/mcp", &owner, Some(rpc(12, "tools/call", json!({ "name": "phone_tasks", "arguments": { "serial": "TEST28" } })))).await;
+    assert_eq!(a.body["result"]["isError"], false, "{}", a.text);
+    assert!(text_of(&a.body).contains("\"tasks\":[]"), "{}", a.text);
     // Her own calendar is hers to read.
     let a = call(&st, "POST", "/mcp", &mom, Some(rpc(7, "tools/call", json!({ "name": "calendar_upcoming", "arguments": { "days": 14 } })))).await;
     assert_eq!(a.body["result"]["isError"], false, "{}", a.text);
