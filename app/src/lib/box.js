@@ -929,6 +929,12 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.post('/docked/input', { serial, ...action })).json();
   }
 
+  /** Dark mode on a docked phone (lowest brightness, never sleeping while plugged in), or back
+   * to what it had (castled/src/docked/dark.rs). @returns { serial, dark } */
+  async dockedDark(serial, on) {
+    return (await this.post('/docked/dark', { serial, on: Boolean(on) })).json();
+  }
+
   /** A docked phone's saved tasks and whether they run on it now (castled/src/docked/tasks.rs):
    * { serial, tasks: [{ name, command }], restart, running: true|false|null, log: [line] }. */
   async dockedTasks(serial) {

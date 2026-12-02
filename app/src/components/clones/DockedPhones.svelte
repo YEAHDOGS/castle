@@ -28,6 +28,7 @@
   let problem = $state('');
   let screenOf = $state(''); // the serial of the phone whose screen is open
   let tasksOf = $state(''); // the serial of the phone whose tasks are open
+  let darkening = $state(''); // the serial of the phone being switched to dark or back
   // As the list last read it, so the open screen hears when the phone wakes or sleeps.
   // A list read that missed it once does not close the screen: that shows the phone not answering.
   const screenPhone = $derived(screenOf ? docked?.phones.find((p) => p.id === screenOf) || { id: screenOf } : null);
@@ -52,6 +53,20 @@
     const timer = setInterval(() => read(from), REFRESH_MS);
     return () => clearInterval(timer);
   });
+
+  // Dark mode: lowest brightness and never sleeping while plugged in (castled/src/docked/dark.rs).
+  async function setDark(phone, on) {
+    const from = source;
+    darkening = phone.id;
+    try {
+      await from.dockedDark(phone.id, on);
+      await read(from);
+    } catch (err) {
+      if (from === source) problem = err?.message || 'The phone did not change';
+    } finally {
+      darkening = '';
+    }
+  }
 
   /** 75 -> "1 min ago", 7300 -> "2 h ago". */
   function ago(seconds) {
@@ -130,6 +145,17 @@
                 <ListChecks class="h-4 w-4" /> TASKS
               </button>
             {/if}
+            {#if phone.state === 'ready' && typeof source.dockedDark === 'function'}
+              <button
+                class="expo t-hover micro flex h-10 items-center justify-center gap-2 border px-3 font-bold transition-colors disabled:opacity-40 {phone.dark ? 'border-chiral/60 bg-chiral-dim text-chiral' : 'border-hairline text-white hover:border-chiral/60'}"
+                onclick={() => setDark(phone, !phone.dark)}
+                disabled={darkening === phone.id}
+                aria-pressed={Boolean(phone.dark)}
+                title={phone.dark ? 'Put back the brightness and sleep settings it had' : 'Lowest brightness, and the screen never sleeps while plugged in, so a game or tasks keep running'}
+              >
+                <Moon class="h-4 w-4" /> {darkening === phone.id ? 'ASKING' : phone.dark ? 'DARK: ON' : 'DARK'}
+              </button>
+            {/if}
           </div>
         {/if}
         {#if phone.state === 'locked'}
@@ -140,7 +166,7 @@
           <p class="text-[13px] leading-relaxed text-text-dim">It is plugged in but does not answer. It may be starting up, or its cable only charges.</p>
         {:else}
           <div class="grid grid-cols-2 gap-2">
-            {@render fact(phone.awake ? Sun : Moon, 'SCREEN', phone.awake == null ? 'unknown' : `${phone.awake ? 'on' : 'off'}${phone.screenLocked ? ', locked' : ''}${phone.screenWidth ? ` · ${phone.screenWidth}×${phone.screenHeight}` : ''}`)}
+            {@render fact(phone.awake ? Sun : Moon, 'SCREEN', phone.awake == null ? 'unknown' : `${phone.awake ? 'on' : 'off'}${phone.dark ? ', dark' : ''}${phone.screenLocked ? ', locked' : ''}${phone.screenWidth ? ` · ${phone.screenWidth}×${phone.screenHeight}` : ''}`)}
             {@render fact(phone.charging ? BatteryCharging : Battery, 'BATTERY', phone.battery == null ? 'unknown' : `${phone.battery}%${phone.charging ? ', charging' : ', not charging'}`, !phone.charging)}
             {@render fact(Sun, 'SCREEN CAME ON', ago(phone.screenOnAgo))}
             {@render fact(Moon, 'SCREEN WENT OFF', ago(phone.screenOffAgo))}

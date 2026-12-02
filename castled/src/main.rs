@@ -2813,6 +2813,21 @@ async fn docked_input(State(st): State<Shared>, Json(b): Json<docked::InputBody>
     .map_err(docked_refused)
 }
 
+/// Dark mode on a docked phone, or back to light (docked/dark.rs).
+async fn docked_dark(State(st): State<Shared>, Json(b): Json<docked::dark::Body>) -> ApiResult<Json<docked::dark::View>> {
+    tokio::task::spawn_blocking(move || {
+        let done = docked::dark::set(&b);
+        if done.is_ok() {
+            st.docked_used.mark(&b.serial, if b.on { "dark mode on" } else { "dark mode off" });
+        }
+        done
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "the phone could not be reached".into()))?
+    .map(Json)
+    .map_err(docked_refused)
+}
+
 async fn docked_tasks_call<F>(st: Shared, action: F) -> ApiResult<Json<docked::tasks::View>>
 where
     F: FnOnce(&docked::tasks::Store) -> Result<docked::tasks::View, docked::Refused> + Send + 'static,
@@ -4476,6 +4491,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/docked/screen", get(docked_screen))
         .route("/docked/words", get(docked_words))
         .route("/docked/input", post(docked_input))
+        .route("/docked/dark", post(docked_dark))
         .route("/docked/tasks", get(docked_tasks))
         .route("/docked/tasks/save", post(docked_tasks_save))
         .route("/docked/tasks/start", post(docked_tasks_start))
@@ -5074,7 +5090,7 @@ mod tests {
             assert_eq!(said, "text, 11 characters on …28AB");
             assert!(!said.contains("my-pin") && !said.contains("secret") && !said.contains("q=1"), "{said}");
         }
-        assert!(!member_may_call("/docked/input") && !member_may_call("/docked/screen"), "phones are an admin's");
+        assert!(!member_may_call("/docked/input") && !member_may_call("/docked/screen") && !member_may_call("/docked/dark"), "phones are an admin's");
         for path in ["/docked/tasks", "/docked/tasks/save", "/docked/tasks/start", "/docked/tasks/stop"] {
             assert!(!member_may_call(path), "{path} is an admin's");
         }

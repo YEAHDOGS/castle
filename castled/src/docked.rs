@@ -52,6 +52,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+pub mod dark;
 pub mod tasks;
 pub mod used;
 
@@ -118,6 +119,8 @@ pub struct Phone {
     pub used_how: Option<String>,
     /// Whether Android's last touch (`touched_ago`) was that use rather than a person.
     pub touched_by_castle: Option<bool>,
+    /// Whether it is in dark mode (docked/dark.rs): lowest brightness, never sleeping.
+    pub dark: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -280,7 +283,7 @@ fn read_answers(phone: &mut Phone, answers: &str) {
     let mut parts = answers.split(MARK).map(str::trim);
     let mut next = || parts.next().unwrap_or("");
     let (model, android, battery, power, uptime) = (next(), next(), next(), next(), next());
-    let (wifi, bluetooth, size, lock) = (next(), next(), next(), next());
+    let (wifi, bluetooth, size, lock, dark) = (next(), next(), next(), next(), next());
     if !model.is_empty() {
         phone.name = model.to_string();
     }
@@ -302,6 +305,7 @@ fn read_answers(phone: &mut Phone, answers: &str) {
     }
     // Android has said this in different places over the years; the first one found counts.
     phone.screen_locked = ["mScreenLocked=", "mDreamingLockscreen=", "mShowingLockscreen="].iter().find_map(|key| flag(lock, key));
+    phone.dark = dark::read(dark);
 }
 
 /// One line sent to the phone's shell, so a phone is asked once, not nine times.
@@ -316,6 +320,7 @@ fn questions() -> String {
         "settings get global bluetooth_on",
         "wm size",
         "{ dumpsys deviceidle | grep -m1 'mScreenLocked='; dumpsys window | grep -m1 -E 'mDreamingLockscreen=|mShowingLockscreen='; } 2>/dev/null",
+        dark::QUESTION,
     ]
     .join(&format!("; echo {MARK}; "))
 }

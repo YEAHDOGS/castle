@@ -649,7 +649,7 @@ export class DemoClones {
       id: 'DEMO0PHONE01', name: 'Pixel 8a', state: 'ready', android: '16', battery: 87, charging: true, chargeMilliamps: 1500, celsius: 31.4,
       awake: true, screenLocked: false, screenWidth: DEMO_PHONE_W, screenHeight: DEMO_PHONE_H, screenOnAgo: 340, screenOffAgo: 4200,
       touchedAgo: 95, up: 3 * 24 * 3600, wifi: true, bluetooth: false, reached: Date.now(),
-      usedAt: Date.now() - 95_000, usedHow: 'tap', touchedByCastle: true,
+      usedAt: Date.now() - 95_000, usedHow: 'tap', touchedByCastle: true, dark: Boolean(this.phoneDark),
     };
     return { available: true, reason: '', phones: [phone] };
   }
@@ -673,6 +673,12 @@ export class DemoClones {
   /** Taps and typing go nowhere: there is no phone. */
   async dockedInput() {
     return { skipped: '' };
+  }
+
+  /** The pretend phone only remembers it. */
+  async dockedDark(serial, on) {
+    this.phoneDark = Boolean(on);
+    return { serial, dark: this.phoneDark };
   }
 
   /** A pretend phone's tasks: a short morning check that ran once, kept in memory only. */
