@@ -1,12 +1,12 @@
-<!-- SpendingView: where the money went in a month, by category, beside the month before; income
-     against spending month by month; and the month's transactions, each of which can be put in
+<!-- SpendingView: where the money went in a month, by category, beside the month before; the
+     places paid most that month; income against spending month by month; and the month's transactions, each of which can be put in
      another category (alone, or with everything else from the same payee). Transfers between
      your own accounts count as neither. -->
 <script>
   import { untrack } from 'svelte';
   import { Search, Tag, X } from '@lucide/svelte';
   import { store } from '../../lib/store.svelte.js';
-  import { money, showDate, showMonth } from '../../lib/wallet.js';
+  import { money, showDate, showMonth, topPlaces, payeeKey } from '../../lib/wallet.js';
   import Sheet from './Sheet.svelte';
   import { INPUT, LABEL, BTN, BTN_PRIMARY } from './ui.js';
 
@@ -25,14 +25,25 @@
   const biggest = $derived(Math.max(1, ...(spending?.categories || []).map((c) => Math.max(c.amount, c.prev))));
   const monthsShown = $derived(data?.months || []);
   const tallest = $derived(Math.max(1, ...monthsShown.map((m) => Math.max(m.income, m.spending))));
+  const places = $derived(topPlaces(txns));
+  const mostAtOnePlace = $derived(Math.max(1, ...places.map((p) => p.spent)));
+  let list = $state(null); // the month's transactions, scrolled to when a place is picked
+  let place = $state(null); // a place picked from Where it went: only its charges are listed
+
+  /** Lists only that place's charges this month. */
+  function pickPlace(p) {
+    place = p;
+    list?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
   const shownTxns = $derived.by(() => {
     const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    return txns.filter((t) => words.every((w) => `${t.description} ${t.memo} ${t.category}`.toLowerCase().includes(w)));
+    return txns.filter((t) => (!place || payeeKey(t.description) === place.key) && words.every((w) => `${t.description} ${t.memo} ${t.category}`.toLowerCase().includes(w)));
   });
 
   async function load(which = month) {
     try {
       data = await source.walletMoney(which);
+      if (data.spending.month !== month) place = null;
       month = data.spending.month;
       txns = await source.walletTransactions('', month);
     } catch (err) {
@@ -130,6 +141,31 @@
     </ul>
   </div>
 
+  {#if places.length}
+    <div class="glass mt-3 p-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <p class="micro text-text-faint">WHERE IT WENT</p>
+        <p class="text-[11px] text-text-faint">Places paid most in {showMonth(spending.month, true)}. Pick one to see its charges.</p>
+      </div>
+      <ul class="mt-3 space-y-1">
+        {#each places as p (p.key)}
+          <li>
+            <button class="expo t-hover block w-full px-1 py-1.5 text-left hover:bg-white/[0.03]" onclick={() => pickPlace(p)}>
+              <span class="flex items-baseline justify-between gap-3 text-[13px]">
+                <span class="min-w-0 truncate text-white">{p.name}</span>
+                <span class="shrink-0 tabular-nums text-text-dim">{p.visits === 1 ? 'once' : `${p.visits} times`} · <span class="text-white">{money(p.spent, { whole: p.spent >= 10000 })}</span></span>
+              </span>
+              <svg viewBox="0 0 100 4" preserveAspectRatio="none" class="mt-1 block h-1 w-full" aria-hidden="true">
+                <rect x="0" y="0" width="100" height="4" fill="rgba(255,255,255,0.06)" />
+                <rect x="0" y="0" width={(p.spent / mostAtOnePlace) * 100} height="4" fill="var(--color-bridge)" />
+              </svg>
+            </button>
+          </li>
+        {/each}
+      </ul>
+    </div>
+  {/if}
+
   {#if monthsShown.length}
     <div class="glass mt-3 p-4">
       <div class="flex flex-wrap items-center justify-between gap-2">
@@ -156,8 +192,13 @@
     </div>
   {/if}
 
-  <div class="mt-4 flex flex-wrap items-center gap-2">
+  <div class="mt-4 flex scroll-mt-4 flex-wrap items-center gap-2" bind:this={list}>
     <h2 class="flex-1 text-[15px] font-bold text-white">{showMonth(month)}</h2>
+    {#if place}
+      <button class="expo t-hover flex items-center gap-1.5 border border-bridge/50 px-2.5 py-1.5 text-[12px] text-white hover:border-bridge" onclick={() => (place = null)} aria-label="Show every place again">
+        Only {place.name} <X class="h-3.5 w-3.5 text-text-faint" />
+      </button>
+    {/if}
     <label class="relative w-full sm:w-64">
       <Search class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-faint" />
       <input class="{INPUT} pl-9" bind:value={query} placeholder="Search this month" aria-label="Search this month" />

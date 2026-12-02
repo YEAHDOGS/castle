@@ -209,3 +209,53 @@ export async function copyAndClear(text, after = CLEAR_CLIPBOARD_MS) {
   }, after);
   return 'cleared';
 }
+
+// ---------------------------------------------------------------------------------------
+// Places: who was paid, the way the box tells one payee from another
+// ---------------------------------------------------------------------------------------
+
+/** Words a bank puts around a payee's name that say nothing about who it is (as money.rs NOISE). */
+const NOISE = new Set(['pos', 'purchase', 'debit', 'card', 'ach', 'recurring', 'sq', 'tst', 'www', 'com', 'inc', 'llc', 'ltd', 'co', 'the', 'online', 'checkcard']);
+
+/** Lowercase letters, digits and &, everything else one space (as money.rs `normalize`). */
+function normalize(text) {
+  let out = '';
+  for (const c of String(text || '').toLowerCase()) {
+    if (/[\p{L}\p{N}&]/u.test(c)) out += c;
+    else if (!out.endsWith(' ')) out += ' ';
+  }
+  return out.trim();
+}
+
+/**
+ * Who was paid, as a key that stays the same from one charge to the next: the box's
+ * money.rs `payee_key`, so a place here is what "everything from this payee" moves.
+ * "SQ *CORNER CAFE 0042" and "Corner Cafe" are both "corner cafe".
+ */
+export function payeeKey(description) {
+  const n = normalize(description);
+  const all = n.split(' ').filter(Boolean);
+  const words = all.filter((w) => !/[0-9]/.test(w) && !NOISE.has(w) && w.length > 1).slice(0, 3);
+  return (words.length ? words : all.slice(0, 3)).join(' ');
+}
+
+const titled = (key) => key.replace(/(^|\s)(\p{L})/gu, (_, space, letter) => space + letter.toUpperCase());
+
+/**
+ * Where the money went: money out grouped by payee, the most spent first, with how many
+ * times. Transfers between your own accounts and income are left out.
+ * Answers [{ key, name, spent (cents, positive), visits }].
+ */
+export function topPlaces(txns, { limit = 8, skip = ['Transfers', 'Income'] } = {}) {
+  const places = new Map();
+  for (const t of txns || []) {
+    if (!(t.amount < 0) || skip.includes(t.category)) continue;
+    const key = payeeKey(t.description);
+    if (!key) continue;
+    const place = places.get(key) || { key, name: titled(key), spent: 0, visits: 0 };
+    place.spent -= t.amount;
+    place.visits += 1;
+    places.set(key, place);
+  }
+  return [...places.values()].sort((a, b) => b.spent - a.spent || b.visits - a.visits || a.name.localeCompare(b.name)).slice(0, limit);
+}
