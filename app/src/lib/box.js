@@ -20,6 +20,7 @@ import { isDemoRoute, demoNodes, demoComputer } from './demo.js';
 import { HOST_ROOT, isHostId, hostPath, hostId } from './computer.js';
 import { isBucketId, bucketKey, bucketId } from './bucket.js';
 import { SHOWCASE, readOnly } from './showcase.js';
+import { foundLine, parentOf } from './inside-search.js';
 
 const BOX_KEY = 'castle-box-v1';
 const API_BASE = '/api/v1';
@@ -1813,6 +1814,23 @@ export class HttpAdapter extends StorageAdapter {
     const cut = under.replace(/[\\/]+$/, '').length + 1;
     // `where`: the folder a result is in, from the folder searched, shown under its name.
     return { ...found, results: found.results.map((raw) => ({ ...this.toHostNode(raw), where: raw.parentId.slice(cut) })) };
+  }
+
+  /**
+   * Text files in the vault that hold every word of `q`, among those this person may open:
+   * { results (nodes, `where` the line found), read, more, complete }.
+   */
+  async searchText(q) {
+    const found = await (await this.call(`/find/text?q=${encodeURIComponent(q)}`)).json();
+    const node = (hit) => ({ ...this.toNode({ id: hit.path, name: hit.name, kind: 'file', parentId: parentOf(hit.path), mime: hit.mime, size: hit.size, modified: hit.modified, starred: false, trashed: false, shared: false }), where: foundLine(hit.lines) });
+    return { ...found, results: found.results.map(node) };
+  }
+
+  /** The same under a computer folder, however deep. */
+  async hostSearchText(folderId, q) {
+    const found = await (await this.call(`/host/find/text?path=${encodeURIComponent(hostPath(folderId))}&q=${encodeURIComponent(q)}`)).json();
+    const node = (hit) => ({ ...this.toHostNode({ id: hit.path, name: hit.name, kind: 'file', parentId: parentOf(hit.path), mime: hit.mime, size: hit.size, modified: hit.modified, hidden: false, link: false, readOnly: false, rule: 'open', starred: false }), where: foundLine(hit.lines) });
+    return { ...found, results: found.results.map(node) };
   }
 
   playLink(link) {

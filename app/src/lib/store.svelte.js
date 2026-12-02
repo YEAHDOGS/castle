@@ -25,6 +25,7 @@ const JOBS_EVERY_MS = 1000;
 import { isBucketId, bucketTrail } from './bucket.js';
 import { addTransfers, updateTransfer, clearEnded } from './transfers.js';
 import { SHOWCASE, REFUSED, onRefused, refused } from './showcase.js';
+import { insideNote } from './inside-search.js';
 
 export const VIEWS = ['drive', 'computer', 'bucket', 'shared', 'recent', 'starred', 'trash'];
 export const SORT_KEYS = ['name', 'size', 'modified'];
@@ -40,7 +41,7 @@ const BUCKET_DISCONNECT = 'Disconnect this bucket? Its files stay where they are
 // taken, token rejected) becomes a toast and a fresh listing instead of a silent dead end.
 const GUARDED_ACTIONS = [
   'newFolder', 'commitRename', 'trashSelection', 'restoreSelection', 'deleteForeverSelection',
-  'toggleStar', 'moveSelection', 'uploadFiles', 'setView', 'openNode', 'goUp', 'goToCrumb', 'setQuery',
+  'toggleStar', 'moveSelection', 'uploadFiles', 'setView', 'openNode', 'goUp', 'goToCrumb', 'setQuery', 'setSearchInside',
   'climb', 'openHost', 'speedTest', 'copySelection', 'starSelection',
 ];
 // The showcase (see showcase.js) refuses these before they start: no rename box opens, no
@@ -104,6 +105,8 @@ class DriveStore {
   /** A line under "Results for": the box is still reading the drive, or there are more results than shown. */
   searchNote = $state('');
   searchAgain = null;
+  /** The search box looks inside text files instead of at names. */
+  searchInside = $state(false);
   /** What may be done in the open folder: its type (sealed, add, open) and what that allows. */
   rule = $state(OPEN_RULE);
   /** Picking several things by tapping (a phone has no Ctrl key): on after a long press. */
@@ -611,6 +614,8 @@ class DriveStore {
       items = await this.listComputer();
     } else if (this.view === 'bucket') {
       items = await this.listBucket();
+    } else if (this.query.trim() && this.searchInside && typeof this.adapter.searchText === 'function') {
+      items = await this.searchText(() => this.adapter.searchText(this.query.trim()));
     } else if (this.query.trim()) {
       items = await this.adapter.search(this.query);
     } else if (this.view === 'drive') {
@@ -634,6 +639,10 @@ class DriveStore {
       return [];
     }
     const asked = this.query.trim();
+    if (asked && this.searchInside && typeof this.adapter.hostSearchText === 'function') {
+      const at = this.cwd.id;
+      return this.searchText(() => this.adapter.hostSearchText(at, asked));
+    }
     if (asked && typeof this.adapter.hostSearch === 'function') return this.searchComputer(asked);
     this.searchNote = '';
     let items = await this.adapter.listChildren(this.cwd.id);
@@ -660,6 +669,25 @@ class DriveStore {
     }
     this.searchNote = found.more ? 'Showing the closest 300. Add a word to narrow it down.' : '';
     return devicePrefs.get('storage.showHidden') ? found.results : found.results.filter((n) => !n.hidden);
+  }
+
+  /** A search inside files: its results, and a note when it stopped early or found nothing. */
+  async searchText(ask) {
+    const found = await ask();
+    this.searchNote = insideNote(found);
+    return found.results;
+  }
+
+  /** The search box can look inside files here (My Drive's views, or a computer folder). */
+  get canSearchInside() {
+    if (this.view === 'computer') return !this.atComputerTop && typeof this.adapter.hostSearchText === 'function';
+    return this.view !== 'bucket' && this.view !== 'trash' && typeof this.adapter.searchText === 'function';
+  }
+
+  async setSearchInside(on) {
+    this.searchInside = on;
+    this.searchNote = '';
+    await this.refresh();
   }
 
   /** The open bucket folder, filtered by the search box. Nothing while no bucket is connected. */

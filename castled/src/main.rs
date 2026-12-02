@@ -31,6 +31,7 @@ mod docked;
 mod download;
 mod drives;
 mod host;
+mod inside;
 mod inventory;
 mod jobs;
 mod landing;
@@ -611,6 +612,45 @@ async fn hello() -> Json<serde_json::Value> {
 
 async fn list(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PathQuery>) -> ApiResult<Json<Vec<Node>>> {
     Ok(Json(list_dir(&st, &who, &q.path)?))
+}
+
+#[derive(Deserialize)]
+struct FindTextQuery {
+    /// The vault folder to look in; empty for all of it the asker may open.
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    q: String,
+}
+
+/// Finds text files in the vault that hold every word asked for (inside.rs), among those the
+/// asker may open: their own space (opened with their key when it is encrypted, and passed
+/// over while it is locked on this device), Shared, their shared spaces, and for an admin the
+/// rest. The trash is not searched.
+async fn find_text(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<FindTextQuery>) -> ApiResult<Json<inside::Answer>> {
+    let words = inside::words(&q.q);
+    if words.is_empty() {
+        return Err(ApiError::bad("give a word of two letters or more"));
+    }
+    if !may_open(&who, &q.path) {
+        return Err(ApiError(StatusCode::FORBIDDEN, NOT_YOURS.into()));
+    }
+    let answer = tokio::task::spawn_blocking(move || -> ApiResult<inside::Answer> {
+        let mut nodes = Vec::new();
+        walk(&st, &who, &q.path, &mut nodes)?;
+        let candidates = nodes.into_iter().filter(|n| n.kind == "file").map(|n| inside::Candidate { path: n.id, name: n.name, size: n.size, modified: n.modified });
+        Ok(inside::search(candidates, &words, |c| {
+            let path = resolve_for(&st, &who, &c.path).map_err(|_| std::io::Error::other("not yours"))?;
+            let key = space_key_for(&who, &c.path).map_err(|_| std::io::Error::other("locked"))?;
+            match key.filter(|_| space::is_sealed_file(&path)) {
+                Some(key) => inside::read_capped(space::Opener::new(std::fs::File::open(&path)?, &key)?),
+                None => inside::read_capped(std::fs::File::open(&path)?),
+            }
+        }))
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))??;
+    Ok(Json(answer))
 }
 
 /// Every item in the vault plus the trash, for search and the Recent / Starred / Trash views.
@@ -1336,6 +1376,11 @@ struct HostSearchQuery {
     path: String,
     #[serde(default)]
     q: String,
+}
+
+/// Finds text files under a folder on the box that hold every word asked for (inside.rs).
+async fn host_find_text(State(st): State<Shared>, Query(q): Query<HostSearchQuery>) -> ApiResult<Json<inside::Answer>> {
+    host_call(st, move |_, host| host.search_text(&host::parse(&q.path)?, &q.q).map(Json)).await
 }
 
 /// Finds files and folders by name anywhere under a folder (see `host::Host::search`).
@@ -3430,8 +3475,8 @@ fn resolve_for(st: &AppState, who: &Who, id: &str) -> ApiResult<PathBuf> {
 /// their calendar.
 /// Everything else (this computer's drives, the bucket, Security, settings, the other
 /// sections) is an admin's.
-const MEMBER_CALLS: [&str; 45] = [
-    "/list", "/tree", "/stat", "/stats", "/file", "/thumb", "/play", "/mkdir", "/rename", "/move", "/star", "/rules", "/copy",
+const MEMBER_CALLS: [&str; 46] = [
+    "/list", "/tree", "/find/text", "/stat", "/stats", "/file", "/thumb", "/play", "/mkdir", "/rename", "/move", "/star", "/rules", "/copy",
     "/jobs", "/jobs/stop", "/trash", "/restore", "/delete", "/upload", "/download", "/convert", "/link/down", "/link/up",
     "/session", "/session/end", "/people", "/people/password", "/people/rename", "/hello",
     "/spaces", "/spaces/add", "/spaces/members", "/spaces/remove", "/share", "/shares", "/share/end",
@@ -4213,6 +4258,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
     let calls = Router::new()
         .route("/list", get(list))
         .route("/tree", get(tree))
+        .route("/find/text", get(find_text))
         .route("/stat", get(stat))
         .route("/stats", get(stats))
         .route("/file", get(file))
@@ -4231,6 +4277,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/host/list", get(host_list))
         .route("/host/stat", get(host_stat))
         .route("/host/search", get(host_search))
+        .route("/host/find/text", get(host_find_text))
         .route("/host/file", get(host_file))
         .route("/host/play", get(host_play))
         .route("/play", get(play_file))

@@ -26,7 +26,7 @@ const MAX_ANSWER: usize = 256 * 1024;
 const VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const INSTRUCTIONS: &str = "Castle is a home server. These tools only read: folders in the vault, \
-the box's own drives, names found on a drive, the calendar and the box's health. \
+the box's own drives, names found on a drive, words inside text files, the calendar and the box's health. \
 Paths are as Castle shows them: a vault path like `People/owner/Notes`, a drive path as `/host/drives` lists it.";
 
 #[derive(Clone, Copy)]
@@ -55,7 +55,7 @@ struct Tool {
 
 const PATH_PARAM: Param = Param { name: "path", kind: Kind::Text, required: false, about: "The folder; empty for the top." };
 
-const TOOLS: [Tool; 6] = [
+const TOOLS: [Tool; 8] = [
     Tool {
         name: "list_folder",
         title: "List a vault folder",
@@ -89,6 +89,28 @@ const TOOLS: [Tool; 6] = [
         params: &[
             Param { name: "q", kind: Kind::Text, required: true, about: "Words in the name." },
             Param { name: "path", kind: Kind::Text, required: true, about: "A folder on the drive to search (from list_drives)." },
+        ],
+    },
+    Tool {
+        name: "search_text",
+        title: "Search inside vault files",
+        about: "Finds text files in the Castle vault (notes, lists, subtitles, code, anything kept as plain text) that hold every word given, with the lines they are on. Reads at most a few thousand files a search: when the answer says complete is false, search a smaller folder.",
+        call: "/find/text",
+        members: true,
+        params: &[
+            Param { name: "q", kind: Kind::Text, required: true, about: "Words that must all be in the file (each of two letters or more)." },
+            Param { name: "path", kind: Kind::Text, required: false, about: "A vault folder to look in; empty for everything you may open." },
+        ],
+    },
+    Tool {
+        name: "search_drive_text",
+        title: "Search inside files on a drive",
+        about: "Finds text files under a folder on one of the box's drives that hold every word given, with the lines they are on. Reads at most a few thousand files a search: when the answer says complete is false, search a smaller folder.",
+        call: "/host/find/text",
+        members: false,
+        params: &[
+            Param { name: "q", kind: Kind::Text, required: true, about: "Words that must all be in the file (each of two letters or more)." },
+            Param { name: "path", kind: Kind::Text, required: true, about: "The folder to look under (from list_drives or a listing)." },
         ],
     },
     Tool {

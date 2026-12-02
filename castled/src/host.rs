@@ -482,6 +482,51 @@ impl Host {
         Ok(Found { ready: true, names: list.len(), more: found.len() > MAX_FOUND, results })
     }
 
+    /// Finds text files under `under` that hold every word of `query` (see inside.rs). The
+    /// folders are walked as the search goes, so a limit that stops the reading stops the
+    /// walk too. Links are not followed, and Castle's own and people's folders are left out.
+    /// Only reads: nothing on the drive is changed.
+    pub fn search_text(&self, under: &Path, query: &str) -> ApiResult<crate::inside::Answer> {
+        self.guard(under)?;
+        if !std::fs::metadata(under)?.is_dir() {
+            return Err(ApiError::not_found());
+        }
+        let words = crate::inside::words(query);
+        if words.is_empty() {
+            return Err(ApiError::bad("give a word of two letters or more"));
+        }
+        let mut pending = vec![under.to_path_buf()];
+        let mut files: Vec<crate::inside::Candidate> = Vec::new();
+        let candidates = std::iter::from_fn(move || {
+            loop {
+                if let Some(next) = files.pop() {
+                    return Some(next);
+                }
+                let dir = pending.pop()?;
+                let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+                let mut found = Vec::new();
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
+                    let Ok(kind) = entry.file_type() else { continue };
+                    if kind.is_symlink() || self.guard(&path).is_err() {
+                        continue;
+                    }
+                    if kind.is_dir() {
+                        pending.push(path);
+                    } else if kind.is_file() {
+                        let Ok(meta) = entry.metadata() else { continue };
+                        found.push(crate::inside::Candidate { path: text_of(&path), name, size: meta.len(), modified: meta.modified().map(millis).unwrap_or(0) });
+                    }
+                }
+                // Files come out in name order, folder by folder.
+                found.sort_by(|a, b| b.name.cmp(&a.name));
+                files = found;
+            }
+        });
+        Ok(crate::inside::search(candidates, &words, |c| crate::inside::read_capped(std::fs::File::open(&c.path)?)))
+    }
+
     /// A file to send, after the checks. Links are followed: it is the user's own computer.
     pub fn readable_file(&self, path: &Path) -> ApiResult<PathBuf> {
         self.guard(path)?;
@@ -662,6 +707,32 @@ mod tests {
     /// A host with no folder types file: everything is open.
     fn host_at(dir: &Path) -> Host {
         Host::new(&dir.join("vault"), Arc::new(Rules::open(None, &dir.join("vault"))))
+    }
+
+    #[test]
+    fn a_text_search_reads_text_files_under_a_folder_and_never_castles_own() {
+        let dir = scratch().canonicalize().map(|d| crate::plain_path(&d)).unwrap();
+        std::fs::create_dir_all(dir.join("docs/old")).unwrap();
+        std::fs::write(dir.join("docs/old/letter.txt"), "Dear bank, about the loan").unwrap();
+        std::fs::write(dir.join("docs/plan.md"), "pay the bank\nthen the loan").unwrap();
+        std::fs::write(dir.join("docs/scan.pdf"), "bank loan").unwrap();
+        std::fs::write(dir.join("vault").join(crate::META_DIR).join("notes.txt"), "bank loan").unwrap();
+        let host = host_at(&dir);
+
+        let found = host.search_text(&dir, "BANK loan").unwrap();
+        let mut names: Vec<&str> = found.results.iter().map(|h| h.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["letter.txt", "plan.md"], "the pdf is not read, Castle's own folder is not entered");
+        assert!(found.complete);
+        let plan = found.results.iter().find(|h| h.name == "plan.md").unwrap();
+        assert_eq!(plan.lines.iter().map(|l| l.line).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(std::path::PathBuf::from(&plan.path), dir.join("docs").join("plan.md"));
+
+        assert_eq!(host.search_text(&dir.join("docs/old"), "loan").unwrap().results.len(), 1, "only under the folder asked for");
+        assert!(host.search_text(&dir, "x").is_err(), "a word of two letters or more");
+        assert!(host.search_text(&dir.join("vault").join(crate::META_DIR), "bank").is_err());
+        assert!(host.search_text(&dir.join("docs/plan.md"), "bank").is_err(), "a folder, not a file");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

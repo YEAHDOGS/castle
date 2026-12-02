@@ -23,7 +23,21 @@
   </nav>
 {:else if store.query}
   <div class="micro shrink-0 border-b border-hairline-faint px-4 py-2.5 text-text-dim md:px-6">
-    RESULTS FOR “{store.query.toUpperCase()}”{#if store.view === 'computer' && store.path.length > 1}{' '}IN {store.cwd.name.toUpperCase()} AND EVERY FOLDER INSIDE IT{/if}
+    <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
+      <span class="min-w-0 flex-1">RESULTS FOR “{store.query.toUpperCase()}”{#if store.view === 'computer' && store.path.length > 1}{' '}IN {store.cwd.name.toUpperCase()} AND EVERY FOLDER INSIDE IT{/if}</span>
+      {#if store.canSearchInside}
+        <!-- Names, or what is written inside text files (notes, lists, subtitles). -->
+        <div class="flex shrink-0 border border-hairline" role="group" aria-label="Search in">
+          {#each [[false, 'NAMES'], [true, 'INSIDE FILES']] as [inside, label] (label)}
+            <button
+              class="micro expo t-hover px-2.5 py-1 transition-colors {store.searchInside === inside ? 'bg-chiral text-black' : 'text-text-dim hover:text-white'}"
+              aria-pressed={store.searchInside === inside}
+              onclick={() => store.setSearchInside(inside)}
+            >{label}</button>
+          {/each}
+        </div>
+      {/if}
+    </div>
     {#if store.searchNote}<p class="mt-1 normal-case tracking-normal text-text-faint">{store.searchNote}</p>{/if}
   </div>
 {:else}

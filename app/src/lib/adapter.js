@@ -3,6 +3,7 @@
 
 import { uid } from './format.js';
 import { isHostId } from './computer.js';
+import { textWords, lookInside, foundLine } from './inside-search.js';
 
 const HOST_TEST_MS = 1600; // how long the demo's drive speed test pretends to take
 
@@ -276,6 +277,18 @@ export class LocalStorageAdapter extends StorageAdapter {
     const s = q.trim().toLowerCase();
     if (!s) return [];
     return this.#vault().filter((n) => !n.trashed && n.name.toLowerCase().includes(s));
+  }
+
+  /** Search inside files, over the sample files that carry their text. */
+  async searchText(q) {
+    const words = textWords(q);
+    const files = this.#vault().filter((n) => !n.trashed && n.kind === 'file' && typeof n.text === 'string');
+    const results = [];
+    for (const n of files) {
+      const lines = lookInside(n.text, words);
+      if (lines) results.push({ ...n, where: foundLine(lines) });
+    }
+    return { results, read: files.length, more: false, complete: true };
   }
 
   async recent(limit = 15) {
