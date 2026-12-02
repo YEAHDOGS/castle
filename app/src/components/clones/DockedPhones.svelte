@@ -1,6 +1,6 @@
 <!-- DockedPhones: the Android phones plugged into the box. For each: whether it answers,
      its battery and heat, whether its screen is on, and how long ago its screen came on, a
-     person touched it, and the box last heard from it.
+     person touched it (or Castle did, from afar), and the box last heard from it.
 
      The box reads all of it from the phone over its cable (castled/src/docked.rs); nothing
      here changes a phone. Screen opens PhoneScreen, which does: it shows the phone's screen
@@ -63,6 +63,9 @@
   }
 
   const reachedAgo = (phone) => (phone.reached ? Math.max(0, Math.round((Date.now() - phone.reached) / 1000)) : null);
+  // Castle's own record of its last use from afar (castled/src/docked/used.rs).
+  const usedAgo = (phone) => (phone.usedAt ? Math.max(0, Math.round((Date.now() - phone.usedAt) / 1000)) : null);
+  const used = (phone) => (phone.usedAt ? `${ago(usedAgo(phone))}${phone.usedHow ? `, ${phone.usedHow}` : ''}` : 'never');
   const onOff = (value) => (value == null ? 'unknown' : value ? 'on' : 'off');
 </script>
 
@@ -141,7 +144,12 @@
             {@render fact(phone.charging ? BatteryCharging : Battery, 'BATTERY', phone.battery == null ? 'unknown' : `${phone.battery}%${phone.charging ? ', charging' : ', not charging'}`, !phone.charging)}
             {@render fact(Sun, 'SCREEN CAME ON', ago(phone.screenOnAgo))}
             {@render fact(Moon, 'SCREEN WENT OFF', ago(phone.screenOffAgo))}
-            {@render fact(Hand, 'LAST TOUCHED BY A PERSON', ago(phone.touchedAgo))}
+            {#if phone.touchedByCastle}
+              {@render fact(Hand, 'LAST TOUCHED, BY CASTLE', ago(phone.touchedAgo))}
+            {:else}
+              {@render fact(Hand, 'LAST TOUCHED BY A PERSON', ago(phone.touchedAgo))}
+            {/if}
+            {@render fact(MonitorSmartphone, 'LAST USED FROM CASTLE', used(phone))}
             {@render fact(Cable, 'LAST ANSWERED THE BOX', ago(reachedAgo(phone)))}
             {@render fact(Thermometer, 'TEMPERATURE', phone.celsius == null ? 'unknown' : `${phone.celsius.toFixed(1)} °C`, phone.celsius >= HOT_CELSIUS)}
             {@render fact(Cable, 'PORT GIVES', phone.chargeMilliamps == null ? 'unknown' : `${phone.chargeMilliamps} mA`, slow)}

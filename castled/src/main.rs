@@ -140,6 +140,8 @@ struct AppState {
     stars: Mutex<BTreeSet<String>>,
     /// Each docked phone's saved tasks (docked/tasks.rs).
     docked_tasks: docked::tasks::Store,
+    /// When Castle last used each docked phone from afar (docked/used.rs).
+    docked_used: docked::used::Used,
     /// Set when the daemon was started with --clonewars, or when Clones was turned on later.
     clones: RwLock<Option<Arc<clones::Clones>>>,
     /// Set when the daemon was started with --arcade, or when Arcade was turned on later.
@@ -2750,8 +2752,15 @@ async fn clones_report(State(st): State<Shared>, headers: HeaderMap, body: axum:
 
 /// The Android phones plugged into the box. Not under /clones: it reads phones through
 /// adb and works on a box that has no clonewars folder.
-async fn docked_list() -> ApiResult<Json<docked::Docked>> {
-    tokio::task::spawn_blocking(docked::list).await.map(Json).map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "the phones could not be read".into()))
+async fn docked_list(State(st): State<Shared>) -> ApiResult<Json<docked::Docked>> {
+    tokio::task::spawn_blocking(move || {
+        let mut docked = docked::list();
+        st.docked_used.fill(&mut docked.phones);
+        docked
+    })
+    .await
+    .map(Json)
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "the phones could not be read".into()))
 }
 
 #[derive(Deserialize)]
@@ -2790,12 +2799,18 @@ async fn docked_words(Query(q): Query<SerialQuery>) -> ApiResult<Json<docked::Sc
 }
 
 /// A tap, swipe, key or text on a docked phone. What is typed is never recorded (checked_call).
-async fn docked_input(Json(b): Json<docked::InputBody>) -> ApiResult<Json<docked::Done>> {
-    tokio::task::spawn_blocking(move || docked::input(&b))
-        .await
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "the phone could not be reached".into()))?
-        .map(Json)
-        .map_err(docked_refused)
+async fn docked_input(State(st): State<Shared>, Json(b): Json<docked::InputBody>) -> ApiResult<Json<docked::Done>> {
+    tokio::task::spawn_blocking(move || {
+        let done = docked::input(&b);
+        if done.is_ok() {
+            st.docked_used.mark(&b.serial, docked::used::how(&b.action));
+        }
+        done
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "the phone could not be reached".into()))?
+    .map(Json)
+    .map_err(docked_refused)
 }
 
 async fn docked_tasks_call<F>(st: Shared, action: F) -> ApiResult<Json<docked::tasks::View>>
@@ -2820,11 +2835,17 @@ async fn docked_tasks_save(State(st): State<Shared>, Json(b): Json<docked::tasks
 }
 
 async fn docked_tasks_start(State(st): State<Shared>, Json(b): Json<SerialQuery>) -> ApiResult<Json<docked::tasks::View>> {
-    docked_tasks_call(st, move |store| docked::tasks::start(store, &b.serial)).await
+    let used = st.clone();
+    let view = docked_tasks_call(st, move |store| docked::tasks::start(store, &b.serial)).await?;
+    used.docked_used.mark(&view.serial, "tasks started");
+    Ok(view)
 }
 
 async fn docked_tasks_stop(State(st): State<Shared>, Json(b): Json<SerialQuery>) -> ApiResult<Json<docked::tasks::View>> {
-    docked_tasks_call(st, move |store| docked::tasks::stop(store, &b.serial)).await
+    let used = st.clone();
+    let view = docked_tasks_call(st, move |store| docked::tasks::stop(store, &b.serial)).await?;
+    used.docked_used.mark(&view.serial, "tasks stopped");
+    Ok(view)
 }
 
 async fn clones_list(State(st): State<Shared>) -> ApiResult<Json<Vec<serde_json::Value>>> {
@@ -4698,6 +4719,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         changes: changes::Changes::open(root.join(META_DIR).join("changes")),
         stars: Mutex::new(stars),
         docked_tasks: docked::tasks::Store::new(root.join(META_DIR).join("docked-tasks.json")),
+        docked_used: docked::used::Used::new(root.join(META_DIR).join("docked-used.json")),
         clones: RwLock::new(clones.map(|c| running_clones(c, addr.port()))),
         arcade: RwLock::new(arcade.map(Arc::new)),
         network: network::Network::new(),

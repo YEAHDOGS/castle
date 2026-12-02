@@ -53,6 +53,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 pub mod tasks;
+pub mod used;
 
 /// A phone that does not answer in this long is shown as not answering, not waited for.
 const ADB_TIMEOUT: Duration = Duration::from_secs(8);
@@ -111,6 +112,12 @@ pub struct Phone {
     pub bluetooth: Option<bool>,
     /// When it last answered this box, in milliseconds since 1970. 0 when it did not.
     pub reached: u64,
+    /// When Castle last used it from afar (a tap, typing, its tasks started), in milliseconds
+    /// since 1970, and what that was (docked/used.rs). None when Castle never has.
+    pub used_at: Option<u64>,
+    pub used_how: Option<String>,
+    /// Whether Android's last touch (`touched_ago`) was that use rather than a person.
+    pub touched_by_castle: Option<bool>,
 }
 
 #[derive(Serialize)]

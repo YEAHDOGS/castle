@@ -649,6 +649,7 @@ export class DemoClones {
       id: 'DEMO0PHONE01', name: 'Pixel 8a', state: 'ready', android: '16', battery: 87, charging: true, chargeMilliamps: 1500, celsius: 31.4,
       awake: true, screenLocked: false, screenWidth: DEMO_PHONE_W, screenHeight: DEMO_PHONE_H, screenOnAgo: 340, screenOffAgo: 4200,
       touchedAgo: 95, up: 3 * 24 * 3600, wifi: true, bluetooth: false, reached: Date.now(),
+      usedAt: Date.now() - 95_000, usedHow: 'tap', touchedByCastle: true,
     };
     return { available: true, reason: '', phones: [phone] };
   }
