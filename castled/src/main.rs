@@ -138,6 +138,8 @@ struct AppState {
     /// What changed in the watched folders, day by day (see changes.rs).
     changes: changes::Changes,
     stars: Mutex<BTreeSet<String>>,
+    /// Each docked phone's saved tasks (docked/tasks.rs).
+    docked_tasks: docked::tasks::Store,
     /// Set when the daemon was started with --clonewars, or when Clones was turned on later.
     clones: RwLock<Option<Arc<clones::Clones>>>,
     /// Set when the daemon was started with --arcade, or when Arcade was turned on later.
@@ -2796,6 +2798,35 @@ async fn docked_input(Json(b): Json<docked::InputBody>) -> ApiResult<Json<docked
         .map_err(docked_refused)
 }
 
+async fn docked_tasks_call<F>(st: Shared, action: F) -> ApiResult<Json<docked::tasks::View>>
+where
+    F: FnOnce(&docked::tasks::Store) -> Result<docked::tasks::View, docked::Refused> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || action(&st.docked_tasks))
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "the phone could not be reached".into()))?
+        .map(Json)
+        .map_err(docked_refused)
+}
+
+/// A docked phone's saved tasks, and whether they run on it now (docked/tasks.rs).
+async fn docked_tasks(State(st): State<Shared>, Query(q): Query<SerialQuery>) -> ApiResult<Json<docked::tasks::View>> {
+    docked_tasks_call(st, move |store| docked::tasks::show(store, &q.serial)).await
+}
+
+/// Saves a docked phone's tasks. The activity record keeps only how many (checked_call).
+async fn docked_tasks_save(State(st): State<Shared>, Json(b): Json<docked::tasks::SaveBody>) -> ApiResult<Json<docked::tasks::View>> {
+    docked_tasks_call(st, move |store| docked::tasks::save(store, b)).await
+}
+
+async fn docked_tasks_start(State(st): State<Shared>, Json(b): Json<SerialQuery>) -> ApiResult<Json<docked::tasks::View>> {
+    docked_tasks_call(st, move |store| docked::tasks::start(store, &b.serial)).await
+}
+
+async fn docked_tasks_stop(State(st): State<Shared>, Json(b): Json<SerialQuery>) -> ApiResult<Json<docked::tasks::View>> {
+    docked_tasks_call(st, move |store| docked::tasks::stop(store, &b.serial)).await
+}
+
 async fn clones_list(State(st): State<Shared>) -> ApiResult<Json<Vec<serde_json::Value>>> {
     clones_call(st, |c| Ok(c.list())).await
 }
@@ -3977,6 +4008,8 @@ fn recorded_detail(query: Option<&str>, body: &[u8]) -> String {
 fn recorded_for(path: &str, admin: bool, query: Option<&str>, body: &[u8]) -> String {
     if path == "/docked/input" {
         docked::recorded(body)
+    } else if path == "/docked/tasks/save" {
+        docked::tasks::recorded(body)
     } else if admin {
         recorded_detail(query, body)
     } else {
@@ -4422,6 +4455,10 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/docked/screen", get(docked_screen))
         .route("/docked/words", get(docked_words))
         .route("/docked/input", post(docked_input))
+        .route("/docked/tasks", get(docked_tasks))
+        .route("/docked/tasks/save", post(docked_tasks_save))
+        .route("/docked/tasks/start", post(docked_tasks_start))
+        .route("/docked/tasks/stop", post(docked_tasks_stop))
         .route("/deployments", get(deployments::list).with_state(state.deployments.clone()))
         .route("/deployments/item", get(deployments::item).with_state(state.deployments.clone()))
         .route("/deployments/catalog", get(deployments::catalog))
@@ -4660,6 +4697,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         downloads: download::Downloads::default(),
         changes: changes::Changes::open(root.join(META_DIR).join("changes")),
         stars: Mutex::new(stars),
+        docked_tasks: docked::tasks::Store::new(root.join(META_DIR).join("docked-tasks.json")),
         clones: RwLock::new(clones.map(|c| running_clones(c, addr.port()))),
         arcade: RwLock::new(arcade.map(Arc::new)),
         network: network::Network::new(),
@@ -5015,6 +5053,11 @@ mod tests {
             assert!(!said.contains("my-pin") && !said.contains("secret") && !said.contains("q=1"), "{said}");
         }
         assert!(!member_may_call("/docked/input") && !member_may_call("/docked/screen"), "phones are an admin's");
+        for path in ["/docked/tasks", "/docked/tasks/save", "/docked/tasks/start", "/docked/tasks/stop"] {
+            assert!(!member_may_call(path), "{path} is an admin's");
+        }
+        let saved = recorded_for("/docked/tasks/save", true, None, br#"{"serial":"ZY22ABCD","tasks":[{"name":"a","command":"input text secret1"}]}"#);
+        assert!(!saved.contains("secret1"), "a task's line never reaches the record");
         // Other calls keep what they acted on, as before.
         assert_eq!(recorded_for("/rename", true, None, br#"{"id":"a.txt","name":"b.txt"}"#), "id=a.txt name=b.txt");
     }

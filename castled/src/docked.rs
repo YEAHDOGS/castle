@@ -52,6 +52,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+pub mod tasks;
+
 /// A phone that does not answer in this long is shown as not answering, not waited for.
 const ADB_TIMEOUT: Duration = Duration::from_secs(8);
 /// After adb has finished printing, how long it may take to exit.
@@ -1092,7 +1094,7 @@ mod tests {
     /// A stand-in adb: a shell script that writes each call's arguments to calls.txt beside it
     /// and answers like adb would. Run through `sh`, found on Linux at /bin/sh and on Windows
     /// in Git for Windows; where there is none the test says so and passes.
-    fn fake_adb(name: &str) -> Option<(Adb, std::path::PathBuf)> {
+    pub(super) fn fake_adb(name: &str) -> Option<(Adb, std::path::PathBuf)> {
         let mut shells: Vec<std::path::PathBuf> = vec!["/bin/sh".into(), r"C:\Program Files\Git\usr\bin\sh.exe".into()];
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             shells.push(std::path::PathBuf::from(local).join(r"Programs\Git\usr\bin\sh.exe"));
@@ -1114,6 +1116,7 @@ case "$*" in
   devices*) printf 'List of devices attached\nFAKE0001\tdevice\nFAKE0002\tunauthorized\n\n' ;;
   *screencap*) printf '\211PNG\r\n\032\nfake' ;;
   *"wm size"*) printf 'Physical size: 720x1604\n' ;;
+  *"tail -n"*) printf 'running\n---castle---\n[castle] 10:00:00 Wake\n' ;;
 esac
 exit 0
 "#;
@@ -1123,7 +1126,7 @@ exit 0
         Some((Adb { program: shell.into(), lead: vec![path.into()] }, dir))
     }
 
-    fn calls(dir: &std::path::Path) -> Vec<Vec<String>> {
+    pub(super) fn calls(dir: &std::path::Path) -> Vec<Vec<String>> {
         let text = std::fs::read_to_string(dir.join("calls.txt")).unwrap_or_default().replace('\r', "");
         text.split("--end--\n").filter(|c| !c.is_empty()).map(|c| c.lines().map(str::to_string).collect()).collect()
     }
