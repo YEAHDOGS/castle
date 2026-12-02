@@ -444,15 +444,25 @@ export class DemoWallet {
     return url;
   }
 
-  async walletImportPreview(account, text) {
+  async walletImportPreview(account, text, mapping = null) {
     const lines = String(text).split(/\r?\n/).filter((l) => l.trim());
     if (/<OFX>/i.test(text)) return { format: 'ofx', columns: [], rows: [], guess: null, parsed: [], count: 0, problems: ['The demo does not read OFX files'], balance: null };
     const rows = lines.slice(0, 8).map((l) => l.split(','));
     const columns = rows[0] || [];
     const find = (re) => columns.findIndex((c) => re.test(c));
-    const guess = { headerRow: 0, date: find(/date/i), description: find(/desc|payee|name/i), amount: find(/amount/i), debit: find(/debit/i), credit: find(/credit/i), memo: find(/memo/i), dayFirst: false, negate: false };
-    const parsed = rows.slice(1).map((r) => ({ date: r[guess.date] || '', description: r[guess.description] || '', amount: Math.round(Number(r[guess.amount]) * 100) || 0 }));
-    return { format: 'csv', columns, rows: rows.slice(1), guess, parsed, count: Math.max(0, lines.length - 1), problems: [], balance: null };
+    const guess = mapping ? { ...mapping } : { headerRow: 0, date: find(/date/i), description: find(/desc|payee|name/i), amount: find(/amount/i), debit: find(/debit/i), credit: find(/credit/i), memo: find(/memo/i), dayFirst: false, negate: false };
+    const missing = guess.date < 0 ? 'choose the date column' : guess.description < 0 ? 'choose the description column' : guess.amount < 0 && guess.debit < 0 && guess.credit < 0 ? 'choose the amount column, or the debit and credit columns' : null;
+    const cents = (v) => Math.round(Number(v) * 100) || 0;
+    const amountOf = (r) => (guess.amount >= 0 ? cents(r[guess.amount]) : cents(r[guess.credit]) - cents(r[guess.debit])) * (guess.negate ? -1 : 1);
+    // 05/01/2026 as the box reads it: month first unless the person said day first.
+    const dateOf = (v = '') => {
+      const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(v.trim());
+      if (!m) return v;
+      const [month, day] = guess.dayFirst ? [m[2], m[1]] : [m[1], m[2]];
+      return `${m[3]}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
+    };
+    const parsed = missing ? [] : rows.slice(1).map((r) => ({ date: dateOf(r[guess.date]), description: r[guess.description] || '', amount: amountOf(r) }));
+    return { format: 'csv', columns, rows: rows.slice(1), guess, parsed, count: missing ? 0 : Math.max(0, lines.length - 1), problems: missing ? Math.max(0, lines.length - 1) : 0, missing, balance: null };
   }
 
   // ------------------------------------------------------------ writes (kept until a reload)

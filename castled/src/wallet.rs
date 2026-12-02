@@ -1081,6 +1081,8 @@ struct FileRead {
     sample: Vec<Vec<String>>,
     balance: Option<(NaiveDate, i64)>,
     problems: usize,
+    /// Why no row could be read with these columns (a column left unchosen), if so.
+    missing: Option<String>,
 }
 
 fn read_file(text: &str, mapping: Option<imports::Mapping>, debt: bool) -> ApiResult<FileRead> {
@@ -1089,12 +1091,16 @@ fn read_file(text: &str, mapping: Option<imports::Mapping>, debt: bool) -> ApiRe
     }
     if imports::is_ofx(text) {
         let ofx = imports::ofx(text);
-        return Ok(FileRead { format: "ofx", rows: ofx.rows, mapping: imports::Mapping::default(), columns: Vec::new(), sample: Vec::new(), balance: ofx.balance, problems: ofx.problems });
+        return Ok(FileRead { format: "ofx", rows: ofx.rows, mapping: imports::Mapping::default(), columns: Vec::new(), sample: Vec::new(), balance: ofx.balance, problems: ofx.problems, missing: None });
     }
     let records = imports::records(text);
     let guessed = mapping.is_none();
     let mut m = mapping.unwrap_or_else(|| imports::guess(&records));
-    let (mut rows, mut problems) = imports::csv_rows(&records, &m).unwrap_or((Vec::new(), records.len()));
+    let mut missing = None;
+    let (mut rows, mut problems) = imports::csv_rows(&records, &m).unwrap_or_else(|why| {
+        missing = Some(why);
+        (Vec::new(), records.len())
+    });
     // A card's export that writes purchases as positive numbers: flipped, as a guess the person sees.
     if guessed && debt && rows.len() >= 2 && rows.iter().filter(|r| r.amount > 0).count() * 10 > rows.len() * 6 {
         m.negate = true;
@@ -1105,7 +1111,7 @@ fn read_file(text: &str, mapping: Option<imports::Mapping>, debt: bool) -> ApiRe
     let columns: Vec<String> = (0..width).map(|i| header.and_then(|h| h.get(i)).filter(|c| !c.is_empty()).cloned().unwrap_or_else(|| format!("Column {}", i + 1))).collect();
     let start = usize::try_from(m.header_row + 1).unwrap_or(0);
     let sample = records.iter().skip(start).take(8).cloned().collect();
-    Ok(FileRead { format: "csv", rows, mapping: m, columns, sample, balance: None, problems })
+    Ok(FileRead { format: "csv", rows, mapping: m, columns, sample, balance: None, problems, missing })
 }
 
 fn row_view(r: &imports::Row) -> Value {
@@ -1135,7 +1141,7 @@ async fn import_preview(State(st): State<Shared>, Extension(who): Extension<Who>
         Ok(Json(json!({
             "format": read.format, "columns": read.columns, "rows": read.sample, "guess": read.mapping,
             "parsed": read.rows.iter().take(8).map(row_view).collect::<Vec<_>>(), "count": read.rows.len(), "new": fresh,
-            "problems": read.problems, "balance": read.balance.map(|(d, a)| json!({ "date": d.to_string(), "amount": a })),
+            "problems": read.problems, "missing": read.missing, "balance": read.balance.map(|(d, a)| json!({ "date": d.to_string(), "amount": a })),
         })))
     })
     .await

@@ -1,7 +1,8 @@
 <!-- ImportPanel: transactions from a file the person downloaded from their bank (CSV, OFX or
      QFX). Castle connects to no bank. The box reads the file and guesses which column is which;
-     the person sees the guess and the first rows, can correct any column, then imports.
-     Importing the same file twice adds nothing twice. -->
+     the person sees the guess and the first rows, can correct any column (the box reads the file
+     again with the correction, so the rows and the count shown are what will be imported), then
+     imports. Importing the same file twice adds nothing twice. -->
 <script>
   import { Upload, FileText } from '@lucide/svelte';
   import { store } from '../../lib/store.svelte.js';
@@ -28,8 +29,36 @@
   let busy = $state(false);
   let error = $state('');
   let input = $state(null);
+  let rereading = $state(false);
+  let asked = 0; // the newest re-read; an older answer arriving late is dropped
 
   const changed = $derived(!!preview?.guess && JSON.stringify(mapping) !== JSON.stringify(preview.guess));
+  // Lines the box could not read: a count from the box, a list from older demo data.
+  const problems = $derived(Array.isArray(preview?.problems) ? preview.problems : preview?.problems > 0 && !preview?.missing ? [`${preview.problems} ${preview.problems === 1 ? 'line' : 'lines'} could not be read and will be left out`] : []);
+
+  // A corrected column: the box reads the file again with it, a moment after the last change.
+  $effect(() => {
+    if (!changed || !text || preview?.format !== 'csv') return;
+    const want = { ...mapping };
+    const timer = setTimeout(() => reread(want), 350);
+    return () => clearTimeout(timer);
+  });
+
+  async function reread(want) {
+    const mine = ++asked;
+    rereading = true;
+    error = '';
+    try {
+      const next = await source.walletImportPreview(account.id, text, want);
+      if (mine !== asked) return;
+      preview = next;
+      mapping = next.guess ? { ...next.guess } : null;
+    } catch (err) {
+      if (mine === asked) error = err?.message || 'That file could not be read with those columns';
+    } finally {
+      if (mine === asked) rereading = false;
+    }
+  }
   const roleOf = (col) => ROLES.find(([role]) => mapping?.[role] === col)?.[1] || '';
 
   async function pick(e) {
@@ -80,7 +109,8 @@
       {preview.format === 'ofx' ? 'A bank file (OFX/QFX)' : 'A CSV file'} with {preview.count} {preview.count === 1 ? 'transaction' : 'transactions'}.
       {#if preview.balance}Its balance on {showDate(preview.balance.date)} was {money(preview.balance.amount)}: that is kept too.{/if}
     </p>
-    {#each preview.problems || [] as problem}<p class="mt-1 text-[12px] text-chiral">{problem}</p>{/each}
+    {#each problems as problem}<p class="mt-1 text-[12px] text-chiral">{problem}</p>{/each}
+    {#if preview.missing}<p class="mt-1 text-[12px] text-chiral">Nothing can be read yet: {preview.missing}.</p>{/if}
 
     {#if preview.format === 'csv' && mapping}
       <p class="micro mt-4 text-text-faint">WHICH COLUMN IS WHICH (CHANGE ANY THAT ARE WRONG)</p>
@@ -133,13 +163,13 @@
           </tbody>
         </table>
       </div>
-      <p class="mt-1 text-[11px] text-text-faint">Dates and amounts are worked out from your choices when you import.</p>
+      <p class="mt-1 text-[11px] text-text-faint">{rereading ? 'Reading the file again with your choices.' : 'Dates and amounts are worked out from your choices.'}</p>
     {/if}
 
     {#if error}<p class="mt-3 text-[13px] text-chiral" role="alert">{error}</p>{/if}
     <div class="mt-4 flex justify-end gap-2">
       <button class={BTN + ' h-11'} onclick={onclose}>CANCEL</button>
-      <button class={BTN_PRIMARY} onclick={go} disabled={busy || !preview.count}>{busy ? 'IMPORTING' : `IMPORT ${preview.count}`}</button>
+      <button class={BTN_PRIMARY} onclick={go} disabled={busy || rereading || !preview.count}>{busy ? 'IMPORTING' : `IMPORT ${preview.count}`}</button>
     </div>
   {:else if error}
     <p class="mt-3 text-[13px] text-chiral" role="alert">{error}</p>

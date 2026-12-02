@@ -1859,7 +1859,8 @@ export class HttpAdapter extends StorageAdapter {
   /** A fund or share a brokerage or retirement account holds; answers with the account as it is now. */
   async walletHoldingSave(holding) { return (await this.post('/wallet/holding/save', holding)).json(); }
   async walletHoldingDelete(id) { return (await this.post('/wallet/holding/delete', { id })).json(); }
-  async walletImportPreview(account, text) { return (await this.post('/wallet/import/preview', { account, text })).json(); }
+  /** What a bank file holds, read with `mapping` when the person corrected the columns, else with the box's guess. */
+  async walletImportPreview(account, text, mapping = null) { return (await this.post('/wallet/import/preview', { account, text, ...(mapping ? { mapping } : {}) })).json(); }
   async walletImport(account, text, mapping = null) { return (await this.post('/wallet/import', { account, text, mapping })).json(); }
   async walletCategory(id, category, all = false) { return (await this.post('/wallet/txn/category', { id, category, all })).json(); }
   async walletRules() { return (await this.call('/wallet/rules')).json(); }

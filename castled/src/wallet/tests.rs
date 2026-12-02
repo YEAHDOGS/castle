@@ -130,6 +130,27 @@ fn a_card_export_with_purchases_positive_is_guessed_flipped() {
 }
 
 #[test]
+fn a_corrected_column_is_read_as_given() {
+    // The guess takes "Amount"; the person says the money is in Out and In instead.
+    let csv = "Date,Description,Amount,Out,In
+05/01/2026,Corner Cafe,x,4.50,
+05/02/2026,Payroll,x,,1000.00
+";
+    let guessed = read_file(csv, None, false).unwrap();
+    assert_eq!(guessed.mapping.amount, 2);
+    assert!(guessed.rows.is_empty() && guessed.missing.is_none(), "the guess reads nothing: {} problems", guessed.problems);
+    let fixed = imports::Mapping { amount: -1, debit: 3, credit: 4, ..guessed.mapping.clone() };
+    let read = read_file(csv, Some(fixed.clone()), false).unwrap();
+    assert_eq!(read.mapping, fixed, "the correction comes back as it was sent");
+    assert_eq!(read.rows.iter().map(|r| r.amount).collect::<Vec<_>>(), [-450, 100000]);
+    // A column left unchosen says which.
+    let none = imports::Mapping { date: -1, ..fixed };
+    let read = read_file(csv, Some(none), false).unwrap();
+    assert!(read.rows.is_empty());
+    assert_eq!(read.missing.as_deref(), Some("choose the date column"));
+}
+
+#[test]
 fn only_pictures_and_pdfs_are_kept() {
     assert_eq!(sniff(b"\xFF\xD8\xFF\xE0rest"), Some("image/jpeg"));
     assert_eq!(sniff(b"%PDF-1.7\n"), Some("application/pdf"));
