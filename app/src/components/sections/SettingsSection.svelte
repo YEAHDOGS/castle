@@ -5,6 +5,7 @@
   import { untrack } from 'svelte';
   import { Check, Copy, Info, HardDrive, LoaderCircle } from '@lucide/svelte';
   import { ask } from '../../lib/ask.svelte.js';
+  import { connectAi, mcpAddress } from '../../lib/box.js';
   import { fmtSize } from '../../lib/format.js';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
@@ -34,6 +35,11 @@
   let oldPassword = $state('');
   let nextPassword = $state('');
   let changing = $state(false);
+  // Connect an AI: a session of this person's own for an AI assistant (castled/src/mcp.rs).
+  let aiName = $state('Claude');
+  let aiPassword = $state('');
+  let connectingAi = $state(false);
+  let aiKey = $state(null); // { name, key, address }: shown once, kept nowhere
   // Shared spaces (spaces.rs) and this person's share links.
   let spaces = $state([]);
   let links = $state([]);
@@ -159,6 +165,21 @@
       store.toast(err?.message || 'The password could not be changed');
     }
     changing = false;
+  }
+  async function connectAiNow(e) {
+    e.preventDefault();
+    if (connectingAi) return;
+    if (SHOWCASE || store.isDemo || !store.boxUrl) return refused();
+    connectingAi = true;
+    try {
+      const name = aiName.trim() || 'AI';
+      const key = await connectAi(store.boxUrl, shell.me?.name || '', aiPassword, name);
+      aiKey = { name, key, address: mcpAddress(store.boxUrl) };
+      aiPassword = '';
+    } catch (err) {
+      store.toast(err?.message || 'The AI could not be connected');
+    }
+    connectingAi = false;
   }
   const current = $derived(SETTING_GROUPS.find((g) => g.id === group));
   const rows = $derived(SETTINGS.filter((s) => s.group === group && (shell.isAdmin || s.where === 'device')));
@@ -400,6 +421,30 @@
           <button type="submit" disabled={changing || nextPassword.length < 8} class="micro expo t-hover h-10 border border-chiral/60 px-4 font-bold text-chiral hover:bg-chiral hover:text-black disabled:opacity-40">{changing ? 'SAVING' : 'SAVE'}</button>
         </form>
       </section>
+      {#if shell.me?.hasPassword}
+        <section class="glass mb-4 p-5" aria-label="Connect an AI">
+          <h2 class="text-[15px] font-bold text-white">Connect an AI</h2>
+          <p class="mt-1 text-[13px] leading-relaxed text-text-dim">
+            Lets an AI assistant read Castle with your rights: your folders, your calendar{shell.isAdmin ? ", the box's drives and its health" : ''}. It cannot change anything. It gets a key of its own, which you can end any time under Security, like a device.
+          </p>
+          {#if aiKey}
+            <p class="micro mt-4 text-text-faint">ADDRESS</p>
+            {@render command(aiKey.address)}
+            <p class="micro mt-3 text-text-faint">KEY FOR {aiKey.name.toUpperCase()} · SHOWN ONCE, COPY IT NOW</p>
+            {@render command(`Bearer ${aiKey.key}`)}
+            <p class="micro mt-3 text-text-faint">FOR CLAUDE CODE, ONE LINE</p>
+            {@render command(`claude mcp add --transport http castle ${aiKey.address} --header "Authorization: Bearer ${aiKey.key}"`)}
+            <p class="mt-3 text-[13px] text-text-dim">Other assistants: add an MCP server over HTTP with that address, and send the key as the Authorization header.</p>
+            <button type="button" onclick={() => (aiKey = null)} class="micro expo t-hover mt-3 h-9 border border-hairline px-4 font-bold text-text-dim hover:text-white">DONE</button>
+          {:else}
+            <form class="mt-3 grid gap-2 sm:grid-cols-[1fr_1fr_auto]" onsubmit={connectAiNow}>
+              <input bind:value={aiName} maxlength="40" placeholder="Which AI (e.g. Claude)" aria-label="Which AI" class="expo h-10 border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
+              <input bind:value={aiPassword} type="password" placeholder="Your password" autocomplete="current-password" aria-label="Your password" class="expo h-10 border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
+              <button type="submit" disabled={connectingAi || !aiPassword} class="micro expo t-hover h-10 border border-chiral/60 px-4 font-bold text-chiral hover:bg-chiral hover:text-black disabled:opacity-40">{connectingAi ? 'CONNECTING' : 'CONNECT'}</button>
+            </form>
+          {/if}
+        </section>
+      {/if}
     {/if}
     {#if !shell.isAdmin && group === 'people'}
       <!-- a member's Settings: their account (above) and this device's look; nothing of the box's -->

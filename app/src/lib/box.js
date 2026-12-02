@@ -139,12 +139,37 @@ async function signIn(url, token) {
  */
 export async function signInPerson(rawUrl, name, password) {
   const url = cleanBoxUrl(rawUrl);
+  const session = await requestSession(url, name, password, deviceName());
+  const box = { url, session };
+  const adapter = new HttpAdapter(box);
+  writeBox(box);
+  adapter.guarded = true;
+  return adapter;
+}
+
+/** The MCP door on a box, for an AI assistant (castled/src/mcp.rs). */
+export function mcpAddress(url) {
+  return cleanBoxUrl(url) + API_BASE + '/mcp';
+}
+
+/**
+ * A session of the person's own for an AI assistant, named so it can be told apart and
+ * ended under Security like any device. It is handed back, never kept on this device.
+ * Throws with a message fit to show.
+ */
+export async function connectAi(rawUrl, name, password, aiName) {
+  const label = (aiName || '').trim() || 'AI';
+  return requestSession(cleanBoxUrl(rawUrl), name, password, `AI: ${label}`.slice(0, 60));
+}
+
+/** Signs `name` in on the box at `url` for `device`; resolves to the new session. */
+async function requestSession(url, name, password, device) {
   let res;
   try {
     res = await fetch(url + API_BASE + '/session/signin', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: (name || '').trim(), password: password || '', device: deviceName() }),
+      body: JSON.stringify({ name: (name || '').trim(), password: password || '', device }),
       cache: 'no-store',
     });
   } catch {
@@ -160,11 +185,7 @@ export async function signInPerson(rawUrl, name, password) {
     throw new Error(message.charAt(0).toUpperCase() + message.slice(1));
   }
   const { session } = await res.json();
-  const box = { url, session };
-  const adapter = new HttpAdapter(box);
-  writeBox(box);
-  adapter.guarded = true;
-  return adapter;
+  return session;
 }
 
 /**
