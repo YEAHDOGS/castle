@@ -64,6 +64,14 @@ A way to make data yours again
   • Global Ledger Overwatch                      • No Root System File Permissions
 ---
 
+## Finding the running box
+
+For this workstation's verified machine addresses and SSH procedure, read
+`.castle-local/connection.md` (private, git-ignored). Check that inventory before asking
+where the box is. The deployment service and firewall model are documented in
+`os/tools/castle/box/README.md`. A failed LAN web scan does not establish that a box is offline:
+a tunnel-only box can answer SSH and Tailscale while refusing the local web port.
+
 ## Layout
 
 Five folders at the top. The box daemon is its own program, a server the app talks to, so it has its own

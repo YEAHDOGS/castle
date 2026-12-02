@@ -208,3 +208,6 @@ site-dist/
 
 # Python leaves compiled caches beside the castle library when it is imported by hand.
 __pycache__/
+
+# Private machine connection inventory (no credentials).
+.castle-local/

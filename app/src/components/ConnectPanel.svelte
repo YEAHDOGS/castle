@@ -15,7 +15,7 @@
   let { down = false } = $props();
 
   const CHECK_EVERY_MS = 15000;
-  const NOT_ANSWERING = 'Not answering. If it is at home and you are not, check that your tunnel (Tailscale) is on.';
+  const NOT_ANSWERING = 'Not answering at the saved address. A Tailscale address needs Tailscale connected on this device, even on your home Wi-Fi.';
 
   let boxes = $state(knownBoxes());
   // url -> 'checking' | 'up' | 'down'
@@ -255,7 +255,7 @@
       {/each}
       {#if scan.done && !scan.found.length}
         <p class="text-[13px] leading-relaxed text-text-dim">
-          No Castle answered on this network. A box set up the safe way listens only on its own computer and is reached through a tunnel, so a look around cannot find it: connect with its address.
+          No Castle answered on the local web port. This does not mean your Castle is offline. A Castle available only through Tailscale will not appear in this scan. Enable Tailscale and use its saved HTTPS address. The scan checks common home-network ranges, not every network.
         </p>
       {/if}
     </div>

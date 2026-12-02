@@ -114,6 +114,7 @@
     if (!groups.some((g) => g.id === group)) group = groups[0]?.id || 'look';
   });
   let boxValues = $state(defaultsFor('box'));
+  let localNetwork = $state(null);
   let info = $state(null); // facts the box reports about itself
   let copied = $state('');
   let storage = $state(null); // where the vault is and could be (box.storagePlaces)
@@ -264,8 +265,10 @@
   async function load(from) {
     boxValues = defaultsFor('box');
     info = null;
+    localNetwork = null;
     storage = null;
     if (!from) return;
+    from.network?.().then((reading) => from === source && (localNetwork = reading.local)).catch(() => {});
     // Older boxes do not know about places; the rest of Settings still loads.
     from.storagePlaces?.().then((places) => from === source && (storage = places)).catch(() => {});
     try {
@@ -451,11 +454,19 @@
     {:else if group === 'connections'}
       <section class="glass mb-4 p-5">
         <h2 class="text-[15px] font-bold text-white">Where the box answers</h2>
+        {#if store.boxUrl}
+          <p class="mt-2 text-[13px] text-text-dim">Connected address</p>
+          <p class="mt-1 break-all text-[14px] text-white">{store.boxUrl}</p>
+          <button class="mt-2 text-[13px] text-bridge underline" onclick={() => copy(store.boxUrl)}>{copied === store.boxUrl ? 'Copied' : 'Copy address'}</button>
+        {/if}
+        {#if localNetwork?.address}
+          <p class="mt-3 text-[13px] text-text-dim">Home-network IP: <span class="text-white">{localNetwork.address}</span> · {localNetwork.adapter}</p>
+        {/if}
         {#if info}
           <p class="mt-2 text-[13px] leading-relaxed text-text-dim">
             {#if info.loopback}
-              On <span class="text-white">{info.listen}</span>, which is this machine only. Nothing else on your network or the internet can reach it.
-              To use it from your phone or away from home, add one of the private links below.
+              Castle listens on <span class="text-white">{info.listen}</span> inside the box. Direct home-network access to this port is off, so the local scan cannot find it.
+              A configured tunnel can still reach Castle. Tailscale addresses require Tailscale on your phone, including at home.
             {:else}
               On <span class="text-white">{info.listen}</span>, which other machines on the network can reach, without encryption. Use it only on a network you trust.
             {/if}
