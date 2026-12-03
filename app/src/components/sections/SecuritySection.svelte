@@ -1,13 +1,14 @@
 <!-- SecuritySection: Castle Security. What protects the box and what does not yet, the
      tamper-evident record of everything that changed, who holds the key, read-only audits of
      the box itself, Machines (what was installed and changed on the box and every PC that
-     reports to it: when, where, how and why), and Presence: radar nodes that say which rooms have someone in
+     reports to it: when, where, how and why), the Global log (the box's own starts, shutdowns,
+     power cuts, network, updates and sign-ins), and Presence: radar nodes that say which rooms have someone in
      them, with no camera. Protections that are not built are listed as such. -->
 <script>
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
   import { ask } from '../../lib/ask.svelte.js';
-  import { ShieldCheck, ScrollText, KeyRound, ScanSearch, Hammer, Check, TriangleAlert, Minus, CircleHelp, RefreshCw, Play, Link2, Radar, MonitorSmartphone, LogOut, History, Footprints, MonitorCog } from '@lucide/svelte';
+  import { ShieldCheck, ScrollText, KeyRound, ScanSearch, Hammer, Check, TriangleAlert, Minus, CircleHelp, RefreshCw, Play, Link2, Radar, MonitorSmartphone, LogOut, History, Footprints, MonitorCog, Globe } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { itemIn, viewIn } from '../../lib/motion.js';
@@ -16,11 +17,13 @@
   import Notice from '../Notice.svelte';
   import PresenceView from '../security/PresenceView.svelte';
   import AccessLogView from '../security/AccessLogView.svelte';
+  import GlobalLogView from '../security/GlobalLogView.svelte';
   import MachinesView from '../security/MachinesView.svelte';
 
   const ADMIN = 'Admin';
   const VIEWS = [
     { id: 'overview', label: 'Overview', icon: ShieldCheck },
+    { id: 'global', label: 'Global log', icon: Globe },
     { id: 'activity', label: 'Activity record', icon: ScrollText },
     { id: 'changes', label: 'What changed', icon: History },
     { id: 'access', label: 'Access', icon: KeyRound },
@@ -520,6 +523,8 @@
             Audits only read; none changes the box. They list what is there and do not judge it: an unfamiliar entry is a prompt to look,
             not a verdict. They began as the Phoenix project's system listings, rewritten in bash for a Linux box.
           </p>
+        {:else if view === 'global'}
+          <GlobalLogView {source} />
         {:else if view === 'log'}
           <AccessLogView {source} />
         {:else if view === 'machines'}

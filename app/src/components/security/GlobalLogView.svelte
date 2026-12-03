@@ -1,0 +1,214 @@
+<!-- GlobalLogView: Security > Global log. What happened to the box itself (castled/src/global.rs):
+     every start, clean shutdown and power cut (worked out from the system journal, so the
+     times nothing was running are in it too), Castle starting and stopping, the wired network
+     going and coming back, the 06:20 update window, and sign-ins to the box. Newest first,
+     with the time the box was off shown between its last record and its next start. -->
+<script>
+  import { untrack } from 'svelte';
+  import { fly } from 'svelte/transition';
+  import { RefreshCw, Link2, Power, PlugZap, Wifi, WifiOff, LogIn, Package, Castle as CastleIcon } from '@lucide/svelte';
+  import { store } from '../../lib/store.svelte.js';
+  import { viewIn } from '../../lib/motion.js';
+
+  let { source } = $props();
+
+  const REFRESH_MS = 15_000;
+  const LIMIT = 1000;
+  const MONTH_MS = 30 * 86_400_000;
+  const GROUPS = [
+    { id: '', label: 'Everything' },
+    { id: 'box', label: 'Box' },
+    { id: 'castle', label: 'Castle' },
+    { id: 'network', label: 'Network' },
+    { id: 'update', label: 'Updates' },
+    { id: 'signin', label: 'Sign-ins' },
+  ];
+  const LABELS = {
+    'box.started': 'Box started',
+    'box.shutdown': 'Clean shutdown',
+    'box.power-lost': 'Went down without shutting down',
+    'castle.started': 'Castle started',
+    'castle.stopping': 'Castle stopped',
+    'network.lost': 'Network lost',
+    'network.back': 'Network back',
+    'network.reconnect': 'Reconnecting',
+    'network.bounce': 'Network port reset',
+    'network.tailscale': 'Tailscale',
+    'update.ok': 'Update window',
+    'update.failed': 'Update failed',
+    'update.rolled-back': 'Update rolled back',
+    'update.offline': 'Update skipped, no internet',
+    'update.restart': 'Update restarted the box',
+    'signin.ssh': 'SSH sign-in',
+    'signin.sudo': 'sudo',
+    'signin.su': 'su',
+    'signin.console': 'Console sign-in',
+    'signin.desktop': 'Desktop sign-in',
+  };
+  const ICONS = { box: Power, castle: CastleIcon, update: Package, signin: LogIn };
+  const TONES = { alert: 'text-red-400', notice: 'text-live', warn: 'text-chiral', info: 'text-text-dim' };
+  const DOTS = { alert: 'bg-red-400', notice: 'bg-[var(--color-live)]', warn: 'bg-[var(--color-chiral)]', info: 'bg-white/30' };
+
+  let group = $state('');
+  let data = $state(null);
+  let problem = $state('');
+  let loading = $state(false);
+  let verdict = $state(null);
+  let verifying = $state(false);
+
+  const entries = $derived(data?.entries || []);
+  const clock = (ms) => new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const day = (ms) => new Date(ms).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
+  const when = (ms) => new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  function span(ms) {
+    const minutes = Math.round(ms / 60_000);
+    if (minutes < 1) return `${Math.max(1, Math.round(ms / 1000))} seconds`;
+    const d = Math.floor(minutes / 1440), h = Math.floor(minutes / 60) % 24, m = minutes % 60;
+    const part = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+    if (d) return [part(d, 'day'), h && part(h, 'hour')].filter(Boolean).join(' ');
+    if (h) return [part(h, 'hour'), m && part(m, 'minute')].filter(Boolean).join(' ');
+    return part(m, 'minute');
+  }
+  function label(e) {
+    if (LABELS[e.action]) return LABELS[e.action];
+    if (e.action.endsWith('.refused')) return `${LABELS[e.action.slice(0, -8)] || e.action.slice(0, -8)} refused`;
+    return e.action;
+  }
+  function iconOf(e) {
+    if (e.action === 'box.power-lost') return PlugZap;
+    if (e.group === 'network') return e.action === 'network.lost' ? WifiOff : Wifi;
+    return ICONS[e.group] || Power;
+  }
+
+  // The most recent ending of the box, and how often it lost power or its network lately.
+  const ended = $derived(entries.find((e) => e.action === 'box.power-lost' || e.action === 'box.shutdown'));
+  const restarted = $derived(ended ? entries.find((e) => e.action === 'box.started' && e.at > ended.at) : null);
+  const recent = $derived(entries.filter((e) => Date.now() - e.at < MONTH_MS));
+  const powerCuts = $derived(recent.filter((e) => e.action === 'box.power-lost').length);
+  const drops = $derived(recent.filter((e) => e.action === 'network.lost').length);
+
+  /** The timeline: days, and between a box's end and its next start, how long it was off. */
+  const rows = $derived.by(() => {
+    const out = [];
+    let lastDay = '';
+    entries.forEach((e, i) => {
+      const d = day(e.at);
+      if (d !== lastDay) {
+        out.push({ kind: 'day', key: `day-${d}`, text: d });
+        lastDay = d;
+      }
+      out.push({ kind: 'entry', key: `e-${e.seq}`, e });
+      const older = entries[i + 1];
+      if (e.action === 'box.started' && older && (older.action === 'box.power-lost' || older.action === 'box.shutdown')) {
+        out.push({ kind: 'off', key: `off-${e.seq}`, ms: e.at - older.at, cut: older.action === 'box.power-lost' });
+      }
+    });
+    return out;
+  });
+
+  async function load(from, which) {
+    if (!from?.globalLog) return;
+    loading = true;
+    try {
+      data = await from.globalLog({ limit: LIMIT, group: which });
+      problem = '';
+    } catch (err) {
+      problem = err?.message || 'The global log could not be read';
+    } finally {
+      loading = false;
+    }
+  }
+  async function verifyNow() {
+    verifying = true;
+    try {
+      verdict = await source.globalVerify();
+      store.toast(verdict.intact ? `Global log intact: ${verdict.entries} entries` : `Global log broken at entry ${verdict.brokenAt}`);
+    } catch (err) {
+      store.toast(err?.message || 'Could not check the global log');
+    } finally {
+      verifying = false;
+    }
+  }
+  $effect(() => {
+    const from = source;
+    const which = group;
+    untrack(() => load(from, which));
+    const timer = setInterval(() => load(from, which), REFRESH_MS);
+    return () => clearInterval(timer);
+  });
+</script>
+
+{#snippet stat(label, value, tone, hint)}
+  <div class="glass min-w-0 p-4">
+    <p class="micro truncate text-text-faint">{label}</p>
+    <p class="mt-2 truncate text-[22px] font-black leading-tight sm:text-[26px] {tone}">{value}</p>
+    {#if hint}<p class="micro mt-1.5 truncate text-text-faint">{hint}</p>{/if}
+  </div>
+{/snippet}
+
+<div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
+  {@render stat('BOX UP SINCE', data?.bootedAt ? when(data.bootedAt) : '—', 'text-white', data?.bootedAt ? `for ${span(Date.now() - data.bootedAt)}` : 'not known on this box')}
+  {@render stat(
+    'LAST TIME IT WENT DOWN',
+    ended ? (ended.action === 'box.power-lost' ? 'Power cut' : 'Clean shutdown') : 'Not on record',
+    ended?.action === 'box.power-lost' ? 'text-red-400' : 'text-white',
+    ended ? `${when(ended.at)}${restarted ? ` · off ${span(restarted.at - ended.at)}` : ''}` : '',
+  )}
+  {@render stat('POWER CUTS · 30 D', String(powerCuts), powerCuts ? 'text-red-400' : 'text-white', 'went down without shutting down')}
+  {@render stat('NETWORK LOST · 30 D', String(drops), drops ? 'text-chiral' : 'text-white', 'the cable or the router went away')}
+</div>
+
+<div class="glass mt-3 p-4">
+  <div class="flex flex-wrap items-center gap-2">
+    {#each GROUPS as g (g.id)}
+      <button
+        class="expo t-hover micro h-9 border px-3 {group === g.id ? 'border-chiral/60 text-white' : 'border-hairline text-text-dim hover:text-white'}"
+        aria-pressed={group === g.id}
+        onclick={() => (group = g.id)}>{g.label.toUpperCase()}</button
+      >
+    {/each}
+    <span class="flex-1"></span>
+    <button class="expo t-hover micro flex h-9 items-center gap-2 border border-hairline px-3 text-text-dim hover:text-white" onclick={() => load(source, group)} disabled={loading}>
+      <RefreshCw class="h-3.5 w-3.5 {loading ? 'animate-spin' : ''}" />REFRESH
+    </button>
+    <button class="expo t-hover micro flex h-9 items-center gap-2 border border-hairline px-3 text-text-dim hover:text-white" onclick={verifyNow} disabled={verifying}>
+      <Link2 class="h-3.5 w-3.5" />{verifying ? 'CHECKING' : 'CHECK THE CHAIN'}
+    </button>
+  </div>
+  {#if verdict}
+    <p class="micro mt-2 {verdict.intact ? 'text-live' : 'text-red-400'}">
+      {verdict.intact ? `INTACT · ${verdict.entries} ENTRIES · HEAD ${verdict.head.slice(0, 12)}` : `BROKEN AT ENTRY ${verdict.brokenAt}`}
+    </p>
+  {/if}
+</div>
+
+{#if problem && !data}
+  <p class="glass mt-3 p-4 text-[13px] text-chiral">{problem}</p>
+{:else if !data}
+  <p class="glass mt-3 p-4 text-[13px] text-text-dim">Reading.</p>
+{:else if !entries.length}
+  <p class="glass mt-3 p-4 text-[13px] text-text-dim">Nothing yet. The box reads its journal a few seconds after Castle starts, then every minute.</p>
+{:else}
+  <ol class="glass mt-3 p-2 sm:p-4" in:fly={viewIn()}>
+    {#each rows as row (row.key)}
+      {#if row.kind === 'day'}
+        <li class="micro px-2 pb-1 pt-4 text-text-faint first:pt-1">{row.text.toUpperCase()}</li>
+      {:else if row.kind === 'off'}
+        <li class="my-1 flex items-center gap-3 border-y border-dashed border-hairline px-2 py-2">
+          <span class="micro {row.cut ? 'text-red-400' : 'text-text-faint'}">OFF {span(row.ms).toUpperCase()}</span>
+          <span class="text-[12px] text-text-faint">{row.cut ? 'no power or frozen: nothing ran' : 'shut down: nothing ran'}</span>
+        </li>
+      {:else}
+        {@const Icon = iconOf(row.e)}
+        <li class="grid grid-cols-[4.5rem_1rem_1fr] items-start gap-2 border-b border-hairline-faint px-2 py-2 last:border-0 sm:grid-cols-[6rem_1rem_14rem_1fr] sm:gap-3">
+          <span class="pt-0.5 font-mono text-[12px] tabular-nums text-text-dim">{clock(row.e.at)}</span>
+          <span class="mt-1.5 inline-block h-2 w-2 {DOTS[row.e.level] || DOTS.info}" title={row.e.level}></span>
+          <span class="flex min-w-0 items-center gap-2 text-[13px] {row.e.action === 'box.shutdown' ? 'text-white' : TONES[row.e.level] || TONES.info}">
+            <Icon class="h-3.5 w-3.5 shrink-0" /><span class="truncate">{label(row.e)}</span>
+          </span>
+          <span class="col-span-3 min-w-0 break-words text-[13px] text-white/80 sm:col-span-1">{row.e.detail}</span>
+        </li>
+      {/if}
+    {/each}
+  </ol>
+{/if}

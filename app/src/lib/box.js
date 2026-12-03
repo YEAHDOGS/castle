@@ -1247,6 +1247,17 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/security/verify', { method: 'POST' })).json();
   }
 
+  /** Security > Global log: the box's own story (starts, shutdowns, power cuts, network, updates, sign-ins). */
+  async globalLog({ limit = 1000, group = '' } = {}) {
+    const query = new URLSearchParams({ limit: String(limit) });
+    if (group) query.set('group', group);
+    return (await this.call(`/security/global?${query}`)).json();
+  }
+
+  async globalVerify() {
+    return (await this.call('/security/global/verify', { method: 'POST' })).json();
+  }
+
   /**
    * Replaces the box token. Every other device is signed out; this one keeps its session.
    * A box without sessions is kept with its new token, as before. Returns the new token, to

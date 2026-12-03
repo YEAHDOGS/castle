@@ -46,7 +46,7 @@ const READS = new Set([
   'network', 'networkProvider', 'deviceLinkTest', 'sites', 'siteRequests', 'system', 'settings', 'boxInfo', 'storagePlaces',
   'hostInventory', 'hostInventoryReport', 'hostConsole', 'hostActivity', 'hostActivityWriters',
   'security', 'securityLog', 'securityVerify', 'securityAudits', 'record', 'sessions', 'changes',
-  'accessLog', 'accessSummary', 'accessVerify', 'boxLogins', 'watch', 'watchEvents', 'watchVerify',
+  'accessLog', 'accessSummary', 'accessVerify', 'boxLogins', 'watch', 'watchEvents', 'watchVerify', 'globalLog', 'globalVerify',
   // Presence (radar nodes)
   'presence',
   // Contacts and Comms (exporting a .vcf is a download of a real file, so it is refused)

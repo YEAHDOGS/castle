@@ -1092,7 +1092,7 @@ const HISTORY_LINES: usize = 50;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const COMMAND_POLL: Duration = Duration::from_millis(50);
 /// The programs whose journal lines are about signing in.
-const LOGIN_SOURCES: [&str; 9] = ["sshd", "sshd-session", "sudo", "su", "login", "systemd-logind", "sddm-helper", "lightdm", "gdm-password]"];
+pub(crate) const LOGIN_SOURCES: [&str; 9] = ["sshd", "sshd-session", "sudo", "su", "login", "systemd-logind", "sddm-helper", "lightdm", "gdm-password]"];
 const NO_JOURNAL: &str = "The castle account cannot read the system journal. On the box run: sudo usermod -aG systemd-journal castle, then restart castled.";
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1123,7 +1123,7 @@ pub struct Logins {
     pub history: Vec<String>,
 }
 
-fn quiet(program: &str) -> Command {
+pub(crate) fn quiet(program: &str) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
@@ -1135,7 +1135,7 @@ fn quiet(program: &str) -> Command {
 }
 
 /// Runs a command that only reads, stopping it after COMMAND_TIMEOUT. (stdout, stderr).
-fn run_bounded(mut cmd: Command) -> Result<(String, String), String> {
+pub(crate) fn run_bounded(mut cmd: Command) -> Result<(String, String), String> {
     let mut child = cmd.spawn().map_err(|_| "not installed".to_string())?;
     let mut out = child.stdout.take().ok_or("no output")?;
     let mut err = child.stderr.take().ok_or("no output")?;
@@ -1199,7 +1199,7 @@ fn box_logins(days: u64) -> Logins {
 }
 
 /// One journal line (JSON) as a sign-in, when it is one.
-fn journal_login(line: &str) -> Option<Login> {
+pub(crate) fn journal_login(line: &str) -> Option<Login> {
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
     let message = match value.get("MESSAGE")? {
         serde_json::Value::String(text) => text.clone(),

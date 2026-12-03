@@ -31,6 +31,7 @@ mod dns;
 mod docked;
 mod download;
 mod drives;
+mod global;
 mod host;
 mod inside;
 mod inventory;
@@ -129,6 +130,9 @@ struct AppState {
     security: security::Security,
     /// Every call the box answers, kept by day (see access.rs).
     access: Arc<access::Access>,
+    /// What happened to the box itself: starts, shutdowns, power cuts, network, updates,
+    /// sign-ins (see global.rs). Also tells watching apps when the box goes.
+    global: Arc<global::Global>,
     /// One per signed-in device (see sessions.rs).
     sessions: sessions::Sessions,
     /// The people on this box and their passwords (see people.rs).
@@ -3411,6 +3415,81 @@ async fn security_verify(State(st): State<Shared>) -> ApiResult<Json<security::V
 }
 
 #[derive(Deserialize, Default)]
+struct GlobalQuery {
+    limit: Option<usize>,
+    /// box, castle, network, update or signin.
+    group: Option<String>,
+}
+
+/// Security > Global log: the box's own story, newest first.
+async fn global_list(State(st): State<Shared>, Query(q): Query<GlobalQuery>) -> ApiResult<Json<serde_json::Value>> {
+    let limit = q.limit.unwrap_or(500).clamp(1, 5000);
+    security_call(st, move |st| {
+        let hello = st.global.hello();
+        Ok(serde_json::json!({ "entries": st.global.entries(limit, q.group.as_deref()), "boot": hello.boot, "bootedAt": hello.booted_at, "castleStartedAt": hello.castle_started_at }))
+    })
+    .await
+}
+
+async fn global_verify(State(st): State<Shared>) -> ApiResult<Json<security::Verdict>> {
+    security_call(st, |st| Ok(st.global.verify())).await
+}
+
+/// `/alerts`: a stream (text/event-stream) that stays open while an app watches the box.
+/// It opens with `hello` (this boot, when it began, the latest box and Castle entries), then
+/// sends every new global log entry as `entry`, a `ping` every STREAM_PING so a dead line is
+/// noticed, and `stopping` just before Castle goes, after which it ends.
+async fn alerts_stream(State(st): State<Shared>) -> Response {
+    let (entries, stopping) = st.global.subscribe();
+    let hello = sse("hello", &serde_json::to_value(st.global.hello()).unwrap_or_default());
+    enum Step {
+        Start,
+        Live,
+        Done,
+    }
+    let state = (Step::Start, entries, stopping, hello);
+    let stream = futures_util::stream::unfold(state, |(step, mut entries, mut stopping, hello)| async move {
+        match step {
+            Step::Done => None,
+            Step::Start => Some((hello.clone(), (Step::Live, entries, stopping, hello))),
+            Step::Live => {
+                enum Got {
+                    Chunk(axum::body::Bytes),
+                    Stop,
+                    End,
+                }
+                let got = tokio::select! {
+                    got = entries.recv() => match got {
+                        Ok(entry) => Got::Chunk(sse("entry", &serde_json::to_value(entry).unwrap_or_default())),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Got::Chunk(sse("ping", &serde_json::json!({ "missed": true }))),
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => Got::End,
+                    },
+                    _ = async { let _ = stopping.wait_for(|going| *going).await; } => Got::Stop,
+                    _ = tokio::time::sleep(global::STREAM_PING) => Got::Chunk(sse("ping", &serde_json::json!({}))),
+                };
+                match got {
+                    Got::Chunk(chunk) => Some((chunk, (Step::Live, entries, stopping, hello))),
+                    Got::Stop => Some((sse("stopping", &serde_json::json!({})), (Step::Done, entries, stopping, hello))),
+                    Got::End => None,
+                }
+            }
+        }
+    })
+    .map(Ok::<_, std::convert::Infallible>);
+    let mut res = Response::new(Body::from_stream(stream));
+    let headers = res.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // Proxies (tailscale serve) must pass each line on as it comes.
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    res
+}
+
+fn sse(event: &str, data: &serde_json::Value) -> axum::body::Bytes {
+    axum::body::Bytes::from(format!("event: {event}\ndata: {data}\n\n"))
+}
+
+#[derive(Deserialize, Default)]
 struct RotateBody {
     /// The box token in use now, from a device signed in with a session.
     #[serde(default)]
@@ -4694,6 +4773,9 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/security/access/export", get(access::export).with_state(state.access.clone()))
         .route("/security/access/verify", post(access::verify).with_state(state.access.clone()))
         .route("/security/logins", get(access::logins))
+        .route("/security/global", get(global_list))
+        .route("/security/global/verify", post(global_verify))
+        .route("/alerts", get(alerts_stream))
         .route("/presence", get(presence_overview))
         .route("/presence/node/add", post(presence_node_add))
         .route("/presence/node/update", post(presence_node_update))
@@ -4845,6 +4927,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let security = security::Security::new(root.join(META_DIR).join("security"))?;
     let access = Arc::new(access::Access::open(root.join(META_DIR).join("security").join("access"))?);
+    let global = Arc::new(global::Global::open(root.join(META_DIR).join("security"))?);
     security.record("box.start", &format!("castled {} on {addr}", env!("CARGO_PKG_VERSION")));
     let folder_rules = Arc::new(rules::Rules::open(cfg.folder_types.clone(), &root));
     let state = Arc::new(AppState {
@@ -4854,6 +4937,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token: RwLock::new(token.clone()),
         security,
         access,
+        global,
         sessions: sessions::Sessions::open(root.join(META_DIR).join("sessions.json")),
         people: people::People::open(root.join(META_DIR).join("people.json")),
         spaces: spaces::Spaces::open(root.join(META_DIR).join("spaces.json")),
@@ -4898,6 +4982,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         stop: tokio::sync::Notify::new(),
     });
     state.access.spawn_writer();
+
+    // The global log reads the system journal at start (what happened while Castle was not
+    // running, such as a power cut), records that Castle started, then looks every minute.
+    let looker = state.clone();
+    tokio::spawn(async move {
+        let first = looker.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            first.global.look();
+            first.global.castle_started(env!("CARGO_PKG_VERSION"));
+        })
+        .await;
+        let mut every = tokio::time::interval(global::LOOK_EVERY);
+        every.tick().await;
+        loop {
+            every.tick().await;
+            let state = looker.clone();
+            let _ = tokio::task::spawn_blocking(move || state.global.look()).await;
+        }
+    });
     // An Owner with no password can only come in with the box token, which lives on this box.
     if !state.people.get(people::OWNER).is_some_and(|owner| owner.has_password) {
         eprintln!("[castled] the Owner has no password yet, so only the box token signs them in. Set one here, before the box goes headless: castled owner-password (on a Linux box: sudo castle-owner-password)");
@@ -5041,14 +5144,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The box stops on Ctrl+C, or when asked (POST /box/stop, which the desktop app sends when
     // it closes). Open connections get CONNECTION_GRACE to finish; then everything the box
     // started stops with it.
+    // systemd stops the box with SIGTERM (a shutdown, a restart, systemctl stop): that is a
+    // stop too, so the access log's last batch is written and watching apps are told.
     let stopping = state.clone();
     let asked = state.clone();
     let (told, mut heard) = tokio::sync::watch::channel(false);
     let signal = async move {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
+            _ = terminated() => {}
             _ = asked.stop.notified() => {}
         }
+        let going = asked.clone();
+        let _ = tokio::task::spawn_blocking(move || going.global.stopping()).await;
+        // Long enough for the word to reach the apps that are watching.
+        tokio::time::sleep(global::ALERT_GRACE).await;
         let _ = told.send(true);
     };
     // With each connection's address, for the access log.
@@ -5064,6 +5174,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let _ = tokio::task::spawn_blocking(move || stop_everything(&stopping)).await;
     Ok(())
+}
+
+/// SIGTERM, which is how systemd (and `kill`) asks a program to stop. Never on Windows.
+async fn terminated() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        term.recv().await;
+        return;
+    }
+    std::future::pending::<()>().await
 }
 
 /// What the box started stops with it: Clones' machines and bots, then DOGS AI and its ComfyUI.

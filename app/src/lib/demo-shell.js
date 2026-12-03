@@ -1132,6 +1132,23 @@ export const PLANNED_PROTECTIONS = [
 
 const DEMO_HASH_CHARS = 64;
 /** A stable, made-up fingerprint for sample entry `n`. */
+/** The pretend global log, newest first: what Security > Global log shows in the demo. */
+function demoGlobal() {
+  const now = Date.now();
+  const rows = [
+    [3 * MINUTE, 'signin.ssh', 'notice', 'owner signed in over SSH from 192.168.1.129 (publickey).'],
+    [51 * MINUTE, 'castle.started', 'notice', 'Castle 0.1.0 started, 17 seconds after the box did.'],
+    [52 * MINUTE, 'box.started', 'notice', 'The box started, 17 minutes after its last record before that.'],
+    [69 * MINUTE, 'box.power-lost', 'alert', 'The box went down without shutting down: the power was cut, the power button was held, or it froze. This is its last record; the half minute before it may not have reached the disk.'],
+    [107 * MINUTE, 'network.back', 'notice', 'back on the network as 192.168.1.127/24 after 6 minute(s) off it'],
+    [108 * MINUTE, 'network.reconnect', 'warn', 'signal on enp30s0 but no address after 3 minute(s): asking NetworkManager to connect again'],
+    [113 * MINUTE, 'network.lost', 'alert', 'no signal on enp30s0: the cable is out or the other end is off. Castle keeps running on the box; nothing reaches it from outside until the cable is back'],
+    [114 * MINUTE, 'signin.sudo', 'info', 'owner ran a command as root with sudo.'],
+    [17 * HOUR, 'update.ok', 'info', 'The update window ended: ok (updated).'],
+  ];
+  return rows.map(([ago, action, level, detail], i) => ({ seq: rows.length - i, at: now - ago, action, group: action.split('.')[0], level, detail }));
+}
+
 const demoHash = (n) => Array.from({ length: DEMO_HASH_CHARS }, (_, i) => ((n * 7 + i * 13 + ((n * i) % 11)) % 16).toString(16)).join('');
 const DEMO_ACTIVITY = [
   ['box.start', 'castled 0.1.0 on 127.0.0.1:8787', 26 * HOUR],
@@ -1370,6 +1387,16 @@ export class DemoSecurity {
 
   async securityVerify() {
     return this.record();
+  }
+
+  /** A pretend night on the box: a network test, a power cut, the box back up. */
+  async globalLog({ limit = 1000, group = '' } = {}) {
+    const entries = demoGlobal().filter((e) => !group || e.group === group).slice(0, limit);
+    return { entries, boot: 'demo', bootedAt: Date.now() - 52 * MINUTE, castleStartedAt: Date.now() - 52 * MINUTE + 17_000 };
+  }
+
+  async globalVerify() {
+    return { intact: true, entries: demoGlobal().length, head: demoHash(99), brokenAt: null };
   }
 
   async securityRotate() {

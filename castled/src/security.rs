@@ -138,8 +138,13 @@ fn verify_file(file: &Path) -> Verdict {
 impl Security {
     /// `dir` is the box's private security folder; it is created if missing.
     pub fn new(dir: PathBuf) -> std::io::Result<Self> {
+        Self::open_file(dir, LOG_FILE)
+    }
+
+    /// The same kind of record in a file of another name (the global log keeps its own).
+    pub fn open_file(dir: PathBuf, name: &str) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
-        let file = dir.join(LOG_FILE);
+        let file = dir.join(name);
         // New entries continue from the last readable one, so a damaged record keeps
         // recording; `verify` still reports where it broke.
         let last = read_entries(&file).into_iter().rev().find_map(Result::ok);
@@ -151,22 +156,33 @@ impl Security {
     /// Adds one entry. A record that cannot be written is reported on the box's own log
     /// and does not fail the action being recorded.
     pub fn record(&self, action: &str, detail: &str) {
-        let Ok(mut chain) = self.chain.lock() else { return };
+        self.record_at(now_ms(), action, detail);
+    }
+
+    /// Adds one entry about something that happened at `at` (ms since 1970), which may be
+    /// earlier than now: the global log records a past shutdown when it learns of it.
+    pub fn record_at(&self, at: u64, action: &str, detail: &str) -> Option<Entry> {
+        let Ok(mut chain) = self.chain.lock() else { return None };
         let seq = chain.seq + 1;
-        let at = now_ms();
         let (action, detail) = (clean(action), clean(detail));
         let hash = entry_hash(seq, at, &action, &detail, &chain.head);
         let entry = Entry { seq, at, action, detail, prev: chain.head.clone(), hash: hash.clone() };
         let written = serde_json::to_string(&entry).map_err(std::io::Error::other).and_then(|line| {
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&self.file)?;
-            writeln!(file, "{line}")
+            writeln!(file, "{line}")?;
+            // A shutdown entry is written moments before the power goes; it must reach the disk.
+            file.sync_data()
         });
         match written {
             Ok(()) => {
                 chain.seq = seq;
                 chain.head = hash;
+                Some(entry)
             }
-            Err(e) => eprintln!("[castled] could not write the activity record: {e}"),
+            Err(e) => {
+                eprintln!("[castled] could not write the activity record: {e}");
+                None
+            }
         }
     }
 
