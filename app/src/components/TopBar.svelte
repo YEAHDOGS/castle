@@ -2,7 +2,7 @@
      Minimal words, HUD chrome. -->
 <script>
   import ModeSwitch from './ModeSwitch.svelte';
-  import { Search, Plus, X } from '@lucide/svelte';
+  import { Search, Plus, X, ArrowUpDown } from '@lucide/svelte';
   import { scale } from 'svelte/transition';
   import { store } from '../lib/store.svelte.js';
   import { pop } from '../lib/motion.js';
@@ -12,6 +12,16 @@
   import { shell } from '../lib/shell.svelte.js';
 
   let searchEl = $state(null);
+  let newButton = $state(null);
+  const going = $derived(store.transfers.filter((t) => t.state === 'waiting' || t.state === 'running').length);
+  // The file pickers stay here, not in the menu: the menu is gone by the time a pick comes back.
+  let fileInput = $state(null);
+  let folderInput = $state(null);
+
+  function onFiles(e) {
+    store.uploadFiles(e.target.files);
+    e.target.value = '';
+  }
   let debounce = null;
 
   function onSearch(e) {
@@ -64,9 +74,21 @@
     </DriveControls>
   </div>
 
+  <!-- uploads and downloads: the drawer, with how many this device has going -->
+  <button
+    class="expo t-hover relative grid h-10 w-10 shrink-0 place-items-center border border-hairline text-text-dim hover:border-chiral/60 hover:text-white"
+    onclick={() => (store.transfersOpen = true)}
+    aria-label={going ? `Uploads and downloads, ${going} going` : 'Uploads and downloads'}
+    title="Uploads and downloads"
+  >
+    <ArrowUpDown class="h-4 w-4" strokeWidth={1.75} />
+    {#if going}<span class="micro absolute -right-1.5 -top-1.5 grid h-4 min-w-4 place-items-center bg-chiral px-1 text-[10px] font-bold text-black">{going > 99 ? '99+' : going}</span>{/if}
+  </button>
+
   <!-- new -->
   <div class="relative">
     <button
+      bind:this={newButton}
       class="expo t-hover hud-corners flex h-10 items-center gap-2 bg-chiral px-3 font-semibold text-black transition-all hover:brightness-110 active:scale-[0.97] md:px-4"
       onclick={() => (store.newMenuOpen = !store.newMenuOpen)}
       aria-haspopup="menu"
@@ -76,7 +98,9 @@
       <span class="micro hidden font-bold md:block">NEW</span>
     </button>
     {#if store.newMenuOpen}
-      <NewMenu onclose={() => (store.newMenuOpen = false)} />
+      <NewMenu anchor={newButton} onclose={() => (store.newMenuOpen = false)} pickFiles={() => fileInput?.click()} pickFolder={() => folderInput?.click()} />
     {/if}
+    <input bind:this={fileInput} type="file" multiple class="hidden" onchange={onFiles} />
+    <input bind:this={folderInput} type="file" webkitdirectory class="hidden" onchange={onFiles} />
   </div>
 </header>

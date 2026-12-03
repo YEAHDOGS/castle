@@ -68,3 +68,27 @@ test('words for each state, downloads in their own words', () => {
   assert.equal(transferWord({ kind: 'download', state: 'done' }), 'Saved');
   assert.equal(transferWord({ kind: 'upload', state: 'stopped' }), 'Not sent');
 });
+
+test('box rows sent together are one group, with the folder they went into', async () => {
+  const { groupRows, groupFolder, rowPercent, rowWhere } = await import('./transfers.js');
+  const rows = [
+    { id: 'c', seq: 3, batch: 'b1', batchName: 'Trip', person: 'mom', kind: 'upload', name: 'b.jpg', place: 'Shared/Trip/day 2/b.jpg', bytes: 5, size: 5, outcome: 'failed', started: 30, at: 31 },
+    { id: 'x', seq: 2, batch: '', person: 'owner', kind: 'download', name: 'film.mkv', place: 'Shared/film.mkv', device: 'Chrome on Windows', bytes: 9, size: 9, outcome: 'done', started: 20, at: 25 },
+    { id: 'a', seq: 1, batch: 'b1', batchName: 'Trip', person: 'mom', kind: 'upload', name: 'a.jpg', place: 'Shared/Trip/day 1/a.jpg', bytes: 4, size: 4, outcome: 'done', started: 10, at: 12 },
+  ];
+  const groups = groupRows(rows);
+  assert.deepEqual(groups.map((g) => g.name), ['Trip', 'film.mkv']);
+  assert.deepEqual([groups[0].done, groups[0].failed, groups[0].bytes, groups[0].started, groups[0].at], [1, 1, 9, 10, 31]);
+  assert.equal(groupFolder(groups[0]), 'Shared/Trip');
+  assert.equal(groupFolder(groups[1]), 'Shared');
+  assert.equal(rowPercent({ bytes: 1, size: 4 }), 25);
+  assert.equal(rowPercent({ bytes: 1, size: null }), null);
+  assert.equal(rowWhere(rows[1]), 'From Shared/film.mkv to Chrome on Windows');
+});
+
+test('history read in pages is one list, newest first, nothing twice', async () => {
+  const { mergeRows } = await import('./transfers.js');
+  const rows = (...seqs) => seqs.map((seq) => ({ seq }));
+  assert.deepEqual(mergeRows(rows(5, 4, 3), rows(7, 6, 5)).map((r) => r.seq), [7, 6, 5, 4, 3]);
+  assert.deepEqual(mergeRows(rows(7, 6), rows(2, 1)).map((r) => r.seq), [7, 6, 2, 1]);
+});

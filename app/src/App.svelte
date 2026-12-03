@@ -30,6 +30,8 @@
   import PreviewModal from './components/PreviewModal.svelte';
   import ConnectModal from './components/ConnectModal.svelte';
   import Toasts from './components/Toasts.svelte';
+  import DropZone from './components/DropZone.svelte';
+  import TransfersPanel from './components/TransfersPanel.svelte';
   import MusicBar from './components/MusicBar.svelte';
   import AskDialog from './components/AskDialog.svelte';
   import PadHints from './components/PadHints.svelte';
@@ -108,6 +110,8 @@
 <ConnectModal />
 <AskDialog />
 <Toasts />
+<DropZone />
+<TransfersPanel />
 <UpdateNotice />
 <YourPassword />
 <PadHints />

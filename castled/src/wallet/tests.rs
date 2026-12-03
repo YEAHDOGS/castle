@@ -181,6 +181,7 @@ pub(crate) fn test_box(root: &Path) -> Shared {
     let meta = root.join(crate::META_DIR);
     let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let rules = Arc::new(crate::rules::Rules::open(None, &root));
+    let transfers = crate::transfers::Transfers::open(meta.join("security")).unwrap();
     Arc::new(AppState {
         root: root.clone(),
         rules,
@@ -189,7 +190,8 @@ pub(crate) fn test_box(root: &Path) -> Shared {
         security: crate::security::Security::new(meta.join("security")).unwrap(),
         access: Arc::new(crate::access::Access::open(meta.join("security").join("access")).unwrap()),
         global: Arc::new(crate::global::Global::open(meta.join("security")).unwrap()),
-        downloader: crate::downloads::Downloads::open(meta.join("downloads"), Arc::new(crate::global::Global::open(meta.join("security")).unwrap()), None),
+        downloader: crate::downloads::Downloads::open(meta.join("downloads"), Arc::new(crate::global::Global::open(meta.join("security")).unwrap()), transfers.clone(), None),
+        transfers,
         addons: Arc::new(crate::addons::Addons::new(Arc::new(crate::global::Global::open(meta.join("security")).unwrap()))),
         sessions: crate::sessions::Sessions::open(meta.join("sessions.json")),
         people: people::People::open(meta.join("people.json")),

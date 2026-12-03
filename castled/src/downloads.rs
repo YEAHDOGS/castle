@@ -50,6 +50,7 @@ use reqwest::{Url, blocking::Client, header, redirect::Policy};
 use serde::{Deserialize, Serialize};
 
 use crate::global::Global;
+use crate::transfers::{self, LiveRow, Transfers};
 use crate::links;
 
 pub type DlResult<T> = Result<T, String>;
@@ -992,6 +993,8 @@ pub struct Downloads {
     controls: Mutex<HashMap<String, Control>>,
     changed: tokio::sync::watch::Sender<u64>,
     global: Arc<Global>,
+    /// Every file that came in, or did not, goes into the transfer history (transfers.rs).
+    transfers: Arc<Transfers>,
     ffmpeg: Option<(PathBuf, PathBuf)>,
 }
 
@@ -1001,7 +1004,7 @@ struct Saved {
 }
 
 impl Downloads {
-    pub fn open(dir: PathBuf, global: Arc<Global>, ffmpeg: Option<(PathBuf, PathBuf)>) -> Arc<Self> {
+    pub fn open(dir: PathBuf, global: Arc<Global>, transfers: Arc<Transfers>, ffmpeg: Option<(PathBuf, PathBuf)>) -> Arc<Self> {
         let _ = std::fs::create_dir_all(dir.join("later"));
         let mut saved: Saved = std::fs::read_to_string(dir.join("jobs.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         // Anything that was moving when Castle stopped picks up where it was.
@@ -1018,7 +1021,7 @@ impl Downloads {
         }
         let speeds = std::fs::read_to_string(dir.join("speeds.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let (changed, _) = tokio::sync::watch::channel(0);
-        let me = Arc::new(Self { dir, jobs: Mutex::new(saved.jobs), speeds: Mutex::new(speeds), controls: Mutex::default(), changed, global, ffmpeg });
+        let me = Arc::new(Self { dir, jobs: Mutex::new(saved.jobs), speeds: Mutex::new(speeds), controls: Mutex::default(), changed, global, transfers, ffmpeg });
         let runner = me.clone();
         std::thread::Builder::new().name("downloads".into()).spawn(move || runner.run()).ok();
         me
@@ -1050,6 +1053,51 @@ impl Downloads {
         let mut jobs = self.jobs.lock().map(|j| j.clone()).unwrap_or_default();
         jobs.reverse();
         Overview { jobs, tunnel: tunnel(), speeds: self.speeds(), convert: self.ffmpeg.is_some(), version: *self.changed.borrow(), default_dest: String::new() }
+    }
+
+    /// Every file still to come in, as the transfer view shows what is moving.
+    pub fn moving(&self) -> Vec<LiveRow> {
+        let jobs = self.jobs.lock().map(|j| j.clone()).unwrap_or_default();
+        jobs.iter()
+            .flat_map(|job| {
+                job.items.iter().filter(|i| !i.state.settled()).map(move |item| {
+                    let place = Path::new(&job.dest).join(&item.name).to_string_lossy().into_owned();
+                    LiveRow {
+                        id: item.id.clone(),
+                        kind: transfers::Kind::Fetch,
+                        person: job.person.clone(),
+                        device: job.device.clone(),
+                        name: item.name.clone(),
+                        place: place.clone(),
+                        disk: place,
+                        from: item.url.clone(),
+                        bytes: item.got,
+                        size: item.size,
+                        batch: if job.items.len() > 1 { job.id.clone() } else { String::new() },
+                        batch_name: job.bundle.clone(),
+                        started: if item.started > 0 { item.started } else { job.created },
+                    }
+                })
+            })
+            .collect()
+    }
+
+    /// Writes one file of a download into the transfer history as it ends.
+    fn remember(&self, job: &Job, item: &Item, path: &str, got: u64, outcome: &str, why: &str) {
+        let place = if path.is_empty() { Path::new(&job.dest).join(&item.name).to_string_lossy().into_owned() } else { path.to_string() };
+        let name = Path::new(&place).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| item.name.clone());
+        let start = transfers::Start {
+            person: job.person.clone(),
+            device: job.device.clone(),
+            name,
+            place: place.clone(),
+            disk: place,
+            from: item.url.clone(),
+            size: item.size,
+            batch: if job.items.len() > 1 { job.id.clone() } else { String::new() },
+            batch_name: job.bundle.clone(),
+        };
+        self.transfers.record(transfers::Kind::Fetch, start, if item.started > 0 { item.started } else { job.created }, got, outcome, why);
     }
 
     pub fn look_all(&self, text: &str) -> Vec<Look> {
@@ -1443,6 +1491,7 @@ impl Downloads {
                             i.path = target.to_string_lossy().into();
                             i.note.clear();
                         });
+                        self.remember(&job, &item, &target.to_string_lossy(), got, "done", "");
                         if job.bundle.is_empty() {
                             let way = if via == Route::Mullvad { "through Mullvad" } else { "over the home connection" };
                             self.global.note(
@@ -1455,14 +1504,20 @@ impl Downloads {
                 }
             }
             Err((State::Failed, why)) => self.fail(job_id, item_id, &job, &item.name, &why),
-            Err((state, _)) => self.edit_item(job_id, item_id, |i| {
-                i.state = state;
-                i.speed = 0.0;
+            Err((state, _)) => {
                 if state == State::Canceled {
-                    let _ = std::fs::remove_file(&part);
-                    i.got = 0;
+                    let got = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                    self.remember(&job, &item, "", got, "stopped", "canceled");
                 }
-            }),
+                self.edit_item(job_id, item_id, |i| {
+                    i.state = state;
+                    i.speed = 0.0;
+                    if state == State::Canceled {
+                        let _ = std::fs::remove_file(&part);
+                        i.got = 0;
+                    }
+                })
+            }
         }
     }
 
@@ -1473,6 +1528,9 @@ impl Downloads {
             i.speed = 0.0;
         });
         self.global.note("download.failed", &format!("{}: {name} failed: {why}.", who(job)));
+        if let Some(item) = job.items.iter().find(|i| i.id == item_id) {
+            self.remember(job, item, "", item.got, "failed", why);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

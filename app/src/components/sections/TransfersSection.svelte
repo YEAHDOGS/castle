@@ -1,11 +1,12 @@
 <!-- TransfersSection: everything moving to, from and on the box, in one place.
-     This device: the uploads and downloads it started in this visit (lib/transfers.js; the
+     History: every upload, download and box download the box has seen, live and kept for
+     good (TransferHistory; the owner sees everyone's). This device: the uploads and downloads it started in this visit (lib/transfers.js; the
      page keeps them, so another device's are not here). On the box: copies and conversions
      (castled/src/jobs.rs, GET /jobs), each person seeing only their own, with Stop. Disks right
      now: which disks are reading and writing and which programs are doing it, the same live
      numbers as Box > Activity (only an admin may read those). -->
 <script>
-  import { ArrowUpDown, Smartphone, Server, HardDrive, Upload, Download, Copy, Clapperboard, LoaderCircle, Check, X, CircleSlash, Inbox } from '@lucide/svelte';
+  import { History, ArrowUpDown, Smartphone, Server, HardDrive, Upload, Download, Copy, Clapperboard, LoaderCircle, Check, X, CircleSlash, Inbox } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { fmtSize, fmtDate } from '../../lib/format.js';
@@ -16,9 +17,11 @@
   import SectionFrame from '../SectionFrame.svelte';
   import Notice from '../Notice.svelte';
   import HostActivity from '../box/HostActivity.svelte';
+  import TransferHistory from '../TransferHistory.svelte';
 
   const VIEWS = [
     { id: 'all', label: 'Everything', icon: ArrowUpDown },
+    { id: 'history', label: 'Uploads and downloads', icon: History },
     { id: 'device', label: 'This device', icon: Smartphone },
     { id: 'box', label: 'On the box', icon: Server },
     { id: 'disks', label: 'Disks right now', icon: HardDrive },
@@ -32,6 +35,7 @@
   let jobsProblem = $state('');
 
   const canAskJobs = $derived(typeof store.adapter.jobs === 'function');
+  const historySource = $derived(store.boxUrl ? store.adapter : null);
   const jobs = $derived(store.isDemo && !store.jobs.length ? DEMO_JOBS : store.jobs);
   const runningJobs = $derived(jobs.filter((j) => j.state === 'running').length);
   const counts = $derived(countTransfers(store.transfers));
@@ -171,9 +175,12 @@
   {#if view === 'all'}
     <div class="flex min-w-0 flex-col gap-8">
       <section>{@render deviceList()}</section>
+      <section><TransferHistory source={historySource} showHistory={false} /></section>
       <section>{@render boxList()}</section>
       <section>{@render disks()}</section>
     </div>
+  {:else if view === 'history'}
+    <TransferHistory source={historySource} />
   {:else if view === 'device'}
     {@render deviceList()}
   {:else if view === 'box'}

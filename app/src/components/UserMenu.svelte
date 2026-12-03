@@ -1,7 +1,10 @@
 <!-- UserMenu: who is using Castle. Opens from the Castle mark, top left. Each person has
-     their own storage and arcade; a locked person asks for their PIN before switching. -->
+     their own storage and arcade; a locked person asks for their PIN before switching.
+     Solid, so the section under it does not show through. An admin also gets the box's
+     screen and terminal. -->
 <script>
   import { X } from '@lucide/svelte';
+  import BoxDoors from './BoxDoors.svelte';
   import { scale, fade } from 'svelte/transition';
   import { shell } from '../lib/shell.svelte.js';
   import { pop, reducedMotion } from '../lib/motion.js';
@@ -25,7 +28,7 @@
     ></div>
     <div
       transition:scale={pop()}
-      class="hud-corners glass absolute left-3 top-3 w-[min(20rem,calc(100vw-1.5rem))] md:left-4 md:top-16"
+      class="hud-corners absolute left-3 top-3 w-[min(20rem,calc(100vw-1.5rem))] border border-hairline bg-void shadow-2xl shadow-black md:left-4 md:top-16"
       style="transform-origin: top left"
     >
       <div class="flex items-center gap-3 border-b border-hairline px-4 py-3">
@@ -38,6 +41,13 @@
       <div class="p-2 pb-3">
         <PeopleList ondone={close} />
       </div>
+
+      {#if shell.isAdmin && shell.boxSource}
+        <div class="border-t border-hairline px-3 py-3">
+          <p class="micro mb-2 text-text-faint">THE BOX</p>
+          <BoxDoors onopen={close} />
+        </div>
+      {/if}
     </div>
   </div>
 {/if}

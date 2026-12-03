@@ -25,6 +25,7 @@ const ADD_ONLY_SAYS = 'This folder only takes new files: what is in it cannot be
 const JOBS_EVERY_MS = 1000;
 import { isBucketId, bucketTrail } from './bucket.js';
 import { addTransfers, updateTransfer, clearEnded } from './transfers.js';
+import { fromPicked, planFolders, folderOf, batchName } from './dropped.js';
 import { SHOWCASE, REFUSED, onRefused, refused } from './showcase.js';
 import { insideNote } from './inside-search.js';
 
@@ -42,14 +43,14 @@ const BUCKET_DISCONNECT = 'Disconnect this bucket? Its files stay where they are
 // taken, token rejected) becomes a toast and a fresh listing instead of a silent dead end.
 const GUARDED_ACTIONS = [
   'newFolder', 'commitRename', 'trashSelection', 'restoreSelection', 'deleteForeverSelection',
-  'toggleStar', 'moveSelection', 'uploadFiles', 'setView', 'openNode', 'goUp', 'goToCrumb', 'setQuery', 'setSearchInside',
+  'toggleStar', 'moveSelection', 'uploadItems', 'setView', 'openNode', 'goUp', 'goToCrumb', 'setQuery', 'setSearchInside',
   'climb', 'openHost', 'speedTest', 'copySelection', 'starSelection',
 ];
 // The showcase (see showcase.js) refuses these before they start: no rename box opens, no
 // file picker appears, nothing is half done. The adapter refuses the same calls as well.
 const SHOWCASE_REFUSED = [
   'newFolder', 'startRename', 'trashSelection', 'restoreSelection', 'deleteForeverSelection',
-  'toggleStar', 'moveSelection', 'uploadFiles', 'speedTest', 'connect', 'signOut',
+  'toggleStar', 'moveSelection', 'uploadFiles', 'uploadItems', 'speedTest', 'connect', 'signOut',
   'copySelection', 'starSelection', 'openPicker',
 ];
 // Said after the page starts again clean, when it was signed out (see wipe).
@@ -129,6 +130,8 @@ class DriveStore {
   previewsStop = null;
   menu = $state(null); // { x, y, id } — context menu
   newMenuOpen = $state(false);
+  /** The uploads-and-downloads drawer (TransfersPanel), from the top bar, in any section. */
+  transfersOpen = $state(false);
   toasts = $state([]);
   dragDepth = $state(0);
   slideDir = $state(1); // folder drill direction for transitions
@@ -1247,35 +1250,81 @@ class DriveStore {
     }
   }
 
-  async uploadFiles(fileList) {
-    const files = [...fileList];
-    if (!files.length) return;
+  /** Files from a file input: "Upload files" sends them as they are, "Upload folder" with their folders. */
+  uploadFiles(fileList) {
+    return this.uploadItems(fromPicked(fileList));
+  }
+
+  /** Where an upload would go now, as people read it ("Shared / Photos"), or '' when nowhere. */
+  get uploadPlace() {
+    if (!this.browsing || this.atComputerTop || this.atBucketDoor || !this.canAdd) return '';
+    return this.path.map((p) => p.name).join(' / ');
+  }
+
+  /**
+   * Sends files into the open folder, each into the folder it had under what was dropped or
+   * picked (lib/dropped.js): those folders are made on the box first. The box never
+   * overwrites: a folder or file whose name is taken gets a new one ("Trip (2)"). Everything
+   * sent together is one batch, which the box's transfer history keeps together.
+   */
+  async uploadItems(items) {
+    if (!items.length) return;
     if (this.atComputerTop) return this.toast('Open a drive first');
     if (this.atBucketDoor) return this.toast(NO_BUCKET);
     if (!this.canAdd) return this.toast(SEALED_SAYS);
-    // A song or a film takes a while to reach a provider: the bucket bar counts what is on its way.
-    const toBucket = isBucketId(this.cwd.id);
-    if (toBucket) this.uploading += files.length;
-    const to = this.cwd.name || 'Storage';
-    const ids = this.trackTransfers(files.map((f) => ({ kind: 'upload', name: f.name || 'untitled', size: f.size || 0, to })));
-    let made;
-    try {
-      made = await this.adapter.upload(files, this.cwd.id, { onEach: (i, state, err) => this.setTransfer(ids[i], state, err) });
-      for (const id of ids) if (this.transfers.find((t) => t.id === id)?.state === 'waiting') this.setTransfer(id, 'done'); // a backend that does not report each file
-    } catch (err) {
-      // What was not reached is not sent; the one that failed says why on the Transfers page.
-      for (const id of ids) {
-        const t = this.transfers.find((x) => x.id === id);
-        if (t?.state === 'waiting') this.setTransfer(id, 'stopped');
-        else if (t?.state === 'running') this.setTransfer(id, 'failed', err);
+    const base = this.cwd.id;
+    const where = this.path.map((p) => p.name).join(' / ');
+    const batch = items.length > 1 || items.some((i) => i.path.includes('/')) ? uid() : '';
+    const name = batchName(items);
+    // The folders first, each in the one above it, as the box named them.
+    const folderIds = new Map([['', base]]);
+    const folderNames = new Map([['', where]]);
+    for (const dir of planFolders(items)) {
+      const parent = folderOf(dir);
+      try {
+        const made = await this.adapter.createFolder(dir.slice(parent ? parent.length + 1 : 0), folderIds.get(parent));
+        folderIds.set(dir, made.id);
+        folderNames.set(dir, `${folderNames.get(parent)} / ${made.name}`);
+      } catch (err) {
+        throw new Error(`The folder ${dir} could not be made: ${err?.message || GENERIC_ERROR}`);
       }
-      throw err;
+    }
+    const files = items.filter((i) => i.file);
+    // One call per folder; the transfer list hears about every file.
+    const groups = new Map();
+    for (const item of files) {
+      const dir = folderOf(item.path);
+      if (!groups.has(dir)) groups.set(dir, []);
+      groups.get(dir).push(item.file);
+    }
+    const toBucket = isBucketId(base);
+    if (toBucket) this.uploading += files.length;
+    let made = [];
+    try {
+      for (const [dir, group] of groups) {
+        const to = folderNames.get(dir) || 'Storage';
+        const ids = this.trackTransfers(group.map((f) => ({ kind: 'upload', name: f.name || 'untitled', size: f.size || 0, to, batch, batchName: name })));
+        try {
+          const sent = await this.adapter.upload(group, folderIds.get(dir), { batch, batchName: name, onEach: (i, state, err) => this.setTransfer(ids[i], state, err) });
+          made = made.concat(sent);
+          for (const id of ids) if (this.transfers.find((t) => t.id === id)?.state === 'waiting') this.setTransfer(id, 'done'); // a backend that does not report each file
+        } catch (err) {
+          // What was not reached is not sent; the one that failed says why on the Transfers page.
+          for (const id of ids) {
+            const t = this.transfers.find((x) => x.id === id);
+            if (t?.state === 'waiting') this.setTransfer(id, 'stopped');
+            else if (t?.state === 'running') this.setTransfer(id, 'failed', err);
+          }
+          throw err;
+        }
+      }
     } finally {
       if (toBucket) this.uploading = Math.max(0, this.uploading - files.length);
+      if (this.cwd.id === base) await this.refresh().catch(() => {});
     }
-    await this.refresh();
-    this.toast(made.length > 1 ? `${made.length} uploaded` : 'Uploaded');
-    if (made.length === 1) this.select(made[0].id);
+    const folders = planFolders(items).filter((d) => !d.includes('/')).length;
+    this.toast(folders ? `${name} uploaded (${made.length} ${made.length === 1 ? 'file' : 'files'})` : made.length > 1 ? `${made.length} uploaded` : 'Uploaded');
+    if (made.length === 1 && !folders && this.cwd.id === base) this.select(made[0].id);
   }
 
   download(id = this.focusId) {

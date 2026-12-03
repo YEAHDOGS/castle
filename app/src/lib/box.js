@@ -711,6 +711,33 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/jobs')).json();
   }
 
+  /**
+   * What is moving to, from and on the box now, and a page of the kept history, newest first
+   * (castled/src/transfers.rs). The owner sees everyone's but those kept private; `person`
+   * narrows to one; `before` (a row's seq) is the next page. An older box answers null.
+   */
+  async transfers({ person = '', before = null, limit = 100 } = {}) {
+    const q = new URLSearchParams({ limit: String(limit) });
+    if (person) q.set('person', person);
+    if (before != null) q.set('before', String(before));
+    try {
+      return await (await this.call(`/transfers?${q}`)).json();
+    } catch (err) {
+      if (err?.status === 404) return null;
+      throw err;
+    }
+  }
+
+  /** Reads the whole history on the box and says whether every entry is as it was written. */
+  async transfersVerify() {
+    return (await this.call('/transfers/verify')).json();
+  }
+
+  /** Keeps this person's transfers from the owner's view, or shows them again. */
+  async transfersPrivate(hidden) {
+    return (await this.post('/transfers/private', { private: !!hidden })).json();
+  }
+
   async jobStop(id) {
     await this.post('/jobs/stop', { id });
   }
@@ -744,7 +771,7 @@ export class HttpAdapter extends StorageAdapter {
    * it renames. `onEach(index, state, error)` hears each file start ('running'), arrive
    * ('done') or fail ('failed'), for the Transfers section. A failure stops the rest.
    */
-  async upload(files, parentId, { onEach = () => {} } = {}) {
+  async upload(files, parentId, { onEach = () => {}, batch = '', batchName = '' } = {}) {
     const made = [];
     const host = isHostId(parentId);
     const bucket = isBucketId(parentId);
@@ -754,7 +781,9 @@ export class HttpAdapter extends StorageAdapter {
       // To the vault or a folder on the box, the size goes too: a file that arrives short is
       // refused there and nothing is added (castled/src/landing.rs). An older box ignores it.
       const size = !bucket && Number.isFinite(file.size) ? `&size=${file.size}` : '';
-      const query = `parent=${encodeURIComponent(parent)}&name=${encodeURIComponent(file.name || 'untitled')}${size}`;
+      // Files sent together are one batch in the box's transfer history (castled/src/transfers.rs).
+      const together = batch ? `&batch=${encodeURIComponent(batch)}&batchName=${encodeURIComponent(batchName)}` : '';
+      const query = `parent=${encodeURIComponent(parent)}&name=${encodeURIComponent(file.name || 'untitled')}${size}${together}`;
       onEach(index, 'running');
       try {
         const res = await this.call(`${route}?${query}`, { method: 'PUT', body: file });

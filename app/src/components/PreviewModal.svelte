@@ -3,6 +3,7 @@
      and songs of the folder. Anything else, and everything in the demo, shows in a HUD frame:
      images, text, or a deadpan fallback. -->
 <script>
+  import MediaProblem from './MediaProblem.svelte';
   import { X, FileQuestion } from '@lucide/svelte';
   import { scale, fade } from 'svelte/transition';
   import { store } from '../lib/store.svelte.js';
@@ -12,6 +13,7 @@
 
   const node = $derived(store.previewNode);
   const url = $derived(node ? store.adapter.objectUrl(node) : null);
+  let failed = $state(null); // the picture address that did not load
   const isImage = $derived(!!node && (node.mime || '').startsWith('image/'));
   const isText = $derived(!!node && !!node.text);
 
@@ -65,7 +67,11 @@
       <!-- body -->
       <div class="grid min-h-0 flex-1 place-items-center overflow-auto bg-black/50 p-6">
         {#if isImage && url}
-          <img src={url} alt={node.name} class="max-h-[62dvh] max-w-full border border-hairline object-contain" draggable="false" />
+          {#if failed === url}
+            <MediaProblem {url} name={node.name} />
+          {:else}
+            <img src={url} alt={node.name} onerror={() => (failed = url)} class="max-h-[62dvh] max-w-full border border-hairline object-contain" draggable="false" />
+          {/if}
         {:else if isText}
           <pre class="micro w-full whitespace-pre-wrap normal-case tracking-normal text-text-dim">{node.text}</pre>
         {:else}

@@ -1,4 +1,5 @@
-<!-- FileBrowser: grid/list, selection, inline rename, drag-drop upload.
+<!-- FileBrowser: grid/list, selection, inline rename. Files dropped from the computer are
+     taken by DropZone, over the whole window.
      Keyed by view+folder+grid/list so opening a folder and going up slide opposite ways
      (the old view slides out as the new one comes in) and grid/list crossfade.
 
@@ -60,22 +61,6 @@
     shownFolder = key;
     return dir;
   });
-
-  // ---- drag & drop upload ----
-  function onDragEnter(e) {
-    if ([...e.dataTransfer.types].includes('Files')) {
-      e.preventDefault();
-      store.dragDepth++;
-    }
-  }
-  function onDragLeave(e) {
-    if ([...e.dataTransfer.types].includes('Files')) store.dragDepth = Math.max(0, store.dragDepth - 1);
-  }
-  function onDrop(e) {
-    e.preventDefault();
-    store.dragDepth = 0;
-    if (e.dataTransfer.files?.length) store.uploadFiles(e.dataTransfer.files);
-  }
 
   function commitRename(node, value) {
     store.commitRename(node.id, value);
@@ -184,10 +169,6 @@
   tabindex="-1"
   onkeydown={handleDriveKey}
   class="relative min-h-0 flex-1 overflow-y-auto px-4 pt-4 outline-none md:px-6 {store.selecting ? 'pb-40' : 'pb-[calc(1rem+var(--music,0px))]'}"
-  ondragenter={onDragEnter}
-  ondragleave={onDragLeave}
-  ondragover={(e) => e.preventDefault()}
-  ondrop={onDrop}
   onclick={() => { if (!store.renamingId && !store.selecting) store.clearSelection(); }}
   role="listbox"
   aria-label="Files"
@@ -376,14 +357,4 @@
     </div>
   {/key}
   </div>
-
-  <!-- drop overlay -->
-  {#if store.dragDepth > 0}
-    <div class="pointer-events-none absolute inset-3 z-30 grid place-items-center">
-      <div class="hud-corners hud-breathe glass px-10 py-8 text-center">
-        <p class="micro text-chiral">DROP TO UPLOAD</p>
-        <p class="micro mt-2 text-text-faint">{store.cwd.name.toUpperCase()}</p>
-      </div>
-    </div>
-  {/if}
 </div>

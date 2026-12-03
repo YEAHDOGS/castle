@@ -65,6 +65,7 @@ mod stream;
 mod system;
 mod tailnet;
 mod theater;
+mod transfers;
 mod totp;
 mod wallet;
 mod watch;
@@ -139,6 +140,9 @@ struct AppState {
     global: Arc<global::Global>,
     /// Links and Downloads: files the box downloads for people (see downloads.rs).
     downloader: Arc<downloads::Downloads>,
+    /// Every upload, download and box download: what is moving now, and the history that
+    /// is kept for good (see transfers.rs).
+    transfers: Arc<transfers::Transfers>,
     /// Settings > Add-ons: outside software Castle uses (see addons.rs).
     addons: Arc<addons::Addons>,
     /// One per signed-in device (see sessions.rs).
@@ -622,6 +626,12 @@ struct UploadQuery {
     size: Option<u64>,
     #[serde(default)]
     sha256: Option<String>,
+    /// Files sent together (a dropped folder) share a batch id and the folder's name, so
+    /// the transfer history can show them as one (transfers.rs).
+    #[serde(default)]
+    batch: String,
+    #[serde(default, rename = "batchName")]
+    batch_name: String,
 }
 
 async fn hello() -> Json<serde_json::Value> {
@@ -922,6 +932,7 @@ async fn receive(body: Body, tmp: &Path) -> ApiResult<landing::Landed> {
 
 async fn upload(
     State(st): State<Shared>,
+    Extension(caller): Extension<Caller>,
     Extension(who): Extension<Who>,
     Query(q): Query<UploadQuery>,
     body: Body,
@@ -938,6 +949,82 @@ async fn upload(
     }
     st.rules.may_add(&dir)?;
     let key = space_key_for(&who, &join_id(&q.parent, &q.name))?;
+    let ticket = st.transfers.begin(transfers::Kind::Upload, upload_start(&st, &caller, &who, &q, join_id(&q.parent, &q.name), disk_text(&dir.join(&q.name))));
+    let body = counted_body(body, ticket.counter());
+    let kept = upload_into_vault(&st, body, &dir, key, &q).await;
+    match kept {
+        Ok(kept) => {
+            let place = join_id(&q.parent, &kept);
+            ticket.landed(&kept, &place, &disk_text(&dir.join(&kept)));
+            Ok(Json(stat_node(&st, &place)?))
+        }
+        Err(e) => {
+            ticket.fail(&e.1);
+            Err(e)
+        }
+    }
+}
+
+/// The disk path as the box's people read it (no `\\?\` in front on Windows).
+fn disk_text(path: &Path) -> String {
+    plain_path(path).to_string_lossy().into_owned()
+}
+
+/// What the transfer history writes down about an upload as it starts.
+fn upload_start(st: &AppState, caller: &Caller, who: &Who, q: &UploadQuery, place: String, disk: String) -> transfers::Start {
+    transfers::Start {
+        person: who.person.clone(),
+        device: device_of(st, caller),
+        name: q.name.clone(),
+        place,
+        disk,
+        from: q.name.clone(),
+        size: q.size,
+        batch: q.batch.clone(),
+        batch_name: q.batch_name.clone(),
+    }
+}
+
+/// A request body that counts what passes through it into `counter`, for the live view.
+fn counted_body(body: Body, counter: Arc<std::sync::atomic::AtomicU64>) -> Body {
+    Body::from_stream(body.into_data_stream().map(move |chunk| {
+        if let Ok(bytes) = &chunk {
+            counter.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        chunk
+    }))
+}
+
+/// A response body that counts what is sent, and ends the ticket when the last byte has
+/// gone (done) or the device stopped taking it (stopped, when the body is dropped).
+fn sent_body(body: Body, ticket: transfers::Ticket) -> Body {
+    let stream = body.into_data_stream();
+    Body::from_stream(futures_util::stream::unfold((stream, Some(ticket)), |(mut stream, mut ticket)| async move {
+        match stream.next().await {
+            Some(Ok(bytes)) => {
+                if let Some(t) = &ticket {
+                    t.add(bytes.len() as u64);
+                }
+                Some((Ok(bytes), (stream, ticket)))
+            }
+            Some(Err(e)) => {
+                if let Some(t) = ticket.take() {
+                    t.fail(&e.to_string());
+                }
+                Some((Err(e), (stream, None)))
+            }
+            None => {
+                if let Some(t) = ticket.take() {
+                    t.done();
+                }
+                None
+            }
+        }
+    }))
+}
+
+/// Receives an upload into the vault folder `dir`; answers the name it was kept under.
+async fn upload_into_vault(st: &AppState, body: Body, dir: &Path, key: Option<space::Key>, q: &UploadQuery) -> ApiResult<String> {
     let tmp_dir = st.root.join(META_DIR).join("tmp");
     tokio::fs::create_dir_all(&tmp_dir).await?;
     let tmp = tmp_dir.join(random_hex(16));
@@ -950,6 +1037,7 @@ async fn upload(
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, msg));
     }
+    let dir = dir.to_path_buf();
 
     let name = free_name(&dir, &q.name);
     let target = dir.join(&name);
@@ -976,7 +1064,7 @@ async fn upload(
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
     moved?;
-    Ok(Json(stat_node(&st, &join_id(&q.parent, &kept))?))
+    Ok(kept)
 }
 
 /// A rename that failed because the two places are on different drives.
@@ -1347,13 +1435,36 @@ async fn download_get(State(st): State<Shared>, UrlPath(ticket): UrlPath<String>
     if !owner.is_empty() && !st.sessions.alive_id(&owner) {
         return Err(ApiError::not_found());
     }
+    // The transfer history: who saves what, from where on the box. A part of a file (a
+    // resumed download) is one more transfer of the same file.
+    let session = st.sessions.get(&owner);
+    let place_of = |item: &download::Item| match item.path.strip_prefix(&st.root) {
+        Ok(rel) if !item.host => rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"),
+        _ => disk_text(&item.path),
+    };
+    let more = if items.len() > 1 { format!(" and {} more", items.len() - 1) } else { String::new() };
+    let single_size = if zip { None } else { std::fs::metadata(&items[0].path).ok().map(|m| m.len()) };
+    let ranged = headers.contains_key(header::RANGE);
+    let sending = st.transfers.begin(
+        transfers::Kind::Download,
+        transfers::Start {
+            person: session.as_ref().map(|s| s.person.clone()).unwrap_or_else(|| people::OWNER.into()),
+            device: session.as_ref().map(|s| s.device.clone()).unwrap_or_else(|| "box token".into()),
+            name: name.clone(),
+            place: format!("{}{more}", place_of(&items[0])),
+            disk: format!("{}{more}", disk_text(&items[0].path)),
+            from: if ranged { "part of the file (resumed)".into() } else { String::new() },
+            size: single_size.filter(|_| !ranged),
+            ..transfers::Start::default()
+        },
+    );
     let disposition = |name: &str| {
         let safe = download::saved_name(name);
         let ascii: String = safe.chars().map(|c| if c.is_ascii() { c } else { '_' }).collect();
         let encoded: String = safe.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
         HeaderValue::from_str(&format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{encoded}")).unwrap_or_else(|_| HeaderValue::from_static("attachment"))
     };
-    let mut res = if !zip {
+    let res = if !zip {
         let path = items[0].path.clone();
         let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
         match items[0].key.filter(|_| space::is_sealed_file(&path)) {
@@ -1372,6 +1483,8 @@ async fn download_get(State(st): State<Shared>, UrlPath(ticket): UrlPath<String>
         res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
         res
     };
+    let (parts, body) = res.into_parts();
+    let mut res = Response::from_parts(parts, sent_body(body, sending));
     res.headers_mut().insert(header::CONTENT_DISPOSITION, disposition(&name));
     private_answer(res.headers_mut());
     Ok(res)
@@ -1477,28 +1590,42 @@ async fn host_delete(State(st): State<Shared>, Json(b): Json<HostPathBody>) -> A
 /// holding folder beside the vault (on the SSD), is checked against what the sender said, is
 /// copied into its folder under a hidden name, and gets its real name only once the copy
 /// reads back the same (landing.rs).
-async fn host_upload(State(st): State<Shared>, Query(q): Query<UploadQuery>, body: Body) -> ApiResult<Json<host::HostNode>> {
-    let UploadQuery { parent, name, size, sha256 } = q;
-    let wanted = name.clone();
+async fn host_upload(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Query(q): Query<UploadQuery>, body: Body) -> ApiResult<Json<host::HostNode>> {
+    let (parent, wanted) = (q.parent.clone(), q.name.clone());
     let dir = host_call(st.clone(), move |_, host| host.folder_for_new(&host::parse(&parent)?, &wanted)).await?;
-    let holding = st.root.join(META_DIR).join("tmp");
-    tokio::fs::create_dir_all(&holding).await?;
-    let staged = holding.join(random_hex(16));
-    let landed = receive(body, &staged).await?;
-    if let Err(msg) = landing::check(&landed, size, sha256.as_deref()) {
-        let _ = tokio::fs::remove_file(&staged).await;
-        return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, msg));
+    let disk = disk_text(&dir.join(&q.name));
+    let ticket = st.transfers.begin(transfers::Kind::Upload, upload_start(&st, &caller, &who, &q, disk.clone(), disk));
+    let body = counted_body(body, ticket.counter());
+    let added: ApiResult<Json<host::HostNode>> = async {
+        let holding = st.root.join(META_DIR).join("tmp");
+        tokio::fs::create_dir_all(&holding).await?;
+        let staged = holding.join(random_hex(16));
+        let landed = receive(body, &staged).await?;
+        if let Err(msg) = landing::check(&landed, q.size, q.sha256.as_deref()) {
+            let _ = tokio::fs::remove_file(&staged).await;
+            return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, msg));
+        }
+        let left = staged.clone();
+        let name = q.name.clone();
+        let added = host_call(st.clone(), move |_, host| {
+            let final_name = free_name(&dir, &name);
+            let part = format!(".castle-upload-{}.part", random_hex(16));
+            let path = landing::commit(&staged, &landed, &dir, &part, &final_name)?;
+            host.stat(&path).map(Json)
+        })
+        .await;
+        if added.is_err() {
+            let _ = tokio::fs::remove_file(&left).await;
+        }
+        added
     }
-    let left = staged.clone();
-    let added = host_call(st, move |_, host| {
-        let final_name = free_name(&dir, &name);
-        let part = format!(".castle-upload-{}.part", random_hex(16));
-        let path = landing::commit(&staged, &landed, &dir, &part, &final_name)?;
-        host.stat(&path).map(Json)
-    })
     .await;
-    if added.is_err() {
-        let _ = tokio::fs::remove_file(&left).await;
+    match &added {
+        Ok(node) => {
+            let disk = disk_text(Path::new(&node.id));
+            ticket.landed(&node.name, &disk, &disk);
+        }
+        Err(e) => ticket.fail(&e.1),
     }
     added
 }
@@ -1573,13 +1700,28 @@ async fn bucket_delete(State(st): State<Shared>, Json(b): Json<HostPathBody>) ->
 
 /// A file from the app into the bucket, passed on as it arrives. The provider has to be
 /// told the size first, so an upload that does not say how long it is is refused.
-async fn bucket_upload(State(st): State<Shared>, Query(q): Query<UploadQuery>, headers: HeaderMap, body: Body) -> ApiResult<Json<bucket::BucketNode>> {
+async fn bucket_upload(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Query(q): Query<UploadQuery>, headers: HeaderMap, body: Body) -> ApiResult<Json<bucket::BucketNode>> {
     let length = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
         .ok_or(ApiError(StatusCode::LENGTH_REQUIRED, "the upload did not say how big it is".into()))?;
-    Ok(Json(st.bucket.upload(&q.parent, &q.name, length, body).await?))
+    let key = if q.parent.is_empty() { q.name.clone() } else { format!("{}/{}", q.parent.trim_end_matches('/'), q.name) };
+    let mut start = upload_start(&st, &caller, &who, &q, format!("Bucket: {key}"), String::new());
+    start.size = Some(length);
+    let ticket = st.transfers.begin(transfers::Kind::Upload, start);
+    let body = counted_body(body, ticket.counter());
+    match st.bucket.upload(&q.parent, &q.name, length, body).await {
+        Ok(node) => {
+            ticket.done();
+            Ok(Json(node))
+        }
+        Err(e) => {
+            let e = ApiError::from(e);
+            ticket.fail(&e.1);
+            Err(e)
+        }
+    }
 }
 
 /// Replaces a small text file in the bucket (the app's catalog editor).
@@ -3532,6 +3674,44 @@ async fn run_blocking<T: Send + 'static>(st: Shared, action: impl FnOnce(&AppSta
         .map_err(|msg| ApiError::conflict(&msg))
 }
 
+// ---------------------------------------------------------------------------------------
+// Transfers: uploads, downloads and box downloads, live and kept (see transfers.rs)
+// ---------------------------------------------------------------------------------------
+
+/// What is moving now and a page of the history, as the asker may see them. The full disk
+/// path is an admin's to see.
+async fn transfers_view(State(st): State<Shared>, Extension(who): Extension<Who>, Query(ask): Query<transfers::Ask>) -> ApiResult<Json<transfers::View>> {
+    run_blocking(st, move |st| {
+        let mut view = st.transfers.view(&transfers::Viewer { person: &who.person }, &ask, st.downloader.moving());
+        if !who.admin {
+            view.running.iter_mut().for_each(|r| r.disk.clear());
+            view.history.iter_mut().for_each(|r| r.disk.clear());
+        }
+        Ok(view)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct PrivateBody {
+    private: bool,
+}
+
+/// The asker keeps their transfers from the owner, or lets the owner see them again.
+async fn transfers_private(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<PrivateBody>) -> ApiResult<Json<serde_json::Value>> {
+    if who.person.eq_ignore_ascii_case(people::OWNER) {
+        return Err(ApiError::bad("the owner's transfers are the owner's own already"));
+    }
+    st.transfers.set_private(&who.person, b.private)?;
+    st.security.record("transfers.private", &format!("{} {} their transfers from the owner", who.person, if b.private { "keeps" } else { "no longer keeps" }));
+    Ok(Json(serde_json::json!({ "private": b.private })))
+}
+
+/// Reads the whole history and says whether every line still follows from the one before.
+async fn transfers_verify(State(st): State<Shared>) -> ApiResult<Json<transfers::Verdict>> {
+    run_blocking(st, |st| Ok(st.transfers.verify())).await
+}
+
 async fn downloads_overview(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiResult<Json<downloads::Overview>> {
     run_blocking(st, move |st| {
         let mut overview = st.downloader.overview();
@@ -3896,9 +4076,11 @@ fn resolve_for(st: &AppState, who: &Who, id: &str) -> ApiResult<PathBuf> {
 /// their calendar.
 /// Everything else (this computer's drives, the bucket, Security, settings, the other
 /// sections) is an admin's.
-const MEMBER_CALLS: [&str; 46] = [
+const MEMBER_CALLS: [&str; 48] = [
     "/list", "/tree", "/find/text", "/stat", "/stats", "/file", "/thumb", "/play", "/mkdir", "/rename", "/move", "/star", "/rules", "/copy",
     "/jobs", "/jobs/stop", "/trash", "/restore", "/delete", "/upload", "/download", "/convert", "/link/down", "/link/up",
+    // Their own uploads and downloads, and whether the owner sees them (transfers.rs).
+    "/transfers", "/transfers/private",
     "/session", "/session/end", "/people", "/people/password", "/people/rename", "/hello",
     "/spaces", "/spaces/add", "/spaces/members", "/spaces/remove", "/share", "/shares", "/share/end",
     // A member's calendar is their own: the box picks it from who is signed in (calendar_person).
@@ -5050,6 +5232,9 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/security/global/verify", post(global_verify))
         .route("/alerts", get(alerts_stream))
         .route("/downloads", get(downloads_overview))
+        .route("/transfers", get(transfers_view))
+        .route("/transfers/private", post(transfers_private))
+        .route("/transfers/verify", get(transfers_verify))
         .route("/downloads/stream", get(downloads_stream))
         .route("/downloads/look", post(downloads_look))
         .route("/downloads/check", post(downloads_check))
@@ -5216,7 +5401,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let access = Arc::new(access::Access::open(root.join(META_DIR).join("security").join("access"))?);
     let global = Arc::new(global::Global::open(root.join(META_DIR).join("security"))?);
     let addons = Arc::new(addons::Addons::new(global.clone()));
-    let downloader = downloads::Downloads::open(root.join(META_DIR).join("downloads"), global.clone(), theater::ffmpeg_paths());
+    let transfers = transfers::Transfers::open(root.join(META_DIR).join("security"))?;
+    let downloader = downloads::Downloads::open(root.join(META_DIR).join("downloads"), global.clone(), transfers.clone(), theater::ffmpeg_paths());
     security.record("box.start", &format!("castled {} on {addr}", env!("CARGO_PKG_VERSION")));
     let folder_rules = Arc::new(rules::Rules::open(cfg.folder_types.clone(), &root));
     let state = Arc::new(AppState {
@@ -5228,6 +5414,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         access,
         global,
         downloader,
+        transfers,
         addons,
         sessions: sessions::Sessions::open(root.join(META_DIR).join("sessions.json")),
         people: people::People::open(root.join(META_DIR).join("people.json")),
@@ -5857,6 +6044,75 @@ break"))] {
         assert_eq!(std::fs::read(photos.join("beach.jpg")).unwrap(), bytes);
         assert_eq!(holding(), 0, "nothing is left waiting");
         std::fs::remove_dir_all(&photos).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // Every upload and download is kept in the transfer history: each person sees their own,
+    // the owner sees everyone's unless a person keeps theirs private, a member never sees
+    // the box's disk paths, and nothing can take a line out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn uploads_and_downloads_are_kept_and_shown_to_the_right_people() {
+        use crate::wallet::tests::{call, scratch, sign_in, test_box};
+        use axum::http::{Request, header};
+        use tower::ServiceExt;
+
+        let root = scratch();
+        let st = test_box(&root);
+        st.people.add("Mom", "correct horse battery", people::MEMBER).unwrap();
+        let owner = "t".repeat(64);
+        let mom = sign_in(&st, "Mom", "correct horse battery").await;
+        let put = |bearer: &str, name: &str, query: &str, bytes: &'static [u8]| {
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/upload?parent=Shared&name={name}{query}"))
+                .header(header::HOST, "127.0.0.1")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .body(Body::from(bytes))
+                .unwrap()
+        };
+        let sent = router(st.clone(), None).oneshot(put(&owner, "beach.jpg", "&batch=b1&batchName=Trip", b"beach")).await.unwrap();
+        assert_eq!(sent.status(), StatusCode::OK);
+        let short = router(st.clone(), None).oneshot(put(&owner, "broken.jpg", "&size=99", b"short")).await.unwrap();
+        assert_eq!(short.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let hers = router(st.clone(), None).oneshot(put(&mom, "recipe.pdf", "", b"soup")).await.unwrap();
+        assert_eq!(hers.status(), StatusCode::OK);
+        let again = router(st.clone(), None).oneshot(put(&mom, "recipe.pdf", "", b"soup")).await.unwrap();
+        assert_eq!(again.status(), StatusCode::OK);
+
+        // A download link, saved to the end.
+        let link = call(&st, "POST", "/download", &mom, Some(serde_json::json!({ "ids": ["Shared/recipe.pdf"] }))).await;
+        assert_eq!(link.status, StatusCode::OK, "{}", link.text);
+        let url = link.body["url"].as_str().unwrap().to_string();
+        let got = router(st.clone(), None).oneshot(Request::builder().uri(url).header(header::HOST, "127.0.0.1").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(axum::body::to_bytes(got.into_body(), usize::MAX).await.unwrap().as_ref(), b"soup");
+
+        let rows = |a: &crate::wallet::tests::Answer| {
+            a.body["history"].as_array().unwrap().iter().map(|r| format!("{} {} {} {}", r["person"].as_str().unwrap(), r["kind"].as_str().unwrap(), r["outcome"].as_str().unwrap(), r["place"].as_str().unwrap())).collect::<Vec<_>>()
+        };
+        let seen = call(&st, "GET", "/transfers", &owner, None).await;
+        assert_eq!(seen.status, StatusCode::OK, "{}", seen.text);
+        assert_eq!(
+            rows(&seen),
+            ["mom download done Shared/recipe.pdf", "mom upload done Shared/recipe (2).pdf", "mom upload done Shared/recipe.pdf", "owner upload failed Shared/broken.jpg", "owner upload done Shared/beach.jpg"]
+        );
+        let first = &seen.body["history"][4];
+        assert_eq!((first["batch"].as_str(), first["batchName"].as_str(), first["bytes"].as_u64()), (Some("b1"), Some("Trip"), Some(5)));
+        assert!(first["disk"].as_str().unwrap().ends_with("beach.jpg"), "the owner sees where on the disk");
+        assert!(seen.body["running"].as_array().unwrap().is_empty());
+
+        let hers = call(&st, "GET", "/transfers", &mom, None).await;
+        assert_eq!(rows(&hers).len(), 3, "Mom sees only her own: {:?}", rows(&hers));
+        assert!(hers.body["history"].as_array().unwrap().iter().all(|r| r["disk"] == ""), "a member is not shown the disk paths");
+
+        // Mom keeps hers from the owner; nothing of hers is gone, the owner just does not see it.
+        assert_eq!(call(&st, "POST", "/transfers/private", &mom, Some(serde_json::json!({ "private": true }))).await.status, StatusCode::OK);
+        assert_eq!(rows(&call(&st, "GET", "/transfers", &owner, None).await).len(), 2);
+        assert_eq!(rows(&call(&st, "GET", "/transfers", &mom, None).await).len(), 3);
+        // There is no call that removes or changes a line, and the chain holds.
+        assert_eq!(call(&st, "POST", "/transfers/delete", &owner, Some(serde_json::json!({}))).await.status, StatusCode::NOT_FOUND);
+        let verdict = call(&st, "GET", "/transfers/verify", &owner, None).await;
+        assert_eq!((verdict.body["intact"].as_bool(), verdict.body["entries"].as_u64()), (Some(true), Some(5)));
+        assert_eq!(call(&st, "GET", "/transfers/verify", &mom, None).await.status, StatusCode::FORBIDDEN);
         std::fs::remove_dir_all(root).unwrap();
     }
 

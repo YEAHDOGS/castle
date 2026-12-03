@@ -14,6 +14,7 @@
      C (X) turns subtitles on and off; F (Y) fills the screen; Shift+P and Shift+N (LB and RB)
      the previous and next item; Escape (B) closes. Media keys work for films. -->
 <script>
+  import MediaProblem from './MediaProblem.svelte';
   import { X, SkipBack, SkipForward, ChevronLeft, ChevronRight, LoaderCircle, ExternalLink, Info, Maximize, Minimize } from '@lucide/svelte';
   import { fade, scale } from 'svelte/transition';
   import { untrack } from 'svelte';
@@ -321,7 +322,11 @@
         {/key}
       {:else if mode === 'photo' && (link || fallback)}
         {#key item.id}
-          <img in:scale={modalIn()} src={link ? link.url : fallback} alt={item.title} onload={(e) => (pixels = `${e.currentTarget.naturalWidth} × ${e.currentTarget.naturalHeight}`)} class="max-h-full max-w-full object-contain" draggable="false" />
+          {#if broken}
+            <MediaProblem url={link ? link.url : fallback} name={item.name || item.title} />
+          {:else}
+            <img in:scale={modalIn()} src={link ? link.url : fallback} alt={item.title} onload={(e) => (pixels = `${e.currentTarget.naturalWidth} × ${e.currentTarget.naturalHeight}`)} onerror={() => (broken = true)} class="max-h-full max-w-full object-contain" draggable="false" />
+          {/if}
         {/key}
         {#if queue.length > 1}
           <button class="nav-arrow expo t-hover absolute left-3 top-1/2 -translate-y-1/2 border border-white/15 bg-black/60 p-3 text-white hover:border-white/40 disabled:opacity-20" onclick={() => step(-1)} disabled={at === 0} aria-label="Previous photo">

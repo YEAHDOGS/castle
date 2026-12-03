@@ -18,6 +18,7 @@
   import { today, addDays, weekday, WEEKDAYS, whenOn } from '../../lib/calendar.js';
   import { itemIn, reducedMotion } from '../../lib/motion.js';
   import SectionFrame from '../SectionFrame.svelte';
+  import BoxDoors from '../BoxDoors.svelte';
   import ConnectPanel from '../ConnectPanel.svelte';
   import SpecsView, { specViews, SPEC_SUBTITLES } from '../home/SpecsView.svelte';
   import UpdatesCard from '../UpdatesCard.svelte';
@@ -272,6 +273,8 @@
       <!-- the box this device remembers does not answer: say so, with the ways to reach one -->
       <div class="mb-4"><ConnectPanel down /></div>
     {/if}
+    <!-- first thing on Home for an admin: the box's own screen and terminal, one tap away -->
+    <div class="mb-3"><BoxDoors wide /></div>
     <div class="mb-3 grid gap-3 md:grid-cols-2">
       {#if up}
         <div class="uptime hud-corners glass flex flex-wrap items-end justify-between gap-x-6 gap-y-2 px-5 py-4">
