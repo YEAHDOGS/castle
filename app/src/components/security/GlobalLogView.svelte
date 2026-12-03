@@ -6,8 +6,9 @@
 <script>
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
-  import { RefreshCw, Link2, Power, PlugZap, Wifi, WifiOff, LogIn, Package, Castle as CastleIcon } from '@lucide/svelte';
+  import { RefreshCw, Link2, Power, PlugZap, Wifi, WifiOff, LogIn, Package, Castle as CastleIcon, BellRing, BellOff } from '@lucide/svelte';
   import { store } from '../../lib/store.svelte.js';
+  import { alerts } from '../../lib/alerts.svelte.js';
   import { viewIn } from '../../lib/motion.js';
 
   let { source } = $props();
@@ -157,6 +158,21 @@
   {@render stat('POWER CUTS · 30 D', String(powerCuts), powerCuts ? 'text-red-400' : 'text-white', 'went down without shutting down')}
   {@render stat('NETWORK LOST · 30 D', String(drops), drops ? 'text-chiral' : 'text-white', 'the cable or the router went away')}
 </div>
+
+{#if alerts.onPhone}
+  <div class="glass mt-3 flex items-center gap-3 p-4">
+    {#if alerts.phone}<BellRing class="h-4 w-4 shrink-0 text-live" />{:else}<BellOff class="h-4 w-4 shrink-0 text-text-faint" />{/if}
+    <div class="min-w-0 flex-1">
+      <p class="text-[14px] text-white">Alerts on this phone {alerts.phone ? 'on' : 'off'}</p>
+      <p class="text-[12px] text-text-dim">
+        Castle keeps a quiet notification while it watches, and tells you when the box shuts down, stops answering, or comes back, even with the app closed.
+      </p>
+    </div>
+    <button class="expo t-hover micro h-9 shrink-0 border border-hairline px-3 text-text-dim hover:text-white" onclick={() => alerts.setPhone(!alerts.phone)}>
+      {alerts.phone ? 'TURN OFF' : 'TURN ON'}
+    </button>
+  </div>
+{/if}
 
 <div class="glass mt-3 p-4">
   <div class="flex flex-wrap items-center gap-2">

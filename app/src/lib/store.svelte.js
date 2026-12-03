@@ -2,6 +2,7 @@
 // The UI is a thin skin over this. Keyboard shortcuts call these directly,
 // so everything here must feel instant: no awaits that block the first paint.
 
+import { alerts } from './alerts.svelte.js';
 import { startingAdapter, fixedDemoAdapter, connectBox, signInPerson, takeConnectLink, isDesktopApp, localBox, onTunnel, whenSignedOut, dropSession, upgradeKnownBoxes } from './box.js';
 import { SvelteSet } from 'svelte/reactivity';
 import { uid } from './format.js';
@@ -394,6 +395,7 @@ class DriveStore {
     } catch {
       /* storage blocked: the page starts again without saying why */
     }
+    alerts.stop();
     this.adapter.dispose?.();
     this.items = [];
     this.path = [{ id: 'root', name: 'My Drive' }];

@@ -75,6 +75,11 @@ jobs:
       - name: Fit the phone's chrome
         run: node scripts/android-shell.mjs
 
+      # The watcher: says on the phone when the box shuts down, stops answering or comes back.
+      # After android-shell: it adds a line beside that script's.
+      - name: Watch the box
+        run: node scripts/android-watch.mjs
+
       # The sketch mark from the homepage as the app's icon.
       - name: App icon
         run: node scripts/android-icon.mjs
