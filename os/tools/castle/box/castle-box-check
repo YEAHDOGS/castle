@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# castle-box-check: does everything on this box still do its job?
+#
+# Run as root, before and after any change to the box's services. It looks at what the box
+# DOES, not at which unit does it, so the same run passes on the old layout (tailscaled,
+# castle-egress, castle-adb, castle-tether as services of their own) and on the new one
+# (castle-net and castle-phones). It starts nothing, stops nothing and changes nothing; it
+# signs one session in to Castle with the box's own token and signs it out again.
+#
+#   castle-box-check            every check, then the facts
+#   castle-box-check --facts    only the facts (to compare two runs: diff them)
+#
+# A line is "ok", "FAIL" or "skip" (the thing is not set up on this box). Facts are values
+# that must stay the same across a change: the box's name and address on the tailnet, whose
+# Tailscale account it is, the docked phones, what is listening.
+#
+# Exit status: 0 when nothing failed.
+
+set -u
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+[ "$(id -u)" = 0 ] || { echo "castle-box-check must run as root (sudo castle-box-check)"; exit 2; }
+
+CASTLE=http://127.0.0.1:8787
+NET_CONTROL=/run/castle-net/control.sock
+SOCKS=127.0.0.1:9050
+SOCKS_KEY=/etc/castle/torrent/socks.key
+OUTSIDE=https://am.i.mullvad.net/json      # says where a connection came out, and whether that is Mullvad
+ONLY_FACTS=0; [ "${1:-}" = "--facts" ] && ONLY_FACTS=1
+
+fails=0; oks=0; skips=0
+ok()   { oks=$((oks+1));   [ $ONLY_FACTS = 1 ] || printf 'ok    %s\n' "$*"; }
+bad()  { fails=$((fails+1)); [ $ONLY_FACTS = 1 ] || printf 'FAIL  %s\n' "$*"; }
+skip() { skips=$((skips+1)); [ $ONLY_FACTS = 1 ] || printf 'skip  %s\n' "$*"; }
+facts=()
+fact() { facts+=("$1=$2"); }
+
+has_user() { id "$1" >/dev/null 2>&1; }
+# Runs a command as another account, with that account's groups only.
+as() { local who=$1; shift; setpriv --reuid "$who" --regid "$(id -gn "$who")" --init-groups --inh-caps=-all "$@"; }
+# What a JSON text holds at a.b.c ("" when it is not there).
+jget() { python3 -c '
+import json,sys
+try:
+    v=json.loads(sys.stdin.read())
+    for k in sys.argv[1].split("."):
+        v=v[int(k)] if isinstance(v,list) else v[k]
+    print("" if v is None else (json.dumps(v) if isinstance(v,(dict,list)) else v))
+except Exception:
+    print("")' "$1"; }
+# One question to castle-net, as the castle account (the only one its socket lets in).
+ask_net() { [ -S "$NET_CONTROL" ] || return 1; as castle python3 -c '
+import socket,sys
+s=socket.socket(socket.AF_UNIX); s.settimeout(float(sys.argv[2])); s.connect(sys.argv[3]); s.sendall((sys.argv[1]+"\n").encode())
+b=b""
+while not b.endswith(b"\n"):
+    d=s.recv(65536)
+    if not d: break
+    b+=d
+print(b.decode().strip())' "$1" "${2:-30}" "$NET_CONTROL" 2>/dev/null; }
+# Reads what a unix socket says by itself (castle-activity answers without being asked).
+read_sock() { as castle python3 -c '
+import socket,sys
+s=socket.socket(socket.AF_UNIX); s.settimeout(15); s.connect(sys.argv[1])
+b=b""
+while True:
+    d=s.recv(65536)
+    if not d: break
+    b+=d
+print(b.decode(errors="replace")[:4000])' "$1" 2>/dev/null; }
+out_as() { as "$1" curl -fsS -m 8 -o /dev/null "${2:-https://example.com/}" 2>/dev/null; }
+
+command -v python3 >/dev/null || { echo "castle-box-check needs python3 (it is on the box for firewalld)"; exit 2; }
+
+# ---- Castle itself -------------------------------------------------------------------------
+
+hello=$(curl -fsS -m 5 "$CASTLE/api/v1/hello" 2>/dev/null)
+if [ "$(printf %s "$hello" | jget name)" = castle ]; then ok "Castle answers on the box ($(printf %s "$hello" | jget version))"; else bad "Castle does not answer on $CASTLE"; fi
+if curl -fsS -m 5 "$CASTLE/" 2>/dev/null | grep -qi '<html'; then ok "Castle serves the app"; else bad "Castle does not serve the app"; fi
+code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'Host: not-this-box.example' "$CASTLE/api/v1/hello" 2>/dev/null)
+case "$code" in 2*) bad "Castle answered a call made under a name it was never given (HTTP $code)";; *) ok "Castle refuses a name it was not given (HTTP $code)";; esac
+
+# A session with the box's own token: the same calls the apps make.
+token=""
+for t in /srv/castle/drives/*/Castle/.castle/token /var/lib/castle/vault/.castle/token; do
+  [ -f "$t" ] && { state=$(cat /var/lib/castle/state/* 2>/dev/null); token=$(cat "$t"); case "$state" in *"$(basename "$(dirname "$(dirname "$(dirname "$t")")")")"*) break;; esac; }
+done
+session=""
+if [ -n "$token" ]; then
+  started=$(curl -fsS -m 10 -X POST -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"device":"castle-box-check"}' "$CASTLE/api/v1/session/start" 2>/dev/null)
+  session=$(printf %s "$started" | jget session)
+fi
+unset token
+if [ -n "$session" ]; then
+  ok "a device signs in and gets a session of its own"
+  api() { curl -fsS -m "${2:-20}" -H "Authorization: Bearer $session" "$CASTLE/api/v1$1" 2>/dev/null; }
+  for path in /storage/places /docked /torrents /downloads /addons /mullvad /network; do
+    body=$(api "$path" 40)
+    if [ -n "$body" ] && [ "$(printf %s "$body" | python3 -c 'import json,sys; json.loads(sys.stdin.read()); print("y")' 2>/dev/null)" = y ]; then ok "Castle answers $path"; else bad "Castle does not answer $path"; fi
+  done
+  links=$(api /network 40 | jget links.tailscale.state)
+  fact castle.sees.tailscale "${links:-none}"
+  curl -fsS -m 10 -X POST -H "Authorization: Bearer $session" "$CASTLE/api/v1/session/end" >/dev/null 2>&1 && ok "the session signs out" || bad "the session did not sign out"
+  [ -z "$(api /storage/places 5)" ] && ok "a signed-out session opens nothing" || bad "a signed-out session still opens the box"
+else
+  bad "could not sign a device in with the box token"
+fi
+
+# ---- The private network (Tailscale) --------------------------------------------------------
+
+private=$(ask_net '{"op":"private"}' 20 | jget result)
+if [ -n "$private" ]; then
+  layout=castle-net
+  ts_state=$(printf %s "$private" | jget state); ts_name=$(printf %s "$private" | jget name); ts_ip=$(printf %s "$private" | jget ip); ts_login=$(printf %s "$private" | jget login)
+else
+  layout=tailscaled
+  status=$(tailscale status --json --peers=false 2>/dev/null)
+  ts_state=$(printf %s "$status" | jget BackendState); ts_name=$(printf %s "$status" | jget Self.DNSName); ts_name=${ts_name%.}
+  ts_ip=$(printf %s "$status" | jget Self.TailscaleIPs.0)
+  uid=$(printf %s "$status" | jget Self.UserID); ts_login=$(printf %s "$status" | jget "User.$uid.LoginName")
+fi
+fact tailnet.name "$ts_name"; fact tailnet.ip "$ts_ip"; fact tailnet.login "$ts_login"
+[ "$ts_state" = Running ] && ok "the box is on the tailnet as $ts_name ($ts_ip), by $layout" || bad "the box is not on the tailnet (state: ${ts_state:-none}, by $layout)"
+
+# Its two doors, from the tailnet side: Castle on 443, Money24 on 8025.
+door() { # door <port> <path> <what must be in the answer>
+  local got
+  if [ "$layout" = castle-net ]; then
+    got=$(ask_net "{\"op\":\"private-check\",\"port\":$1,\"path\":\"$2\"}" 40 | jget result.body)
+  else
+    got=$(curl -fsS -m 15 --resolve "$ts_name:$1:$ts_ip" "https://$ts_name:$1$2" 2>/dev/null | head -c 2000)
+  fi
+  case "$got" in *"$3"*) return 0;; esac; return 1
+}
+if [ -n "$ts_name" ]; then
+  door 443 /api/v1/hello '"castle"' && ok "Castle answers over the tailnet (https://$ts_name)" || bad "Castle does not answer over the tailnet (https://$ts_name)"
+  if curl -fsS -m 5 -o /dev/null http://127.0.0.1:8025/healthz 2>/dev/null; then
+    door 8025 /healthz '' && ok "Money24 answers over the tailnet (https://$ts_name:8025)" || bad "Money24 does not answer over the tailnet (https://$ts_name:8025)"
+  else skip "Money24 is not answering on the box, so its tailnet door was not tried"; fi
+fi
+
+# Whose device is that? Asked for every tailnet sign-in (castled/src/tailnet.rs).
+peer=""
+if [ "$layout" = castle-net ]; then
+  peer=$(printf %s "$private" | jget peers.0.ip)
+  [ -n "$peer" ] && who=$(ask_net "{\"op\":\"whois\",\"ip\":\"$peer\"}" 20 | jget result.login)
+else
+  peer=$(tailscale status --json 2>/dev/null | python3 -c '
+import json,sys
+try:
+    p=json.load(sys.stdin).get("Peer") or {}
+    ips=sorted(v["TailscaleIPs"][0] for v in p.values() if v.get("TailscaleIPs"))
+    print(ips[0] if ips else "")
+except Exception: print("")')
+  [ -n "$peer" ] && who=$(tailscale whois --json "$peer" 2>/dev/null | jget UserProfile.LoginName)
+fi
+if [ -n "$peer" ]; then
+  fact "tailnet.whois.$peer" "${who:-}"
+  [ -n "${who:-}" ] && ok "the box can say whose device $peer is ($who)" || bad "the box cannot say whose device $peer is"
+else skip "no other device on the tailnet to ask about"; fi
+
+# ---- What may leave the box ------------------------------------------------------------------
+
+nft list table inet castle_egress >/dev/null 2>&1 && ok "the outgoing rules are loaded" || bad "the outgoing rules are NOT loaded: everything on the box can connect out"
+out_as castle && ok "Castle's account connects out" || bad "Castle's account cannot connect out"
+if has_user money24; then out_as money24 && ok "Money24's account connects out" || bad "Money24's account cannot connect out"; fi
+if has_user castle-tether; then out_as castle-tether && ok "the phone relay's account connects out" || bad "the phone relay's account cannot connect out"; fi
+if nft list set inet castle_egress update_users 2>/dev/null | grep -q 'elements'; then skip "the update window is open, so root may connect out right now"
+else curl -fsS -m 6 -o /dev/null https://example.com/ 2>/dev/null && bad "root connects out (outside the update window)" || ok "root cannot connect out"; fi
+person=$(getent passwd 1000 | cut -d: -f1)
+[ -n "$person" ] && { out_as "$person" && bad "$person (a person logged in) connects out" || ok "a person logged in ($person) cannot connect out"; }
+if has_user castle-torrent; then
+  out_as castle-torrent https://1.1.1.1/ && bad "the torrent account connects out directly" || ok "the torrent account cannot connect out directly"
+  as castle-torrent getent hosts example.com >/dev/null 2>&1 && bad "the torrent account can look names up directly" || ok "the torrent account cannot even look a name up"
+fi
+
+# ---- The anonymous network (Mullvad) and torrents ---------------------------------------------
+
+mv=$(ask_net '{"op":"status"}' 20 | jget status)
+if [ -z "$mv" ]; then bad "castle-net does not answer on $NET_CONTROL"
+else
+  ok "castle-net answers"
+  home_ip=$(as castle curl -fsS -m 10 "$OUTSIDE" 2>/dev/null | jget ip)
+  fact home.reachable "$([ -n "$home_ip" ] && echo yes || echo no)"
+  if [ "$(printf %s "$mv" | jget setUp)" != True ]; then skip "Mullvad is not signed in on this box"
+  elif [ "$(printf %s "$mv" | jget up)" != True ]; then
+    if [ "$(printf %s "$mv" | jget enabled)" = True ]; then bad "Mullvad is switched on but the tunnel is down: $(printf %s "$mv" | jget problem)"; else skip "Mullvad is signed in and switched off"; fi
+    [ -r "$SOCKS_KEY" ] && { curl -fsS -m 8 -o /dev/null --socks5-hostname "castle:$(cat $SOCKS_KEY)@$SOCKS" https://example.com/ 2>/dev/null && bad "the torrent door let a connection out with the tunnel down" || ok "the torrent door refuses while the tunnel is down"; }
+  else
+    [ "$(printf %s "$mv" | jget quantum)" = True ] && ok "the Mullvad tunnel is up and quantum-resistant ($(printf %s "$mv" | jget relay))" || bad "the Mullvad tunnel is up WITHOUT the quantum-resistant step"
+    fact mullvad.device "$(printf %s "$mv" | jget deviceName)"
+    if [ -r "$SOCKS_KEY" ]; then
+      through=$(curl -fsS -m 20 --socks5-hostname "castle:$(cat $SOCKS_KEY)@$SOCKS" "$OUTSIDE" 2>/dev/null)
+      exit_ip=$(printf %s "$through" | jget ip)
+      if [ "$(printf %s "$through" | jget mullvad_exit_ip)" = True ] && [ -n "$exit_ip" ] && [ "$exit_ip" != "$home_ip" ]; then ok "the torrent door comes out at Mullvad, not at home"; else bad "the torrent door did not come out at Mullvad (got '${exit_ip:-nothing}')"; fi
+      curl -fsS -m 8 -o /dev/null --socks5-hostname "castle:not-the-password-xxxxxxxx@$SOCKS" https://example.com/ 2>/dev/null && bad "the torrent door opened for a wrong password" || ok "the torrent door refuses a wrong password"
+      curl -fsS -m 8 -o /dev/null --socks5-hostname "$SOCKS" https://example.com/ 2>/dev/null && bad "the torrent door opened with no password" || ok "the torrent door refuses no password"
+    fi
+  fi
+fi
+if has_user castle-torrent; then
+  qb=$(pgrep -u castle-torrent -x qbittorrent | head -n 1)
+  if [ -n "$qb" ]; then
+    ok "qBittorrent runs as castle-torrent"
+    unit=$(ps -o unit= -p "$qb" | tr -d ' ')
+    deny=$(systemctl show "$unit" -p IPAddressDeny --value 2>/dev/null)
+    case "$deny" in *0.0.0.0/0*|*::/0*|any) ok "its service ($unit) is shut off from every network but the box itself";; *) bad "its service ($unit) is NOT shut off from the network (IPAddressDeny='$deny')";; esac
+    code=$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/api/v2/app/version 2>/dev/null)
+    [ "$code" != 000 ] && ok "qBittorrent's own door answers Castle (HTTP $code)" || bad "qBittorrent's own door does not answer on 127.0.0.1:8090"
+    [ -S /run/castle-torrent-screen/vnc.sock ] && ok "the qBittorrent window is there for the app" || bad "the qBittorrent window's socket is missing"
+    folder=/srv/castle/drives/data/Open/Torrents
+    nsenter -t "$qb" -m sh -c "ls '$folder' >/dev/null 2>&1" && ok "qBittorrent can read its folder" || bad "qBittorrent cannot read $folder (a drive that was unplugged and came back?)"
+  else bad "qBittorrent is not running"; fi
+fi
+
+# ---- Docked phones ----------------------------------------------------------------------------
+
+if command -v adb >/dev/null; then
+  phones=$(timeout 10 adb devices 2>/dev/null | awk 'NR>1 && NF==2 {print $1":"$2}' | sort | tr '\n' ' ')
+  if (exec 3<>/dev/tcp/127.0.0.1/5037) 2>/dev/null; then ok "the adb server answers (phones: ${phones:-none})"; else bad "the adb server does not answer on 127.0.0.1:5037"; fi
+  fact phones "${phones:-none}"
+  adb_user=$(ps -o user= -C adb | sort -u | tr '\n' ' ')
+  fact adb.runs.as "${adb_user:-nobody}"
+  [ -n "$person" ] && { as "$person" bash -c 'exec 3<>/dev/tcp/127.0.0.1/5037' 2>/dev/null && bad "$person can reach the adb server" || ok "a person logged in cannot reach the adb server"; }
+  as castle bash -c 'exec 3<>/dev/tcp/127.0.0.1/5037' 2>/dev/null && ok "Castle reaches the adb server" || bad "Castle cannot reach the adb server"
+  if has_user castle-tether; then
+    pgrep -u castle-tether -f gnirehtet >/dev/null && ok "the phone relay runs as castle-tether" || bad "the phone relay (gnirehtet) is not running as castle-tether"
+    (exec 3<>/dev/tcp/127.0.0.1/31416) 2>/dev/null && ok "the phone relay listens for phones" || bad "the phone relay does not listen on 127.0.0.1:31416"
+  fi
+else skip "adb is not installed: no docked phones on this box"; fi
+
+# ---- The helpers the app opens on demand -------------------------------------------------------
+
+report=$(read_sock /run/castle/activity.sock)
+case "$report" in "{"*|"["*) ok "Box > Activity answers";; *) bad "Box > Activity does not answer on /run/castle/activity.sock";; esac
+for s in console addons screen; do
+  [ -S "/run/castle/$s.sock" ] && ok "the $s helper waits on its socket" || bad "the $s helper's socket is missing (/run/castle/$s.sock)"
+done
+
+# ---- Timers, storage, anything broken ----------------------------------------------------------
+
+for t in castle-update.timer castle-link-watch.timer; do
+  systemctl is-active --quiet "$t" && ok "$t is waiting" || bad "$t is not active"
+done
+for m in data bigship; do
+  d=/srv/castle/drives/$m
+  grep -q " $d " /etc/fstab 2>/dev/null || continue
+  if mountpoint -q "$d"; then
+    opts=$(findmnt -n -o OPTIONS "$d")
+    if [ "$m" = bigship ]; then
+      dev=$(findmnt -n -o SOURCE "$d")
+      case ",$opts," in *,ro,*) ok "BIGSHIP is mounted read-only";; *) bad "BIGSHIP is mounted WRITABLE";; esac
+      [ "$(blockdev --getro "$dev" 2>/dev/null)" = 1 ] && ok "BIGSHIP is write-protected in the kernel too" || bad "BIGSHIP is not write-protected in the kernel (blockdev --getro $dev)"
+    else
+      case ",$opts," in *,rw,*) ok "the data drive is mounted";; *) bad "the data drive is mounted read-only (it had an error?)";; esac
+    fi
+  else bad "$d is not mounted"; fi
+done
+castled=$(pidof castled | awk '{print $1}')
+if [ -n "$castled" ]; then
+  vault=$(tr '\0' '\n' < "/proc/$castled/environ" 2>/dev/null | sed -n 's/^CASTLE_DATA_DIR=//p')
+  held=$(cat /var/lib/castle/state/* 2>/dev/null | head -c 300)
+  fact vault.choice "$(printf %s "$held" | tr -d '\n' | head -c 120)"
+  nsenter -t "$castled" -m sh -c 'for d in /srv/castle/drives/*/Castle/.castle /var/lib/castle/vault/.castle; do [ -d "$d" ] && exit 0; done; exit 1' && ok "Castle sees a vault" || bad "Castle does not see its vault"
+fi
+failed=$(systemctl list-units --state=failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
+[ -z "$failed" ] && ok "no unit has failed" || bad "failed units: $failed"
+
+# ---- Facts -------------------------------------------------------------------------------------
+
+fact services.running "$(systemctl list-units --type=service --state=running --no-legend --plain | awk '{print $1}' | grep -E '^(castle|tailscale|ollama)' | sort | tr '\n' ' ')"
+fact listening "$(ss -H -tulnp 2>/dev/null | awk '{p=$NF; sub(/.*\(\("/,"",p); sub(/".*/,"",p); a=$5; sub(/%[a-z0-9]+/,"",a); print $1"/"a"/"p}' | sort -u | tr '\n' ' ')"
+fact firewall.zones "$(firewall-cmd --get-active-zones 2>/dev/null | tr '\n' ' ')"
+fact firewall.default "$(firewall-cmd --get-default-zone 2>/dev/null) services=$(firewall-cmd --list-services 2>/dev/null) ports=$(firewall-cmd --list-ports 2>/dev/null)"
+
+echo
+echo "facts"
+printf '  %s\n' "${facts[@]}"
+echo
+[ $ONLY_FACTS = 1 ] || echo "$oks ok, $fails failed, $skips skipped"
+[ "$fails" = 0 ]

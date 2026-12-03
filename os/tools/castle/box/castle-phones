@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# castle-phones: everything the box does for phones docked by USB, as one service.
+#
+# Started by castle-phones.service as root. It runs two programs and stops when either stops,
+# so the service restarts both together:
+#
+#   adb        the one adb server (root, because it opens USB devices). It listens on this
+#              computer only; castled is a client of it on 127.0.0.1:5037, and the outgoing
+#              rules (castle-egress.nft) let only root, castle and castle-tether reach it.
+#   gnirehtet  gives each docked phone the box's internet through its cable, so the phone
+#              needs no Wi-Fi. It runs as the castle-tether account with no powers at all:
+#              what a docked phone may reach is what the outgoing rules allow that account.
+#              Skipped when it is not installed (/opt/castle/tether) or the account is absent.
+#
+#   CASTLE_PHONES_ADB_PORT   the adb port, 5037 unless a test says otherwise
+#   CASTLE_PHONES_TETHER     where gnirehtet lives, /opt/castle/tether
+#   CASTLE_PHONES_ADB_TRIES  how many times (0.2 s apart) to look for adb answering, 100
+
+set -u
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+PORT=${CASTLE_PHONES_ADB_PORT:-5037}
+TETHER=${CASTLE_PHONES_TETHER:-/opt/castle/tether}
+ADB=${CASTLE_PHONES_ADB:-adb}
+TETHER_USER=${CASTLE_PHONES_TETHER_USER:-castle-tether}
+
+adb_pid=""; tether_pid=""
+stop_all() { [ -n "$tether_pid" ] && kill "$tether_pid" 2>/dev/null; [ -n "$adb_pid" ] && kill "$adb_pid" 2>/dev/null; }
+trap 'stop_all; exit 0' TERM INT
+
+# adb aborts when given an address: it listens on this computer only by itself. ADB_MDNS=0:
+# it does not look for phones over the network (wireless debugging); docked means by cable.
+ADB_MDNS=0 HOME=${CASTLE_PHONES_ADB_HOME:-/var/lib/castle-adb} "$ADB" -L "tcp:$PORT" server nodaemon &
+adb_pid=$!
+
+# The relay talks to adb as soon as it starts, so adb must be answering first.
+answering=0
+for _ in $(seq 1 "${CASTLE_PHONES_ADB_TRIES:-100}"); do
+  if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then answering=1; break; fi
+  kill -0 "$adb_pid" 2>/dev/null || break
+  sleep 0.2
+done
+if [ "$answering" != 1 ]; then
+  echo "castle-phones: the adb server did not start answering on 127.0.0.1:$PORT" >&2
+  stop_all; exit 1
+fi
+
+if [ -x "$TETHER/gnirehtet" ] && id "$TETHER_USER" >/dev/null 2>&1; then
+  cd "$TETHER" || exit 1
+  if [ "$(id -u)" = 0 ]; then
+    HOME=${CASTLE_PHONES_TETHER_HOME:-/var/lib/castle-tether} setpriv --reuid "$TETHER_USER" --regid "$(id -gn "$TETHER_USER")" --init-groups \
+      --inh-caps=-all --bounding-set=-all --no-new-privs "$TETHER/gnirehtet" autorun &
+  else
+    # Not root (a test): run it as whoever this is.
+    HOME=${CASTLE_PHONES_TETHER_HOME:-/var/lib/castle-tether} "$TETHER/gnirehtet" autorun &
+  fi
+  tether_pid=$!
+else
+  echo "castle-phones: no phone relay here ($TETHER/gnirehtet or the $TETHER_USER account is missing); docked phones get no internet from the box"
+fi
+
+# Whichever stops first takes the service down with it; systemd starts both again.
+wait -n
+echo "castle-phones: adb or the phone relay stopped; stopping the other so both start again" >&2
+stop_all
+exit 1

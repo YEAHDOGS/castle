@@ -3,7 +3,7 @@
 //!
 //! Everything here goes through `adb`, the tool Android itself provides for a computer to
 //! talk to a phone over its cable. The box runs one adb server (on a Castle box,
-//! `castle-adb.service`); this module is only ever a client of it, so the daemon needs no
+//! `castle-phones.service`); this module is only ever a client of it, so the daemon needs no
 //! access to USB of its own. A phone has to have USB debugging on and to have accepted this
 //! box once ("Always allow from this computer") before it says anything.
 //!

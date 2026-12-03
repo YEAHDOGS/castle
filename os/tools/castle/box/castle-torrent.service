@@ -4,6 +4,9 @@ Description=Castle box: torrents, by qBittorrent on its own desktop, sealed into
 # dials through the Mullvad tunnel alone and refuses while the tunnel is down.
 After=castle-net.service
 Requires=castle-net.service
+# Its folder is on a drive that can be unplugged. When the drive goes, this stops (it would
+# only be writing into nothing); when the drive is mounted again, this starts again.
+RequiresMountsFor=/srv/castle/drives/data/Open/Torrents
 
 [Service]
 User=castle-torrent
@@ -60,4 +63,6 @@ SystemCallFilter=~@privileged @resources
 MemoryMax=2G
 
 [Install]
-WantedBy=multi-user.target
+# Part of the box's network service: enabling castle-net brings torrents with it, and nobody
+# starts or stops this by itself. Also started again whenever its drive is mounted again.
+WantedBy=castle-net.service srv-castle-drives-data.mount

@@ -9,9 +9,8 @@ almost nothing out, and a daily update window that undoes itself when it breaks 
 | `castle.service` | `/etc/systemd/system/` | Runs `castled` as the `castle` account on `127.0.0.1:8787`, able to write only `/var/lib/castle` and `/srv/castle/drives`. |
 | `castle-egress.nft`, `castle-egress.service` | `/etc/castle/`, `/etc/systemd/system/` | Refuses every outgoing connection except those of the `castle` and `money24` accounts, Tailscale, name lookups and the clock. |
 | `castle-egress-tunnel`, `tailscaled-castle-egress.conf` | `/opt/castle/bin/`, `/etc/systemd/system/tailscaled.service.d/castle-egress.conf` | Lets the Tailscale service itself connect out (sign-in, relays, its HTTPS certificate). Rewritten each time tailscaled starts, because the rule names the service's control group. |
-| `castle-adb.service` | `/etc/systemd/system/` | The box's one adb server, for Android phones docked by USB. Castle reads docked phones through it (Automation Stable, Docked phones). Only root, `castle` and `castle-tether` may reach its port. |
+| `castle-phones.service`, `castle-phones` | `/etc/systemd/system/`, `/opt/castle/bin/` | Everything for Android phones docked by USB, as one service. The script runs two programs and restarts both when either stops: the box's one adb server (root, because it opens USB devices; told not to look for phones over the network), which Castle reads docked phones through (Automation Stable, Docked phones) and which only root, `castle` and `castle-tether` may reach; and gnirehtet (`/opt/castle/tether/gnirehtet` and `gnirehtet.apk`, from the project's release, checked against its published SHA-256), which gives each docked phone the box's internet through its cable, so the phone needs no Wi-Fi. gnirehtet runs as the `castle-tether` account with no powers; what a docked phone may reach is what the outgoing rules allow that account. The phone asks once to allow the connection. Tested without a phone by `tests/test-castle-phones.sh`. |
 | `70-castle-fastboot.rules` | `/etc/udev/rules.d/` | Lets the `castle` account open a docked phone in bootloader mode (any phone with a fastboot interface), for the unlock check in Deployments. adb needs no rule: its server runs as root. |
-| `castle-tether.service` | `/etc/systemd/system/` | Gives each docked phone the box's internet through its cable, so the phone needs no Wi-Fi. It runs gnirehtet (`/opt/castle/tether/gnirehtet` and `gnirehtet.apk`, from the project's release, checked against its published SHA-256) as the `castle-tether` account; what a docked phone may reach is what the outgoing rules allow that account. The phone asks once to allow the connection. |
 | `castle-checksums` | `/opt/castle/bin/` | Lists every file in a folder with its SHA-256, resumes after a stop, and tells added, removed, moved and changed files apart between two lists. Read-only; lists are kept off the drive they describe. |
 | `castle-update`, `castle-update.service`, `castle-update.timer` | `/opt/castle/bin/`, `/etc/systemd/system/` | The 06:20 update window: system packages, a waiting Castle build, Money24's signed release. Rolls back when sshd, Castle or Money24 stops answering. With no internet it downloads nothing and records the window as `offline`. |
 | `castle-net.service`, `castle-tunnel` | `/etc/systemd/system/`, `/opt/castle/bin/` | castle-net (tunnel/, GPL-3): the owner's own Mullvad account for downloads that ask for it (Links and Downloads). Quantum-resistant WireGuard on a network stack of its own, run as the `castle` account: no root, no adapter, nothing else on the box goes through it. Castle signs in to it, connects and moves it through `/run/castle-net/control.sock`, and downloads through `/run/castle-net/fetch.sock`. With nobody signed in it does nothing. |
@@ -199,6 +198,21 @@ install -m 644 90-castle-crash.conf /etc/sysctl.d/
 systemctl daemon-reload && systemctl daemon-reexec && sysctl --system
 systemctl enable --now castle-no-c6.service
 castle-no-c6 --status
+```
+
+## Checking the box
+
+`castle-box-check` (installed as `/opt/castle/bin/castle-box-check`, run as root) asks the box
+to do each of its jobs and says `ok` or `FAIL` for each: Castle answering and signing a device
+in and out, both doors on the tailnet, who may connect out and who may not, the Mullvad tunnel
+and the torrent door into it, docked phones, the helpers the app opens, the drives. It then
+prints facts that must not change across a change to the box (its tailnet name and address,
+the phones, what is listening). It looks at what the box does, not at which unit does it:
+run it before a change and after, and compare.
+
+```sh
+sudo castle-box-check > before.txt     # then make the change
+sudo castle-box-check > after.txt; diff before.txt after.txt
 ```
 
 ## What is tested and what is not

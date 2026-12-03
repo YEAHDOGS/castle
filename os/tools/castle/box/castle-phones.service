@@ -1,0 +1,28 @@
+[Unit]
+Description=Castle box: docked phones (the adb server, and the box's internet through their USB cable)
+# The outgoing rules (loaded by castle-net.service) decide what a docked phone may reach.
+After=local-fs.target castle-net.service
+Wants=network-online.target
+
+[Service]
+# One service for everything about phones docked by USB. castle-phones (the script) runs the
+# adb server as root, because it opens USB devices, and the relay (gnirehtet) as the
+# castle-tether account with no powers. When either stops, both start again.
+ExecStart=/opt/castle/bin/castle-phones
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# No PrivateDevices: adb needs the USB devices. The relay cannot open them anyway (it is
+# castle-tether, and they belong to root).
+ReadWritePaths=/var/lib/castle-adb /var/lib/castle-tether
+
+[Install]
+WantedBy=multi-user.target

@@ -10,7 +10,7 @@
 #                              else its service sends (sign-in, relays, its HTTPS certificate),
 #                              matched by its control group in the "tailscale_out" chain, which
 #                              castle-egress-tunnel fills whenever tailscaled starts
-#   castle-tether              the relay that carries docked phones' traffic (castle-tether.service):
+#   castle-tether              the relay that carries docked phones' traffic (castle-phones.service):
 #                              what a docked phone reaches, it reaches as this account
 #   castle-torrent             NOTHING, not even name lookups: it reaches only loopback, where
 #                              castle-net's SOCKS5 door sends everything through Mullvad
