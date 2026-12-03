@@ -14,7 +14,7 @@ export const SECTIONS = [
   { id: 'comms', key: 'm', label: 'Comms', tagline: 'Texts, calls, email and chats, kept', icon: MessagesSquare },
   { id: 'contacts', key: 'o', label: 'Contacts', tagline: 'Everyone you know, backed up', icon: BookUser },
   { id: 'wallet', key: 'w', label: 'Wallet', tagline: 'Cards, keys, accounts and receipts', icon: Wallet },
-  { id: 'links', key: 'l', label: 'Links', tagline: 'Pages you saved, read and searchable', icon: Bookmark },
+  { id: 'links', key: 'l', label: 'Links and Downloads', tagline: 'Downloads to the box, links for later, saved pages', icon: Bookmark },
   // Was "Clones". The id stays `clones`: it is in saved settings, links and the box's own routes.
   { id: 'clones', key: 'c', label: 'Automation Stable', tagline: 'Machines, docked phones and automations', icon: Boxes },
   { id: 'phoenix', key: 'p', label: 'Phoenix', tagline: 'Free up space, set up a fresh PC', icon: Flame },

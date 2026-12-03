@@ -1,0 +1,32 @@
+[Unit]
+Description=Castle box: castle-net, the owner's own Mullvad account for downloads that ask for it
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Mullvad is optional: with nobody signed in this waits, holding nothing open to the internet.
+# The account number is never kept; /var/lib/castle-net keeps the box's own WireGuard key.
+User=castle
+Group=castle
+ExecStart=/opt/castle/bin/castle-tunnel mullvad -state /var/lib/castle-net -run /run/castle-net
+StateDirectory=castle-net
+StateDirectoryMode=0700
+RuntimeDirectory=castle-net
+RuntimeDirectoryMode=0750
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# WireGuard's UDP sockets ask the kernel about interfaces over netlink.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

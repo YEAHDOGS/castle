@@ -1,4 +1,21 @@
-# castle-tunnel
+# castle-tunnel (castle-net)
+
+Licensed GPL-3.0 (LICENSE here), because it includes Mullvad's quantum-resistant handshake
+library (wgephemeralpeer, GPL-3). The rest of Castle is MIT and talks to it only over local
+sockets.
+
+Two networks in one engine, both WireGuard:
+
+- **Private** (below): Tailscale's engine, so a Castle device reaches its box from anywhere.
+- **Anonymous** (`castle-tunnel mullvad`, mullvad.go): the owner's own Mullvad account, for
+  downloads that ask for it. Sign in with the account number from Castle (Links and Downloads >
+  Mullvad); the box becomes one of the account's devices and keeps only its own key. The
+  tunnel is userspace WireGuard on its own network stack, made quantum-resistant with
+  ML-KEM-1024 and Classic McEliece through Mullvad's library before anything uses it.
+
+```
+castle-tunnel mullvad -state /var/lib/castle-net -run /run/castle-net
+```
 
 The private tunnel that lives inside the Castle apps, so a device needs nothing but Castle to reach its box from outside the house. No Tailscale app, no system network adapter, nothing opened on the home router.
 

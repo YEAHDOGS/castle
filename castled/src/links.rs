@@ -288,7 +288,7 @@ pub fn public_address(ip: IpAddr) -> bool {
 }
 
 /// Where a name leads, refused unless every answer is out on the internet.
-fn public_addresses(url: &Url) -> LinksResult<Vec<SocketAddr>> {
+pub(crate) fn public_addresses(url: &Url) -> LinksResult<Vec<SocketAddr>> {
     let addrs = url.socket_addrs(|| None).map_err(|_| format!("{} could not be found", host_of(url)))?;
     if addrs.is_empty() {
         return Err(format!("{} could not be found", host_of(url)));

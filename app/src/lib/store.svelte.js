@@ -1106,7 +1106,10 @@ class DriveStore {
   /** The folder chosen in the "where to?" list. */
   async pickedFolder(targetFolderId) {
     const mode = this.picker?.mode;
+    const onpick = this.picker?.onpick;
     this.picker = null;
+    // Something else asked where (Links and Downloads: where a download goes).
+    if (onpick) return onpick(targetFolderId);
     if (mode === 'move') await this.moveSelection(targetFolderId);
     else if (mode === 'copy') await this.copySelection(targetFolderId);
   }

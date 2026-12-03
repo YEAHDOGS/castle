@@ -1258,6 +1258,86 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/security/global/verify', { method: 'POST' })).json();
   }
 
+  // ---- Links and Downloads: the box downloads for people (castled/src/downloads.rs) ----
+
+  async downloads() {
+    return (await this.call('/downloads')).json();
+  }
+
+  /** Reads pasted addresses with nothing sent to any of them. */
+  async downloadsLook(text) {
+    return (await this.post('/downloads/look', { text })).json();
+  }
+
+  /** Asks the server about one address, through `route` (home or mullvad), without downloading the file. */
+  async downloadsCheck(url, route = 'home') {
+    return (await this.post('/downloads/check', { url, route })).json();
+  }
+
+  async downloadsStart(ask) {
+    return (await this.post('/downloads/start', ask)).json();
+  }
+
+  async downloadsAct(job, item, action, to = '') {
+    return (await this.post('/downloads/act', { job, item, action, to })).json();
+  }
+
+  async downloadsSpeedTest(route = 'home') {
+    return (await this.post('/downloads/speedtest', { route })).json();
+  }
+
+  /**
+   * Follows every download live: calls `onData(overview)` with each change until `signal`
+   * aborts or the line drops (then it resolves; the caller decides whether to follow again).
+   */
+  async followDownloads(onData, signal) {
+    const res = await fetch(this.url + API_BASE + '/downloads/stream', { headers: { Authorization: `Bearer ${this.token}` }, signal, cache: 'no-store' });
+    if (!res.ok || !res.body) throw new Error(res.status === 403 ? 'Only an admin can see downloads' : 'The box did not answer');
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return;
+      buffer += decoder.decode(value, { stream: true });
+      let cut;
+      while ((cut = buffer.indexOf('\n\n')) >= 0) {
+        const block = buffer.slice(0, cut);
+        buffer = buffer.slice(cut + 2);
+        if (!/^event: downloads$/m.test(block)) continue;
+        const data = /^data: (.*)$/m.exec(block)?.[1];
+        try {
+          if (data) onData(JSON.parse(data));
+        } catch {
+          /* a half line: the next change brings it whole */
+        }
+      }
+    }
+  }
+
+  /** Later: notes and links kept for later. Read from the addresses alone; nothing is fetched. */
+  async later() {
+    return (await this.call('/later')).json();
+  }
+
+  async laterAdd(text) {
+    return (await this.post('/later/add', { text })).json();
+  }
+
+  async laterEdit(id, change) {
+    return (await this.post('/later/edit', { id, ...change })).json();
+  }
+
+  /** Mullvad through castle-net: the tunnel's state. */
+  async mullvad() {
+    return (await this.call('/mullvad')).json();
+  }
+
+  /** status, relays, login (account), logout (account), connect (place), disconnect. */
+  async mullvadAsk(body) {
+    return (await this.post('/mullvad', body)).json();
+  }
+
   /**
    * Replaces the box token. Every other device is signed out; this one keeps its session.
    * A box without sessions is kept with its new token, as before. Returns the new token, to

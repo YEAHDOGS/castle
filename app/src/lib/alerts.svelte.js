@@ -186,6 +186,8 @@ class Alerts {
       if (said) {
         this.#announced = true;
         store.toast(said);
+      } else if (data?.action === 'download.finished' || data?.action === 'download.failed') {
+        store.toast(data.detail, 6000);
       }
     }
   }

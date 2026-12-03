@@ -51,6 +51,12 @@ func fail(msg string) {
 }
 
 func main() {
+	// castle-tunnel mullvad ...: the Anonymous network (mullvad.go). Without it, the
+	// Private network to the box, as before.
+	if len(os.Args) > 1 && os.Args[1] == "mullvad" {
+		runMullvad(os.Args[2:])
+		return
+	}
 	state := flag.String("state", "", "folder that keeps this device's tunnel identity (required)")
 	box := flag.String("box", "", "the box's address on the tunnel, e.g. https://box.example.ts.net (required)")
 	name := flag.String("name", "castle-device", "how this device is named on the tunnel")

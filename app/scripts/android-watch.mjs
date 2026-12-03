@@ -16,7 +16,8 @@
 //        - the box stops answering without having said so (a power cut, the cable, a
 //          freeze): after a minute, unless this phone itself is offline;
 //        - the box answers again: when it was told about, or when it started again while the
-//          phone was not listening (a new boot), with how long it was off and why.
+//          phone was not listening (a new boot), with how long it was off and why;
+//        - a download the box did finished, or failed (Links and Downloads).
 //      Android may ask once whether Castle may post notifications (Android 13 and later).
 //   2. window.CastleWatch for the page (app/src/lib/alerts.svelte.js): start(box, session),
 //      stop(byPerson), isOff(), running(). Stopped by the person (the notification's Stop, or
@@ -287,6 +288,9 @@ class ${SERVICE} : Service() {
           "castle.stopping" -> {
             restartSaidAt = System.currentTimeMillis()
           }
+          // Downloads the box did for you: one notification each, kept apart by the entry's number.
+          "download.finished" -> alert(7400 + (json.optInt("seq") % 500), "Download finished", json.optString("detail"))
+          "download.failed" -> alert(7400 + (json.optInt("seq") % 500), "Download failed", json.optString("detail"))
         }
       }
     }

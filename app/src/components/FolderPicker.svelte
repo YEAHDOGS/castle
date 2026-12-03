@@ -22,11 +22,13 @@
   let loading = $state(false);
   let run = 0;
 
-  const title = $derived(picker?.mode === 'move' ? 'MOVE TO' : 'COPY TO');
-  const verb = $derived(picker?.mode === 'move' ? 'MOVE HERE' : 'COPY HERE');
+  // 'download': where a download goes, on the computer the box runs on (Links and Downloads).
+  const downloading = $derived(picker?.mode === 'download');
+  const title = $derived(picker?.mode === 'move' ? 'MOVE TO' : downloading ? 'DOWNLOAD TO' : 'COPY TO');
+  const verb = $derived(picker?.mode === 'move' ? 'MOVE HERE' : downloading ? 'DOWNLOAD HERE' : 'COPY HERE');
   // A move stays on one side for now: within My Drive, or within the computer.
   const sameSideOnly = $derived(picker?.mode === 'move');
-  const fromHost = $derived(!!picker && isHostId(picker.ids[0]));
+  const fromHost = $derived(!!picker && (picker.mode === 'download' || isHostId(picker.ids[0])));
   const name = $derived(at === PLACES ? 'Places' : at === ROOT ? 'My Drive' : isHostId(at) ? hostTrail(hostPath(at)).at(-1).name : at.split('/').pop());
   // Not into itself, and not into the folder it is already in (a move there does nothing).
   const intoItself = $derived(!!picker && at !== PLACES && picker.ids.some((id) => at === id || at.startsWith(`${id}/`) || at.startsWith(`${id}\\`)));
@@ -38,7 +40,7 @@
 
   const places = $derived.by(() => {
     const list = [];
-    if (!sameSideOnly || !fromHost) list.push({ id: ROOT, name: 'My Drive', icon: HardDrive });
+    if (!downloading && (!sameSideOnly || !fromHost)) list.push({ id: ROOT, name: 'My Drive', icon: HardDrive });
     if (store.computer && (!sameSideOnly || fromHost)) {
       for (const drive of store.computer.drives) list.push({ id: hostId(drive.path), name: drive.name || drive.path, icon: Monitor });
     }
@@ -80,7 +82,7 @@
   // Opens where you are; the bucket and the drive list are not places to drop into.
   $effect(() => {
     if (!picker) return;
-    const here = store.browsing && !isBucketId(store.cwd.id) && store.cwd.id !== HOST_ROOT ? store.cwd.id : fromHost ? PLACES : ROOT;
+    const here = picker.mode === 'download' ? picker.start || PLACES : store.browsing && !isBucketId(store.cwd.id) && store.cwd.id !== HOST_ROOT ? store.cwd.id : fromHost ? PLACES : ROOT;
     open(here);
   });
 </script>
@@ -90,7 +92,7 @@
     <div class="absolute inset-0 bg-black/70" transition:fade={{ duration: reducedMotion() ? 0 : 160 }} onclick={() => (store.picker = null)} role="presentation"></div>
     <div class="relative flex max-h-[85dvh] w-full flex-col border border-hairline bg-panel-solid md:max-w-lg" transition:fly={{ y: 60, duration: reducedMotion() ? 0 : 240 }}>
       <div class="flex shrink-0 items-center gap-2 border-b border-hairline px-3 py-2.5">
-        <p class="micro flex-1 px-1 text-chiral">{title} · {picker.ids.length} {picker.ids.length === 1 ? 'ITEM' : 'ITEMS'}</p>
+        <p class="micro flex-1 px-1 text-chiral">{title}{#if picker.ids.length} · {picker.ids.length} {picker.ids.length === 1 ? 'ITEM' : 'ITEMS'}{/if}</p>
         <button class="expo t-hover p-2 text-text-dim hover:text-white" onclick={() => (store.picker = null)} aria-label="Cancel"><X class="h-4 w-4" /></button>
       </div>
 

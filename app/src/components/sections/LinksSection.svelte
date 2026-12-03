@@ -1,4 +1,9 @@
-<!-- LinksSection: pages a person saved from the internet, read and kept by the box
+<!-- LinksSection: Links and Downloads. Downloads (the box downloads files over its own
+     connection or through Mullvad, components/links/DownloadsView.svelte), Later (links and
+     notes kept for later, never fetched), Mullvad (the owner's own account in castle-net),
+     and below them the saved pages.
+
+     Saved pages: pages a person saved from the internet, read and kept by the box
      (castled/src/links.rs). Paste an address, or share one to Castle from a phone, and the
      box fetches the page once: its title, picture and text, its recipe when it carries
      one, and for a video the recipe its description points at. Search looks through all
@@ -23,8 +28,16 @@
   import { itemIn } from '../../lib/motion.js';
   import SectionFrame from '../SectionFrame.svelte';
   import Notice from '../Notice.svelte';
+  import DownloadsView from '../links/DownloadsView.svelte';
+  import LaterView from '../links/LaterView.svelte';
+  import MullvadView from '../links/MullvadView.svelte';
+  import { Download as DownloadIcon, Clock as ClockIcon, ShieldCheck } from '@lucide/svelte';
 
   const ALL = '@all';
+  const DOWNLOADS = '@downloads';
+  const LATER = '@later';
+  const MULLVAD = '@mullvad';
+  const SPECIAL = [DOWNLOADS, LATER, MULLVAD];
   const KINDS = [
     { id: 'recipe', label: 'Recipes', icon: CookingPot },
     { id: 'video', label: 'Videos', icon: Play },
@@ -39,7 +52,10 @@
   let cards = $state(null); // every link of this person, newest first; null until read
   let hits = $state(null); // what a search found, or null when not searching
   let problem = $state('');
-  let view = $state(ALL);
+  let view = $state(DOWNLOADS);
+  let incoming = $state(''); // shared to Castle: asked what to do with it
+  let toDownload = $state(''); // handed to Downloads
+  let toLater = $state(''); // handed to Later
   let query = $state('');
   let searching = $state(false);
   let address = $state('');
@@ -62,8 +78,12 @@
     for (const c of cards || []) for (const t of c.tags) seen.set(t, (seen.get(t) || 0) + 1);
     return [...seen].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, MAX_TAG_ROWS);
   });
+  const special = $derived(SPECIAL.includes(view));
   const railItems = $derived([
-    { id: ALL, label: 'All', icon: Bookmark, count: cards?.length ?? null },
+    { id: DOWNLOADS, label: 'Downloads', icon: DownloadIcon },
+    { id: LATER, label: 'Later', icon: ClockIcon },
+    { id: MULLVAD, label: 'Mullvad', icon: ShieldCheck },
+    { id: ALL, label: 'Saved pages', icon: Bookmark, count: cards?.length ?? null },
     ...KINDS.filter((k) => counts[k.id]).map((k) => ({ id: k.id, label: k.label, icon: k.icon, count: counts[k.id] })),
     ...tags.map(([t, n]) => ({ id: TAG + t, label: `#${t}`, icon: Tag, count: n })),
   ]);
@@ -101,7 +121,7 @@
       hits = null;
       query = '';
       open = null;
-      view = ALL;
+      view = DOWNLOADS;
       pictures.clear();
       load(from, who);
     });
@@ -142,7 +162,8 @@
     if (focus?.section !== 'links' || !source) return;
     untrack(() => {
       shell.focus = null;
-      if (focus.add) save(focus.add);
+      // Shared from a phone or a bookmark: asked once what it is for.
+      if (focus.add) incoming = focus.add;
     });
   });
 
@@ -299,8 +320,35 @@
   </label>
 {/snippet}
 
-<SectionFrame title="Links" {subtitle} tag={store.isDemo ? 'SAMPLE DATA' : ''} items={railItems} active={view} onselect={(id) => (view = id)} {actions}>
-  {#if !source}
+{#snippet choose()}
+  <div class="fixed inset-0 z-[80] flex items-end justify-center bg-black/70 md:items-center" role="dialog" aria-modal="true" aria-label="What to do with what was shared">
+    <div class="w-full border border-hairline bg-panel-solid p-5 md:max-w-md">
+      <p class="micro text-chiral">SHARED TO CASTLE</p>
+      <p class="mt-2 max-h-24 overflow-y-auto break-all font-mono text-[12px] text-white/80">{incoming}</p>
+      <div class="mt-4 grid gap-2">
+        <button class="micro expo t-hover flex h-12 items-center justify-center gap-2 bg-chiral font-bold text-black" onclick={() => { toLater = incoming; incoming = ''; view = LATER; }}><ClockIcon class="h-4 w-4" />LATER: KEEP IT, FETCH NOTHING</button>
+        <button class="micro expo t-hover flex h-12 items-center justify-center gap-2 border border-hairline text-white hover:border-chiral/60" onclick={() => { toDownload = incoming; incoming = ''; view = DOWNLOADS; }}><DownloadIcon class="h-4 w-4" />DOWNLOAD IT TO THE BOX</button>
+        <button class="micro expo t-hover flex h-12 items-center justify-center gap-2 border border-hairline text-white hover:border-chiral/60" onclick={() => { const page = incoming; incoming = ''; view = ALL; save(page); }}><Bookmark class="h-4 w-4" />SAVE THE PAGE (THE BOX READS IT)</button>
+        <button class="micro mt-1 text-text-dim hover:text-white" onclick={() => (incoming = '')}>CANCEL</button>
+      </div>
+    </div>
+  </div>
+{/snippet}
+
+{#if incoming}{@render choose()}{/if}
+
+<SectionFrame title="Links and Downloads" {subtitle} tag={store.isDemo ? 'SAMPLE DATA' : ''} items={railItems} active={view} onselect={(id) => (view = id)} actions={special ? undefined : actions}>
+  {#if special}
+    <div class="mx-auto max-w-6xl">
+      {#if view === DOWNLOADS}
+        <DownloadsView source={store.isDemo ? null : source} incoming={toDownload} onincoming={() => (toDownload = '')} />
+      {:else if view === LATER}
+        <LaterView source={store.isDemo ? null : source} incoming={toLater} onincoming={() => (toLater = '')} ondownload={(urls) => { toDownload = urls; view = DOWNLOADS; }} />
+      {:else}
+        <MullvadView source={store.isDemo ? null : source} />
+      {/if}
+    </div>
+  {:else if !source}
     <Notice icon={Bookmark} title="NO BOX CONNECTED">Links are kept on your box. Connect one from Settings, or switch to Demo to look around.</Notice>
   {:else if problem}
     <Notice icon={CircleAlert} title="LINKS COULD NOT BE READ">{problem}</Notice>

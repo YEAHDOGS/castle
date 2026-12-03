@@ -30,6 +30,7 @@ mod deployments;
 mod dns;
 mod docked;
 mod download;
+mod downloads;
 mod drives;
 mod global;
 mod host;
@@ -133,6 +134,8 @@ struct AppState {
     /// What happened to the box itself: starts, shutdowns, power cuts, network, updates,
     /// sign-ins (see global.rs). Also tells watching apps when the box goes.
     global: Arc<global::Global>,
+    /// Links and Downloads: files the box downloads for people (see downloads.rs).
+    downloader: Arc<downloads::Downloads>,
     /// One per signed-in device (see sessions.rs).
     sessions: sessions::Sessions,
     /// The people on this box and their passwords (see people.rs).
@@ -3488,6 +3491,207 @@ async fn alerts_stream(State(st): State<Shared>) -> Response {
     res
 }
 
+// ---------------------------------------------------------------------------------------
+// Links and Downloads (see downloads.rs)
+// ---------------------------------------------------------------------------------------
+
+/// The device a caller signed in from, for the global log ("owner (Chrome on Android)").
+fn device_of(st: &AppState, caller: &Caller) -> String {
+    st.sessions.get(caller.session()).map(|s| s.device).unwrap_or_else(|| if matches!(caller, Caller::Owner) { "box token".into() } else { String::new() })
+}
+
+async fn run_blocking<T: Send + 'static>(st: Shared, action: impl FnOnce(&AppState) -> Result<T, String> + Send + 'static) -> ApiResult<Json<T>> {
+    tokio::task::spawn_blocking(move || action(&st))
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "the box could not do that".into()))?
+        .map(Json)
+        .map_err(|msg| ApiError::conflict(&msg))
+}
+
+async fn downloads_overview(State(st): State<Shared>) -> ApiResult<Json<downloads::Overview>> {
+    run_blocking(st, |st| Ok(st.downloader.overview())).await
+}
+
+/// `/downloads/stream`: every download's state as it changes (at most twice a second),
+/// for the app's live list, with a ping every STREAM_PING.
+async fn downloads_stream(State(st): State<Shared>) -> Response {
+    use std::time::Duration;
+    let changed = st.downloader.subscribe();
+    let (_, stopping) = st.global.subscribe();
+    let first = sse("downloads", &serde_json::to_value(st.downloader.overview()).unwrap_or_default());
+    let state = (Some(first), changed, stopping, st.clone());
+    let stream = futures_util::stream::unfold(state, |(first, mut changed, mut stopping, st)| async move {
+        if let Some(chunk) = first {
+            return Some((chunk, (None, changed, stopping, st)));
+        }
+        enum Got {
+            Changed,
+            Ping,
+            End,
+        }
+        let got = tokio::select! {
+            biased;
+            _ = async { let _ = stopping.wait_for(|going| *going).await; } => Got::End,
+            moved = changed.changed() => if moved.is_ok() { Got::Changed } else { Got::End },
+            _ = tokio::time::sleep(global::STREAM_PING) => Got::Ping,
+        };
+        match got {
+            Got::End => None,
+            Got::Ping => Some((sse("ping", &serde_json::json!({})), (None, changed, stopping, st))),
+            Got::Changed => {
+                // Several changes close together go out as one.
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                changed.borrow_and_update();
+                let st2 = st.clone();
+                let overview = tokio::task::spawn_blocking(move || st2.downloader.overview()).await.ok();
+                let chunk = sse("downloads", &overview.map(|o| serde_json::to_value(o).unwrap_or_default()).unwrap_or_default());
+                Some((chunk, (None, changed, stopping, st)))
+            }
+        }
+    })
+    .map(Ok::<_, std::convert::Infallible>);
+    let mut res = Response::new(Body::from_stream(stream));
+    let headers = res.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    res
+}
+
+#[derive(Deserialize)]
+struct LookBody {
+    text: String,
+}
+
+/// Reads pasted addresses with nothing sent anywhere.
+async fn downloads_look(State(st): State<Shared>, Json(b): Json<LookBody>) -> ApiResult<Json<Vec<downloads::Look>>> {
+    run_blocking(st, move |st| Ok(st.downloader.look_all(&b.text))).await
+}
+
+#[derive(Deserialize)]
+struct CheckBody {
+    url: String,
+    #[serde(default)]
+    route: downloads::Route,
+}
+
+/// Asks the server about one address, without downloading the file.
+async fn downloads_check(State(st): State<Shared>, Json(b): Json<CheckBody>) -> ApiResult<Json<downloads::Look>> {
+    run_blocking(st, move |st| Ok(st.downloader.check(&b.url, b.route))).await
+}
+
+async fn downloads_start(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Json(mut ask): Json<downloads::Ask>) -> ApiResult<Json<downloads::Job>> {
+    // The folder must take new files, by its type (sealed, add only, open).
+    let wanted = ask.dest.clone();
+    let dir = host_call(st.clone(), move |_, host| host.folder_for_new(&host::parse(&wanted)?, "download")).await?;
+    ask.dest = dir.to_string_lossy().to_string();
+    let person = who.person.clone();
+    run_blocking(st, move |st| {
+        let device = device_of(st, &caller);
+        st.downloader.start(ask, &person, &device)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct ActBody {
+    job: String,
+    #[serde(default)]
+    item: String,
+    action: String,
+    #[serde(default)]
+    to: String,
+}
+
+async fn downloads_act(State(st): State<Shared>, Json(b): Json<ActBody>) -> ApiResult<Json<serde_json::Value>> {
+    run_blocking(st, move |st| st.downloader.act(&b.job, &b.item, &b.action, &b.to).map(|()| serde_json::json!({ "ok": true }))).await
+}
+
+#[derive(Deserialize)]
+struct SpeedTestBody {
+    #[serde(default)]
+    route: downloads::Route,
+}
+
+async fn downloads_speedtest(State(st): State<Shared>, Json(b): Json<SpeedTestBody>) -> ApiResult<Json<serde_json::Value>> {
+    run_blocking(st, move |st| st.downloader.speed_test(b.route).map(|speed| serde_json::json!({ "bytesPerSecond": speed }))).await
+}
+
+async fn mullvad_status(State(st): State<Shared>) -> ApiResult<Json<downloads::Tunnel>> {
+    run_blocking(st, |_| Ok(downloads::tunnel())).await
+}
+
+#[derive(Deserialize)]
+struct MullvadAsk {
+    op: String,
+    #[serde(default)]
+    account: String,
+    #[serde(default)]
+    place: String,
+    #[serde(default)]
+    replace: String,
+}
+
+/// Mullvad from Castle: status, relays, login (the account number passes through to
+/// castle-net and is not kept), logout, connect (to a place), disconnect.
+async fn mullvad_ask(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Json(b): Json<MullvadAsk>) -> ApiResult<Json<serde_json::Value>> {
+    if !matches!(b.op.as_str(), "status" | "relays" | "login" | "logout" | "connect" | "disconnect") {
+        return Err(ApiError::bad("castle-net does not know that"));
+    }
+    run_blocking(st, move |st| {
+        let ask = serde_json::json!({ "op": b.op, "account": b.account, "place": b.place, "replace": b.replace });
+        let answer = downloads::mullvad_control(&ask)?;
+        if matches!(b.op.as_str(), "login" | "logout" | "connect" | "disconnect") {
+            let who = format!("{} ({})", who.person, device_of(st, &caller));
+            let said = answer.get("error").and_then(|e| e.as_str()).map(|e| format!(": {e}")).unwrap_or_default();
+            let place = if b.place.is_empty() || b.place == "any" { String::new() } else { format!(" ({})", b.place) };
+            let did = match b.op.as_str() {
+                "login" => "signed the box in to Mullvad".to_string(),
+                "logout" => "signed the box out of Mullvad".to_string(),
+                "connect" => format!("connected Mullvad{place}"),
+                _ => "disconnected Mullvad".to_string(),
+            };
+            let outcome = if said.is_empty() { String::new() } else { format!(", which failed{said}") };
+            st.global.note(&format!("mullvad.{}", b.op), &format!("{who} {did}{outcome}."));
+        }
+        Ok(answer)
+    })
+    .await
+}
+
+async fn later_list(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiResult<Json<Vec<downloads::LaterView>>> {
+    run_blocking(st, move |st| Ok(st.downloader.later(&who.person))).await
+}
+
+#[derive(Deserialize)]
+struct LaterAddBody {
+    text: String,
+}
+
+/// Keeps a note and its links for later. Nothing is fetched, now or ever, from here.
+async fn later_add(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Json(b): Json<LaterAddBody>) -> ApiResult<Json<downloads::Later>> {
+    run_blocking(st, move |st| {
+        let device = device_of(st, &caller);
+        st.downloader.later_add(&who.person, &b.text, &device)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct LaterEditBody {
+    id: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    done: Option<bool>,
+    #[serde(default)]
+    delete: bool,
+}
+
+async fn later_edit(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<LaterEditBody>) -> ApiResult<Json<serde_json::Value>> {
+    run_blocking(st, move |st| st.downloader.later_edit(&who.person, &b.id, b.text, b.done, b.delete).map(|()| serde_json::json!({ "ok": true }))).await
+}
+
 fn sse(event: &str, data: &serde_json::Value) -> axum::body::Bytes {
     axum::body::Bytes::from(format!("event: {event}\ndata: {data}\n\n"))
 }
@@ -4779,6 +4983,17 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/security/global", get(global_list))
         .route("/security/global/verify", post(global_verify))
         .route("/alerts", get(alerts_stream))
+        .route("/downloads", get(downloads_overview))
+        .route("/downloads/stream", get(downloads_stream))
+        .route("/downloads/look", post(downloads_look))
+        .route("/downloads/check", post(downloads_check))
+        .route("/downloads/start", post(downloads_start))
+        .route("/downloads/act", post(downloads_act))
+        .route("/downloads/speedtest", post(downloads_speedtest))
+        .route("/mullvad", get(mullvad_status).post(mullvad_ask))
+        .route("/later", get(later_list))
+        .route("/later/add", post(later_add))
+        .route("/later/edit", post(later_edit))
         .route("/presence", get(presence_overview))
         .route("/presence/node/add", post(presence_node_add))
         .route("/presence/node/update", post(presence_node_update))
@@ -4861,6 +5076,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("console") {
         std::process::exit(console::serve());
     }
+
     // `castled activity`: which programs are using the disks, run by systemd as root once per
     // connection (see writers.rs). It answers one report and exits.
     if std::env::args().nth(1).as_deref() == Some("activity") {
@@ -4931,6 +5147,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let security = security::Security::new(root.join(META_DIR).join("security"))?;
     let access = Arc::new(access::Access::open(root.join(META_DIR).join("security").join("access"))?);
     let global = Arc::new(global::Global::open(root.join(META_DIR).join("security"))?);
+    let downloader = downloads::Downloads::open(root.join(META_DIR).join("downloads"), global.clone(), theater::ffmpeg_paths());
     security.record("box.start", &format!("castled {} on {addr}", env!("CARGO_PKG_VERSION")));
     let folder_rules = Arc::new(rules::Rules::open(cfg.folder_types.clone(), &root));
     let state = Arc::new(AppState {
@@ -4941,6 +5158,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         security,
         access,
         global,
+        downloader,
         sessions: sessions::Sessions::open(root.join(META_DIR).join("sessions.json")),
         people: people::People::open(root.join(META_DIR).join("people.json")),
         spaces: spaces::Spaces::open(root.join(META_DIR).join("spaces.json")),

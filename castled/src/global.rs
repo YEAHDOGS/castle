@@ -84,7 +84,8 @@ pub fn level(action: &str) -> &'static str {
     match action {
         "box.power-lost" | "box.shutdown" | "castle.stopping" | "network.lost" => "alert",
         "box.started" | "castle.started" | "network.back" => "notice",
-        "update.failed" | "update.rolled-back" | "network.reconnect" | "network.bounce" | "network.tailscale" => "warn",
+        "download.finished" => "notice",
+        "update.failed" | "update.rolled-back" | "network.reconnect" | "network.bounce" | "network.tailscale" | "download.failed" => "warn",
         a if a.ends_with(".refused") => "warn",
         _ => "info",
     }
@@ -204,6 +205,11 @@ impl Global {
         if written.and_then(|()| std::fs::rename(&tmp, &self.state_file)).is_err() {
             eprintln!("[castled] could not keep the global log's place");
         }
+    }
+
+    /// Something Castle did that belongs in the box's story, written now (a download, say).
+    pub fn note(&self, action: &str, detail: &str) {
+        self.record_at(now_ms(), action, detail);
     }
 
     /// Castle has started. Called once, after the first look, so it follows the box's start.

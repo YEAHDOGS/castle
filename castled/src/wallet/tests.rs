@@ -189,6 +189,7 @@ pub(crate) fn test_box(root: &Path) -> Shared {
         security: crate::security::Security::new(meta.join("security")).unwrap(),
         access: Arc::new(crate::access::Access::open(meta.join("security").join("access")).unwrap()),
         global: Arc::new(crate::global::Global::open(meta.join("security")).unwrap()),
+        downloader: crate::downloads::Downloads::open(meta.join("downloads"), Arc::new(crate::global::Global::open(meta.join("security")).unwrap()), None),
         sessions: crate::sessions::Sessions::open(meta.join("sessions.json")),
         people: people::People::open(meta.join("people.json")),
         spaces: crate::spaces::Spaces::open(meta.join("spaces.json")),
