@@ -1,0 +1,10 @@
+[Unit]
+Description=Castle box: one look at the wired network, reconnecting it if needed
+After=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/castle/bin/castle-link-watch
+SyslogIdentifier=castle-link-watch
+# A reconnect waits at most 30 seconds; nothing here should take longer.
+TimeoutStartSec=90

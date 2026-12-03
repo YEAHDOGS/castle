@@ -13,7 +13,9 @@ almost nothing out, and a daily update window that undoes itself when it breaks 
 | `70-castle-fastboot.rules` | `/etc/udev/rules.d/` | Lets the `castle` account open a docked phone in bootloader mode (any phone with a fastboot interface), for the unlock check in Deployments. adb needs no rule: its server runs as root. |
 | `castle-tether.service` | `/etc/systemd/system/` | Gives each docked phone the box's internet through its cable, so the phone needs no Wi-Fi. It runs gnirehtet (`/opt/castle/tether/gnirehtet` and `gnirehtet.apk`, from the project's release, checked against its published SHA-256) as the `castle-tether` account; what a docked phone may reach is what the outgoing rules allow that account. The phone asks once to allow the connection. |
 | `castle-checksums` | `/opt/castle/bin/` | Lists every file in a folder with its SHA-256, resumes after a stop, and tells added, removed, moved and changed files apart between two lists. Read-only; lists are kept off the drive they describe. |
-| `castle-update`, `castle-update.service`, `castle-update.timer` | `/opt/castle/bin/`, `/etc/systemd/system/` | The 06:20 update window: system packages, a waiting Castle build, Money24's signed release. Rolls back when sshd, Castle or Money24 stops answering. |
+| `castle-update`, `castle-update.service`, `castle-update.timer` | `/opt/castle/bin/`, `/etc/systemd/system/` | The 06:20 update window: system packages, a waiting Castle build, Money24's signed release. Rolls back when sshd, Castle or Money24 stops answering. With no internet it downloads nothing and records the window as `offline`. |
+| `castle-wired.conf` | `/etc/NetworkManager/conf.d/` | The wired network asks for an address until it gets one, instead of NetworkManager's 45 seconds. The profile itself is also set to retry forever (see the file). |
+| `castle-link-watch`, `castle-link-watch.service`, `castle-link-watch.timer` | `/opt/castle/bin/`, `/etc/systemd/system/` | Once a minute: reconnects a cable that has signal but no address after 3 minutes, takes the port down and up every 15 minutes while there is no signal (a stuck card), and restarts Tailscale if it is not running 5 minutes after the network is back. One journal line per change: `journalctl -t castle-link-watch`. |
 | `castle-update-verify.service` | `/etc/systemd/system/` | After an update restarted the box for a new kernel: checks again, rolls back and restarts once if it fails, and only then asks Money24 for its release (a restart would cut its update short). |
 | `castle-console.socket`, `castle-console@.service` | `/etc/systemd/system/` | Box > Terminal in the app: the box's own sign-in prompt. Each connection runs `castled console` as root, which makes a pseudo-terminal and runs `login` in it, so an account and its password are needed, checked by the system. Only `castle` may open `/run/castle/console.sock`. |
 | `castle-activity.socket`, `castle-activity@.service` | `/etc/systemd/system/` | Box > Activity and the monitor: which programs are reading and writing the disks. Each connection runs `castled activity` as root (only the powers to read other accounts' `/proc/<pid>/io`, no network), which samples every process twice a second apart, answers one JSON report and exits. It reads nothing from the connection. Only `castle` may open `/run/castle/activity.sock`. |
@@ -88,6 +90,32 @@ restart. A file that cannot be read seals everything outside the vault.
 
 A sealed type is Castle's own refusal. The storage drive is also mounted read-only and
 write-protected by udev, which holds even if Castle is wrong.
+
+## When the cable is pulled
+
+Everything that matters runs on the box itself and keeps running with no network: Castle on
+`127.0.0.1:8787`, Money24 on 8024/8025, adb and the tether. What stops is everything that
+reaches the box from outside: the ssh tunnel from a PC, the tailnet address, the phone. The box
+has no screen session (it is headless), so while the cable is out the only way in is a
+keyboard on the box's own console. Money24 has no market data while offline.
+
+When the cable comes back, NetworkManager reconnects by itself and Tailscale follows;
+`castle-link-watch` covers the cases where that does not happen. The address comes from the
+router's DHCP, so a long outage can come back on a different address: the tailnet name does not
+change, but an ssh tunnel to `192.168.1.x` would need the new one (`ip -4 addr` at the box, or
+`tailscale status` from any device).
+
+To install, as root:
+
+```sh
+install -m 755 castle-link-watch /opt/castle/bin/
+install -m 644 castle-link-watch.service castle-link-watch.timer /etc/systemd/system/
+install -m 644 castle-wired.conf /etc/NetworkManager/conf.d/
+nmcli connection modify "Wired connection 1" connection.autoconnect-retries 0
+systemctl daemon-reload && systemctl reload NetworkManager
+systemctl enable --now castle-link-watch.timer
+castle-link-watch --status
+```
 
 ## What is tested and what is not
 

@@ -13,6 +13,9 @@
 # package versions from before (from pacman's own cache) and the previous Castle build,
 # records the failure, and tries again in the next window, by when a newer fix may be out.
 #
+# With no internet (the cable is out), it downloads nothing: it installs a Castle build that
+# is already waiting, checks that everything answers, and records the window as "offline".
+#
 # A new kernel needs a restart. The box restarts inside the window and checks itself once
 # it is back up (castle-update-verify.service); if that check fails it rolls back and
 # restarts once more.
@@ -28,6 +31,7 @@
 #
 #   castle-update            run the window now
 #   castle-update --check    only ask whether everything answers
+#   castle-update --online   only ask whether the package mirror can be reached
 #   castle-update --verify   the check after a restart (run by the verify unit)
 #
 # It needs root. It never touches the storage drive.
@@ -59,6 +63,17 @@ close_egress() {
 }
 
 answers() { curl -fsS -m 10 -o /dev/null "$1" 2>/dev/null; }
+
+# Whether the package mirror answers. Asked before anything is downloaded, so a box with its
+# cable out skips the steps that need the internet and records that, instead of failing them
+# half way. Run after open_egress (root may not connect out otherwise).
+online() {
+  local mirror
+  ip -4 route show default 2>/dev/null | grep -q . || return 1
+  mirror=$(pacman-conf --repo core Server 2>/dev/null | head -n 1)
+  [ -n "$mirror" ] || return 1
+  curl -fsS -m 15 -I -o /dev/null "$mirror/core.db" 2>/dev/null
+}
 
 # What must answer for the box to count as working. Prints what does not.
 unhealthy() {
@@ -155,6 +170,11 @@ case "${1:-}" in
   --check)
     bad=$(unhealthy); [ -z "$bad" ] && { echo "everything answers"; exit 0; }
     echo "not answering: $bad"; exit 1 ;;
+  --online)
+    [ "$(id -u)" = 0 ] || { echo "castle-update --online needs root" >&2; exit 77; }
+    trap close_egress EXIT; open_egress
+    online && { echo "the package mirror answers"; exit 0; }
+    echo "no internet: the package mirror does not answer"; exit 1 ;;
   --verify)
     mkdir -p "$STATE" "$LOGS"; exec >> "$LOGS/$(date +%Y%m%d)-verify.log" 2>&1
     [ -f "$STATE/pending-verify" ] || exit 0
@@ -172,7 +192,7 @@ case "${1:-}" in
     result rolled-back "did not answer after the restart"
     systemctl reboot; exit 1 ;;
   "") ;;
-  *) echo "usage: castle-update [--check|--verify]" >&2; exit 64 ;;
+  *) echo "usage: castle-update [--check|--online|--verify]" >&2; exit 64 ;;
 esac
 
 [ "$(id -u)" = 0 ] || { echo "castle-update needs root" >&2; exit 77; }
@@ -187,7 +207,14 @@ pacman -Q > "$STATE/packages.before"
 open_egress
 
 failed=""
-update_os || failed+="os "
+offline=""
+if online; then
+  update_os || failed+="os "
+else
+  offline=yes
+  say "no internet (the package mirror does not answer): system packages and Money24 left for the next window"
+fi
+# A waiting Castle build is already on the box, so it goes in with or without the internet.
 if in_window; then update_castle || failed+="castle "; else say "out of time: Castle left for the next window"; fi
 
 if needs_restart; then
@@ -200,10 +227,13 @@ if needs_restart; then
   exit 0
 fi
 
-if in_window; then update_money24 || failed+="money24 "; else say "out of time: Money24 left for the next window"; fi
+if [ -n "$offline" ]; then :
+elif in_window; then update_money24 || failed+="money24 "; else say "out of time: Money24 left for the next window"; fi
 
 if wait_healthy; then
-  [ -z "$failed" ] && result ok "updated" || result failed "everything answers, but a step failed: $failed"
+  if [ -n "$failed" ]; then result failed "everything answers, but a step failed: $failed"
+  elif [ -n "$offline" ]; then result offline "no internet; everything answers, nothing downloaded"
+  else result ok "updated"; fi
   [ -z "$failed" ]; exit $?
 fi
 

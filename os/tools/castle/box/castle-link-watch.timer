@@ -1,0 +1,10 @@
+[Unit]
+Description=Castle box: watch the wired network every minute, so a pulled cable heals itself
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

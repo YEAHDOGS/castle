@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# castle-link-watch: brings the box back onto the network by itself after the cable is pulled.
+#
+# Run once a minute by castle-link-watch.timer, as root. NetworkManager reconnects on its own
+# when the cable comes back (castle-wired.conf makes it keep trying); this covers the cases it
+# does not, on a box nobody sits at:
+#
+#   - signal on the cable but no address for 3 minutes   asks NetworkManager to connect again
+#   - no signal on the cable                             every 15 minutes, takes the port down
+#                                                        and up, in case the network card stuck
+#                                                        (r8169 cards sometimes miss a cable
+#                                                        that comes back); harmless while the
+#                                                        cable is really out
+#   - back on the network but Tailscale not running      restarts tailscaled after 5 minutes
+#
+# It writes one line to the journal when something changes (journalctl -t castle-link-watch),
+# nothing while all is well. State is in /run, so a restart starts it fresh.
+#
+#   castle-link-watch            one look, acting if needed (the timer)
+#   castle-link-watch --status   what it sees now, changing nothing
+
+set -u
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+STATE=/run/castle-link-watch
+NO_ADDRESS_MINUTES=${CASTLE_NO_ADDRESS_MINUTES:-3}      # the timings can be set for a test
+BOUNCE_EVERY_MINUTES=${CASTLE_BOUNCE_MINUTES:-15}
+TAILSCALE_GRACE_MINUTES=${CASTLE_TAILSCALE_GRACE_MINUTES:-5}
+
+mkdir -p "$STATE"
+now=$(date +%s)
+
+# The wired port: CASTLE_WIRED, or the first ethernet device NetworkManager knows.
+dev=${CASTLE_WIRED:-$(nmcli -t -f DEVICE,TYPE device 2>/dev/null | awk -F: '$2=="ethernet"{print $1; exit}')}
+[ -n "$dev" ] && [ -d "/sys/class/net/$dev" ] || { echo "no wired port found"; exit 0; }
+
+carrier=$(cat "/sys/class/net/$dev/carrier" 2>/dev/null || echo 0)
+address=$(ip -4 -o addr show dev "$dev" scope global 2>/dev/null | awk '{print $4; exit}')
+route=$(ip -4 route show default dev "$dev" 2>/dev/null | head -n 1)
+tailscale=$(tailscale status --json --peers=false 2>/dev/null | grep -o '"BackendState": *"[A-Za-z]*"' | grep -o '[A-Za-z]*"$' | tr -d '"')
+
+if [ "${1:-}" = "--status" ]; then
+  echo "port $dev, cable signal $([ "$carrier" = 1 ] && echo yes || echo no), address ${address:-none}, default route $([ -n "$route" ] && echo yes || echo no), tailscale ${tailscale:-not answering}"
+  for f in "$STATE"/*; do [ -f "$f" ] && echo "$(basename "$f") since $(date -d "@$(cat "$f")" '+%F %T')"; done
+  exit 0
+fi
+
+since() { [ -f "$STATE/$1" ] || echo "$now" > "$STATE/$1"; cat "$STATE/$1"; }   # when this started
+forget() { rm -f "$STATE/$1"; }
+minutes() { echo $(( (now - $1) / 60 )); }
+
+# Fully online: an address and a way out.
+if [ "$carrier" = 1 ] && [ -n "$address" ] && [ -n "$route" ]; then
+  if [ -f "$STATE/offline" ]; then
+    echo "back on the network as $address after $(minutes "$(cat "$STATE/offline")") minute(s) off it"
+  fi
+  forget offline; forget no-cable; forget no-address; forget bounced
+
+  if [ "$tailscale" = Running ]; then
+    [ -f "$STATE/tailscale-down" ] && echo "Tailscale is running again"
+    forget tailscale-down
+  else
+    down=$(since tailscale-down)
+    if [ "$(minutes "$down")" -ge "$TAILSCALE_GRACE_MINUTES" ]; then
+      echo "Tailscale is ${tailscale:-not answering} $(minutes "$down") minute(s) after the network came back: restarting it"
+      systemctl restart tailscaled
+      forget tailscale-down
+    fi
+  fi
+  exit 0
+fi
+
+off=$(since offline)
+forget tailscale-down
+
+if [ "$carrier" != 1 ]; then
+  forget no-address
+  if [ ! -f "$STATE/no-cable" ]; then
+    since no-cable >/dev/null
+    echo "no signal on $dev: the cable is out or the other end is off. Castle keeps running on the box; nothing reaches it from outside until the cable is back"
+    exit 0
+  fi
+  last=$(cat "$STATE/bounced" 2>/dev/null || cat "$STATE/no-cable")
+  if [ "$(minutes "$last")" -ge "$BOUNCE_EVERY_MINUTES" ]; then
+    echo "still no signal on $dev after $(minutes "$off") minute(s): taking the port down and up in case the card stuck"
+    ip link set "$dev" down; sleep 3; ip link set "$dev" up
+    echo "$now" > "$STATE/bounced"
+  fi
+  exit 0
+fi
+
+# Signal on the cable, but no address or no way out.
+forget no-cable; forget bounced
+waited=$(since no-address)
+if [ "$(minutes "$waited")" -ge "$NO_ADDRESS_MINUTES" ]; then
+  echo "signal on $dev but no address after $(minutes "$waited") minute(s): asking NetworkManager to connect again"
+  nmcli --wait 30 device connect "$dev" >/dev/null 2>&1 || nmcli device reapply "$dev" >/dev/null 2>&1
+  echo "$now" > "$STATE/no-address"
+fi
+exit 0
