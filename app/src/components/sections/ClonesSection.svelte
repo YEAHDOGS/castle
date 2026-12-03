@@ -3,14 +3,20 @@
      running ones first. Automations are recipes with any number of bots, each on its own
      machine. Systems is the whole catalogue (containers, VMs, emulators, Docker desktops):
      click a tile to start a disk that exists, make a new machine, or run a temporary one.
-     Benchmarks shows how long launches took. -->
+     Benchmarks shows how long launches took.
+
+     Where machines run (lib/clones-modes.js): on this computer when this is the desktop app
+     (its own box, here), on the connected box (its screens come here, with controls), both
+     side by side when both can, or neither, and then the section says how to get one. -->
 <script>
   import { untrack } from 'svelte';
-  import { Boxes, Bot, Monitor, Play, Square, Power, Plus, Trash2, Pencil, Search, Timer, LayoutGrid, ScrollText, Container, Smartphone, Zap, FileCode, CalendarClock, BookOpen, ListChecks } from '@lucide/svelte';
+  import { Boxes, Bot, Monitor, Play, Square, Power, Plus, Trash2, Pencil, Search, Timer, LayoutGrid, ScrollText, Container, Smartphone, Zap, FileCode, CalendarClock, BookOpen, ListChecks, Laptop, Server, Plug, WifiOff } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { backStep } from '../../lib/back.js';
   import { fmtSize } from '../../lib/format.js';
+  import { isDesktopApp, localBox, HttpAdapter, knownBoxes } from '../../lib/box.js';
+  import { deviceKind, clonesModes, pickMode, guideSteps } from '../../lib/clones-modes.js';
   import { prefs } from '../../lib/prefs.svelte.js';
   import { STATE_LABEL, STATE_TONE, INPUT, BTN, BTN_PRIMARY, BTN_STOP, FAMILIES, fmtSeconds } from '../../lib/clones-ui.js';
   import SectionFrame from '../SectionFrame.svelte';
@@ -85,8 +91,103 @@
   );
   let confirming = $state(''); // id of the thing whose delete button was pressed once
 
-  const source = $derived(shell.clonesSource);
-  const allowed = $derived(shell.user.role === ADMIN);
+  // ---- Where machines run ----
+
+  const MODE_KEY = 'castle.clones.mode';
+  const device = deviceKind({ app: isDesktopApp(), ua: typeof navigator === 'undefined' ? '' : navigator.userAgent });
+  let online = $state(typeof navigator === 'undefined' || navigator.onLine !== false);
+  let local = $state(null); // the desktop app's own box: { state, url, host } (clones-modes.js)
+  let localSource = $state.raw(null); // and the way to reach it
+  let boxFacts = $state(null); // the connected box: { state, url, name, host }
+  let asked = $state(readAsked()); // remembered from the last visit
+  let clicked = $state(''); // picked on the screen just now: shown even when it is not ready, to say why
+
+  function readAsked() {
+    try {
+      return localStorage.getItem(MODE_KEY) || '';
+    } catch {
+      return '';
+    }
+  }
+
+  function choose(id) {
+    asked = id;
+    clicked = id;
+    try {
+      localStorage.setItem(MODE_KEY, id);
+    } catch {
+      /* storage blocked: the choice lasts while the section is open */
+    }
+  }
+
+  /** The desktop app's own box: started if it is not running, then asked what it has. */
+  async function readLocal() {
+    if (device !== 'desktop' || store.isDemo) {
+      local = null;
+      return;
+    }
+    local = { state: 'checking' };
+    try {
+      const own = await localBox();
+      if (own.tunnel) {
+        local = { state: 'none', problem: 'This app reaches its box through the tunnel, so it runs no box on this computer.' };
+        return;
+      }
+      localSource = store.boxUrl === own.url ? store.adapter : new HttpAdapter({ url: own.url, token: own.token });
+      // A box too old to say what it has (no /clones/host) is tried as it always was.
+      const host = await localSource.cloneHost().catch((err) => (err?.status ? null : Promise.reject(err)));
+      local = { state: 'ok', url: own.url, host };
+    } catch (err) {
+      local = { state: 'none', problem: typeof err === 'string' ? err : err?.message || 'The Castle app could not start its box on this computer.' };
+    }
+  }
+
+  /** The connected box: what it has for running machines, or that it does not answer. */
+  async function readBoxFacts(from) {
+    if (!from) {
+      boxFacts = null;
+      return;
+    }
+    const url = from.url || 'demo';
+    const name = knownBoxes().find((b) => b.url === url)?.name || '';
+    boxFacts = { state: 'checking', url, name };
+    try {
+      const host = typeof from.cloneHost === 'function' ? await from.cloneHost() : null;
+      if (shell.clonesSource === from) boxFacts = { state: 'ok', url, name, host };
+    } catch (err) {
+      // An answer that is an error (an older box, or one that signed this device out) still
+      // answered: the sections below say what is wrong. No answer at all is unreachable.
+      if (shell.clonesSource === from) boxFacts = { state: err?.status ? 'ok' : 'unreachable', url, name, host: null };
+    }
+  }
+
+  readLocal();
+  $effect(() => {
+    const from = shell.clonesSource;
+    untrack(() => readBoxFacts(from));
+  });
+  $effect(() => {
+    const seen = () => {
+      online = navigator.onLine !== false;
+      readBoxFacts(shell.clonesSource);
+    };
+    window.addEventListener('online', seen);
+    window.addEventListener('offline', seen);
+    return () => {
+      window.removeEventListener('online', seen);
+      window.removeEventListener('offline', seen);
+    };
+  });
+
+  const ways = $derived(clonesModes({ device, online, local, box: boxFacts }));
+  const mode = $derived(ways.modes.some((m) => m.id === clicked) ? clicked : pickMode(ways.modes, asked));
+  const current = $derived(ways.modes.find((m) => m.id === mode) || null);
+  /** The machines' box: this computer's own, or the connected one. */
+  const onConnected = $derived(mode === 'box' || (mode === 'here' && !!local?.url && local.url === store.boxUrl));
+  const source = $derived(mode === 'here' && !onConnected ? (local?.state === 'ok' ? localSource : null) : mode ? shell.clonesSource : null);
+  const place = $derived(mode === 'here' ? 'this computer' : 'this box');
+  // This computer's own box answers to its token: whoever sits here is its owner.
+  const allowed = $derived(!onConnected || shell.user.role === ADMIN);
   const running = $derived(new Set(lab.machines.filter((m) => m.state === 'running' || m.state === 'launching').map((m) => m.target)));
   const shown = $derived.by(() => {
     const q = query.trim().toLowerCase();
@@ -124,6 +225,11 @@
     try {
       await source.clonesEnable();
       await refresh();
+      if (onConnected) readBoxFacts(shell.clonesSource);
+      if (local?.state === 'ok') {
+        const host = await localSource.cloneHost().catch(() => local.host);
+        local = { ...local, host };
+      }
       store.toast('Automation Stable is on');
     } catch (err) {
       store.toast(err?.message || 'Automation Stable could not be turned on');
@@ -223,6 +329,7 @@
     const from = source;
     untrack(() => {
       loaded = false;
+      openMachine = ''; // a machine of the other place is not here
       refresh(from);
     });
   });
@@ -244,6 +351,37 @@
   active={view}
   onselect={(id) => (view = id)}
 >
+  {#if ways.modes.length && !ways.guide && view !== 'guide' && allowed}
+    {#if ways.modes.length > 1}
+      <div class="mb-2 grid gap-2 sm:grid-cols-2" role="group" aria-label="Where machines run">
+        {#each ways.modes as m (m.id)}
+          {@const Icon = m.id === 'here' ? Laptop : Server}
+          <button
+            aria-pressed={mode === m.id}
+            onclick={() => choose(m.id)}
+            class="expo t-hover glass flex items-center gap-3 border px-3 py-2.5 text-left transition-colors hover:border-chiral/60 {mode === m.id ? '!border-chiral/70' : 'border-hairline'}"
+          >
+            <Icon class="h-5 w-5 shrink-0 {mode === m.id ? 'text-chiral' : 'text-text-faint'}" strokeWidth={1.5} />
+            <span class="min-w-0">
+              <span class="block truncate text-[14px] font-bold text-white">{m.title}</span>
+              <span class="micro block truncate {m.ready ? 'text-text-faint' : 'text-chiral'}">
+                {m.checking ? 'CHECKING' : m.ready ? [...m.engines, m.off ? 'OFF' : ''].filter(Boolean).join(' · ').toUpperCase() || 'READY' : 'NOT READY'}
+              </span>
+            </span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+    {#if current && !current.checking}
+      <p class="mb-4 flex flex-wrap items-center gap-x-2 text-[12px] leading-relaxed text-text-dim">
+        {#if ways.modes.length === 1}
+          <span class="micro text-white">{current.title.toUpperCase()}{current.engines.length ? ` · ${current.engines.join(' · ').toUpperCase()}` : ''}</span>
+        {/if}
+        <span>{current.note}</span>
+        {#if ways.offline}<span class="text-chiral">Offline: machines already made still start. A new system needs the internet once, to download.</span>{/if}
+      </p>
+    {/if}
+  {/if}
   {#if view === 'guide'}
     {#await loadGuide()}
       <p class="micro text-text-faint">OPENING THE GUIDE</p>
@@ -254,6 +392,19 @@
     <Notice icon={Boxes} title="ADMINS ONLY">
       Automation Stable starts virtual machines on the box, so only an admin can use this section. Switch person from the Castle mark, top left.
     </Notice>
+  {:else if ways.guide && !(source && (view === 'docked' || view === 'deployments'))}
+    <Notice icon={ways.offline ? WifiOff : Boxes} title="NOTHING HERE CAN RUN MACHINES YET">
+      {#each ways.modes as m (m.id)}
+        <p class="mb-2"><span class="text-white">{m.title}:</span> {m.reason}</p>
+      {/each}
+      <ol class="mt-3 list-decimal space-y-2 pl-5 text-left">
+        {#each guideSteps(device) as step, i (i)}<li>{step}</li>{/each}
+      </ol>
+      <button class="{BTN_PRIMARY} mx-auto mt-4" onclick={() => (store.connectOpen = true)}><Plug class="h-4 w-4" /> CONNECT TO A BOX</button>
+      <p class="mt-3">Or open the <a class="text-bridge underline" href="/demo">demo</a> to try it with a pretend launch.</p>
+    </Notice>
+  {:else if current?.checking}
+    <p class="micro text-text-faint">CHECKING WHERE MACHINES CAN RUN</p>
   {:else if !source}
     <Notice icon={Boxes} title="NO BOX CONNECTED">
       Automation Stable runs on a Castle box. Connect to one from Storage, or open the
@@ -265,6 +416,11 @@
   {:else if view === 'deployments'}
     <!-- also before the checks below: deployments are the box's own, with or without clonewars -->
     <Deployments {source} />
+  {:else if current && !current.ready}
+    <Notice icon={Boxes} title="{current.title.toUpperCase()}: NOT READY">
+      {current.reason}
+      {#if ways.modes.some((m) => m.ready)}<p class="mt-2">Pick another place above.</p>{/if}
+    </Notice>
   {:else if !loaded}
     <p class="micro text-text-faint">CHECKING THE BOX</p>
   {:else if problem.includes(NO_CLONES)}
@@ -302,7 +458,7 @@
         </div>
         <p class="mt-2 text-[12px] leading-relaxed text-text-dim">
           {#if lab.docker === false}
-            Boxes are Docker containers, and Docker is not installed on this box. Install Docker Desktop, then come back.
+            Boxes are Docker containers, and Docker is not installed on {place}. Install Docker Desktop, then come back.
           {:else}
             A container, not a VM: no kernel to boot, only the memory its programs use. The first box of a system builds its image once (a minute or two{quick.some((q) => q.system.family === 'android') ? ', a few for Android' : ''}); after that a box is up in seconds. {throwaway ? 'Throwaway: it is removed when it stops.' : 'It is kept when it stops, with what was installed in it.'}
           {/if}
@@ -358,7 +514,7 @@
             {/if}
           </div>
           {#if open}
-            {#if m.state === 'running' && source.cloneScreen}<VmScreen {source} id={m.key} controllable={m.controllable} name={m.name} />{/if}
+            {#if m.state === 'running' && source.cloneScreen}<VmScreen {source} id={m.key} controllable={m.controllable} local={mode === 'here'} android={sys?.family === 'android'} name={m.name} />{/if}
             <details class="mt-3" open={m.state !== 'running'}>
               <summary class="micro cursor-pointer text-text-faint hover:text-white">WHAT THE BOX DID</summary>
               <pre class="mt-2 max-h-56 overflow-auto border border-hairline bg-black/60 p-3 font-mono text-[11px] leading-relaxed text-text-dim">{m.log.length ? m.log.join('\n') : m.state === 'running' ? 'Running. It was started outside this screen, so there is no launch log here.' : 'Nothing yet.'}</pre>
@@ -454,7 +610,7 @@
             {/if}
             <div class="grid gap-3 {a.bots.length > 1 ? 'xl:grid-cols-2' : ''}">
               {#each a.bots as bot (bot.id)}
-                <BotPanel {source} automation={a} {bot} {busy} onact={actAutomation} />
+                <BotPanel {source} automation={a} {bot} {busy} onact={actAutomation} local={mode === 'here'} android={lab.targets.find((t) => t.id === a.target)?.family === 'android'} />
               {/each}
             </div>
             <button disabled={busy} class="{BTN} mt-3" onclick={() => actAutomation(() => source.cloneBotSave(a.id, '', '', {}), 'Bot added')}>

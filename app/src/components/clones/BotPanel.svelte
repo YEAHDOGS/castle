@@ -6,8 +6,9 @@
   import VmScreen from '../VmScreen.svelte';
   import { STATE_LABEL, STATE_TONE, INPUT, BTN, BTN_PRIMARY, BTN_STOP, LABEL } from '../../lib/clones-ui.js';
 
-  /** onact(call, doneMessage) runs a box call and resolves true when it worked. */
-  let { source, automation, bot, busy, onact } = $props();
+  /** onact(call, doneMessage) runs a box call and resolves true when it worked. local: the bot's
+      machine runs on this computer. android: it is an Android machine. */
+  let { source, automation, bot, busy, onact, local = false, android = false } = $props();
 
   const CONFIRM_MS = 4000;
   const CLEAR = ' '; // a single space tells the box to forget a saved value
@@ -120,6 +121,6 @@
     <pre bind:this={logEl} class="mt-3 h-44 overflow-auto border border-hairline bg-black/60 p-3 font-mono text-[11px] leading-relaxed text-text-dim" aria-live="polite">{bot.log.length ? bot.log.join('\n') : 'Nothing yet. Press Start and the launch appears here line by line.'}</pre>
   {/if}
   {#if bot.state === 'running' && source.cloneScreen}
-    <VmScreen {source} id={bot.key} controllable={bot.controllable} name={bot.name} />
+    <VmScreen {source} id={bot.key} controllable={bot.controllable} {local} {android} name={bot.name} />
   {/if}
 </section>

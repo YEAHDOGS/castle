@@ -1089,6 +1089,16 @@ export class HttpAdapter extends StorageAdapter {
     return URL.createObjectURL(await res.blob());
   }
 
+  /** A tap, long press (right button on a desktop), swipe, scroll, key or text on a running machine, in its picture's pixels. */
+  async cloneInput(key, action) {
+    return (await this.post('/clones/input', { key, ...action })).json();
+  }
+
+  /** What the box has for running machines: { on, loopback, folder, os, docker, qemu, pwsh }. */
+  async cloneHost() {
+    return (await this.call('/clones/host')).json();
+  }
+
   /** Checks a Castle script without running it: { ok, problems: [{ line, message }], python, ... }. */
   async cloneScriptCheck(script) {
     return (await this.post('/clones/script/check', { script })).json();

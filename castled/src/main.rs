@@ -3113,6 +3113,24 @@ async fn clones_live(State(st): State<Shared>, Json(b): Json<LiveBody>) -> Clone
     clones_call(st, move |c| c.live(&b.key, b.on)).await
 }
 
+/// A tap, swipe, scroll, key or text on a running machine, from any device. What is typed is
+/// never recorded (recorded_for).
+async fn clones_input(State(st): State<Shared>, Json(b): Json<clones::InputBody>) -> ClonesJson {
+    clones_call(st, move |c| c.input(&b)).await
+}
+
+/// What this box has for running machines (Docker, QEMU, PowerShell 7), whether Automation
+/// Stable is on, and whether it could be: the app picks where machines run from this.
+async fn clones_host(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    tokio::task::spawn_blocking(move || {
+        let on = st.clones.read().is_ok_and(|slot| slot.is_some());
+        let folder = on || (st.loopback && clonewars_candidates().into_iter().filter_map(|dir| program_folder(&dir).ok()).any(|dir| clones::looks_like_clonewars(&dir)));
+        Json(clones::host(on, st.loopback, folder))
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))
+}
+
 /// One picture of a running automation's VM screen.
 async fn clones_screen(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Response> {
     let bytes = tokio::task::spawn_blocking(move || match st.clones.read().ok().and_then(|slot| slot.clone()) {
@@ -5314,6 +5332,8 @@ fn recorded_detail(query: Option<&str>, body: &[u8]) -> String {
 fn recorded_for(path: &str, admin: bool, query: Option<&str>, body: &[u8]) -> String {
     if path == "/docked/input" {
         docked::recorded(body)
+    } else if path == "/clones/input" {
+        clones::recorded_input(body)
     } else if path == "/docked/tasks/save" {
         docked::tasks::recorded(body)
     } else if admin {
@@ -5817,6 +5837,8 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/clones/enable", post(clones_enable))
         .route("/clones/screen", get(clones_screen))
         .route("/clones/live", post(clones_live))
+        .route("/clones/input", post(clones_input))
+        .route("/clones/host", get(clones_host))
         .route("/clones/script/check", post(clones_script_check))
         .route("/clones/results", get(clones_results))
         .route("/clones/results/shot", get(clones_result_shot))

@@ -41,6 +41,9 @@ use crate::{
     script,
 };
 
+mod control;
+pub use control::{host, recorded as recorded_input, InputBody};
+
 const LOG_TAIL_LINES: usize = 60;
 const MAX_VALUE_LEN: usize = 200;
 const MAX_COMMAND_LEN: usize = 2000;
@@ -317,6 +320,8 @@ pub struct Clones {
     docker: std::sync::OnceLock<bool>,
     /// Held while a screen picture is taken: a VM's control port serves one caller at a time.
     screen: Mutex<()>,
+    /// The size of the last picture of each machine (by key): input is in its pixels.
+    sizes: Mutex<HashMap<String, (u32, u32)>>,
     targets: Mutex<Option<Arc<Vec<Target>>>>,
     /// Held while one of the saved lists (automations, machines, benchmarks) is rewritten.
     files: Arc<Mutex<()>>,
@@ -810,6 +815,7 @@ impl Clones {
             containers: Mutex::new(None),
             docker: std::sync::OnceLock::new(),
             screen: Mutex::new(()),
+            sizes: Mutex::new(HashMap::new()),
             targets: Mutex::new(None),
             files: Arc::new(Mutex::new(())),
             serial: AtomicU64::new(1),
@@ -942,16 +948,28 @@ impl Clones {
                 return s.qemu.clone();
             }
         }
-        let mut cmd = hidden(Command::new("powershell"));
-        cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "Get-CimInstance Win32_Process -Filter \"Name like 'qemu-system%'\" | ForEach-Object { $_.CommandLine }",
-        ]);
+        #[cfg(windows)]
+        let cmd = {
+            let mut cmd = hidden(Command::new("powershell"));
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-CimInstance Win32_Process -Filter \"Name like 'qemu-system%'\" | ForEach-Object { $_.CommandLine }",
+            ]);
+            cmd
+        };
+        // Linux and macOS: every process's full command line, the QEMU ones kept below.
+        #[cfg(not(windows))]
+        let cmd = {
+            let mut cmd = hidden(Command::new("ps"));
+            cmd.args(["-axww", "-o", "command="]);
+            cmd
+        };
+        let mut cmd = cmd;
         let qemu: Vec<String> = cmd
             .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect())
+            .map(|o| String::from_utf8_lossy(&o.stdout).lines().filter(|line| line.contains("qemu-system")).map(str::to_string).collect())
             .unwrap_or_default();
         *scan = Some(Scan { at: Instant::now(), qemu: qemu.clone() });
         qemu
@@ -1210,6 +1228,12 @@ impl Clones {
     /// A picture of a running machine's screen, as PNG. It only looks: nothing is typed,
     /// clicked or changed in the machine, and its own window is left alone.
     pub fn screen(&self, key: &str) -> ClonesResult<Vec<u8>> {
+        let png = self.picture(key)?;
+        self.note_size(key, &png);
+        Ok(png)
+    }
+
+    fn picture(&self, key: &str) -> ClonesResult<Vec<u8>> {
         let unit = self.unit_for(key)?;
         let not_running = || "this machine is not running".to_string();
         let png = |out: std::process::Output| {

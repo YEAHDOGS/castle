@@ -15,14 +15,23 @@
      /docked/words), beside the picture or under it on a phone. Tapping a line taps the middle
      of that thing on the phone: a way in for icon-only buttons and small text.
 
+     The same view drives a clone (VmScreen): `source` is then a stand-in whose dockedScreen and
+     dockedInput go to the clone's picture and /clones/input. With `desktop` it is a Linux
+     desktop or a VM rather than a phone: the right button (or a held touch) is a right click,
+     the wheel scrolls, and the buttons below are a keyboard's (Esc, Tab, Backspace, Enter,
+     arrows) instead of a phone's.
+
      source: where Automation Stable reads from. phone: the docked phone as the list last read
-     it (its awake state comes from there). onclose: closes the view. -->
+     it (its awake state comes from there), or { id, name } of a clone. onclose: closes the view. -->
 <script>
   import { onMount, onDestroy } from 'svelte';
-  import { X, Smartphone, ChevronLeft, Circle, Square, Power, Volume1, Volume2, LockOpen, Keyboard, Sun, Unplug, ListTree, RefreshCw } from '@lucide/svelte';
+  import { X, Smartphone, Monitor, ChevronLeft, Circle, Square, Power, Volume1, Volume2, LockOpen, Keyboard, Sun, Unplug, ListTree, RefreshCw, CornerDownLeft, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, ArrowRightToLine } from '@lucide/svelte';
   import { backStep } from '../../lib/back.js';
 
-  let { source, phone, onclose } = $props();
+  let { source, phone, onclose, desktop = false } = $props();
+  const thing = $derived(desktop ? 'machine' : 'phone');
+  const WHEEL_PER_STEP = 100; // wheel pixels that make one scroll step on a desktop
+  const MAX_SCROLL_STEPS = 20;
 
   const RETRY_MS = 2000; // after a picture that did not come
   const MIN_GAP_MS = 60; // never ask more often than this, even when pictures come at once
@@ -87,7 +96,7 @@
         const size = await new Promise((loaded, failed) => {
           const loading = new Image();
           loading.onload = () => loaded({ width: loading.naturalWidth, height: loading.naturalHeight });
-          loading.onerror = () => failed(new Error('The phone sent a picture that could not be shown'));
+          loading.onerror = () => failed(new Error(`The ${thing} sent a picture that could not be shown`));
           loading.src = url;
         });
         if (stopped) return URL.revokeObjectURL(url);
@@ -102,7 +111,7 @@
         timer = setTimeout(next, Math.max(0, MIN_GAP_MS - (Date.now() - askedAt)));
       } catch (err) {
         if (stopped) return;
-        problem = err?.message || 'The phone did not send its screen';
+        problem = err?.message || `The ${thing} did not send its screen`;
         arrivals = [];
         rate = 0;
         timer = setTimeout(next, RETRY_MS);
@@ -140,7 +149,7 @@
         sendProblem = '';
         if (action.action === 'text') skipped = done?.skipped || '';
       } catch (err) {
-        sendProblem = err?.message || 'The phone did not take that';
+        sendProblem = err?.message || `The ${thing} did not take that`;
       }
     });
     return queue;
@@ -262,10 +271,17 @@
     send({ action: 'swipe', x1: t.start.x, y1: t.start.y, x2: t.last.x, y2: t.last.y, ms });
   }
 
-  // The right mouse button is Back, as on most ways of driving a phone from a computer.
+  // The right mouse button is Back, as on most ways of driving a phone from a computer. On a
+  // desktop it is the right button there too (a held touch already sent one: down()).
   function context(e) {
     e.preventDefault();
-    if (frame && lastPointer === 'mouse' && (e.pointerType ?? 'mouse') === 'mouse') key('back');
+    if (!frame || lastPointer !== 'mouse' || (e.pointerType ?? 'mouse') !== 'mouse') return;
+    if (!desktop) return key('back');
+    const at = onPhone(e);
+    if (!at.inside) return;
+    flushText();
+    ripple(at.view, 'hold');
+    send({ action: 'longPress', x: at.x, y: at.y });
   }
 
   // ---- The mouse wheel: short swipes ----
@@ -281,6 +297,13 @@
     wheelSum += e.deltaMode === 1 ? e.deltaY * 40 : e.deltaMode === 2 ? e.deltaY * WHEEL_PER_SCREEN : e.deltaY;
     clearTimeout(wheelTimer);
     wheelTimer = setTimeout(() => {
+      if (desktop) {
+        // A desktop scrolls with its own wheel: whole steps, down positive.
+        const steps = Math.max(-MAX_SCROLL_STEPS, Math.min(MAX_SCROLL_STEPS, Math.round(wheelSum / WHEEL_PER_STEP) || Math.sign(wheelSum)));
+        wheelSum = 0;
+        if (steps) send({ action: 'scroll', x: wheelAt.x, y: wheelAt.y, dy: steps });
+        return;
+      }
       const f = fitted();
       // Wheel down moves the page up: a finger dragging from lower to higher.
       const distance = Math.max(-0.45, Math.min(0.45, wheelSum / WHEEL_PER_SCREEN)) * f.h;
@@ -357,7 +380,7 @@
     return { destroy: () => node.remove() };
   }
 
-  const BUTTONS = [
+  const PHONE_BUTTONS = [
     { name: 'back', label: 'Back', icon: ChevronLeft },
     { name: 'home', label: 'Home', icon: Circle },
     { name: 'recents', label: 'Recents', icon: Square },
@@ -366,15 +389,27 @@
     { name: 'power', label: 'Power', icon: Power },
     { name: 'unlock', label: 'Unlock', icon: LockOpen },
   ];
+  const DESKTOP_BUTTONS = [
+    { name: 'escape', label: 'Esc', text: 'ESC' },
+    { name: 'tab', label: 'Tab', icon: ArrowRightToLine },
+    { name: 'delete', label: 'Backspace', icon: Delete },
+    { name: 'enter', label: 'Enter', icon: CornerDownLeft },
+    { name: 'left', label: 'Left', icon: ArrowLeft },
+    { name: 'up', label: 'Up', icon: ArrowUp },
+    { name: 'down', label: 'Down', icon: ArrowDown },
+    { name: 'right', label: 'Right', icon: ArrowRight },
+  ];
+  const BUTTONS = $derived(desktop ? DESKTOP_BUTTONS : PHONE_BUTTONS);
+  const hasWords = $derived(typeof source.dockedWords === 'function');
 </script>
 
 <svelte:window onkeydown={keydown} />
 
-<div use:onPage class="fixed inset-0 z-[72] flex flex-col bg-black p-2 sm:p-3" style="height: 100dvh" role="dialog" aria-modal="true" aria-label={`The screen of ${phone.name || 'the phone'}`}>
+<div use:onPage class="fixed inset-0 z-[72] flex flex-col bg-black p-2 sm:p-3" style="height: 100dvh" role="dialog" aria-modal="true" aria-label={`The screen of ${phone.name || `the ${thing}`}`}>
   <header class="mb-2 flex items-center gap-2">
-    <Smartphone class="h-4 w-4 shrink-0 text-chiral" />
+    {#if desktop}<Monitor class="h-4 w-4 shrink-0 text-chiral" />{:else}<Smartphone class="h-4 w-4 shrink-0 text-chiral" />{/if}
     <p class="micro min-w-0 flex-1 truncate text-white">
-      {(phone.name || 'Android phone').toUpperCase()}
+      {(phone.name || (desktop ? 'The machine' : 'Android phone')).toUpperCase()}
       <span class="text-text-faint">· {frame && !problem ? `${rate.toFixed(1)} PICTURES A SECOND` : problem ? 'NOT ANSWERING' : 'ASKING FOR ITS SCREEN'}</span>
     </p>
     <button class="expo t-hover micro flex h-9 items-center gap-2 border border-hairline px-3 font-bold text-white hover:border-chiral/60" onclick={onclose}>
@@ -389,7 +424,7 @@
     style="touch-action: none"
     tabindex="-1"
     role="application"
-    aria-label="The phone's screen: tap, hold or swipe on it"
+    aria-label={desktop ? "The machine's screen: click, hold for the right button, drag or scroll" : "The phone's screen: tap, hold or swipe on it"}
     onpointerdown={down}
     onpointermove={move}
     onpointerup={up}
@@ -400,7 +435,7 @@
     {#if frame}
       <img src={frame} alt="" draggable="false" class="pointer-events-none block h-full w-full object-contain" />
     {:else}
-      <p class="micro absolute inset-0 grid place-items-center p-10 text-center {problem ? 'text-chiral' : 'text-text-faint'}">{problem || 'ASKING THE PHONE FOR ITS SCREEN'}</p>
+      <p class="micro absolute inset-0 grid place-items-center p-10 text-center {problem ? 'text-chiral' : 'text-text-faint'}">{problem || `ASKING THE ${thing.toUpperCase()} FOR ITS SCREEN`}</p>
     {/if}
     {#each ripples as r (r.id)}
       <span class="ripple {r.kind}" style="left: {r.x}px; top: {r.y}px"></span>
@@ -416,14 +451,14 @@
       <div class="absolute inset-x-0 top-3 flex justify-center px-3">
         <p class="flex items-center gap-2 border border-chiral/60 bg-black/85 px-3 py-2 text-[12px] text-white">
           <Unplug class="h-4 w-4 shrink-0 text-chiral" />
-          <span>The phone stopped answering. Showing its screen from {new Date(seenAt).toLocaleTimeString()}; trying again.</span>
+          <span>The {thing} stopped answering. Showing its screen from {new Date(seenAt).toLocaleTimeString()}; trying again.</span>
         </p>
       </div>
     {/if}
     <textarea
       bind:this={input}
       class="absolute bottom-0 left-0 h-px w-px resize-none opacity-0"
-      aria-label="Type on the phone"
+      aria-label={`Type on the ${thing}`}
       autocapitalize="off"
       autocomplete="off"
       autocorrect="off"
@@ -471,11 +506,11 @@
 
   {#if sendProblem || skipped}
     <p class="mt-2 text-[12px] leading-snug text-chiral">
-      {sendProblem || `Left out ${skipped}: only plain letters, digits and symbols can be typed on the phone.`}
+      {sendProblem || `Left out ${skipped}: only plain letters, digits and symbols can be typed on the ${thing}.`}
     </p>
   {/if}
 
-  <nav class="mt-2 grid {typeof source.dockedWords === 'function' ? 'grid-cols-9' : 'grid-cols-8'} gap-1" aria-label="The phone's buttons">
+  <nav class="mt-2 grid gap-1" style="grid-template-columns: repeat({BUTTONS.length + 1 + (hasWords ? 1 : 0)}, minmax(0, 1fr))" aria-label={desktop ? 'Keys' : "The phone's buttons"}>
     {#each BUTTONS as b (b.name)}
       <button
         class="expo t-hover flex h-11 items-center justify-center border border-hairline text-white hover:border-chiral/60 active:bg-chiral-dim"
@@ -483,18 +518,18 @@
         title={b.label}
         aria-label={b.label}
       >
-        <b.icon class="h-4 w-4" />
+        {#if b.icon}<b.icon class="h-4 w-4" />{:else}<span class="micro font-bold">{b.text}</span>{/if}
       </button>
     {/each}
     <button
       class="expo t-hover flex h-11 items-center justify-center border border-hairline text-white hover:border-chiral/60 active:bg-chiral-dim"
       onclick={() => input?.focus()}
-      title="Keys: type on the phone"
-      aria-label="Type on the phone"
+      title={`Keys: type on the ${thing}`}
+      aria-label={`Type on the ${thing}`}
     >
       <Keyboard class="h-4 w-4" />
     </button>
-    {#if typeof source.dockedWords === 'function'}
+    {#if hasWords}
       <button
         class="expo t-hover flex h-11 items-center justify-center border text-white hover:border-chiral/60 {wordsOpen ? 'border-chiral bg-chiral-dim' : 'border-hairline'}"
         onclick={toggleWords}

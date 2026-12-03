@@ -641,7 +641,7 @@ fn coordinate(value: f64, side: u32) -> Result<u32, Refused> {
 
 /// What to run in the phone's shell for an action, and the characters left out of a text.
 /// `size` is the phone's screen (width, height), upright.
-fn plan(action: &Action, size: (u32, u32)) -> Result<(String, String), Refused> {
+pub(crate) fn plan(action: &Action, size: (u32, u32)) -> Result<(String, String), Refused> {
     let side = size.0.max(size.1);
     let at = |x: f64, y: f64| -> Result<(u32, u32), Refused> { Ok((coordinate(x, side)?, coordinate(y, side)?)) };
     let command = match action {

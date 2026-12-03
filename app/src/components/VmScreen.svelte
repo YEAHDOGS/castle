@@ -1,15 +1,29 @@
-<!-- VmScreen: the screen of a running virtual machine, shown in the app. The box asks the
-     machine for a picture of its display about once a second. View only: the machine's own
-     window stays where it is and is still the place to click or type. -->
+<!-- VmScreen: the screen of a running machine, shown in the app. The box asks the machine
+     for a picture of its display about once a second, so it works from any device, the box
+     anywhere. Take control opens it full screen with taps, clicks, keys and typing sent back
+     (clones/PhoneScreen.svelte over /clones/input), with on-screen buttons for a phone. On the
+     computer the machine runs on, a container's live viewer (LiveScreen) is used instead: its
+     address is that computer's own. -->
 <script>
   import { onDestroy } from 'svelte';
   import { Monitor, Maximize2, Minimize2, MousePointer2 } from '@lucide/svelte';
   import LiveScreen from './LiveScreen.svelte';
+  import PhoneScreen from './clones/PhoneScreen.svelte';
 
   /** source: where Automation Stable reads from. id: the machine to show. controllable: it runs in a
-      container, so Take control can open a live viewer on it. name: what to call it. */
-  let { source, id, controllable = false, name = 'the machine' } = $props();
+      container, so a live viewer can be opened on it. local: the machine runs on this computer, where
+      that viewer's address works. android: it is an Android machine (phone buttons, not keys).
+      name: what to call it. */
+  let { source, id, controllable = false, local = false, android = false, name = 'the machine' } = $props();
   let controlling = $state(false);
+  const viewer = $derived(controllable && local && typeof source.cloneLive === 'function');
+  const drivable = $derived(typeof source.cloneInput === 'function');
+  /** The full-screen view drives the machine through the box: its picture and /clones/input. */
+  const driver = $derived.by(() => {
+    const box = source;
+    const which = id;
+    return { dockedScreen: () => box.cloneScreen(which), dockedInput: (_, action) => box.cloneInput(which, action) };
+  });
 
   const FRAME_MS = 1000; // pause between one picture arriving and the next being asked for
   const RETRY_MS = 3000; // after a failed picture
@@ -32,6 +46,7 @@
   $effect(() => {
     const box = from;
     const which = machine;
+    if (controlling) return; // the full-screen view asks for pictures of its own meanwhile
     let stopped = false;
     let timer;
 
@@ -75,11 +90,11 @@
       <Monitor class="h-3.5 w-3.5" /> THE MACHINE'S SCREEN
       {#if frame && !problem}<span class="flex items-center gap-1.5 text-live"><span class="h-1.5 w-1.5 animate-pulse rounded-full bg-current"></span> LIVE</span>{/if}
     </p>
-    {#if controllable && source.cloneLive}
+    {#if viewer || drivable}
       <button
         class="expo t-hover micro flex h-8 items-center gap-1.5 border border-chiral/60 px-2.5 font-bold text-chiral transition-colors hover:bg-chiral-dim"
         onclick={() => (controlling = true)}
-        title="Open a live viewer: click and type in the machine"
+        title={android ? 'Tap, swipe and type on it, with its buttons' : 'Click and type in the machine'}
       >
         <MousePointer2 class="h-3.5 w-3.5" /> TAKE CONTROL
       </button>
@@ -102,15 +117,16 @@
   <p class="mt-2 text-[12px] leading-relaxed text-text-dim">
     {#if problem && frame}
       <span class="text-chiral">{problem}.</span> Showing the last picture, from {new Date(seenAt).toLocaleTimeString()}.
-    {:else}
-    {:else if controllable}
-      A new picture about once a second. This view only watches: Take control to click and type in it.
+    {:else if viewer || drivable}
+      A new picture about once a second. This view only watches: Take control to {android ? 'tap and type on' : 'click and type in'} it.
     {:else}
       A new picture about once a second. This view only watches: to click or type, use the machine's own window.
     {/if}
   </p>
 </div>
 
-{#if controlling}
+{#if controlling && viewer}
   <LiveScreen {source} {id} {name} onclose={() => (controlling = false)} />
+{:else if controlling}
+  <PhoneScreen source={driver} phone={{ id, name }} desktop={!android} onclose={() => (controlling = false)} />
 {/if}

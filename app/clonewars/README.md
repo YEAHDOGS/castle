@@ -4,6 +4,16 @@ Castle Clone Factory is a modular, zero-dependency, automated PowerShell virtual
 
 ---
 
+## Where machines run (Castle's Automation Stable)
+
+The Castle app offers every place this device can run machines, side by side when there is more than one:
+
+1. **On this computer.** The Castle desktop app runs a box of its own (the Windows and Linux builds; a macOS build has no box inside it yet, and the section says so). The installer ships this folder; the app copies it to its data folder (`%LOCALAPPDATA%\net.wearedogs.castle\clonewars` on Windows) and what machines download goes beside it, in `data\clonewars`. Needs PowerShell 7 and Docker or QEMU on this computer. Works offline once a system has been downloaded.
+2. **On the box.** Any Castle app or browser connected to a box that can run machines (Docker or QEMU, PowerShell 7, the box listening on 127.0.0.1 behind the tunnel). Machines and what they download stay on the box; their screens come to the device, and Take control sends taps, clicks, keys and typing back (`/clones/input`), with on-screen buttons on a phone.
+3. **Neither.** A phone or a browser with no such box: the section says how to get one of the two.
+
+---
+
 ## Quick Start
 
 You can run the VM pipeline in two modes:

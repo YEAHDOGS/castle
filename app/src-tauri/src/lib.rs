@@ -172,6 +172,50 @@ fn daemon_path() -> Option<PathBuf> {
   bundled("castled")
 }
 
+/// The clonewars folder in the app's resources, and the copy of it the box runs from.
+const CLONEWARS_DIR: &str = "clonewars";
+/// In the copy: the app version it was copied from, so an update copies it again.
+const CLONEWARS_STAMP: &str = ".castle-version";
+
+/// Castle's clonewars folder, for Automation Stable on this computer: the one `box.json` names,
+/// or the one the app ships, copied into the app's own data folder. The copy is writable (the
+/// install folder is not), and what machines download goes beside it, in `data/clonewars`,
+/// so it stays on this computer and survives updates. None when there is neither.
+fn clonewars_folder(app: &tauri::AppHandle, config: &BoxConfig) -> Option<PathBuf> {
+  if let Some(dir) = config.clonewars.as_ref().filter(|d| d.is_dir()) {
+    return Some(dir.clone());
+  }
+  let shipped = app.path().resource_dir().ok()?.join(CLONEWARS_DIR);
+  if !shipped.join("start.ps1").is_file() {
+    return None;
+  }
+  let copy = app.path().app_local_data_dir().ok()?.join(CLONEWARS_DIR);
+  let version = app.package_info().version.to_string();
+  let stamp = copy.join(CLONEWARS_STAMP);
+  if std::fs::read_to_string(&stamp).ok().as_deref() != Some(version.as_str()) {
+    // Copied over what is there: a profile someone added to the copy stays.
+    copy_tree(&shipped, &copy).ok()?;
+    // The launcher shares this folder with every VM; it ships empty, so it is not in the bundle.
+    let _ = std::fs::create_dir_all(copy.join("scripts").join("wine-apps"));
+    std::fs::write(&stamp, &version).ok()?;
+  }
+  Some(copy)
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+  std::fs::create_dir_all(to)?;
+  for entry in std::fs::read_dir(from)? {
+    let entry = entry?;
+    let target = to.join(entry.file_name());
+    if entry.file_type()?.is_dir() {
+      copy_tree(&entry.path(), &target)?;
+    } else {
+      std::fs::copy(entry.path(), &target)?;
+    }
+  }
+  Ok(())
+}
+
 /// Opens a web page in the person's own browser, with no console window.
 fn open_in_browser(url: &str) {
   let mut command = if cfg!(windows) {
@@ -290,7 +334,7 @@ fn read_config(app: &tauri::AppHandle) -> Result<(PathBuf, BoxConfig), String> {
 
 /// Starts the bundled daemon. `fresh` starts a new box.log; a restart adds to it, so what
 /// the box said before it stopped is still there to read.
-fn spawn_daemon(exe: &Path, config_dir: &Path, config: &BoxConfig, data: &Path, port: u16, fresh: bool) -> Result<Child, String> {
+fn spawn_daemon(exe: &Path, config_dir: &Path, config: &BoxConfig, clonewars: Option<&Path>, data: &Path, port: u16, fresh: bool) -> Result<Child, String> {
   let log = std::fs::OpenOptions::new()
     .create(true)
     .write(true)
@@ -304,7 +348,7 @@ fn spawn_daemon(exe: &Path, config_dir: &Path, config: &BoxConfig, data: &Path, 
   if let Some(dir) = config.arcade.as_ref().filter(|d| d.is_dir()) {
     command.arg("--arcade").arg(dir);
   }
-  if let Some(dir) = config.clonewars.as_ref().filter(|d| d.is_dir()) {
+  if let Some(dir) = clonewars {
     command.arg("--clonewars").arg(dir);
   }
   command.stdin(Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log);
@@ -345,7 +389,8 @@ fn start_box(app: &tauri::AppHandle) -> Result<LocalBox, String> {
   if !is_listening(port) {
     let exe = daemon_path().ok_or("This build of Castle has no box inside it")?;
     std::fs::create_dir_all(&data).map_err(|e| format!("Can't create {}: {e}", data.display()))?;
-    *running = Some(spawn_daemon(&exe, &config_dir, &config, &data, port, true)?);
+    let clonewars = clonewars_folder(app, &config);
+    *running = Some(spawn_daemon(&exe, &config_dir, &config, clonewars.as_deref(), &data, port, true)?);
     let deadline = Instant::now() + START_TIMEOUT;
     while !is_listening(port) {
       if Instant::now() > deadline {
@@ -407,7 +452,8 @@ fn restart_box(app: &tauri::AppHandle) -> Result<Option<Child>, String> {
   }
   let exe = daemon_path().ok_or("This build of Castle has no box inside it")?;
   let data = vault_folder(app, &config)?;
-  spawn_daemon(&exe, &config_dir, &config, &data, port, false).map(Some)
+  let clonewars = clonewars_folder(app, &config);
+  spawn_daemon(&exe, &config_dir, &config, clonewars.as_deref(), &data, port, false).map(Some)
 }
 
 /// What the tray icon says when the pointer rests on it.

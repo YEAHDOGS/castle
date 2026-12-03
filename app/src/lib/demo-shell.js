@@ -643,6 +643,16 @@ export class DemoClones {
     throw new Error('Taking control needs a real box: the demo has no containers');
   }
 
+  /** The pretend box has everything a box needs to run machines. */
+  async cloneHost() {
+    return { on: true, loopback: true, folder: true, os: 'demo', docker: true, qemu: true, pwsh: true };
+  }
+
+  /** Taps and typing go nowhere: there is no machine. */
+  async cloneInput() {
+    return { skipped: '' };
+  }
+
   /** One pretend phone on the box's cable, awake and charging. */
   async docked() {
     const phone = {

@@ -15,6 +15,7 @@
     ]
   },
   "bundle": {
-    "externalBin": ["binaries/castled", "binaries/castle-tunnel"]
+    "externalBin": ["binaries/castled", "binaries/castle-tunnel"],
+    "resources": { "binaries/clonewars/": "clonewars/" }
   }
 }

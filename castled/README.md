@@ -421,7 +421,9 @@ machine alone.
 |---|---|
 | `GET /clones` | Each automation: state (`stopped`, `launching`, `running`, `failed`), saved account name, whether a password is saved, and the tail of the launch log. The password is never sent back. |
 | `POST /clones/enable` | Turns Clones on in a running box. Takes no folder: the box looks for `clonewars` in `CASTLE_CLONEWARS_DIR`, then beside or above its own program and working folder. Loopback only. |
-| `GET /clones/screen?path=<id>` | One PNG of a running automation's VM screen, taken through the VM's control port (QMP `screendump`). It only looks; nothing is sent into the machine. Needs QEMU 7.1 or newer. |
+| `GET /clones/host` | What this box has for running machines: `{on, loopback, folder, os, docker, qemu, pwsh}` (`folder`: a clonewars folder is near, so it can be turned on). Answers with or without `--clonewars`; the app picks where machines run from it (`app/src/lib/clones-modes.js`). |
+| `GET /clones/screen?path=<id>` | One PNG of a running machine's screen: QMP `screendump` for a VM (QEMU 7.1 or newer), `castle-screen` in a container, `screencap` for an emulator. It only looks; nothing is sent into the machine. Its size is kept for `/clones/input`. |
+| `POST /clones/input` `{key, action, ...}` | A tap, `longPress` (the right button on a desktop), `swipe`, `scroll` (`dy` wheel steps), `key` or `text` on a running machine, in the pixels of its last picture. A Linux container gets it through `xdotool`, a VM through QMP `input-send-event` / `send-key`, an Android machine through `adb shell input`. Works from any device the box lets in; what is typed is never recorded. |
 | `POST /clones/login` `{id, username, password}` | Saves the login to the project's `.env`. An empty password keeps the saved one. |
 | `POST /clones/start` `{id}` | Launches the VM. If the project is not checked out next to Castle, it is cloned first from the address in `CASTLE_PENGUIN_REPO`. Refused while one is running. |
 | `POST /clones/stop` `{id}` | Sends the VM a power-button shutdown over its QMP port. |
