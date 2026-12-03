@@ -60,7 +60,11 @@
   const entries = $derived(data?.entries || []);
   const clock = (ms) => new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const day = (ms) => new Date(ms).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
-  const when = (ms) => new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  /** The time alone today, the day and time before that: short enough for a tile. */
+  const short = (ms) =>
+    new Date(ms).toDateString() === new Date().toDateString()
+      ? new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+      : new Date(ms).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   function span(ms) {
     const minutes = Math.round(ms / 60_000);
     if (minutes < 1) return `${Math.max(1, Math.round(ms / 1000))} seconds`;
@@ -143,17 +147,17 @@
   <div class="glass min-w-0 p-4">
     <p class="micro truncate text-text-faint">{label}</p>
     <p class="mt-2 truncate text-[22px] font-black leading-tight sm:text-[26px] {tone}">{value}</p>
-    {#if hint}<p class="micro mt-1.5 truncate text-text-faint">{hint}</p>{/if}
+    {#if hint}<p class="micro mt-1.5 text-text-faint">{hint}</p>{/if}
   </div>
 {/snippet}
 
 <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
-  {@render stat('BOX UP SINCE', data?.bootedAt ? when(data.bootedAt) : '—', 'text-white', data?.bootedAt ? `for ${span(Date.now() - data.bootedAt)}` : 'not known on this box')}
+  {@render stat('BOX UP SINCE', data?.bootedAt ? short(data.bootedAt) : '—', 'text-white', data?.bootedAt ? `for ${span(Date.now() - data.bootedAt)}` : 'not known on this box')}
   {@render stat(
     'LAST TIME IT WENT DOWN',
     ended ? (ended.action === 'box.power-lost' ? 'Power cut' : 'Clean shutdown') : 'Not on record',
     ended?.action === 'box.power-lost' ? 'text-red-400' : 'text-white',
-    ended ? `${when(ended.at)}${restarted ? ` · off ${span(restarted.at - ended.at)}` : ''}` : '',
+    ended ? `${short(ended.at)}${restarted ? ` · off ${span(restarted.at - ended.at)}` : ''}` : '',
   )}
   {@render stat('POWER CUTS · 30 D', String(powerCuts), powerCuts ? 'text-red-400' : 'text-white', 'went down without shutting down')}
   {@render stat('NETWORK LOST · 30 D', String(drops), drops ? 'text-chiral' : 'text-white', 'the cable or the router went away')}
@@ -219,7 +223,7 @@
         <li class="grid grid-cols-[4.5rem_1rem_1fr] items-start gap-2 border-b border-hairline-faint px-2 py-2 last:border-0 sm:grid-cols-[6rem_1rem_14rem_1fr] sm:gap-3">
           <span class="pt-0.5 font-mono text-[12px] tabular-nums text-text-dim">{clock(row.e.at)}</span>
           <span class="mt-1.5 inline-block h-2 w-2 {DOTS[row.e.level] || DOTS.info}" title={row.e.level}></span>
-          <span class="flex min-w-0 items-center gap-2 text-[13px] {row.e.action === 'box.shutdown' ? 'text-white' : TONES[row.e.level] || TONES.info}">
+          <span class="flex min-w-0 items-center gap-2 text-[13px] {row.e.action === 'box.shutdown' ? 'text-white' : row.e.action === 'castle.stopping' ? 'text-chiral' : TONES[row.e.level] || TONES.info}">
             <Icon class="h-3.5 w-3.5 shrink-0" /><span class="truncate">{label(row.e)}</span>
           </span>
           <span class="col-span-3 min-w-0 break-words text-[13px] text-white/80 sm:col-span-1">{row.e.detail}</span>

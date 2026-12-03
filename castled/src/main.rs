@@ -3458,7 +3458,10 @@ async fn alerts_stream(State(st): State<Shared>) -> Response {
                     Stop,
                     End,
                 }
+                // Biased: an entry already waiting (Castle saying it is stopping) goes out
+                // before the stream ends, never instead of it.
                 let got = tokio::select! {
+                    biased;
                     got = entries.recv() => match got {
                         Ok(entry) => Got::Chunk(sse("entry", &serde_json::to_value(entry).unwrap_or_default())),
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Got::Chunk(sse("ping", &serde_json::json!({ "missed": true }))),
