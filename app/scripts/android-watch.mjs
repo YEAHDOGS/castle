@@ -25,6 +25,12 @@
 //      Signing out stops it and forgets the session.
 //   3. A receiver that starts it again after the phone restarts or the app is updated.
 //   4. The manifest's permissions, the service and the receiver.
+//   5. window.CastleFind.find() (app/src/lib/tailnet.js): finds the person's Castle boxes on
+//      their tailnet by name, with nothing typed. Tailscale's DNS answers a bare name
+//      ("castle", "castle-2", ...) with the box's tailnet address; a reverse lookup of that
+//      address gives its full name (castle.<tailnet>.ts.net), which its HTTPS certificate
+//      matches; /api/v1/hello there must say it is Castle. The answer comes back through
+//      window.__castleFound([{ url, name }]).
 
 import { readFileSync, writeFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -33,6 +39,7 @@ import { fileURLToPath } from 'node:url';
 const MAIN = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'src-tauri', 'gen', 'android', 'app', 'src', 'main');
 const AFTER = 'webView.addJavascriptInterface(CastleShare(this), "CastleShare")';
 const ATTACH = 'webView.addJavascriptInterface(CastleWatchBridge(this), "CastleWatch")';
+const ATTACH_FIND = 'webView.addJavascriptInterface(CastleFindBridge(this, webView), "CastleFind")';
 const SERVICE = 'CastleWatch';
 const RECEIVER = 'CastleWatchStart';
 const PERMISSIONS = [
@@ -63,6 +70,9 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
 import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import java.net.Inet4Address
+import java.net.InetAddress
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -100,6 +110,40 @@ class CastleWatchBridge(private val activity: MainActivity) {
 
   @JavascriptInterface
   fun running(): Boolean = CastleWatch.running
+}
+
+/** The page's way to find Castle boxes on the person's tailnet: window.CastleFind. */
+class CastleFindBridge(private val activity: MainActivity, private val webView: WebView) {
+  @JavascriptInterface
+  fun find() {
+    Thread {
+      val found = JSONArray()
+      val seen = HashSet<String>()
+      for (name in listOf("castle", "castle-2", "castle-3", "castle-4", "castle-5")) {
+        val addresses = try { InetAddress.getAllByName(name) } catch (e: Exception) { continue }
+        for (address in addresses) {
+          if (address !is Inet4Address) continue
+          val b = address.address
+          // Tailscale's addresses only: 100.64.0.0/10.
+          if ((b[0].toInt() and 0xff) != 100 || (b[1].toInt() and 0xc0) != 64) continue
+          val full = try { address.canonicalHostName.trimEnd('.') } catch (e: Exception) { continue }
+          if (!full.endsWith(".ts.net") || !seen.add(full)) continue
+          val url = "https://$full"
+          try {
+            val c = URL("$url/api/v1/hello").openConnection() as HttpURLConnection
+            c.connectTimeout = 5_000
+            c.readTimeout = 5_000
+            val said = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+            if (said.optString("name") == "castle") found.put(JSONObject().put("url", url).put("name", name))
+          } catch (e: Exception) {
+            // Not answering, or not Castle: not listed.
+          }
+        }
+      }
+      val js = "window.__castleFound && window.__castleFound(" + found.toString() + ")"
+      activity.runOnUiThread { webView.evaluateJavascript(js, null) }
+    }.start()
+  }
 }
 
 /** Starts the watcher again after the phone restarts or Castle is updated. */
@@ -412,7 +456,7 @@ if (code.includes(ATTACH)) {
   const at = code.indexOf(AFTER);
   if (at < 0) fail(`run android-share.mjs first: ${activity} has no onWebViewCreate from it`);
   const end = at + AFTER.length;
-  code = `${code.slice(0, end)}\n    ${ATTACH}${code.slice(end)}`;
+  code = `${code.slice(0, end)}\n    ${ATTACH}\n    ${ATTACH_FIND}${code.slice(end)}`;
   writeFileSync(activity, code);
   console.log('android-watch: window.CastleWatch attached');
 }

@@ -61,6 +61,7 @@ mod spaces;
 mod steam;
 mod stream;
 mod system;
+mod tailnet;
 mod theater;
 mod totp;
 mod wallet;
@@ -79,7 +80,7 @@ use std::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{DefaultBodyLimit, Extension, Path as UrlPath, Query, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Extension, Path as UrlPath, Query, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -3880,7 +3881,9 @@ struct SignInBody {
 
 /// Signs a device in as a person, by their name and password. Needs no token: this is how
 /// someone without the box token gets in. Wrong answers slow the account down (people.rs).
-async fn session_signin(State(st): State<Shared>, Json(b): Json<SignInBody>) -> ApiResult<Json<serde_json::Value>> {
+async fn session_signin(State(st): State<Shared>, peer: Option<Extension<ConnectInfo<SocketAddr>>>, headers: HeaderMap, Json(b): Json<SignInBody>) -> ApiResult<Json<serde_json::Value>> {
+    // Over the tailnet, Tailscale is asked who the device is (tailnet.rs) before anything starts.
+    let via_tailnet = peer.and_then(|Extension(ConnectInfo(peer))| tailnet::caller(peer, &headers));
     let st2 = st.clone();
     let signed = tokio::task::spawn_blocking(move || st2.people.sign_in(&b.name, &b.password))
         .await
@@ -3897,8 +3900,23 @@ async fn session_signin(State(st): State<Shared>, Json(b): Json<SignInBody>) -> 
         }
     };
     let device = b.device;
+    let mut tailscale_login = String::new();
+    if let Some(ip) = via_tailnet {
+        let admin = person.is_admin();
+        match tokio::task::spawn_blocking(move || tailnet::may_sign_in(ip, admin)).await {
+            Ok(Ok(login)) => tailscale_login = login,
+            Ok(Err(why)) => {
+                st.security.note_denied("/session/signin");
+                st.global.note("signin.castle.refused", &format!("{} was refused on {}: {why}.", person.id, if device.is_empty() { "a device" } else { device.as_str() }));
+                return Err(ApiError(StatusCode::FORBIDDEN, why));
+            }
+            Err(_) => return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Tailscale could not be asked".into())),
+        }
+    }
     security_call(st, move |st| {
         let started = st.sessions.start(&device, &person.id, key.as_ref())?;
+        let through = if tailscale_login.is_empty() { String::new() } else { format!(", over Tailscale as {tailscale_login}") };
+        st.global.note("signin.castle", &format!("{} signed in to Castle on {}{through}.", person.id, if device.is_empty() { "a device" } else { device.as_str() }));
         st.security.record("session.signin", &format!("200 by={}", person.id));
         Ok(serde_json::json!({ "session": started.secret, "id": started.view.id, "ends": started.view.ends, "person": person }))
     })

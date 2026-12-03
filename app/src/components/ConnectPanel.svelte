@@ -1,7 +1,9 @@
 <!-- ConnectPanel: the way in when no box is connected, or the one that is does not answer.
      It leads with the boxes this device has connected to before, each with whether it
      answers right now and one tap to connect again. Under them: connect to another by its
-     address and token, and a look around the home network for a Castle.
+     address and token, and a look around the home network for a Castle. On a phone with
+     Tailscale, boxes named "castle" on the tailnet are found by themselves and listed first:
+     one tap and the person's name and password (lib/tailnet.js).
 
      Shown on Home with no box, and in the box dialog (ConnectModal). -->
 <script>
@@ -10,6 +12,7 @@
   import { store } from '../lib/store.svelte.js';
   import { DEFAULT_BOX_URL, knownBoxes, forgetKnownBox, probeBox, scanForBoxes, canScan, secretOf, recoverPerson } from '../lib/box.js';
   import { fmtDate } from '../lib/format.js';
+  import { findOnTailnet } from '../lib/tailnet.js';
 
   /** down: the connected box has stopped answering (Home says so above the list). */
   let { down = false } = $props();
@@ -40,6 +43,10 @@
   let tokenInput = $state(null);
 
   let scan = $state(null); // { checked, total, found, done } while and after a look around
+  // Castle boxes on this device's tailnet: null where it cannot look, then what it found.
+  let onTailnet = $state(null);
+  let lookingOnTailnet = $state(false);
+  let nameInput = $state(null);
   let scanStop = null;
 
   const nameOf = (box) => box.name || box.url.replace(/^https?:\/\//, '');
@@ -54,8 +61,25 @@
     );
   }
 
+  async function lookOnTailnet() {
+    lookingOnTailnet = true;
+    const found = await findOnTailnet();
+    lookingOnTailnet = false;
+    onTailnet = found ? found.filter((f) => !boxes.some((b) => b.url === f.url && secretOf(b))) : null;
+  }
+
+  /** A box found on the tailnet: its address goes in the form, which asks for name and password. */
+  function signInTo(found) {
+    url = found.url;
+    byName = true;
+    forgot = false;
+    formOpen = true;
+    requestAnimationFrame(() => nameInput?.focus());
+  }
+
   onMount(() => {
     check();
+    lookOnTailnet();
     const timer = setInterval(check, CHECK_EVERY_MS);
     return () => {
       clearInterval(timer);
@@ -183,6 +207,28 @@
     </section>
   {/if}
 
+  {#if lookingOnTailnet || onTailnet?.length}
+    <section aria-label="Found on your Tailscale">
+      <p class="micro mb-2 text-text-faint">{lookingOnTailnet ? 'LOOKING ON YOUR TAILSCALE' : 'FOUND ON YOUR TAILSCALE'}</p>
+      {#if lookingOnTailnet}
+        <p class="flex items-center gap-2 text-[13px] text-text-dim"><LoaderCircle class="h-4 w-4 animate-spin" />Looking for a box named castle…</p>
+      {:else}
+        <ul class="border border-chiral/40">
+          {#each onTailnet as found (found.url)}
+            <li class="flex items-center gap-3 border-b border-hairline-faint px-3 py-3 last:border-0">
+              <span class="grid h-9 w-9 shrink-0 place-items-center border border-hairline text-live"><Server class="h-4 w-4" strokeWidth={1.75} /></span>
+              <div class="min-w-0 flex-1">
+                <p class="truncate text-[14px] font-semibold text-white">{found.name}</p>
+                <p class="truncate text-[11px] text-text-faint">{found.url.replace(/^https:\/\//, '')}</p>
+              </div>
+              <button class="micro expo t-hover h-10 shrink-0 bg-chiral px-3.5 font-bold text-black hover:brightness-110" onclick={() => signInTo(found)}>SIGN IN</button>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+  {/if}
+
   {#if error}<p class="text-[13px] text-chiral" role="alert">{error}</p>{/if}
 
   <div class="grid gap-2 sm:grid-cols-2">
@@ -213,7 +259,7 @@
       {#if byName}
         <label class="block">
           <span class="micro mb-1.5 block text-text-faint">YOUR NAME</span>
-          <input bind:value={name} type="text" autocomplete="username" autocapitalize="words" spellcheck="false" class="expo t-hover h-11 w-full border border-hairline bg-white/[0.03] px-3 text-[14px] text-white focus:border-chiral/60 focus:outline-none" />
+          <input bind:this={nameInput} bind:value={name} type="text" autocomplete="username" autocapitalize="words" spellcheck="false" class="expo t-hover h-11 w-full border border-hairline bg-white/[0.03] px-3 text-[14px] text-white focus:border-chiral/60 focus:outline-none" />
         </label>
         {#if forgot}
           <label class="block">
