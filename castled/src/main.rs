@@ -33,6 +33,7 @@ mod download;
 mod downloads;
 mod drives;
 mod global;
+mod homes;
 mod host;
 mod inside;
 mod inventory;
@@ -3077,6 +3078,19 @@ const MAX_SETTINGS: usize = 200;
 const MAX_SETTING_KEY: usize = 64;
 const MAX_SETTING_TEXT: usize = 500;
 
+/// The drives that hold people's open folders (homes.rs), the default first.
+fn people_drives(st: &AppState) -> Vec<PathBuf> {
+    homes::drives(&read_settings(&st.root), st.places.as_ref().map(|p| p.places.as_path()))
+}
+
+/// Every person's open folders, made where they are missing.
+fn ensure_people_homes(st: &AppState) {
+    let drives = people_drives(st);
+    for person in st.people.list() {
+        homes::ensure(&person.id, &drives);
+    }
+}
+
 fn settings_file(root: &Path) -> PathBuf {
     root.join(META_DIR).join("settings.json")
 }
@@ -3115,6 +3129,7 @@ async fn settings_put(
         return Err(ApiError::bad("that setting cannot be saved"));
     }
     let ollama_changed = changes.contains_key(OLLAMA_SETTING);
+    let homes_changed = changes.contains_key(homes::FIRST_SETTING) || changes.contains_key(homes::SECOND_SETTING);
     let _writing = st.settings.lock().unwrap();
     let mut saved = read_settings(&st.root);
     saved.extend(changes);
@@ -3124,6 +3139,11 @@ async fn settings_put(
     let tmp = settings_file(&st.root).with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&saved).unwrap_or_default())?;
     std::fs::rename(tmp, settings_file(&st.root))?;
+    // Another drive for people's folders: everyone gets theirs there now.
+    if homes_changed {
+        let homes = st.clone();
+        tokio::task::spawn_blocking(move || ensure_people_homes(&homes));
+    }
     // A new Ollama address reaches the running DOGS AI at once (and through it, every copy).
     if let Some(url) = saved.get(OLLAMA_SETTING).and_then(|v| v.as_str()).filter(|_| ollama_changed).map(str::to_string) {
         let ai = st.clone();
@@ -3509,8 +3529,14 @@ async fn run_blocking<T: Send + 'static>(st: Shared, action: impl FnOnce(&AppSta
         .map_err(|msg| ApiError::conflict(&msg))
 }
 
-async fn downloads_overview(State(st): State<Shared>) -> ApiResult<Json<downloads::Overview>> {
-    run_blocking(st, |st| Ok(st.downloader.overview())).await
+async fn downloads_overview(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiResult<Json<downloads::Overview>> {
+    run_blocking(st, move |st| {
+        let mut overview = st.downloader.overview();
+        // Where this person's downloads go unless they choose: their own open Downloads folder.
+        overview.default_dest = homes::downloads(&who.person, &people_drives(st)).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        Ok(overview)
+    })
+    .await
 }
 
 /// `/downloads/stream`: every download's state as it changes (at most twice a second),
@@ -4084,6 +4110,8 @@ async fn people_add(State(st): State<Shared>, Extension(who): Extension<Who>, Js
         let role = if b.role.is_empty() { people::MEMBER } else { b.role.as_str() };
         let person = st.people.add(&b.name, &b.password, role)?;
         std::fs::create_dir_all(st.root.join(PEOPLE_DIR).join(&person.id)).map_err(|_| "their folder could not be made".to_string())?;
+        // Their open folder on the owner's chosen drives, ready before they first sign in.
+        homes::ensure(&person.id, &people_drives(st));
         Ok(serde_json::json!({ "person": person }))
     })
     .await
@@ -5221,6 +5249,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         stop: tokio::sync::Notify::new(),
     });
     state.access.spawn_writer();
+
+    // Everyone's open folders on the chosen drives (homes.rs), made where missing.
+    let homes = state.clone();
+    tokio::task::spawn_blocking(move || ensure_people_homes(&homes));
 
     // The global log reads the system journal at start (what happened while Castle was not
     // running, such as a power cut), records that Castle started, then looks every minute.

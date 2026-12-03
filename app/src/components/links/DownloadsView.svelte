@@ -210,6 +210,8 @@
     untrack(async () => {
       try {
         overview = await from.downloads();
+        // Nothing chosen yet on this device: the person's own open Downloads folder on the box.
+        if (!dest && overview.defaultDest) dest = { id: hostId(overview.defaultDest), path: overview.defaultDest };
         problem = '';
       } catch (err) {
         problem = err?.message || 'Downloads could not be read';
@@ -316,7 +318,7 @@
           <div>
             <p class="micro mb-1.5 text-text-faint">WHERE ON THE BOX</p>
             <button class="flex h-11 w-full items-center gap-2 border border-hairline px-3 text-left text-[13px] text-white hover:border-chiral/60" onclick={chooseDest}>
-              <FolderOpen class="h-4 w-4 shrink-0 text-bridge" /><span class="min-w-0 flex-1 truncate">{dest?.path || 'Choose a folder'}</span>
+              <FolderOpen class="h-4 w-4 shrink-0 text-bridge" /><span class="min-w-0 flex-1 truncate">{dest?.path ? (dest.path === overview?.defaultDest ? `Your Downloads · ${dest.path}` : dest.path) : 'Choose a folder'}</span>
             </button>
           </div>
           <div>

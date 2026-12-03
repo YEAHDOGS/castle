@@ -1,7 +1,21 @@
 {
   "default": "sealed",
   "folders": [
-    { "path": "/srv/castle/drives/bigship", "type": "sealed" },
-    { "path": "/srv/castle/drives/data/Open", "type": "open" }
+    {
+      "path": "/srv/castle/drives/bigship",
+      "type": "sealed"
+    },
+    {
+      "path": "/srv/castle/drives/data/Open",
+      "type": "open"
+    },
+    {
+      "path": "/srv/castle/drives/ssd",
+      "type": "open"
+    },
+    {
+      "path": "/srv/castle/drives/data/People",
+      "type": "open"
+    }
   ]
 }

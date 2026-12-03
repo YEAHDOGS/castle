@@ -74,6 +74,10 @@ const MAX_TORRENT: u64 = 4 * 1024 * 1024;
 const MAX_METADATA: u64 = 8 * 1024 * 1024;
 const SPEED_TEST_BYTES: u64 = 10 * 1024 * 1024;
 const SPEED_TEST_URL: &str = "http://ipv4.download.thinkbroadband.com/10MB.zip";
+/// A download stops before it leaves less than this free on its drive: the fast drive is
+/// often the one the system runs from, and a full system disk stops everything.
+const KEEP_FREE: u64 = 20 * 1024 * 1024 * 1024;
+const FREE_CHECK_EVERY: u64 = 64 * 1024 * 1024;
 const DEFAULT_FETCH_SOCKET: &str = "/run/castle-net/fetch.sock";
 const DEFAULT_MULLVAD_STATUS: &str = "/run/castle-net/mullvad.json";
 const DEFAULT_NET_CONTROL: &str = "/run/castle-net/control.sock";
@@ -971,6 +975,8 @@ pub struct Overview {
     pub speeds: Speeds,
     pub convert: bool,
     pub version: u64,
+    /// Where the caller's downloads go unless they choose (their open Downloads folder).
+    pub default_dest: String,
 }
 
 /// A running item's controls: 0 go on, 1 pause, 2 cancel.
@@ -1043,7 +1049,7 @@ impl Downloads {
     pub fn overview(&self) -> Overview {
         let mut jobs = self.jobs.lock().map(|j| j.clone()).unwrap_or_default();
         jobs.reverse();
-        Overview { jobs, tunnel: tunnel(), speeds: self.speeds(), convert: self.ffmpeg.is_some(), version: *self.changed.borrow() }
+        Overview { jobs, tunnel: tunnel(), speeds: self.speeds(), convert: self.ffmpeg.is_some(), version: *self.changed.borrow(), default_dest: String::new() }
     }
 
     pub fn look_all(&self, text: &str) -> Vec<Look> {
@@ -1497,6 +1503,10 @@ impl Downloads {
             i.resumable = resumable;
             i.got = from;
         });
+        let dir = part.parent().unwrap_or(Path::new("."));
+        if let Some(why) = too_full(dir, total.unwrap_or(0).saturating_sub(from)) {
+            return Err(Stop::Fatal(why));
+        }
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -1527,6 +1537,12 @@ impl Downloads {
             };
             file.write_all(&buf[..n]).map_err(|e| Stop::Fatal(format!("the file could not be written: {e}")))?;
             got += n as u64;
+            if got / FREE_CHECK_EVERY != (got - n as u64) / FREE_CHECK_EVERY {
+                if let Some(why) = too_full(dir, 0) {
+                    let _ = file.flush();
+                    return Err(Stop::Fatal(why));
+                }
+            }
             if last_tell.elapsed() >= TICK {
                 let now = Instant::now();
                 window.push_back((now, got));
@@ -1760,6 +1776,14 @@ fn sleep_watching(control: &Control, total: Duration) -> bool {
         std::thread::sleep(Duration::from_millis(200));
     }
     true
+}
+
+/// Why a download may not write `more` bytes here, or None when there is room.
+fn too_full(dir: &Path, more: u64) -> Option<String> {
+    let free = fs4::available_space(dir).ok()?;
+    (free < KEEP_FREE.saturating_add(more)).then(|| {
+        format!("stopped to keep {} free on this drive ({} left); free some space or choose another folder, then try again", human(KEEP_FREE), human(free))
+    })
 }
 
 fn part_path(dir: &Path, item: &str) -> PathBuf {
