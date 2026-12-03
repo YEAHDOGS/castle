@@ -7,14 +7,16 @@
 //
 //   node scripts/android-icon.mjs              writes into the generated Android project
 //   node scripts/android-icon.mjs --out DIR    writes the icons to DIR instead, to look at them
+//   node scripts/android-icon.mjs --desktop    also replaces the desktop icons (src-tauri/icons,
+//                                              committed) with the same mark, light on black
 //
 // The drawing is used exactly as traced. Only its line is drawn heavier than on the page,
 // because an app icon is shown at about a hundredth of the page's size and a hairline
 // disappears there.
 //
-// Only the Android icons change. The desktop icons (src-tauri/icons) are left alone.
+// Without --desktop only the Android icons change.
 
-import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, cpSync, existsSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, mkdirSync, cpSync, existsSync, rmSync, readdirSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -62,7 +64,9 @@ ${sketch.paths}
 
 const outFlag = process.argv.indexOf('--out');
 const out = outFlag > 0 ? path.resolve(process.argv[outFlag + 1] || fail('--out needs a folder')) : null;
-if (!out && !existsSync(RES)) fail(`no Android project at ${RES}: run "npx tauri android init" first, or pass --out DIR`);
+const desktop = process.argv.includes('--desktop');
+const DESKTOP_ICONS = path.join(APP, 'src-tauri', 'icons');
+if (!out && !desktop && !existsSync(RES)) fail(`no Android project at ${RES}: run "npx tauri android init" first, or pass --out DIR`);
 
 const sketch = readSketch();
 const work = mkdtempSync(path.join(tmpdir(), 'castle-icon-'));
@@ -81,9 +85,19 @@ if (run.status !== 0) fail('tauri icon failed');
 const android = path.join(made, 'android');
 if (!existsSync(android)) fail(`tauri icon made no Android icons in ${made}`);
 
-const target = out || RES;
-mkdirSync(target, { recursive: true });
-cpSync(android, target, { recursive: true });
+if (desktop) {
+  // The same files the desktop icon set already has (tauri.conf.json lists some of them).
+  for (const name of readdirSync(DESKTOP_ICONS)) {
+    const fresh = path.join(made, name);
+    if (existsSync(fresh) && statSync(fresh).isFile()) cpSync(fresh, path.join(DESKTOP_ICONS, name));
+  }
+  console.log(`android-icon: the sketch mark is the desktop icon too (${DESKTOP_ICONS})`);
+}
+const target = out || (existsSync(RES) ? RES : null);
+if (target) {
+  mkdirSync(target, { recursive: true });
+  cpSync(android, target, { recursive: true });
+}
 if (out) cpSync(path.join(work, 'plain.svg'), path.join(out, 'plain.svg'));
 rmSync(work, { recursive: true, force: true });
-console.log(`android-icon: the sketch mark is in ${target}`);
+if (target) console.log(`android-icon: the sketch mark is in ${target}`);
