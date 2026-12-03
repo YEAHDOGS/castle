@@ -1,5 +1,5 @@
 [Unit]
-Description=Castle box: torrents, by qbittorrent-nox, sealed into castle-net's Mullvad tunnel
+Description=Castle box: torrents, by qBittorrent on its own desktop, sealed into castle-net's Mullvad tunnel
 # Its only way out is castle-net's SOCKS5 door on 127.0.0.1:9050 (tunnel/socks.go), which
 # dials through the Mullvad tunnel alone and refuses while the tunnel is down.
 After=castle-net.service
@@ -10,7 +10,14 @@ User=castle-torrent
 Group=castle-torrent
 # Finished files are readable by Castle; the castle account is in this group to move them.
 UMask=0002
-ExecStart=/usr/bin/qbittorrent-nox --profile=/var/lib/castle-torrent --webui-port=8090 --confirm-legal-notice
+# qBittorrent with its window, on a desktop with no monitor (labwc drawing to memory); the
+# Castle app shows it through castled (Links and Downloads > Torrents > qBittorrent window,
+# relay.rs). One qBittorrent: Castle (torrents.rs) and the window are two ways into it.
+Environment=WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=labwc QT_QPA_PLATFORM=wayland XDG_RUNTIME_DIR=/run/castle-torrent-screen
+RuntimeDirectory=castle-torrent-screen
+RuntimeDirectoryMode=0750
+ExecStart=/usr/bin/labwc --config-dir /etc/castle/torrent-desktop
+LimitNOFILE=65536
 StateDirectory=castle-torrent
 StateDirectoryMode=0700
 Restart=on-failure

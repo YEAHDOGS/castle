@@ -9,7 +9,8 @@
   import { openRelay } from '../../lib/relay.js';
   import { Rfb } from '../../lib/rfb.js';
 
-  let { source } = $props();
+  // kind: 'screen' (the box account's desktop) or 'torrents' (qBittorrent's window).
+  let { source, kind = 'screen' } = $props();
 
   const KEYSYMS = {
     Backspace: 0xff08, Tab: 0xff09, Enter: 0xff0d, Escape: 0xff1b, Delete: 0xffff, Home: 0xff50, End: 0xff57,
@@ -58,7 +59,7 @@
     problem = '';
     name = '';
     try {
-      line = await openRelay(source, 'screen', {
+      line = await openRelay(source, kind, {
         ondata: (bytes) => rfb?.receive(bytes),
         onclose: (reason) => {
           rfb?.stop();
@@ -354,7 +355,7 @@
     {#if state !== 'open'}
       <div class="pointer-events-none absolute inset-0 flex items-center justify-center p-6 text-center">
         <p class="max-w-md text-[13px] leading-relaxed text-text-dim">
-          {state === 'connecting' ? 'Starting a desktop on the box. It opens locked: type the account’s password on it.' : problem || 'Not connected.'}
+          {state === 'connecting' ? (kind === 'torrents' ? 'Opening qBittorrent’s window on the box.' : 'Starting a desktop on the box. It opens locked: type the account’s password on it.') : problem || 'Not connected.'}
         </p>
       </div>
     {/if}

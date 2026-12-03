@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- labwc settings for the torrents desktop (castle-torrent.service). -->
+<labwc_config>
+  <core><decoration>server</decoration><gap>0</gap></core>
+  <theme><cornerRadius>0</cornerRadius><font name="sans" size="10" /></theme>
+  <placement><policy>center</policy></placement>
+  <keyboard><default /></keyboard>
+  <mouse><default /></mouse>
+  <windowRules>
+    <windowRule identifier="org.qbittorrent.qBittorrent"><action name="Maximize" /></windowRule>
+    <windowRule identifier="qbittorrent"><action name="Maximize" /></windowRule>
+  </windowRules>
+</labwc_config>

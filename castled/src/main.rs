@@ -66,6 +66,7 @@ mod system;
 mod tailnet;
 mod theater;
 mod transfers;
+mod torrents;
 mod totp;
 mod wallet;
 mod watch;
@@ -103,6 +104,9 @@ const DEFAULT_BIND: &str = "127.0.0.1:8787";
 /// castle-screen.socket); CASTLE_CONSOLE_SOCKET and CASTLE_SCREEN_SOCKET change them.
 const DEFAULT_CONSOLE_SOCKET: &str = "/run/castle/console.sock";
 const DEFAULT_SCREEN_SOCKET: &str = "/run/castle/screen.sock";
+/// The torrents desktop's screen (castle-torrent.service); CASTLE_TORRENTS_SCREEN_SOCKET
+/// changes it.
+const DEFAULT_TORRENTS_SCREEN_SOCKET: &str = "/run/castle-torrent-screen/vnc.sock";
 /// When the box stops, how long open connections get to finish before it stops anyway.
 const CONNECTION_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// For `cargo run` in castled/ this is app/data/castle, which git ignores. The desktop app
@@ -140,6 +144,8 @@ struct AppState {
     global: Arc<global::Global>,
     /// Links and Downloads: files the box downloads for people (see downloads.rs).
     downloader: Arc<downloads::Downloads>,
+    /// Torrents: the box's sealed qBittorrent, run from Castle (see torrents.rs).
+    torrents: Arc<torrents::Torrents>,
     /// Every upload, download and box download: what is moving now, and the history that
     /// is kept for good (see transfers.rs).
     transfers: Arc<transfers::Transfers>,
@@ -3343,6 +3349,12 @@ async fn host_screen_open(State(st): State<Shared>, Extension(caller): Extension
     host_relay_open(st, caller, relay::Kind::Screen).await
 }
 
+/// Connects to the torrents desktop: qBittorrent's own window (castle-torrent.service). It
+/// is always running, so torrents go on with no one watching.
+async fn host_torrents_open(State(st): State<Shared>, Extension(caller): Extension<Caller>) -> ApiResult<Json<serde_json::Value>> {
+    host_relay_open(st, caller, relay::Kind::Torrents).await
+}
+
 /// What the box's terminal or screen sends, as one long answer the app keeps reading.
 async fn host_relay_out(State(st): State<Shared>, Extension(caller): Extension<Caller>, Query(q): Query<IdQuery>) -> ApiResult<Response> {
     let (reader, _, hangup) = st.relays.take_output(&q.id, caller.session()).map_err(|msg| ApiError::conflict(&msg))?;
@@ -3843,6 +3855,130 @@ async fn addons_install(State(st): State<Shared>, Extension(caller): Extension<C
     })
     .await
 }
+
+// ---------------------------------------------------------------------------------------
+// Torrents: the box's sealed qBittorrent (see torrents.rs)
+// ---------------------------------------------------------------------------------------
+
+async fn torrents_overview(State(st): State<Shared>) -> ApiResult<Json<torrents::Overview>> {
+    run_blocking(st, |st| {
+        let window = st.relays.availability_torrents();
+        Ok(st.torrents.overview(window))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct TorrentAdd {
+    #[serde(default)]
+    magnet: String,
+    /// A .torrent file, base64.
+    #[serde(default)]
+    file: String,
+    #[serde(default, rename = "fileName")]
+    file_name: String,
+}
+
+/// Adds a torrent for the person asking: a magnet link or a .torrent file. Its trackers,
+/// web seeds and named peers are checked first (torrents.rs, the tracker guard).
+async fn torrents_add(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Json(b): Json<TorrentAdd>) -> ApiResult<Json<torrents::TorrentView>> {
+    let person = who.person.clone();
+    run_blocking(st, move |st| {
+        let device = device_of(st, &caller);
+        let file = if b.file.trim().is_empty() { None } else { Some(clones::base64_decode(b.file.trim()).ok_or("That .torrent file did not arrive whole.")?) };
+        let name = if b.file_name.trim().is_empty() { "added.torrent".to_string() } else { b.file_name };
+        st.torrents.add(&b.magnet, file.as_deref().map(|bytes| (name.as_str(), bytes)), &person, &device)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct TorrentAct {
+    hash: String,
+    action: String,
+}
+
+async fn torrents_act(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<TorrentAct>) -> ApiResult<Json<serde_json::Value>> {
+    let by = who.person.clone();
+    run_blocking(st, move |st| st.torrents.act(&b.hash.to_ascii_lowercase(), &b.action, &by).map(|_| serde_json::json!({ "ok": true }))).await
+}
+
+#[derive(Deserialize)]
+struct HashQuery {
+    hash: String,
+}
+
+async fn torrents_trackers(State(st): State<Shared>, Query(q): Query<HashQuery>) -> ApiResult<Json<serde_json::Value>> {
+    run_blocking(st, move |st| st.torrents.trackers(&q.hash.to_ascii_lowercase())).await
+}
+
+async fn torrents_settings(State(st): State<Shared>) -> ApiResult<Json<torrents::Settings>> {
+    run_blocking(st, |st| Ok(st.torrents.settings())).await
+}
+
+async fn torrents_settings_save(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<torrents::Settings>) -> ApiResult<Json<torrents::Settings>> {
+    let by = who.person.clone();
+    run_blocking(st, move |st| st.torrents.save_settings(b, &by)).await
+}
+
+#[derive(Deserialize)]
+struct TorrentRaise {
+    which: String,
+    to: u32,
+}
+
+/// The one-tap raise on a "connection limit reached" notice.
+async fn torrents_raise(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<TorrentRaise>) -> ApiResult<Json<torrents::Settings>> {
+    let by = who.person.clone();
+    run_blocking(st, move |st| st.torrents.raise(&b.which, b.to, &by)).await
+}
+
+/// `/torrents/notices`: what happens to the torrents of the person asking, and only theirs,
+/// as it happens (an event stream): "hello" with their last notices, then "notice" and
+/// "progress", and a ping every STREAM_PING. The apps make notifications of it.
+async fn torrents_notices(State(st): State<Shared>, Extension(who): Extension<Who>) -> Response {
+    let person = who.person.clone();
+    let (notices, _) = st.torrents.subscribe();
+    let (_, stopping) = st.global.subscribe();
+    let hello = sse("hello", &serde_json::json!({ "person": person, "recent": st.torrents.recent_for(&person) }));
+    let state = (Some(hello), notices, stopping, person);
+    let stream = futures_util::stream::unfold(state, |(first, mut notices, mut stopping, person)| async move {
+        if let Some(chunk) = first {
+            return Some((chunk, (None, notices, stopping, person)));
+        }
+        loop {
+            enum Got {
+                Chunk(axum::body::Bytes),
+                Skip,
+                End,
+            }
+            let got = tokio::select! {
+                biased;
+                _ = async { let _ = stopping.wait_for(|going| *going).await; } => Got::End,
+                got = notices.recv() => match got {
+                    Ok(n) if n.person == person => Got::Chunk(sse(if n.kind == "progress" { "progress" } else { "notice" }, &serde_json::to_value(&n).unwrap_or_default())),
+                    Ok(_) => Got::Skip,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Got::Chunk(sse("ping", &serde_json::json!({ "missed": true }))),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => Got::End,
+                },
+                _ = tokio::time::sleep(global::STREAM_PING) => Got::Chunk(sse("ping", &serde_json::json!({}))),
+            };
+            match got {
+                Got::Chunk(chunk) => return Some((chunk, (None, notices, stopping, person))),
+                Got::Skip => continue,
+                Got::End => return None,
+            }
+        }
+    })
+    .map(Ok::<_, std::convert::Infallible>);
+    let mut res = Response::new(Body::from_stream(stream));
+    let headers = res.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    res
+}
+
 
 async fn mullvad_status(State(st): State<Shared>) -> ApiResult<Json<downloads::Tunnel>> {
     run_blocking(st, |_| Ok(downloads::tunnel())).await
@@ -5061,6 +5197,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/host/activity/writers", get(activity::writers))
         .route("/host/terminal/open", post(host_terminal_open))
         .route("/host/screen/open", post(host_screen_open))
+        .route("/host/torrents/open", post(host_torrents_open))
         .route("/host/relay/out", get(host_relay_out))
         .route("/host/relay/in", post(host_relay_in).layer(DefaultBodyLimit::max(relay::MAX_INPUT)))
         .route("/host/relay/close", post(host_relay_close))
@@ -5242,6 +5379,13 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/downloads/act", post(downloads_act))
         .route("/downloads/speedtest", post(downloads_speedtest))
         .route("/mullvad", get(mullvad_status).post(mullvad_ask))
+        .route("/torrents", get(torrents_overview))
+        .route("/torrents/notices", get(torrents_notices))
+        .route("/torrents/add", post(torrents_add).layer(DefaultBodyLimit::max(8 * 1024 * 1024)))
+        .route("/torrents/act", post(torrents_act))
+        .route("/torrents/trackers", get(torrents_trackers))
+        .route("/torrents/settings", get(torrents_settings).post(torrents_settings_save))
+        .route("/torrents/raise", post(torrents_raise))
         .route("/addons", get(addons_list))
         .route("/addons/install", post(addons_install))
         .route("/later", get(later_list))
@@ -5403,6 +5547,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addons = Arc::new(addons::Addons::new(global.clone()));
     let transfers = transfers::Transfers::open(root.join(META_DIR).join("security"))?;
     let downloader = downloads::Downloads::open(root.join(META_DIR).join("downloads"), global.clone(), transfers.clone(), theater::ffmpeg_paths());
+    let torrents = torrents::Torrents::open(root.join(META_DIR).join("torrents"), global.clone());
     security.record("box.start", &format!("castled {} on {addr}", env!("CARGO_PKG_VERSION")));
     let folder_rules = Arc::new(rules::Rules::open(cfg.folder_types.clone(), &root));
     let state = Arc::new(AppState {
@@ -5414,6 +5559,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         access,
         global,
         downloader,
+        torrents,
         transfers,
         addons,
         sessions: sessions::Sessions::open(root.join(META_DIR).join("sessions.json")),
@@ -5450,6 +5596,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         relays: Arc::new(relay::Relays::new(
             std::env::var("CASTLE_CONSOLE_SOCKET").map(PathBuf::from).unwrap_or_else(|_| DEFAULT_CONSOLE_SOCKET.into()),
             std::env::var("CASTLE_SCREEN_SOCKET").map(PathBuf::from).unwrap_or_else(|_| DEFAULT_SCREEN_SOCKET.into()),
+            std::env::var("CASTLE_TORRENTS_SCREEN_SOCKET").map(PathBuf::from).unwrap_or_else(|_| DEFAULT_TORRENTS_SCREEN_SOCKET.into()),
         )),
         listen: addr.to_string(),
         loopback: addr.ip().is_loopback(),
@@ -5460,6 +5607,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         stop: tokio::sync::Notify::new(),
     });
     state.access.spawn_writer();
+
+    // Torrents (torrents.rs): a torrent that appears in the qBittorrent window belongs to
+    // whoever is watching that window. Looked at only where qBittorrent can be (a Linux box,
+    // or one told where its Web UI is).
+    {
+        let st = state.clone();
+        state.torrents.set_watcher(move || {
+            let session = st.relays.watching(relay::Kind::Torrents).into_iter().next()?;
+            Some(if session.is_empty() { people::OWNER.to_string() } else { st.sessions.get(&session).map(|s| s.person).unwrap_or_else(|| people::OWNER.to_string()) })
+        });
+        if cfg!(target_os = "linux") || std::env::var("CASTLE_TORRENT_WEBUI").is_ok() {
+            state.torrents.start();
+        }
+    }
 
     // Everyone's open folders on the chosen drives (homes.rs), made where missing.
     let homes = state.clone();

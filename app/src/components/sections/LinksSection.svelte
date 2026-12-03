@@ -1,7 +1,8 @@
 <!-- LinksSection: Links and Downloads. Downloads (the box downloads files over its own
      connection or through Mullvad, components/links/DownloadsView.svelte), Later (links and
-     notes kept for later, never fetched), Mullvad (the owner's own account in castle-net),
-     and below them the saved pages.
+     notes kept for later, never fetched), Torrents (the box's qBittorrent, sealed into
+     Mullvad: components/links/TorrentsView.svelte), Mullvad (the owner's own account in
+     castle-net), and below them the saved pages.
 
      Saved pages: pages a person saved from the internet, read and kept by the box
      (castled/src/links.rs). Paste an address, or share one to Castle from a phone, and the
@@ -31,13 +32,15 @@
   import DownloadsView from '../links/DownloadsView.svelte';
   import LaterView from '../links/LaterView.svelte';
   import MullvadView from '../links/MullvadView.svelte';
-  import { Download as DownloadIcon, Clock as ClockIcon, ShieldCheck } from '@lucide/svelte';
+  import TorrentsView from '../links/TorrentsView.svelte';
+  import { Download as DownloadIcon, Clock as ClockIcon, ShieldCheck, Magnet } from '@lucide/svelte';
 
   const ALL = '@all';
   const DOWNLOADS = '@downloads';
   const LATER = '@later';
   const MULLVAD = '@mullvad';
-  const SPECIAL = [DOWNLOADS, LATER, MULLVAD];
+  const TORRENTS = '@torrents';
+  const SPECIAL = [DOWNLOADS, LATER, MULLVAD, TORRENTS];
   const KINDS = [
     { id: 'recipe', label: 'Recipes', icon: CookingPot },
     { id: 'video', label: 'Videos', icon: Play },
@@ -82,6 +85,7 @@
   const railItems = $derived([
     { id: DOWNLOADS, label: 'Downloads', icon: DownloadIcon },
     { id: LATER, label: 'Later', icon: ClockIcon },
+    { id: TORRENTS, label: 'Torrents', icon: Magnet },
     { id: MULLVAD, label: 'Mullvad', icon: ShieldCheck },
     { id: ALL, label: 'Saved pages', icon: Bookmark, count: cards?.length ?? null },
     ...KINDS.filter((k) => counts[k.id]).map((k) => ({ id: k.id, label: k.label, icon: k.icon, count: counts[k.id] })),
@@ -348,6 +352,8 @@
         <DownloadsView source={store.isDemo ? null : source} incoming={toDownload} onincoming={() => (toDownload = '')} />
       {:else if view === LATER}
         <LaterView source={store.isDemo ? null : source} incoming={toLater} onincoming={() => (toLater = '')} ondownload={(urls) => { toDownload = urls; view = DOWNLOADS; }} />
+      {:else if view === TORRENTS}
+        <TorrentsView source={store.isDemo ? null : source} />
       {:else}
         <MullvadView source={store.isDemo ? null : source} />
       {/if}

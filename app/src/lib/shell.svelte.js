@@ -3,6 +3,7 @@
 
 import { store } from './store.svelte.js';
 import { alerts } from './alerts.svelte.js';
+import { torrentNotices } from './torrents.svelte.js';
 import { SECTIONS, DEFAULT_SECTION } from './sections.js';
 import { DEMO_USERS, DEMO_PIN, OWNER, DemoArcade, DemoClones, DemoNetwork, DemoBox, DemoSecurity, DemoTheater } from './demo-shell.js';
 import { DemoPresence } from './demo-presence.js';
@@ -125,6 +126,7 @@ class Shell {
     this.peopleKnown = true;
     store.member = !this.isAdmin;
     alerts.follow(adapter, this.isAdmin);
+    torrentNotices.follow(adapter, this.isAdmin);
     if (store.member) {
       store.loadComputer();
       store.loadBucket();

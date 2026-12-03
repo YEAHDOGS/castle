@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The torrents desktop's menu: right-click on the empty desktop. -->
+<openbox_menu>
+  <menu id="root-menu" label="Torrents">
+    <item label="qBittorrent"><action name="Execute" command="qbittorrent --profile=/var/lib/castle-torrent" /></item>
+  </menu>
+</openbox_menu>

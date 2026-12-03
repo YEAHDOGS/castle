@@ -595,7 +595,7 @@ fn first_problem(problems: &[script::Diagnostic]) -> String {
 }
 
 /// Standard base64 (with or without padding) to bytes. None when it is not base64.
-fn base64_decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
     let value = |c: u8| -> Option<u32> {
         match c {
             b'A'..=b'Z' => Some((c - b'A') as u32),

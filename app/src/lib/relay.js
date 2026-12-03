@@ -7,7 +7,7 @@ const GATHER_MS = 12; // waits this long for more input before sending, so typin
 /**
  * Opens the box's terminal or screen.
  * @param {object} source the box adapter (box.js)
- * @param {'terminal' | 'screen'} kind
+ * @param {'terminal' | 'screen' | 'torrents'} kind
  * @param {{ ondata: (bytes: Uint8Array) => void, onclose: (reason: string) => void }} handlers
  * @returns {Promise<{ send: (bytes: Uint8Array) => void, close: () => void }>}
  */

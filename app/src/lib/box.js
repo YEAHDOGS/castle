@@ -1244,7 +1244,8 @@ export class HttpAdapter extends StorageAdapter {
 
   /** Connects to the box's terminal or screen; answers the connection's id. */
   async relayOpen(kind) {
-    const { id } = await (await this.post(`/host/${kind === 'screen' ? 'screen' : 'terminal'}/open`, {})).json();
+    const door = kind === 'screen' ? 'screen' : kind === 'torrents' ? 'torrents' : 'terminal';
+    const { id } = await (await this.post(`/host/${door}/open`, {})).json();
     return id;
   }
 
@@ -1374,6 +1375,67 @@ export class HttpAdapter extends StorageAdapter {
   /** status, relays, login (account), logout (account), connect (place), disconnect. */
   async mullvadAsk(body) {
     return (await this.post('/mullvad', body)).json();
+  }
+
+  // ---- Torrents: the box's qBittorrent, sealed into Mullvad (castled/src/torrents.rs) ----
+
+  /** { client, door, settings, torrents, connections, dl, up, raiseTotal, window } */
+  async torrents() {
+    return (await this.call('/torrents', { within: QUICK_MS })).json();
+  }
+
+  /** Adds a torrent: { magnet } or { file: base64, fileName }. Answers it, as listed. */
+  async torrentAdd(body) {
+    return (await this.post('/torrents/add', body)).json();
+  }
+
+  /** stop, start, remove (the files stay), delete (with its files), recheck, reannounce. */
+  async torrentAct(hash, action) {
+    return (await this.post('/torrents/act', { hash, action })).json();
+  }
+
+  /** { trackers: [{ url, working, message, peers, verdict }], webSeeds: [{ url, verdict }] } */
+  async torrentTrackers(hash) {
+    return (await this.call(`/torrents/trackers?hash=${encodeURIComponent(hash)}`, { within: QUICK_MS })).json();
+  }
+
+  async torrentSettingsSave(settings) {
+    return (await this.post('/torrents/settings', settings)).json();
+  }
+
+  /** The one-tap raise: which is perTorrent or total. Answers the settings. */
+  async torrentRaise(which, to) {
+    return (await this.post('/torrents/raise', { which, to })).json();
+  }
+
+  /**
+   * Follows what happens to this person's torrents: calls `on(event, data)` for hello,
+   * notice and progress until `signal` aborts or the line drops (then it resolves).
+   */
+  async followTorrents(on, signal) {
+    const res = await fetch(this.url + API_BASE + '/torrents/notices', { headers: { Authorization: `Bearer ${this.token}` }, signal, cache: 'no-store' });
+    if (res.status === 401 || res.status === 403) return 'refused';
+    if (!res.ok || !res.body) throw new Error('The box did not answer');
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return 'ended';
+      buffer += decoder.decode(value, { stream: true });
+      let cut;
+      while ((cut = buffer.indexOf('\n\n')) >= 0) {
+        const block = buffer.slice(0, cut);
+        buffer = buffer.slice(cut + 2);
+        const event = /^event: (.*)$/m.exec(block)?.[1];
+        const data = /^data: (.*)$/m.exec(block)?.[1];
+        try {
+          if (event && data) on(event, JSON.parse(data));
+        } catch {
+          /* a half line: skipped */
+        }
+      }
+    }
   }
 
   /**

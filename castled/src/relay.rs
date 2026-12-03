@@ -3,8 +3,9 @@
 //! Both live behind a local socket only the `castle` account can open: the terminal is the
 //! box's own sign-in prompt (console.rs, `castle-console.socket`); the screen is a desktop
 //! that systemd starts when someone connects and stops a minute after the last one leaves
-//! (`castle-screen.socket`). The daemon does not read or change what passes: it carries
-//! bytes, in order, both ways.
+//! (`castle-screen.socket`); the torrents screen is the always-on desktop qBittorrent's
+//! window lives on (`castle-torrent.service`, torrents.rs). The daemon does not read or
+//! change what passes: it carries bytes, in order, both ways.
 //!
 //! Over HTTP that is two halves: one long answer the app keeps reading (what the box
 //! sends), and short posts (what the app sends). No WebSocket library is needed, and it
@@ -32,13 +33,15 @@ use serde::Serialize;
 pub enum Kind {
     Terminal,
     Screen,
+    /// The torrents desktop: qBittorrent's own window (castle-torrent.service).
+    Torrents,
 }
 
 impl Kind {
     fn most(self) -> usize {
         match self {
             Kind::Terminal => 6,
-            Kind::Screen => 3,
+            Kind::Screen | Kind::Torrents => 3,
         }
     }
 
@@ -46,6 +49,7 @@ impl Kind {
         match self {
             Kind::Terminal => "terminal",
             Kind::Screen => "screen",
+            Kind::Torrents => "torrents screen",
         }
     }
 }
@@ -76,6 +80,7 @@ struct Open {
 pub struct Relays {
     terminal: PathBuf,
     screen: PathBuf,
+    torrents: PathBuf,
     open: Mutex<HashMap<String, Open>>,
 }
 
@@ -84,6 +89,8 @@ pub struct Relays {
 pub struct Availability {
     terminal: bool,
     screen: bool,
+    /// The torrents desktop (qBittorrent's window) is running.
+    torrents: bool,
     /// Why one or both are missing, in words for the app.
     reason: String,
 }
@@ -103,20 +110,21 @@ impl Drop for Hangup {
 }
 
 impl Relays {
-    pub fn new(terminal: PathBuf, screen: PathBuf) -> Self {
-        Self { terminal, screen, open: Mutex::new(HashMap::new()) }
+    pub fn new(terminal: PathBuf, screen: PathBuf, torrents: PathBuf) -> Self {
+        Self { terminal, screen, torrents, open: Mutex::new(HashMap::new()) }
     }
 
     fn socket(&self, kind: Kind) -> &PathBuf {
         match kind {
             Kind::Terminal => &self.terminal,
             Kind::Screen => &self.screen,
+            Kind::Torrents => &self.torrents,
         }
     }
 
     pub fn availability(&self) -> Availability {
         if !cfg!(target_os = "linux") {
-            return Availability { terminal: false, screen: false, reason: "The terminal and the screen are for a Linux box. This box is not running Linux.".into() };
+            return Availability { terminal: false, screen: false, torrents: false, reason: "The terminal and the screen are for a Linux box. This box is not running Linux.".into() };
         }
         let terminal = self.terminal.exists();
         let screen = self.screen.exists();
@@ -126,7 +134,7 @@ impl Relays {
             (true, false) => "The screen is not set up on this box yet (castle-screen.socket).".into(),
             (false, true) => "The terminal is not set up on this box yet (castle-console.socket).".into(),
         };
-        Availability { terminal, screen, reason }
+        Availability { terminal, screen, torrents: self.torrents.exists(), reason }
     }
 
     /// Connects to the box's terminal or screen for one device session. Answers its id.
@@ -170,6 +178,16 @@ impl Relays {
         if open.get(id).is_some_and(|o| o.owner == owner) { open.remove(id).map(|o| o.kind) } else { None }
     }
 
+    /// Whether the torrents desktop is running (its screen's socket is there).
+    pub fn availability_torrents(&self) -> bool {
+        cfg!(target_os = "linux") && self.torrents.exists()
+    }
+
+    /// The device sessions watching this kind right now ("" is the box token).
+    pub fn watching(&self, kind: Kind) -> Vec<String> {
+        self.open.lock().map(|open| open.values().filter(|o| o.kind == kind).map(|o| o.owner.clone()).collect()).unwrap_or_default()
+    }
+
     /// Ends every connection a device session opened (it signed out or was ended).
     pub fn close_owner(&self, owner: &str) {
         if let Ok(mut open) = self.open.lock() {
@@ -211,7 +229,7 @@ mod tests {
             let n = s.read(&mut buf).await.unwrap();
             s.write_all(&buf[..n]).await.unwrap();
         });
-        let relays = Arc::new(Relays::new(sock.clone(), dir.join("none.sock")));
+        let relays = Arc::new(Relays::new(sock.clone(), dir.join("none.sock"), dir.join("none2.sock")));
         let id = relays.open(Kind::Terminal, "me", "abc".into()).await.unwrap();
         assert!(relays.send(&id, "someone else", b"x").await.is_err());
         assert!(relays.take_output(&id, "someone else").is_err());

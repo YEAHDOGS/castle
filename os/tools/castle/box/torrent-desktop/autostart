@@ -1,0 +1,11 @@
+# Run by labwc when the torrents desktop starts (castle-torrent.service).
+# The screen goes out on a socket only castled (group castle-torrent) can open. qBittorrent
+# comes back if its window is closed, so torrents keep going. It starts with its window
+# hidden on a desktop with no monitor; asking it a second time (same profile, so it is the
+# same one: qBittorrent refuses a second copy) brings the window up.
+wayvnc --render-cursor --max-fps=30 --unix-socket /run/castle-torrent-screen/vnc.sock &
+while :; do
+  ( sleep 5; qbittorrent --profile=/var/lib/castle-torrent ) &
+  qbittorrent --profile=/var/lib/castle-torrent --confirm-legal-notice
+  sleep 3
+done &

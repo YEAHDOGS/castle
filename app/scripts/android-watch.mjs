@@ -18,6 +18,13 @@
 //        - the box answers again: when it was told about, or when it started again while the
 //          phone was not listening (a new boot), with how long it was off and why;
 //        - a download the box did finished, or failed (Links and Downloads).
+//      Beside it, a second connection to the person's own torrent notices (GET
+//      /api/v1/torrents/notices, castled/src/torrents.rs): a progress notification for each
+//      torrent while it downloads (with its speed and time left), and a notification when one
+//      starts, gets its file list, finishes, is done sharing, stalls, has a problem, is
+//      removed, has a tracker removed by the guard, reaches its connection limit (with a
+//      "Raise to N" button that raises it on the box from the notification), or when Mullvad
+//      goes down or comes back. Only the torrents this person started.
 //      Android may ask once whether Castle may post notifications (Android 13 and later).
 //   2. window.CastleWatch for the page (app/src/lib/alerts.svelte.js): start(box, session),
 //      stop(byPerson), isOff(), running(). Stopped by the person (the notification's Stop, or
@@ -168,6 +175,11 @@ class ${SERVICE} : Service() {
     private const val GOING = 7302
     private const val BACK = 7303
     private const val STOP = "castle.watch.STOP"
+    private const val RAISE = "castle.torrents.RAISE"
+    private const val TORRENTS = "castle-torrents"
+    private const val TORRENT_PROGRESS = "castle-torrent-progress"
+    /** A progress notification with no news for this long is taken away. */
+    private const val PROGRESS_STALE_MS = 30_000L
     /** No answer for this long, unannounced: the box stopped answering. */
     private const val SILENT_MS = 60_000L
     /** Castle said it was restarting; only told if it is not back by then. */
@@ -192,6 +204,10 @@ class ${SERVICE} : Service() {
   @Volatile private var ending = false
   @Volatile private var thread: Thread? = null
   @Volatile private var line: HttpURLConnection? = null
+  @Volatile private var torrentThread: Thread? = null
+  @Volatile private var torrentLine: HttpURLConnection? = null
+  /** Torrents with a progress notification up: hash -> when it was last told. */
+  private val progressShown = HashMap<String, Long>()
 
   // What the watcher knows, kept on its own thread.
   private var downSince = 0L
@@ -211,10 +227,19 @@ class ${SERVICE} : Service() {
       stopSelf()
       return START_NOT_STICKY
     }
+    if (intent?.action == RAISE) {
+      val which = intent.getStringExtra("which") ?: ""
+      val to = intent.getIntExtra("to", 0)
+      val id = intent.getIntExtra("id", 0)
+      Thread { raise(which, to, id) }.start()
+    }
     running = true
     if (thread?.isAlive != true) {
       ending = false
       thread = Thread { watch() }.also { it.isDaemon = true; it.start() }
+    }
+    if (torrentThread?.isAlive != true) {
+      torrentThread = Thread { watchTorrents() }.also { it.isDaemon = true; it.start() }
     }
     return START_STICKY
   }
@@ -223,7 +248,9 @@ class ${SERVICE} : Service() {
     ending = true
     running = false
     thread?.interrupt()
-    Thread { line?.disconnect() }.start()
+    torrentThread?.interrupt()
+    Thread { line?.disconnect(); torrentLine?.disconnect() }.start()
+    clearProgress()
     super.onDestroy()
   }
 
@@ -378,6 +405,190 @@ class ${SERVICE} : Service() {
     return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
   }
 
+  // ---- Torrents: the person's own notices (castled/src/torrents.rs) ----
+
+  private fun watchTorrents() {
+    var attempt = 0
+    while (!ending) {
+      val p = prefs(this)
+      val box = p.getString("box", null)
+      val session = p.getString("session", null)
+      if (box == null || session.isNullOrBlank() || !allowed(box)) return
+      val opened = System.currentTimeMillis()
+      try {
+        val c = URL("$box/api/v1/torrents/notices").openConnection() as HttpURLConnection
+        torrentLine = c
+        c.connectTimeout = 15_000
+        c.readTimeout = READ_TIMEOUT_MS
+        c.setRequestProperty("Authorization", "Bearer $session")
+        c.setRequestProperty("Accept", "text/event-stream")
+        val code = c.responseCode
+        // A box from before torrents (404), or not this person's to see: nothing to follow.
+        if (code == 401 || code == 403 || code == 404) return
+        if (code != 200) throw java.io.IOException("the box answered $code")
+        val reader = BufferedReader(InputStreamReader(c.inputStream, Charsets.UTF_8))
+        var event = ""
+        var data = ""
+        while (!ending) {
+          val text = reader.readLine() ?: break
+          when {
+            text.startsWith("event: ") -> event = text.substring(7)
+            text.startsWith("data: ") -> data = text.substring(6)
+            text.isEmpty() -> {
+              try { heardTorrent(event, data) } catch (e: Exception) { /* one odd line is skipped */ }
+              event = ""
+              data = ""
+            }
+          }
+        }
+      } catch (e: Exception) {
+        // The line dropped: followed again below.
+      } finally {
+        torrentLine?.disconnect()
+        torrentLine = null
+      }
+      clearProgress()
+      if (ending) return
+      attempt = if (System.currentTimeMillis() - opened > 60_000) 0 else attempt + 1
+      try {
+        Thread.sleep(RETRY_MS[minOf(attempt, RETRY_MS.size - 1)])
+      } catch (e: InterruptedException) {
+        return
+      }
+    }
+  }
+
+  private fun heardTorrent(event: String, data: String) {
+    val json = try { JSONObject(data) } catch (e: Exception) { JSONObject() }
+    val p = prefs(this)
+    when (event) {
+      "hello" -> {
+        // What happened while this phone was not listening: the last few, once.
+        val seen = p.getLong("torrentSeen", -1L)
+        val recent = json.optJSONArray("recent") ?: JSONArray()
+        var newest = seen
+        var told = 0
+        for (i in recent.length() - 1 downTo 0) {
+          val n = recent.optJSONObject(i) ?: continue
+          val seq = n.optLong("seq")
+          if (seq > newest) newest = seq
+          if (seen >= 0 && seq > seen && told < 5) {
+            torrentNotice(n)
+            told++
+          }
+        }
+        p.edit().putLong("torrentSeen", maxOf(newest, 0L)).apply()
+      }
+      "notice" -> {
+        torrentNotice(json)
+        p.edit().putLong("torrentSeen", json.optLong("seq")).apply()
+      }
+      "progress" -> progress(json)
+    }
+  }
+
+  private fun torrentNotice(n: JSONObject) {
+    val kind = n.optString("kind")
+    val hash = n.optString("hash")
+    if (hash.isNotEmpty() && kind in setOf("finished", "seeded", "removed", "problem")) clearProgress(hash)
+    val id = 7600 + ((hash + kind).hashCode() and 0x3ff)
+    val title = n.optString("title")
+    val text = n.optString("detail")
+    val note = builder(TORRENTS)
+      .setSmallIcon(if (kind == "finished" || kind == "seeded") android.R.drawable.stat_sys_download_done else if (kind in setOf("problem", "tracker", "limit", "stalled")) android.R.drawable.stat_sys_warning else android.R.drawable.stat_sys_download)
+      .setContentTitle(title)
+      .setContentText(text)
+      .setStyle(Notification.BigTextStyle().bigText(text))
+      .setAutoCancel(true)
+      .setContentIntent(opener())
+    val raise = n.optJSONObject("raise")
+    if (kind == "limit" && raise != null) {
+      val to = raise.optInt("to")
+      val intent = Intent(this, ${SERVICE}::class.java).setAction(RAISE).putExtra("which", raise.optString("which")).putExtra("to", to).putExtra("id", id)
+      val pending = PendingIntent.getService(this, id, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+      note.addAction(Notification.Action.Builder(null, "Raise to " + String.format("%,d", to), pending).build())
+    }
+    getSystemService(NotificationManager::class.java).notify(id, note.build())
+  }
+
+  private fun progress(n: JSONObject) {
+    val hash = n.optString("hash")
+    if (hash.isEmpty()) return
+    val now = System.currentTimeMillis()
+    synchronized(progressShown) {
+      // Torrents that went quiet (stopped, finished elsewhere) lose their progress notification.
+      for ((h, at) in progressShown.entries.toList()) if (now - at > PROGRESS_STALE_MS) clearProgress(h)
+      progressShown[hash] = now
+    }
+    val done = n.optDouble("progress", 0.0)
+    val eta = n.optLong("eta", 8_640_000L)
+    val left = when {
+      eta <= 0 || eta >= 8_640_000L -> ""
+      eta < 60 -> " · " + eta + " s left"
+      eta < 3600 -> " · " + (eta / 60) + " min left"
+      else -> " · " + (eta / 3600) + " h " + ((eta % 3600) / 60) + " min left"
+    }
+    val text = String.format("%.1f%%", done * 100) + " · " + speed(n.optLong("dl")) + " down · " + speed(n.optLong("up")) + " up" + left
+    val note = builder(TORRENT_PROGRESS)
+      .setSmallIcon(android.R.drawable.stat_sys_download)
+      .setContentTitle(n.optString("name"))
+      .setContentText(text)
+      .setSubText(n.optString("detail"))
+      .setProgress(1000, (done * 1000).toInt().coerceIn(0, 1000), false)
+      .setOngoing(true)
+      .setOnlyAlertOnce(true)
+      .setContentIntent(opener())
+      .build()
+    if (!ending) getSystemService(NotificationManager::class.java).notify(8800 + (hash.hashCode() and 0x3ff), note)
+  }
+
+  private fun clearProgress(hash: String? = null) {
+    val nm = getSystemService(NotificationManager::class.java)
+    synchronized(progressShown) {
+      val which = if (hash == null) progressShown.keys.toList() else listOf(hash)
+      for (h in which) {
+        nm.cancel(8800 + (h.hashCode() and 0x3ff))
+        progressShown.remove(h)
+      }
+    }
+  }
+
+  private fun speed(bytes: Long): String = when {
+    bytes >= 1024L * 1024 * 1024 -> String.format("%.1f GiB/s", bytes / 1073741824.0)
+    bytes >= 1024L * 1024 -> String.format("%.1f MiB/s", bytes / 1048576.0)
+    bytes >= 1024L -> String.format("%.0f KiB/s", bytes / 1024.0)
+    else -> bytes.toString() + " B/s"
+  }
+
+  /** The "Raise to N" button on a connection-limit notification. */
+  private fun raise(which: String, to: Int, id: Int) {
+    val p = prefs(this)
+    val box = p.getString("box", null) ?: return
+    val session = p.getString("session", null) ?: return
+    if (!allowed(box) || to <= 0 || (which != "perTorrent" && which != "total")) return
+    val said = try {
+      val c = URL("$box/api/v1/torrents/raise").openConnection() as HttpURLConnection
+      c.connectTimeout = 15_000
+      c.readTimeout = 30_000
+      c.requestMethod = "POST"
+      c.doOutput = true
+      c.setRequestProperty("Authorization", "Bearer $session")
+      c.setRequestProperty("Content-Type", "application/json")
+      c.outputStream.use { it.write(JSONObject().put("which", which).put("to", to).toString().toByteArray(Charsets.UTF_8)) }
+      if (c.responseCode == 200) "Raised to " + String.format("%,d", to) + (if (which == "total") " connections in all." else " connections per torrent.") else "The box said no (" + c.responseCode + ")."
+    } catch (e: Exception) {
+      "The box could not be reached."
+    }
+    val note = builder(TORRENTS)
+      .setSmallIcon(android.R.drawable.stat_sys_download)
+      .setContentTitle("Connection limit")
+      .setContentText(said)
+      .setAutoCancel(true)
+      .setContentIntent(opener())
+      .build()
+    getSystemService(NotificationManager::class.java).notify(id, note)
+  }
+
   private fun channels() {
     if (Build.VERSION.SDK_INT < 26) return
     val nm = getSystemService(NotificationManager::class.java)
@@ -387,6 +598,13 @@ class ${SERVICE} : Service() {
     })
     nm.createNotificationChannel(NotificationChannel(LOUD, "Castle box alerts", NotificationManager.IMPORTANCE_HIGH).apply {
       description = "The box shut down, stopped answering, or came back."
+    })
+    nm.createNotificationChannel(NotificationChannel(TORRENTS, "Your torrents", NotificationManager.IMPORTANCE_DEFAULT).apply {
+      description = "Torrents you started on the box: started, downloaded, done, stalled, problems, trackers removed, limits reached."
+    })
+    nm.createNotificationChannel(NotificationChannel(TORRENT_PROGRESS, "Torrent progress", NotificationManager.IMPORTANCE_LOW).apply {
+      description = "How far each of your torrents is, while it downloads."
+      setShowBadge(false)
     })
   }
 

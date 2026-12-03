@@ -3,6 +3,7 @@
 // so everything here must feel instant: no awaits that block the first paint.
 
 import { alerts } from './alerts.svelte.js';
+import { torrentNotices } from './torrents.svelte.js';
 import { startingAdapter, fixedDemoAdapter, connectBox, signInPerson, takeConnectLink, isDesktopApp, localBox, onTunnel, whenSignedOut, dropSession, upgradeKnownBoxes } from './box.js';
 import { SvelteSet } from 'svelte/reactivity';
 import { uid } from './format.js';
@@ -399,6 +400,7 @@ class DriveStore {
       /* storage blocked: the page starts again without saying why */
     }
     alerts.stop();
+    torrentNotices.stop();
     this.adapter.dispose?.();
     this.items = [];
     this.path = [{ id: 'root', name: 'My Drive' }];
