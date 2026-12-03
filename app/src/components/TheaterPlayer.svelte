@@ -26,6 +26,8 @@
   import { music } from '../lib/music.svelte.js';
   import { openElsewhere, formatLine } from '../lib/handoff.js';
   import { fmtSize, fmtDate } from '../lib/format.js';
+  import { fullScreen } from '../lib/fullscreen.svelte.js';
+  import { isDesktopApp } from '../lib/box.js';
 
   const SEEK_S = 10;
   const VOLUME_STEP = 0.1;
@@ -207,15 +209,73 @@
     show(`SUBTITLES ${(tracks[0].label || 'ON').toUpperCase()}`);
   }
 
-  function toggleFullscreen() {
-    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
-    else root?.requestFullscreen?.().catch(() => show('FULL SCREEN IS NOT AVAILABLE HERE'));
+  // Full screen is the picture alone, edge to edge, like a video site: no bar, no app around
+  // it. The desktop app makes its window full screen (an element's full screen fills only the
+  // window there); a browser makes the player full screen; where neither is allowed (the
+  // Android app) the player still drops its bar over the whole app. The bar comes back for a
+  // moment on a move or a tap.
+  const CHROME_MS = 2500;
+  let chrome = $state(true);
+  let chromeTimer = 0;
+  let windowWasFull = false;
+
+  function poke() {
+    chrome = true;
+    clearTimeout(chromeTimer);
+    if (isFull) chromeTimer = setTimeout(() => (chrome = false), CHROME_MS);
   }
 
+  async function enterFull() {
+    isFull = true;
+    poke();
+    if (isDesktopApp()) {
+      await fullScreen.refresh();
+      windowWasFull = fullScreen.on;
+      if (!fullScreen.on) await fullScreen.toggle();
+    } else {
+      await root?.requestFullscreen?.({ navigationUI: 'hide' }).catch(() => {});
+    }
+  }
+
+  async function leaveFull() {
+    isFull = false;
+    clearTimeout(chromeTimer);
+    chrome = true;
+    if (isDesktopApp()) {
+      if (!windowWasFull && fullScreen.on) await fullScreen.toggle();
+    } else if (document.fullscreenElement) {
+      await document.exitFullscreen().catch(() => {});
+    }
+  }
+
+  function toggleFullscreen() {
+    if (isFull) leaveFull();
+    else enterFull();
+  }
+
+  function close() {
+    if (isFull) leaveFull();
+    onclose();
+  }
+
+  // However the player goes (Close, a swipe, Back), the window does not stay full screen.
+  $effect(() => () => {
+    if (isFull) leaveFull();
+  });
+
   $effect(() => {
-    const onChange = () => (isFull = !!document.fullscreenElement);
+    // The browser's own way out (its Esc) leaves our full screen too.
+    const onChange = () => {
+      if (!document.fullscreenElement && isFull && !isDesktopApp()) {
+        isFull = false;
+        chrome = true;
+      }
+    };
     document.addEventListener('fullscreenchange', onChange);
-    return () => document.removeEventListener('fullscreenchange', onChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onChange);
+      clearTimeout(chromeTimer);
+    };
   });
 
   function onKey(e) {
@@ -225,7 +285,7 @@
     const prev = k === PAD.PREV || k === 'MediaTrackPrevious' || (e.shiftKey && k === 'P') || (mode === 'photo' && k === 'ArrowLeft');
     const next = k === PAD.NEXT || k === 'MediaTrackNext' || (e.shiftKey && k === 'N') || (mode === 'photo' && k === 'ArrowRight');
     if (k === 'Escape') {
-      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      if (isFull) leaveFull();
       else onclose();
     } else if (prev) step(-1);
     else if (next) step(1);
@@ -277,8 +337,9 @@
 <svelte:document onkeydown={onKey} />
 
 {#if mode === 'video' || mode === 'photo'}
-  <div bind:this={root} class="fixed inset-0 z-[60] flex flex-col bg-black" role="dialog" aria-modal="true" aria-label={title} transition:fade={{ duration: reducedMotion() ? 0 : 180 }}>
-    <div class="flex shrink-0 items-center gap-3 border-b border-white/10 bg-black/80 px-4 py-2.5">
+  <!-- Above the section wheel's corner button (z-70), so nothing covers Close. -->
+  <div bind:this={root} tabindex="-1" class="fixed inset-0 z-[80] flex flex-col bg-black {isFull && !chrome ? 'cursor-none' : ''}" role="dialog" aria-modal="true" aria-label={title} transition:fade={{ duration: reducedMotion() ? 0 : 180 }} onpointermove={poke} onpointerdown={poke}>
+    <div class="z-20 flex shrink-0 items-center gap-3 border-b border-white/10 bg-black/80 px-4 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))] transition-opacity duration-300 {isFull ? 'absolute inset-x-0 top-0' : ''} {isFull && !chrome ? 'pointer-events-none opacity-0' : ''}">
       <p class="min-w-0 flex-1 truncate text-[14px] font-semibold text-white">{title}</p>
       {#if mode === 'video' && link}
         {#if inside}<span class="micro hidden shrink-0 text-text-faint sm:inline">{inside}</span>{/if}
@@ -301,11 +362,13 @@
       <button class="expo t-hover p-1.5 text-text-dim hover:text-white" onclick={toggleFullscreen} aria-label={isFull ? 'Leave full screen' : 'Full screen'} title={isFull ? 'Leave full screen' : 'Full screen'}>
         {#if isFull}<Minimize class="h-4 w-4" />{:else}<Maximize class="h-4 w-4" />{/if}
       </button>
-      <button class="expo t-hover p-1.5 text-text-dim hover:text-white" onclick={onclose} aria-label="Close player">
-        <X class="h-5 w-5" />
+      <button class="micro expo t-hover flex shrink-0 items-center gap-1.5 border border-white/20 px-2.5 py-1.5 text-white hover:border-white/60" onclick={close} aria-label="Close player">
+        <X class="h-4 w-4" />CLOSE
       </button>
     </div>
-    <div class="relative grid min-h-0 flex-1 place-items-center" ontouchstart={touchStart} ontouchend={touchEnd}>
+    <!-- The picture fills what is left and always fits it whole (object-contain): a tall phone
+         video is as high as the space, a wide one as wide, never cut off. -->
+    <div class="relative grid min-h-0 flex-1 place-items-center overflow-hidden" ontouchstart={touchStart} ontouchend={touchEnd} role="presentation">
       {#if loading}
         <LoaderCircle class="h-8 w-8 animate-spin text-text-faint" />
       {:else if mode === 'video' && link}
@@ -313,7 +376,7 @@
           <!-- crossorigin lets the subtitles load from the box when the app is served elsewhere -->
           <!-- focused when the player opens, so the keys work at once -->
           <!-- captions first: the box always sends a captions track, empty ("No captions") when the video has none -->
-          <video bind:this={video} tabindex="0" data-autofocus class="h-full max-h-full w-full bg-black outline-none" controls autoplay playsinline crossorigin="anonymous" src={link.url} onerror={() => (broken = true)} onended={ended}>
+          <video bind:this={video} tabindex="0" data-autofocus class="absolute inset-0 h-full w-full bg-black object-contain outline-none" controls autoplay playsinline crossorigin="anonymous" src={link.url} onerror={() => (broken = true)} onended={ended}>
             <track kind="captions" label={link.captions.label} srclang={langOf(link.captions.label)} src={link.captions.url} default={link.captions.found} />
             {#each link.subtitles as sub (sub.url)}
               <track kind="subtitles" label={sub.label} srclang={langOf(sub.label)} src={sub.url} />
@@ -325,7 +388,7 @@
           {#if broken}
             <MediaProblem url={link ? link.url : fallback} name={item.name || item.title} />
           {:else}
-            <img in:scale={modalIn()} src={link ? link.url : fallback} alt={item.title} onload={(e) => (pixels = `${e.currentTarget.naturalWidth} × ${e.currentTarget.naturalHeight}`)} onerror={() => (broken = true)} class="max-h-full max-w-full object-contain" draggable="false" />
+            <img in:scale={modalIn()} src={link ? link.url : fallback} alt={item.title} onload={(e) => (pixels = `${e.currentTarget.naturalWidth} × ${e.currentTarget.naturalHeight}`)} onerror={() => (broken = true)} class="absolute inset-0 m-auto max-h-full max-w-full object-contain" draggable="false" />
           {/if}
         {/key}
         {#if queue.length > 1}

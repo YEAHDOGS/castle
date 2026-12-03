@@ -8,7 +8,10 @@ Wants=network-online.target
 # The account number is never kept; /var/lib/castle-net keeps the box's own WireGuard key.
 User=castle
 Group=castle
-ExecStart=/opt/castle/bin/castle-tunnel mullvad -state /var/lib/castle-net -run /run/castle-net
+# The SOCKS5 door (tunnel/socks.go) is for castle-torrent alone: loopback, a password only
+# this account and castle-torrent can read, and nothing but the tunnel behind it.
+SupplementaryGroups=castle-torrent
+ExecStart=/opt/castle/bin/castle-tunnel mullvad -state /var/lib/castle-net -run /run/castle-net -socks 127.0.0.1:9050 -socks-key /etc/castle/torrent/socks.key
 StateDirectory=castle-net
 StateDirectoryMode=0700
 RuntimeDirectory=castle-net

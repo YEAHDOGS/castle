@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Castle box: sets up torrents sealed into castle-net's Mullvad tunnel. Run as root, from the
+# folder holding castle-torrent.service, castle-net.service, castle-egress.nft and a new
+# castle-tunnel (with the SOCKS5 door). Safe to run again: it keeps the passwords it made.
+#
+#   account   castle-torrent (no login, no home), group castle-torrent; castle joins the group
+#   files     /srv/castle/drives/data/Open/Torrents (finished), .incoming inside (partial)
+#   secrets   /etc/castle/torrent/socks.key   castle-net's SOCKS5 door password
+#             /etc/castle/torrent/webui.key   qBittorrent's web UI password (user castle)
+#             both root:castle-torrent 0640
+#
+# Defaults set here (all changeable later in qBittorrent's web UI, and from Castle's
+# Settings once that is built): a finished torrent is removed at once (its files stay), so
+# nothing seeds; upload capped at 2 Mbit/s (250 KB/s); no UPnP, no local peer discovery,
+# anonymous mode; DHT, PeX and UDP trackers through the tunnel; names looked up in the tunnel.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+TORRENTS=/srv/castle/drives/data/Open/Torrents
+KEYS=/etc/castle/torrent
+UI=http://127.0.0.1:8090
+
+getent group castle-torrent >/dev/null || groupadd --system castle-torrent
+id castle-torrent >/dev/null 2>&1 || useradd --system --gid castle-torrent --no-create-home --home-dir /var/lib/castle-torrent --shell /usr/bin/nologin castle-torrent
+usermod -aG castle-torrent castle
+
+install -d -m 2775 -o castle-torrent -g castle-torrent "$TORRENTS" "$TORRENTS/.incoming"
+install -d -m 0750 -o root -g castle-torrent "$KEYS"
+for k in socks webui; do
+  if [ ! -s "$KEYS/$k.key" ]; then
+    umask 077; head -c 48 /dev/urandom | base64 | tr -d '/+=\n' | head -c 40 > "$KEYS/$k.key"
+  fi
+  chown root:castle-torrent "$KEYS/$k.key"; chmod 0640 "$KEYS/$k.key"
+done
+
+# castle-net with the door, the firewall rule, the torrent service.
+if [ -f "$here/castle-tunnel" ]; then
+  [ -f /opt/castle/bin/castle-tunnel ] && cp -p /opt/castle/bin/castle-tunnel /opt/castle/bin/castle-tunnel.prev
+  install -m 755 -o root -g root "$here/castle-tunnel" /opt/castle/bin/castle-tunnel
+fi
+install -m 644 -o root -g root "$here/castle-net.service" /etc/systemd/system/castle-net.service
+install -m 644 -o root -g root "$here/castle-torrent.service" /etc/systemd/system/castle-torrent.service
+install -m 644 -o root -g root "$here/castle-egress.nft" /etc/castle/castle-egress.nft
+nft -c -f /etc/castle/castle-egress.nft
+systemctl daemon-reload
+systemctl restart castle-egress.service
+systemctl restart castle-net.service
+
+# A first start that only takes settings: the web UI on loopback, no password for loopback
+# until the password below is set. Nothing can leave in the meantime (the two seals).
+conf=/var/lib/castle-torrent/qBittorrent/config/qBittorrent.conf
+if [ ! -f "$conf" ]; then
+  install -d -m 0700 -o castle-torrent -g castle-torrent /var/lib/castle-torrent /var/lib/castle-torrent/qBittorrent /var/lib/castle-torrent/qBittorrent/config
+  cat > "$conf" <<CONF
+[LegalNotice]
+Accepted=true
+
+[Preferences]
+WebUI\Address=127.0.0.1
+WebUI\Port=8090
+WebUI\LocalHostAuth=false
+WebUI\Username=castle
+CONF
+  chown castle-torrent:castle-torrent "$conf"; chmod 0600 "$conf"
+fi
+systemctl enable --now castle-torrent.service
+
+jar=$(mktemp); trap 'rm -f "$jar"' EXIT
+for _ in $(seq 1 30); do curl -fsS -o /dev/null "$UI/api/v2/app/version" -b "$jar" 2>/dev/null && break; curl -fsS -o /dev/null -c "$jar" --data-urlencode "username=castle" --data-urlencode "password=$(cat $KEYS/webui.key)" "$UI/api/v2/auth/login" 2>/dev/null && break; sleep 1; done
+curl -fsS -o /dev/null -c "$jar" --data-urlencode "username=castle" --data-urlencode "password=$(cat $KEYS/webui.key)" "$UI/api/v2/auth/login" || true
+
+prefs=$(python3 - "$KEYS" "$TORRENTS" <<'PY'
+import json, sys
+keys, torrents = sys.argv[1], sys.argv[2]
+socks = open(f"{keys}/socks.key").read().strip()
+webui = open(f"{keys}/webui.key").read().strip()
+print(json.dumps({
+    "save_path": torrents, "temp_path_enabled": True, "temp_path": f"{torrents}/.incoming",
+    "proxy_type": "SOCKS5", "proxy_ip": "127.0.0.1", "proxy_port": 9050,
+    "proxy_auth_enabled": True, "proxy_username": "castle", "proxy_password": socks,
+    "proxy_hostname_lookup": True, "proxy_bittorrent": True, "proxy_peer_connections": True,
+    "proxy_rss": True, "proxy_misc": True,
+    "upnp": False, "lsd": False, "dht": True, "pex": True, "anonymous_mode": True,
+    "max_ratio_enabled": True, "max_ratio": 0, "max_seeding_time_enabled": True, "max_seeding_time": 0,
+    "max_ratio_act": 1,
+    "up_limit": 250000, "dl_limit": 0,
+    "web_ui_address": "127.0.0.1", "web_ui_port": 8090, "web_ui_username": "castle", "web_ui_password": webui,
+    "bypass_local_auth": False, "web_ui_csrf_protection_enabled": True, "web_ui_host_header_validation_enabled": True,
+    "add_trackers_enabled": False,
+}))
+PY
+)
+curl -fsS -b "$jar" --data-urlencode "json=$prefs" "$UI/api/v2/app/setPreferences"
+echo "castle-torrent: set up. Web UI on $UI (user castle, password in $KEYS/webui.key)."

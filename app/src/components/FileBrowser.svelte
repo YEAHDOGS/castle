@@ -168,7 +168,7 @@
   data-kb
   tabindex="-1"
   onkeydown={handleDriveKey}
-  class="relative min-h-0 flex-1 overflow-y-auto px-4 pt-4 outline-none md:px-6 {store.selecting ? 'pb-40' : 'pb-[calc(1rem+var(--music,0px))]'}"
+  class="relative min-h-0 flex-1 select-none overflow-y-auto px-4 pt-4 outline-none md:px-6 [&_input]:select-text {store.selecting ? 'pb-40' : 'pb-[calc(1rem+var(--music,0px))]'}"
   onclick={() => { if (!store.renamingId && !store.selecting) store.clearSelection(); }}
   role="listbox"
   aria-label="Files"

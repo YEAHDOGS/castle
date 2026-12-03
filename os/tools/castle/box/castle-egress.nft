@@ -12,6 +12,8 @@
 #                              castle-egress-tunnel fills whenever tailscaled starts
 #   castle-tether              the relay that carries docked phones' traffic (castle-tether.service):
 #                              what a docked phone reaches, it reaches as this account
+#   castle-torrent             NOTHING, not even name lookups: it reaches only loopback, where
+#                              castle-net's SOCKS5 door sends everything through Mullvad
 #   anyone, port 53 and 123    name lookups and the clock, without which the above break
 #   update_users               filled by castle-update for the update window, empty otherwise
 #
@@ -35,6 +37,9 @@ table inet castle_egress {
         oifname "lo" tcp dport 5037 meta skuid != { 0, "castle", "castle-tether" } counter reject
         oifname "lo" accept
         ct state established,related accept
+
+        # Torrents leave only through castle-net's Mullvad tunnel (loopback, above).
+        meta skuid "castle-torrent" counter reject
 
         meta skuid { "castle", "money24" } counter accept
         meta skuid "castle-tether" counter accept

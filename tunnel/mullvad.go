@@ -26,6 +26,8 @@
 //	fetch.sock    Castle's downloads: one JSON line asks for an address; the answer is one line
 //	              with the status and headers, then the body (castled/src/downloads.rs)
 //	mullvad.json  the tunnel's state for Castle to show, rewritten whenever it changes
+//
+// With -socks, a SOCKS5 door on loopback for the torrent client (socks.go).
 package main
 
 import (
@@ -147,6 +149,8 @@ func runMullvad(args []string) {
 	fs := flag.NewFlagSet("mullvad", flag.ExitOnError)
 	stateDir := fs.String("state", "", "folder that keeps the device key (required)")
 	runDir := fs.String("run", "", "folder for the sockets and the status file (required)")
+	socksAddr := fs.String("socks", "", "a loopback address for the SOCKS5 door into the tunnel (socks.go); off when empty")
+	socksKey := fs.String("socks-key", "", "file holding the SOCKS5 password (the name is castle)")
 	_ = fs.Parse(args)
 	if *stateDir == "" || *runDir == "" {
 		fmt.Fprintln(os.Stderr, "castle-tunnel mullvad needs -state and -run")
@@ -185,6 +189,14 @@ func runMullvad(args []string) {
 	}
 	go serve(control, a.control)
 	go serve(fetch, a.fetch)
+	if *socksAddr != "" {
+		door, err := a.socksDoor(*socksAddr, *socksKey)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "socks door:", err)
+			os.Exit(1)
+		}
+		defer door.Close()
+	}
 	if a.saved.Enabled && a.saved.DeviceID != "" {
 		go a.connectLogged()
 	}
@@ -196,6 +208,51 @@ func runMullvad(args []string) {
 	a.down("")
 	a.mu.Unlock()
 	a.publish()
+}
+
+// socksDoor opens the SOCKS5 door (socks.go) on a loopback address only.
+func (a *anon) socksDoor(addr, keyFile string) (net.Listener, error) {
+	ap, err := netip.ParseAddrPort(addr)
+	if err != nil || !ap.Addr().IsLoopback() {
+		return nil, errors.New("the SOCKS5 door listens on a loopback address only, such as 127.0.0.1:9050")
+	}
+	raw, err := os.ReadFile(keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("the SOCKS5 password file: %w", err)
+	}
+	pass := strings.TrimSpace(string(raw))
+	if len(pass) < 16 || len(pass) > 255 {
+		return nil, errors.New("the SOCKS5 password must be 16 to 255 characters")
+	}
+	ln, err := net.Listen("tcp", ap.String())
+	if err != nil {
+		return nil, err
+	}
+	s := &socksServer{pass: pass, way: func() socksNet {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.tnet == nil {
+			return nil
+		}
+		return tunnelWay{a.tnet}
+	}}
+	go s.serve(ln)
+	return ln, nil
+}
+
+// tunnelWay is the tunnel's own network stack, as the SOCKS5 door uses it.
+type tunnelWay struct{ t *netstack.Net }
+
+func (w tunnelWay) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	return w.t.DialContext(ctx, network, address)
+}
+
+func (w tunnelWay) LookupContextHost(ctx context.Context, host string) ([]string, error) {
+	return w.t.LookupContextHost(ctx, host)
+}
+
+func (w tunnelWay) ListenUDP4() (net.PacketConn, error) {
+	return w.t.ListenUDPAddrPort(netip.AddrPortFrom(netip.IPv4Unspecified(), 0))
 }
 
 func listenUnix(path string) (net.Listener, error) {

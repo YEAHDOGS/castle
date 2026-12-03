@@ -1,0 +1,56 @@
+[Unit]
+Description=Castle box: torrents, by qbittorrent-nox, sealed into castle-net's Mullvad tunnel
+# Its only way out is castle-net's SOCKS5 door on 127.0.0.1:9050 (tunnel/socks.go), which
+# dials through the Mullvad tunnel alone and refuses while the tunnel is down.
+After=castle-net.service
+Requires=castle-net.service
+
+[Service]
+User=castle-torrent
+Group=castle-torrent
+# Finished files are readable by Castle; the castle account is in this group to move them.
+UMask=0002
+ExecStart=/usr/bin/qbittorrent-nox --profile=/var/lib/castle-torrent --webui-port=8090 --confirm-legal-notice
+StateDirectory=castle-torrent
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=10
+
+# Seal one: no network at all but loopback (castle-net's door, the web UI Castle talks to).
+# This holds even if qBittorrent's own proxy setting were changed or ignored.
+IPAddressAllow=localhost
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+# (Seal two is the box's egress firewall: castle-egress.nft rejects this account outright.)
+
+# What a hostile torrent or peer could do if it broke qBittorrent: write its own folder and
+# nothing else, run nothing it downloaded, gain nothing.
+ProtectSystem=strict
+ReadWritePaths=/srv/castle/drives/data/Open/Torrents
+NoExecPaths=/srv/castle/drives /var/lib/castle-torrent /tmp
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target
