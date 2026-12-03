@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# castle-addons: installs an add-on the owner chose in Castle (Settings > Add-ons).
+#
+# Run as root by castle-addons@.service, once per connection on /run/castle/addons.sock,
+# which only the castle account can open. It reads one line, "install <id>", and installs
+# only what this file lists for that id, from the system's own package manager (every
+# package signed and checked by pacman). There is no way to name a package, a command or a
+# file: an unknown id is refused.
+#
+# Outgoing connections are closed to root on this box (castle-egress.nft). They are opened
+# to the package manager for the install and closed again however it ends, as the update
+# window does. An install that the mirrors cannot serve right now (the package moved on
+# since this morning's update) is left for the next 06:20 window, which installs it with
+# the rest of the system (castle-update reads the wish list).
+#
+# Everything it says goes back to Castle line by line; the last line is one of:
+#   result: installed <id>   result: queued <id> (why)   result: failed <id> (why)
+
+set -u
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+WISHES=/var/lib/castle-update/addons-wanted
+
+packages() {
+  case "$1" in
+    qbittorrent) echo "qbittorrent-nox" ;;
+    docker)      echo "docker" ;;
+    qemu)        echo "qemu-base edk2-ovmf swtpm" ;;
+    ffmpeg)      echo "ffmpeg" ;;
+    retroarch)   echo "retroarch libretro-core-info" ;;
+    ollama)      echo "ollama" ;;
+    screen)      echo "labwc wayvnc swaylock" ;;
+    adb)         echo "android-tools" ;;
+    *)           return 1 ;;
+  esac
+}
+
+# After the packages: what the add-on needs to run (a service started, and so on).
+after() {
+  case "$1" in
+    docker) systemctl enable --now docker.service ;;
+    ollama) systemctl enable --now ollama.service ;;
+    *) : ;;
+  esac
+}
+
+say() { printf '%s\n' "$*"; }
+open_egress() {
+  nft list set inet castle_egress update_users >/dev/null 2>&1 || return 0
+  nft add element inet castle_egress update_users "{ 0, $(id -u alpm 2>/dev/null || echo 0) }"
+}
+close_egress() {
+  nft list set inet castle_egress update_users >/dev/null 2>&1 || return 0
+  nft flush set inet castle_egress update_users
+}
+
+read -r -t 10 action id || { say "result: failed - (nothing was asked)"; exit 1; }
+case "$action:$id" in
+  install:[a-z]*) ;;
+  *) say "result: failed ${id:--} (castle-addons only installs)"; exit 1 ;;
+esac
+list=$(packages "$id") || { say "result: failed $id (not an add-on this box knows)"; exit 1; }
+
+if [ -e /var/lib/pacman/db.lck ]; then
+  say "The package manager is busy (the update window, or another install)."
+  mkdir -p "$(dirname "$WISHES")"; grep -qx "$id" "$WISHES" 2>/dev/null || echo "$id" >> "$WISHES"
+  say "result: queued $id (it goes in with the next update window, 06:20)"
+  exit 0
+fi
+
+trap close_egress EXIT
+open_egress
+say "Installing $id: $list"
+# shellcheck disable=SC2086
+if pacman -S --needed --noconfirm $list 2>&1; then
+  after "$id" 2>&1 || { say "result: failed $id (installed, but it did not start)"; exit 1; }
+  sed -i "/^$id\$/d" "$WISHES" 2>/dev/null
+  say "result: installed $id"
+  exit 0
+fi
+# Most often the mirrors moved on since the morning's update: the update window, which
+# upgrades everything together, installs it then.
+mkdir -p "$(dirname "$WISHES")"; grep -qx "$id" "$WISHES" 2>/dev/null || echo "$id" >> "$WISHES"
+say "result: queued $id (the package manager could not install it now; it goes in with the next update window, 06:20)"
+exit 0

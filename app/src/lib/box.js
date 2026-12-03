@@ -1328,6 +1328,15 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.post('/later/edit', { id, ...change })).json();
   }
 
+  /** Settings > Add-ons: the outside software Castle uses, and the install going on. */
+  async addons() {
+    return (await this.call('/addons')).json();
+  }
+
+  async addonInstall(id) {
+    return (await this.post('/addons/install', { id })).json();
+  }
+
   /** Mullvad through castle-net: the tunnel's state. */
   async mullvad() {
     return (await this.call('/mullvad')).json();

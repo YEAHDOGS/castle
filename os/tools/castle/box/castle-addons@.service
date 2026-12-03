@@ -1,0 +1,11 @@
+# One install: castle-addons reads "install <id>" and installs only what it lists for that
+# id, with the package manager, then exits. Root, because installing software takes it.
+[Unit]
+Description=Castle add-ons: one install
+
+[Service]
+ExecStart=/opt/castle/bin/castle-addons
+StandardInput=socket
+StandardOutput=socket
+StandardError=socket
+RuntimeMaxSec=1800

@@ -16,6 +16,7 @@
 //!     never leaves half a file where a whole one is expected.
 
 mod access;
+mod addons;
 mod activity;
 mod ai;
 mod arcade;
@@ -138,6 +139,8 @@ struct AppState {
     global: Arc<global::Global>,
     /// Links and Downloads: files the box downloads for people (see downloads.rs).
     downloader: Arc<downloads::Downloads>,
+    /// Settings > Add-ons: outside software Castle uses (see addons.rs).
+    addons: Arc<addons::Addons>,
     /// One per signed-in device (see sessions.rs).
     sessions: sessions::Sessions,
     /// The people on this box and their passwords (see people.rs).
@@ -3644,6 +3647,23 @@ async fn downloads_speedtest(State(st): State<Shared>, Json(b): Json<SpeedTestBo
     run_blocking(st, move |st| st.downloader.speed_test(b.route).map(|speed| serde_json::json!({ "bytesPerSecond": speed }))).await
 }
 
+async fn addons_list(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    run_blocking(st, |st| Ok(serde_json::json!({ "addons": st.addons.list(), "job": st.addons.job() }))).await
+}
+
+#[derive(Deserialize)]
+struct AddonBody {
+    id: String,
+}
+
+async fn addons_install(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Json(b): Json<AddonBody>) -> ApiResult<Json<addons::Job>> {
+    run_blocking(st, move |st| {
+        let by = format!("{} ({})", who.person, device_of(st, &caller));
+        st.addons.install(&b.id, &by)
+    })
+    .await
+}
+
 async fn mullvad_status(State(st): State<Shared>) -> ApiResult<Json<downloads::Tunnel>> {
     run_blocking(st, |_| Ok(downloads::tunnel())).await
 }
@@ -5037,6 +5057,8 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/downloads/act", post(downloads_act))
         .route("/downloads/speedtest", post(downloads_speedtest))
         .route("/mullvad", get(mullvad_status).post(mullvad_ask))
+        .route("/addons", get(addons_list))
+        .route("/addons/install", post(addons_install))
         .route("/later", get(later_list))
         .route("/later/add", post(later_add))
         .route("/later/edit", post(later_edit))
@@ -5193,6 +5215,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let security = security::Security::new(root.join(META_DIR).join("security"))?;
     let access = Arc::new(access::Access::open(root.join(META_DIR).join("security").join("access"))?);
     let global = Arc::new(global::Global::open(root.join(META_DIR).join("security"))?);
+    let addons = Arc::new(addons::Addons::new(global.clone()));
     let downloader = downloads::Downloads::open(root.join(META_DIR).join("downloads"), global.clone(), theater::ffmpeg_paths());
     security.record("box.start", &format!("castled {} on {addr}", env!("CARGO_PKG_VERSION")));
     let folder_rules = Arc::new(rules::Rules::open(cfg.folder_types.clone(), &root));
@@ -5205,6 +5228,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         access,
         global,
         downloader,
+        addons,
         sessions: sessions::Sessions::open(root.join(META_DIR).join("sessions.json")),
         people: people::People::open(root.join(META_DIR).join("people.json")),
         spaces: spaces::Spaces::open(root.join(META_DIR).join("spaces.json")),

@@ -164,6 +164,10 @@
       shell.focus = null;
       // Shared from a phone or a bookmark: asked once what it is for.
       if (focus.add) incoming = focus.add;
+      // Opened to one of the views from elsewhere (Settings > Add-ons' Mullvad, say).
+      if (focus.view === 'mullvad') view = MULLVAD;
+      else if (focus.view === 'downloads') view = DOWNLOADS;
+      else if (focus.view === 'later') view = LATER;
     });
   });
 

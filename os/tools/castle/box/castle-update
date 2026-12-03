@@ -139,7 +139,20 @@ update_os() {
   say "operating system: signing keys"
   pacman -Sy --noconfirm --needed archlinux-keyring endeavouros-keyring || return 1
   say "operating system: packages"
-  pacman -Su --noconfirm
+  pacman -Su --noconfirm || return 1
+  install_wished_addons
+}
+
+# Add-ons the owner chose in Castle that could not be installed at the time (castle-addons
+# leaves them in the wish list): installed now, with the system just brought up to date.
+install_wished_addons() {
+  [ -s "$STATE/addons-wanted" ] || return 0
+  local id
+  while read -r id; do
+    case "$id" in [a-z]*) ;; *) continue ;; esac
+    say "add-on: $id"
+    printf 'install %s\n' "$id" | /opt/castle/bin/castle-addons | tail -n 1
+  done < "$STATE/addons-wanted"
 }
 
 # A new Castle build is three files dropped into $INCOMING: castled, web.tgz, SHA256SUMS.

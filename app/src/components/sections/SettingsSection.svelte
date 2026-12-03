@@ -13,6 +13,7 @@
   import { SHOWCASE, refused } from '../../lib/showcase.js';
   import { SETTING_GROUPS, SETTINGS, defaultsFor } from '../../lib/settings.js';
   import SectionFrame from '../SectionFrame.svelte';
+  import AddonsView from '../settings/AddonsView.svelte';
   import { tour } from '../tour/tour.svelte.js';
   import { THEMES, COLOR_PARTS, currentTheme, customColors, themeColors, pickTheme, setColor } from '../../lib/theme.svelte.js';
   import madeByDogs from '../../assets/made-by-dogs-sticker.webp';
@@ -27,6 +28,15 @@
   const MEMBER_GROUPS = ['people', 'look'];
   const groups = $derived(shell.isAdmin ? SETTING_GROUPS : SETTING_GROUPS.filter((g) => MEMBER_GROUPS.includes(g.id)));
   let group = $state(shell.isAdmin ? SETTING_GROUPS[0].id : 'people');
+  // Opened to a part of Settings from elsewhere (Downloads' "Add-ons" link, say).
+  $effect(() => {
+    const focus = shell.focus;
+    if (focus?.section !== 'settings' || !focus.group) return;
+    untrack(() => {
+      shell.focus = null;
+      if (groups.some((g) => g.id === focus.group)) group = focus.group;
+    });
+  });
   // People (admins add them; everyone changes their own password).
   let newName = $state('');
   let newPassword = $state('');
@@ -451,6 +461,8 @@
     {/if}
     {#if !shell.isAdmin && group === 'people'}
       <!-- a member's Settings: their account (above) and this device's look; nothing of the box's -->
+    {:else if group === 'addons'}
+      <AddonsView />
     {:else if group === 'connections'}
       <section class="glass mb-4 p-5">
         <h2 class="text-[15px] font-bold text-white">Where the box answers</h2>

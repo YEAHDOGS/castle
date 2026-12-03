@@ -12,8 +12,9 @@
 <script>
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
-  import { Download, Search, LoaderCircle, FolderOpen, ShieldCheck, Globe, Pause, Play, X, RotateCcw, Trash2, Smartphone, FileArchive, CircleAlert, Gauge, Info, ChevronDown } from '@lucide/svelte';
+  import { Download, Search, LoaderCircle, FolderOpen, ShieldCheck, Globe, Pause, Play, X, RotateCcw, Trash2, Smartphone, FileArchive, CircleAlert, Gauge, Info, ChevronDown, Puzzle } from '@lucide/svelte';
   import { store } from '../../lib/store.svelte.js';
+  import { shell } from '../../lib/shell.svelte.js';
   import { hostId, hostPath } from '../../lib/computer.js';
   import FolderPicker from '../FolderPicker.svelte';
 
@@ -281,6 +282,9 @@
             </div>
           </dl>
           {#if look.problem}<p class="mt-3 flex gap-2 text-[13px] text-chiral"><CircleAlert class="mt-0.5 h-4 w-4 shrink-0" />{look.problem}</p>{/if}
+          {#if look.kind === 'magnet' || look.kind === 'torrent'}
+            <button class="micro mt-2 flex items-center gap-1.5 text-bridge hover:text-white" onclick={() => shell.openWith('settings', { group: 'addons' })}><Puzzle class="h-3.5 w-3.5" />QBITTORRENT IN SETTINGS > ADD-ONS</button>
+          {/if}
           {#each look.notes as note (note)}<p class="mt-2 text-[12.5px] leading-relaxed text-text-dim">{note}</p>{/each}
           {#if look.mime || look.modified}<p class="micro mt-2 text-text-faint">{look.mime}{look.modified ? ` · CHANGED ${look.modified}` : ''}</p>{/if}
           {#if look.options?.length}
