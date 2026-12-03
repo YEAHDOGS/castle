@@ -1,0 +1,786 @@
+#!/usr/bin/env python3
+"""castle-fscrypt: the kernel's own file encryption (fscrypt v2) under a person's folder.
+
+Castle already seals what is inside each file of a private space (castled/src/space.rs).
+This adds the layer under it, done by the Linux kernel: file names, folder names, link
+targets and the file contents once more, under a key that comes from the same person's
+space key. With the key out of the kernel the folder is ciphertext to everyone, root
+and the daemon included; the drive on a shelf or in someone else's computer shows
+neither names nor contents.
+
+It talks to the kernel directly (six ioctls), so it needs no package beyond Python.
+
+  castle-fscrypt check   [--json] [PATH...]   can these folders be protected, and what on
+                                              this host would leak a key (swap, core dumps)
+  castle-fscrypt status  [--json] PATH        how PATH is protected and whether it is open
+  castle-fscrypt protect --key-file F PATH    protect an EMPTY folder, and leave it open
+  castle-fscrypt unlock  --key-file F PATH    open a protected folder
+  castle-fscrypt lock    PATH...              close it again (takes the key out of the kernel)
+  castle-fscrypt migrate --key-file F PATH    copy a folder with files into a protected one,
+                                              compare, swap the two; the old one is kept
+  castle-fscrypt key-id  --key-file F         the identifier the kernel will give this key
+
+The key is the person's 32-byte space key: 64 hex digits (spaces and dashes allowed) or
+32 raw bytes, read from a file only its owner can read, or from standard input with
+`--key-file -`. It is never taken from the command line or the environment, never
+printed and never written anywhere. Nothing here deletes a file that it did not make.
+
+Exit: 0 done, 1 refused or failed, 2 wrong usage, 3 still in use, 4 wrong key.
+"""
+
+import argparse
+import errno
+import hashlib
+import hmac
+import json
+import os
+import platform
+import stat
+import struct
+import sys
+import time
+
+EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_BUSY, EXIT_WRONG_KEY = 0, 1, 2, 3, 4
+
+# ---- what the kernel calls things (include/uapi/linux/fscrypt.h) ----
+
+POLICY_V2 = 2
+MODE_AES_256_XTS = 1  # file contents
+MODE_AES_256_CTS = 4  # file names
+FLAG_PAD_32 = 0x03  # names padded to 32 bytes, so their length says little
+KEY_ID_SIZE = 16
+KEY_SPEC_IDENTIFIER = 2
+MODES = {1: "AES-256-XTS", 4: "AES-256-CTS", 5: "AES-128-CBC", 6: "AES-128-CTS", 9: "Adiantum", 10: "AES-256-HCTR2"}
+
+KEY_ABSENT, KEY_PRESENT, KEY_HALF_REMOVED = 1, 2, 3
+REMOVAL_FILES_BUSY, REMOVAL_OTHER_USERS = 1, 2
+
+POLICY_V2_FMT = "=BBBBB3x16s"  # version, contents, names, flags, log2 unit, reserved, key id
+KEY_SPEC_FMT = "=II32s"  # type, reserved, identifier (16 of 32)
+ADD_KEY_FMT = KEY_SPEC_FMT + "II32x"  # + raw size, key id, reserved; the raw key follows
+REMOVE_KEY_FMT = KEY_SPEC_FMT + "I20x"  # + what was left behind
+KEY_STATUS_FMT = KEY_SPEC_FMT + "24xIII52x"  # + status, flags, how many accounts hold it
+
+
+def _ioc(direction, number, size):
+    return (direction << 30) | (size << 16) | (ord("f") << 8) | number
+
+
+_R, _W = 2, 1
+IOC_SET_POLICY = _ioc(_R, 19, 12)
+IOC_GET_POLICY_EX = _ioc(_R | _W, 22, 9)
+IOC_ADD_KEY = _ioc(_R | _W, 23, struct.calcsize(ADD_KEY_FMT))
+IOC_REMOVE_KEY = _ioc(_R | _W, 24, struct.calcsize(REMOVE_KEY_FMT))
+IOC_REMOVE_KEY_ALL_USERS = _ioc(_R | _W, 25, struct.calcsize(REMOVE_KEY_FMT))
+IOC_KEY_STATUS = _ioc(_R | _W, 26, struct.calcsize(KEY_STATUS_FMT))
+
+# The numbers above are laid out as on x86-64, arm64 and riscv. A few older machine
+# families pack them differently; refuse there rather than send the kernel a wrong call.
+ODD_IOCTL_MACHINES = ("ppc", "powerpc", "mips", "sparc", "alpha", "parisc")
+
+# ---- keys ----
+
+SECRET_BYTES = 32
+MASTER_BYTES = 64
+# Castle's own labels. The space key is never handed to the kernel as it is: the kernel
+# gets a key made from it, so the two layers never run the same key through two ciphers.
+MASTER_SALT = b"castle-fscrypt-v1"
+MASTER_INFO = b"person-space master key"
+
+
+class Refused(Exception):
+    def __init__(self, message, code=EXIT_FAIL):
+        super().__init__(message)
+        self.code = code
+
+
+def hkdf_sha512(key, salt, info, length):
+    """HKDF (RFC 5869) with SHA-512."""
+    prk = hmac.new(salt if salt else bytes(64), key, hashlib.sha512).digest()
+    out, block, counter = b"", b"", 1
+    while len(out) < length:
+        block = hmac.new(prk, block + info + bytes([counter]), hashlib.sha512).digest()
+        out += block
+        counter += 1
+    return out[:length]
+
+
+def master_key(secret):
+    """The 64-byte key the kernel is given, made from a person's 32-byte space key."""
+    if len(secret) != SECRET_BYTES:
+        raise Refused("the key must be 32 bytes")
+    return bytearray(hkdf_sha512(bytes(secret), MASTER_SALT, MASTER_INFO, MASTER_BYTES))
+
+
+def key_identifier(master):
+    """The name the kernel gives a master key (fs/crypto: HKDF-SHA512, no salt,
+    info "fscrypt\\0" and the byte 1). It is not a secret: it is written on disk in every
+    protected folder. Working it out here lets a wrong key be refused before it is added."""
+    return hkdf_sha512(bytes(master), b"", b"fscrypt\x00\x01", KEY_ID_SIZE)
+
+
+def wipe(buffer):
+    """Best effort: Python may have made copies this cannot reach."""
+    if isinstance(buffer, bytearray):
+        for i in range(len(buffer)):
+            buffer[i] = 0
+
+
+def parse_secret(data):
+    """32 raw bytes, or 64 hex digits with any spaces, dashes and line ends."""
+    if len(data) == SECRET_BYTES:
+        secret = bytearray(data)
+    else:
+        try:
+            text = bytes(data).decode("ascii")
+        except UnicodeDecodeError:
+            raise Refused("the key is neither 32 raw bytes nor 64 hex digits") from None
+        text = "".join(ch for ch in text if ch not in " -\t\r\n")
+        if len(text) != 2 * SECRET_BYTES:
+            raise Refused("the key is neither 32 raw bytes nor 64 hex digits")
+        try:
+            secret = bytearray.fromhex(text)
+        except ValueError:
+            raise Refused("the key is neither 32 raw bytes nor 64 hex digits") from None
+    if len(set(secret)) < 8:
+        wipe(secret)
+        raise Refused("that key is not random (the same few bytes over and over)")
+    return secret
+
+
+def read_secret(source):
+    """Reads the key from a file only its owner can read, or from standard input (`-`)."""
+    if source == "-":
+        data = bytearray(sys.stdin.buffer.read(4096))
+    else:
+        fd = os.open(source, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            if stat.S_ISREG(info.st_mode) and info.st_mode & 0o077:
+                raise Refused(f"{source} can be read by other accounts (mode {info.st_mode & 0o777:o}); make it 600 first")
+            data = bytearray(os.read(fd, 4096))
+        finally:
+            os.close(fd)
+    try:
+        return parse_secret(data)
+    finally:
+        wipe(data)
+
+
+# ---- the kernel calls ----
+
+
+def _ioctl(fd, request, buffer):
+    import fcntl  # Linux only; the key arithmetic above runs anywhere
+
+    if any(platform.machine().lower().startswith(m) for m in ODD_IOCTL_MACHINES):
+        raise Refused(f"castle-fscrypt does not know how {platform.machine()} numbers its kernel calls")
+    fcntl.ioctl(fd, request, buffer, True)
+    return buffer
+
+
+def open_folder(path):
+    """A folder itself, never what a link points to."""
+    try:
+        return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise Refused(f"{path} is not a folder (a link is not followed)") from None
+        raise Refused(f"{path}: {e.strerror}") from None
+
+
+class NotSupported(Exception):
+    """This folder cannot be protected as things are. `why` is "feature" when the file
+    system could but has it switched off, "never" when it cannot."""
+
+    def __init__(self, why):
+        super().__init__(why)
+        self.why = why
+
+
+def get_policy(fd):
+    """None for a plain folder, or what protects it. Raises NotSupported."""
+    arg = bytearray(struct.pack("=Q24x", 24))
+    try:
+        _ioctl(fd, IOC_GET_POLICY_EX, arg)
+    except OSError as e:
+        if e.errno == errno.ENODATA:
+            return None
+        if e.errno == errno.EOPNOTSUPP:
+            raise NotSupported("feature") from None
+        if e.errno in (errno.ENOTTY, errno.EINVAL, errno.ENOSYS):
+            raise NotSupported("never") from None
+        raise
+    version = arg[8]
+    if version != POLICY_V2:
+        return {"version": 1 if version == 0 else version}
+    _, contents, names, flags, _, key = struct.unpack(POLICY_V2_FMT, bytes(arg[8:32]))
+    return {"version": 2, "contents": contents, "names": names, "flags": flags, "key": key}
+
+
+def _key_spec(identifier):
+    return struct.pack(KEY_SPEC_FMT, KEY_SPEC_IDENTIFIER, 0, identifier.ljust(32, b"\0"))
+
+
+def key_status(fd, identifier):
+    arg = bytearray(_key_spec(identifier) + bytes(struct.calcsize(KEY_STATUS_FMT) - 40))
+    _ioctl(fd, IOC_KEY_STATUS, arg)
+    _, _, _, status, flags, users = struct.unpack(KEY_STATUS_FMT, bytes(arg))
+    return {"status": status, "mine": bool(flags & 1), "accounts": users}
+
+
+def add_key(fd, master):
+    """Gives the kernel a master key for the file system `fd` is on; returns its identifier."""
+    head = struct.pack(ADD_KEY_FMT, KEY_SPEC_IDENTIFIER, 0, bytes(32), len(master), 0)
+    arg = bytearray(head) + master
+    try:
+        _ioctl(fd, IOC_ADD_KEY, arg)
+        return bytes(arg[8 : 8 + KEY_ID_SIZE])
+    except OSError as e:
+        if e.errno == errno.EDQUOT:
+            raise Refused("this account holds as many keys as the kernel allows (/proc/sys/kernel/keys/maxkeys)") from None
+        raise Refused(f"the kernel refused the key: {e.strerror}") from None
+    finally:
+        wipe(arg)
+
+
+def remove_key(fd, identifier, all_users=False):
+    """Takes the key out. Returns None when it was not there, else what was left behind."""
+    arg = bytearray(_key_spec(identifier) + bytes(24))
+    try:
+        _ioctl(fd, IOC_REMOVE_KEY_ALL_USERS if all_users else IOC_REMOVE_KEY, arg)
+    except OSError as e:
+        if e.errno == errno.ENOKEY:
+            return None
+        if e.errno == errno.EACCES:
+            raise Refused("only root may take a key out for every account") from None
+        raise
+    return struct.unpack(REMOVE_KEY_FMT, bytes(arg))[3]
+
+
+def set_policy(fd, identifier):
+    policy = struct.pack(POLICY_V2_FMT, POLICY_V2, MODE_AES_256_XTS, MODE_AES_256_CTS, FLAG_PAD_32, 0, identifier)
+    _ioctl(fd, IOC_SET_POLICY, bytearray(policy))
+
+
+# ---- the commands ----
+
+
+def _id_hex(identifier):
+    return identifier.hex()
+
+
+def protect(path, secret):
+    """Protects an empty folder under `secret` and leaves it open. Doing it twice is fine."""
+    master = master_key(secret)
+    fd = open_folder(path)
+    try:
+        expected = key_identifier(master)
+        try:
+            policy = get_policy(fd)
+        except NotSupported as e:
+            raise Refused(_why_not(path, e.why)) from None
+        if policy is not None:
+            if policy.get("version") == 2 and hmac.compare_digest(policy["key"], expected):
+                add_key(fd, master)
+                return f"{path} was already protected with this key; it is open"
+            raise Refused(f"{path} is already protected with a different key")
+        if any(True for _ in os.scandir(path)):
+            raise Refused(f"{path} is not empty: the kernel only protects a folder before anything is in it (see migrate)")
+        was_there = key_status(fd, expected)["status"] != KEY_ABSENT
+        got = add_key(fd, master)
+        try:
+            if not hmac.compare_digest(got, expected):
+                raise Refused("this kernel names keys in a way castle-fscrypt does not know; nothing was changed")
+            set_policy(fd, got)
+        except BaseException as e:
+            if not was_there:
+                remove_key(fd, got)
+            if isinstance(e, OSError):
+                raise Refused(f"the kernel would not protect {path}: {e.strerror}") from None
+            raise
+        os.fsync(fd)
+        return f"{path} is protected (key {_id_hex(got)}) and open"
+    finally:
+        wipe(master)
+        os.close(fd)
+
+
+def unlock(path, secret):
+    """Opens a protected folder. A key that is not this folder's is refused before the
+    kernel ever sees it."""
+    master = master_key(secret)
+    fd = open_folder(path)
+    try:
+        try:
+            policy = get_policy(fd)
+        except NotSupported as e:
+            raise Refused(_why_not(path, e.why)) from None
+        if policy is None:
+            raise Refused(f"{path} is not protected")
+        if policy.get("version") != 2:
+            raise Refused(f"{path} is protected the old way (v1), which castle-fscrypt does not open")
+        if not hmac.compare_digest(policy["key"], key_identifier(master)):
+            raise Refused(f"that key does not open {path}", EXIT_WRONG_KEY)
+        add_key(fd, master)
+        return f"{path} is open"
+    finally:
+        wipe(master)
+        os.close(fd)
+
+
+def lock(path, all_users=False):
+    """Closes a folder. Returns (text, still in use)."""
+    fd = open_folder(path)
+    try:
+        try:
+            policy = get_policy(fd)
+        except NotSupported as e:
+            raise Refused(_why_not(path, e.why)) from None
+        if policy is None or policy.get("version") != 2:
+            raise Refused(f"{path} is not protected")
+    finally:
+        os.close(fd)
+    # Asked through the folder itself, the kernel would find it in use: by this very call.
+    # So ask through a folder above it that this key does not protect.
+    outside = _folder_outside(path, policy["key"])
+    try:
+        left = remove_key(outside, policy["key"], all_users)
+    finally:
+        os.close(outside)
+    if left is None:
+        return f"{path} was already closed", False
+    if left & REMOVAL_OTHER_USERS:
+        return f"{path}: this account let go of the key, but another account still holds it, so it stays open", True
+    if left & REMOVAL_FILES_BUSY:
+        return f"{path}: the key is gone, but files in it are still open in some program and stay readable until it closes them; run lock again then", True
+    return f"{path} is closed", False
+
+
+def _folder_outside(path, identifier):
+    """An open folder above `path`, on the same file system, that `identifier` does not protect."""
+    here = os.path.realpath(path)
+    device = os.stat(here).st_dev
+    while True:
+        above = os.path.dirname(here)
+        if above == here or os.stat(above).st_dev != device:
+            raise Refused(f"no folder above {path} on its file system is outside its protection")
+        here = above
+        try:
+            fd = os.open(here, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            policy = get_policy(fd)
+        except (NotSupported, OSError):
+            policy = None
+        if policy is None or policy.get("key") != identifier:
+            return fd
+        os.close(fd)
+
+
+def status(path):
+    fd = open_folder(path)
+    try:
+        try:
+            policy = get_policy(fd)
+        except NotSupported as e:
+            return {"path": path, "protected": False, "can_protect": False, "why": _why_not(path, e.why)}
+        if policy is None:
+            return {"path": path, "protected": False, "can_protect": True}
+        if policy.get("version") != 2:
+            return {"path": path, "protected": True, "version": policy["version"], "why": "protected the old way (v1); castle-fscrypt does not manage it"}
+        key = key_status(fd, policy["key"])
+        return {
+            "path": path,
+            "protected": True,
+            "version": 2,
+            "contents": MODES.get(policy["contents"], str(policy["contents"])),
+            "names": MODES.get(policy["names"], str(policy["names"])),
+            "key": _id_hex(policy["key"]),
+            "open": key["status"] == KEY_PRESENT,
+            "half_closed": key["status"] == KEY_HALF_REMOVED,
+            "accounts_holding_key": key["accounts"],
+        }
+    finally:
+        os.close(fd)
+
+
+def _status_text(s):
+    if not s["protected"]:
+        return f"{s['path']}: not protected" + ("" if s.get("can_protect") else f" ({s.get('why')})")
+    if s.get("version") != 2:
+        return f"{s['path']}: {s['why']}"
+    state = "open" if s["open"] else "closing (files still open in a program)" if s["half_closed"] else "closed"
+    return f"{s['path']}: protected, {state}; contents {s['contents']}, names {s['names']}, key {s['key']}"
+
+
+# ---- moving a folder that already has files ----
+
+
+def _hash_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb", buffering=0) as f:
+        while chunk := f.read(1 << 20):
+            digest.update(chunk)
+    return digest.digest()
+
+
+def _tree_size(path):
+    total = 0
+    for entry in os.scandir(path):
+        if entry.is_dir(follow_symlinks=False):
+            total += _tree_size(entry.path)
+        else:
+            total += entry.stat(follow_symlinks=False).st_size
+    return total
+
+
+def _same_meta(src, dst, info):
+    try:
+        os.chown(dst, info.st_uid, info.st_gid, follow_symlinks=False)
+    except PermissionError:
+        pass  # not root: the copy belongs to whoever runs this, as the files it could read do
+    if not stat.S_ISLNK(info.st_mode):
+        os.chmod(dst, stat.S_IMODE(info.st_mode))
+        try:
+            for name in os.listxattr(src):
+                if name.startswith("user."):
+                    os.setxattr(dst, name, os.getxattr(src, name))
+        except OSError:
+            pass
+    os.utime(dst, ns=(info.st_atime_ns, info.st_mtime_ns), follow_symlinks=False)
+
+
+def _copy_tree(src, dst):
+    """Copies what is in `src` into `dst`; returns {relative path: what it is}."""
+    seen = {}
+    for entry in sorted(os.scandir(src), key=lambda e: e.name):
+        info = entry.stat(follow_symlinks=False)
+        target = os.path.join(dst, entry.name)
+        if stat.S_ISDIR(info.st_mode):
+            os.mkdir(target, 0o700)
+            for name, what in _copy_tree(entry.path, target).items():
+                seen[os.path.join(entry.name, name)] = what
+            seen[entry.name] = ("dir",)
+        elif stat.S_ISLNK(info.st_mode):
+            link = os.readlink(entry.path)
+            os.symlink(link, target)
+            seen[entry.name] = ("link", link)
+        elif stat.S_ISREG(info.st_mode):
+            digest = hashlib.sha256()
+            with open(entry.path, "rb", buffering=0) as fin, open(target, "xb", buffering=0) as fout:
+                while chunk := fin.read(1 << 20):
+                    digest.update(chunk)
+                    fout.write(chunk)
+                os.fsync(fout.fileno())
+            seen[entry.name] = ("file", digest.digest())
+        else:
+            raise Refused(f"{entry.path} is neither a file, a folder nor a link; move it away first")
+        _same_meta(entry.path, target, info)
+    return seen
+
+
+def _read_tree(root):
+    seen = {}
+    for entry in os.scandir(root):
+        info = entry.stat(follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            for name, what in _read_tree(entry.path).items():
+                seen[os.path.join(entry.name, name)] = what
+            seen[entry.name] = ("dir",)
+        elif stat.S_ISLNK(info.st_mode):
+            seen[entry.name] = ("link", os.readlink(entry.path))
+        else:
+            seen[entry.name] = ("file", _hash_file(entry.path))
+    return seen
+
+
+def _remove_made(path):
+    """Removes a tree this run made itself (the unfinished copy), nothing else."""
+    for entry in os.scandir(path):
+        if entry.is_dir(follow_symlinks=False):
+            _remove_made(entry.path)
+        else:
+            os.unlink(entry.path)
+    os.rmdir(path)
+
+
+def migrate(path, secret):
+    """Copies a folder that has files into a protected one beside it, compares the two
+    file by file, then swaps them. The old folder is kept under another name; taking it
+    away is a person's decision. Nothing may be writing to the folder meanwhile."""
+    path = os.path.abspath(path)
+    parent, name = os.path.split(path)
+    fd = open_folder(path)
+    try:
+        try:
+            if get_policy(fd) is not None:
+                raise Refused(f"{path} is already protected")
+        except NotSupported as e:
+            raise Refused(_why_not(path, e.why)) from None
+        info = os.fstat(fd)
+    finally:
+        os.close(fd)
+    fresh = os.path.join(parent, f".castle-fscrypt-new.{name}")
+    kept = os.path.join(parent, f".castle-fscrypt-old.{name}.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
+    if os.path.lexists(fresh):
+        raise Refused(f"{fresh} is there from a run that did not finish; look at it and remove it first")
+    room = os.statvfs(parent)
+    need = _tree_size(path)
+    if room.f_bavail * room.f_frsize < need + need // 20 + (16 << 20):
+        raise Refused(f"not enough room beside {path} for a second copy ({need} bytes)")
+    os.mkdir(fresh, 0o700)
+    try:
+        protect(fresh, secret)
+        copied = _copy_tree(path, fresh)
+        _same_meta(path, fresh, info)
+        os.sync()
+        if _read_tree(path) != copied:
+            raise Refused(f"{path} changed while it was being copied; nothing was swapped. Stop what writes to it and run again")
+        if _read_tree(fresh) != copied:
+            raise Refused("the protected copy does not read back the same; nothing was swapped")
+    except BaseException:
+        _remove_made(fresh)
+        raise
+    os.rename(path, kept)
+    try:
+        os.rename(fresh, path)
+    except OSError:
+        os.rename(kept, path)
+        raise
+    parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+    files = sum(1 for what in copied.values() if what[0] == "file")
+    return (
+        f"{path} is protected and open: {files} files copied and compared.\n"
+        f"The folder as it was is kept, readable, at {kept}\n"
+        "Remove it yourself once you have checked the new one. Until then, and until its "
+        "blocks are written over, the old names and contents are still on the drive."
+    )
+
+
+# ---- check: can it be done here, and what on this host leaks keys ----
+
+
+def _why_not(path, why):
+    if why == "feature":
+        mount = _mount_of(path)
+        # ext4 and f2fs answer the same way when the kernel was built without fscrypt;
+        # the kernel lists what it was built with under /sys/fs.
+        if mount and mount["type"] in ("ext4", "f2fs") and not os.path.exists(f"/sys/fs/{mount['type']}/features/encryption"):
+            return f"this kernel was built without file encryption (fscrypt), so nothing under {path} can be protected"
+        hint = f"tune2fs -O encrypt {mount['source']}" if mount and mount["type"] == "ext4" else "its encryption feature"
+        return f"the file system under {path} can do this but has it switched off (as root, once: {hint})"
+    return f"the file system under {path} cannot be protected by this kernel"
+
+
+def _unescape(field):
+    return field.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+
+
+def _mount_of(path):
+    """The mount `path` lives on: where, what device, what kind, how mounted."""
+    try:
+        real = os.path.realpath(path)
+        best = None
+        with open("/proc/self/mountinfo") as f:
+            for line in f:
+                left, _, right = line.partition(" - ")
+                fields, tail = left.split(), right.split()
+                point = _unescape(fields[4])
+                if real == point or real.startswith(point.rstrip("/") + "/"):
+                    if best is None or len(point) >= len(best["point"]):
+                        best = {"point": point, "type": tail[0], "source": _unescape(tail[1]), "read_only": "ro" in fields[5].split(",")}
+        return best
+    except OSError:
+        return None
+
+
+def _read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _swap_is_encrypted(device):
+    """True for swap the kernel encrypts or keeps in memory, False for plain, None unknown."""
+    real = os.path.realpath(device)
+    name = os.path.basename(real)
+    if name.startswith("zram"):
+        return True
+    if name.startswith("dm-"):
+        uuid = _read(f"/sys/block/{name}/dm/uuid")
+        return None if uuid is None else uuid.startswith("CRYPT-")
+    return False if real.startswith("/dev/") else None
+
+
+def _castled_core_limit():
+    """The daemon's core-dump limit, when this account may read it."""
+    try:
+        for pid in os.listdir("/proc"):
+            if pid.isdigit() and _read(f"/proc/{pid}/comm") == "castled":
+                for line in (_read(f"/proc/{pid}/limits") or "").splitlines():
+                    if line.startswith("Max core file size"):
+                        return line.split()[4]
+    except OSError:
+        pass
+    return None
+
+
+def check(paths):
+    report = {"kernel": platform.release(), "folders": [], "host": []}
+
+    def host(ok, what, fix=None):
+        report["host"].append({"ok": ok, "what": what, **({"fix": fix} if fix else {})})
+
+    numbers = [int("".join(ch for ch in part if ch.isdigit()) or 0) for part in platform.release().split(".")[:2]]
+    host(numbers >= [5, 4], f"kernel {platform.release()}" + ("" if numbers >= [5, 4] else ": fscrypt v2 needs 5.4 or newer"))
+
+    boot = _mount_of("/boot")
+    for path in paths:
+        entry = {"path": path, "ready": False}
+        mount = _mount_of(path)
+        if mount:
+            entry.update(file_system=mount["type"], device=mount["source"], mounted_at=mount["point"])
+        try:
+            fd = open_folder(path)
+        except Refused as e:
+            entry["why"] = str(e)
+        else:
+            try:
+                policy = get_policy(fd)
+                entry["ready"] = True
+                entry["protected"] = policy is not None
+                if policy is None and any(True for _ in os.scandir(path)):
+                    entry["note"] = "has files already: protect an empty folder, or use migrate"
+            except NotSupported as e:
+                entry["why"] = _why_not(path, e.why)
+            except OSError as e:
+                entry["why"] = e.strerror
+            finally:
+                os.close(fd)
+        if mount and mount["read_only"] and entry["ready"] and not entry.get("protected"):
+            entry["ready"] = False
+            entry["why"] = "mounted read-only"
+        if mount and boot and mount["point"] == boot["point"] and not entry.get("protected"):
+            entry["note"] = "this file system also holds /boot: make sure the boot loader reads ext4 with `encrypt` before switching it on"
+        report["folders"].append(entry)
+
+    swaps = (_read("/proc/swaps") or "").splitlines()[1:]
+    if not swaps:
+        host(True, "no swap")
+    for line in swaps:
+        device = line.split()[0]
+        state = _swap_is_encrypted(device)
+        if state:
+            host(True, f"swap {device} is encrypted or in memory")
+        elif state is None:
+            host(False, f"swap {device}: could not tell whether it is encrypted")
+        else:
+            host(False, f"swap {device} is plain: keys and opened files in memory can be written to it readable", "encrypt it with a new random key each start (crypttab, named by PARTUUID), use zram, or turn swap off")
+
+    resume = _read("/sys/power/resume")
+    masked = all(os.path.realpath(f"/etc/systemd/system/{unit}.target") == "/dev/null" for unit in ("hibernate", "hybrid-sleep", "suspend-then-hibernate"))
+    if resume not in (None, "0:0") and masked:
+        host(True, f"hibernation is masked in systemd (a resume device, {resume}, is still named)")
+    elif resume not in (None, "0:0"):
+        host(False, f"hibernation is set up (resume device {resume}): memory, keys included, is written to disk", "disable hibernation or encrypt the device it writes to")
+    else:
+        host(True, "no hibernation device")
+
+    pattern = _read("/proc/sys/kernel/core_pattern") or ""
+    limit = _castled_core_limit()
+    if limit == "0":
+        host(True, "castled writes no core dump (limit 0)")
+    elif pattern.startswith("|") or pattern not in ("", "core"):
+        seen = f"its limit is {limit}" if limit else "its limit could not be read from this account"
+        host(False, f"a crash of castled can be saved to disk with the keys in its memory ({seen}; core dumps go to {pattern.split()[0]})", "install castle-no-coredump.conf as a drop-in for castle.service")
+    else:
+        host(limit is None, "core dumps are not collected by a service" + (f", but castled's limit is {limit}" if limit else ""))
+
+    report["tpm"] = os.path.isdir("/sys/class/tpm/tpm0")
+    return report
+
+
+def _check_text(report):
+    lines = []
+    for f in report["folders"]:
+        where = f" ({f['file_system']} on {f['device']})" if "device" in f else ""
+        state = "already protected" if f.get("protected") else "can be protected" if f["ready"] else f"cannot be protected: {f.get('why')}"
+        lines.append(f"{'ok ' if f['ready'] else 'NO '} {f['path']}{where}: {state}")
+        if f.get("note"):
+            lines.append(f"     note: {f['note']}")
+    for h in report["host"]:
+        lines.append(f"{'ok ' if h['ok'] else 'FIX'} {h['what']}")
+        if h.get("fix"):
+            lines.append(f"     fix: {h['fix']}")
+    lines.append(f"    TPM: {'present' if report['tpm'] else 'none seen'} (not used by castle-fscrypt)")
+    return "\n".join(lines)
+
+
+# ---- the command line ----
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="castle-fscrypt", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    p = sub.add_parser("check")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("paths", nargs="*")
+    p = sub.add_parser("status")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("path")
+    for name in ("protect", "unlock", "migrate"):
+        p = sub.add_parser(name)
+        p.add_argument("--key-file", required=True, metavar="F")
+        p.add_argument("path")
+    p = sub.add_parser("lock")
+    p.add_argument("--all-users", action="store_true", help="root only: for every account that holds the key")
+    p.add_argument("paths", nargs="+")
+    p = sub.add_parser("key-id")
+    p.add_argument("--key-file", required=True, metavar="F")
+    args = parser.parse_args(argv)
+
+    secret = None
+    try:
+        if args.command == "check":
+            report = check(args.paths)
+            print(json.dumps(report, indent=2) if args.json else _check_text(report))
+            return EXIT_OK if all(f["ready"] for f in report["folders"]) else EXIT_FAIL
+        if args.command == "status":
+            s = status(args.path)
+            print(json.dumps(s, indent=2) if args.json else _status_text(s))
+            return EXIT_OK
+        if args.command == "lock":
+            busy = False
+            for path in args.paths:
+                text, in_use = lock(path, args.all_users)
+                print(text)
+                busy = busy or in_use
+            return EXIT_BUSY if busy else EXIT_OK
+        secret = read_secret(args.key_file)
+        if args.command == "key-id":
+            master = master_key(secret)
+            print(_id_hex(key_identifier(master)))
+            wipe(master)
+            return EXIT_OK
+        print({"protect": protect, "unlock": unlock, "migrate": migrate}[args.command](args.path, secret))
+        return EXIT_OK
+    except Refused as e:
+        print(f"castle-fscrypt: {e}", file=sys.stderr)
+        return e.code
+    except OSError as e:
+        print(f"castle-fscrypt: {e.filename or args.command}: {e.strerror}", file=sys.stderr)
+        return EXIT_FAIL
+    finally:
+        wipe(secret)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
