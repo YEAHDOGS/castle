@@ -169,7 +169,7 @@ else's private space` for a person's own.
 /mount/<drive>                                             where the drives really are (--places): data, bigship
 /castle/<person>/files/{Documents,Music,Pictures,Videos,Games,Projects,Devices}
 /castle/<person>/{mail,backups/gmail,backups/devices}      each person's own, closed to all others
-/castle/<person>/money/{ledger,receipts,insights,exports}
+/castle/<person>/wallet/{ledger,receipts,insights,exports}
 /castle/shared                                             what people share
 /castle/sites                                              folder sites: public, nothing private in it
 /castle/inboxes                                            where files sent in from outside land

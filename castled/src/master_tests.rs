@@ -483,7 +483,7 @@ async fn the_layouts_private_folders_stay_closed_and_sites_stay_public() {
     // A person added through the box gets their vault in the layout.
     let added = post(&st, "/people/add", &owner, json!({ "name": "Mom", "password": "first-password-1" })).await;
     assert_eq!(added.status, StatusCode::OK, "{}", added.text);
-    for dir in ["files", "files/Documents", "files/Devices", "mail", "backups/gmail", "backups/devices", "money/ledger"] {
+    for dir in ["files", "files/Documents", "files/Devices", "mail", "backups/gmail", "backups/devices", "wallet/ledger"] {
         assert!(layout.castle.join("mom").join(dir).is_dir(), "{dir}");
     }
     std::fs::write(layout.castle.join("mom/files/letter.txt"), "hers").unwrap();

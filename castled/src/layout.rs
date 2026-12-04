@@ -9,7 +9,7 @@
 //!     mail/                       their mail
 //!     backups/gmail/<account>/    copies taken from their Gmail
 //!     backups/devices/<device>/   their phones' and PCs' backups (Phoenix)
-//!     money/                      ledger/ receipts/ insights/ exports/
+//!     wallet/                     ledger/ receipts/ insights/ exports/ (see wallet/mod.rs)
 //!   shared/                       what people share with each other
 //!   sites/                        websites the box serves: public, nothing private in it
 //!   inboxes/                      where files sent in from outside land: public to write to
@@ -69,11 +69,11 @@ const PERSON_DIRS: [&str; 17] = [
     "backups",
     "backups/gmail",
     "backups/devices",
-    "money",
-    "money/ledger",
-    "money/receipts",
-    "money/insights",
-    "money/exports",
+    "wallet",
+    "wallet/ledger",
+    "wallet/receipts",
+    "wallet/insights",
+    "wallet/exports",
 ];
 /// Under /var/lib/castle. The second is whether only the daemon's own account may look in.
 const VAR_DIRS: [(&str, bool); 10] = [
@@ -471,8 +471,8 @@ mod tests {
             "castle/owner/mail",
             "castle/owner/backups/gmail",
             "castle/owner/backups/devices",
-            "castle/owner/money/ledger",
-            "castle/owner/money/exports",
+            "castle/owner/wallet/ledger",
+            "castle/owner/wallet/exports",
             "castle/mom/files/Videos",
             "castle/mom/backups/gmail",
             "castle/shared",

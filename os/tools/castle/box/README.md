@@ -43,7 +43,7 @@ The layout the box is moving to (`castled/src/layout.rs`; `castled/README.md`, S
 
 ```text
 /mount/<drive>                                             the drives: data (bind-mounted at /castle), bigship
-/castle/<person>/{files,mail,backups,money}               each person's own; names in RESERVED are never a person's
+/castle/<person>/{files,mail,backups,wallet}               each person's own; names in RESERVED are never a person's
 /castle/{shared,sites,inboxes}                             shared; public sites; public drop folders
 /var/lib/castle/{config,identity,db,mail,sync,secrets,notify,clones,apps,cache}
 /opt/castle/{bin,web}                                      as above
