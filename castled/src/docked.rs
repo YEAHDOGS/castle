@@ -1121,7 +1121,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("castled-fake-adb-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = r#"#!/bin/sh
-here=$(dirname "$0")
+here=${0%/*}
 for arg in "$@"; do printf '%s\n' "$arg" >> "$here/calls.txt"; done
 printf '%s\n' '--end--' >> "$here/calls.txt"
 case "$*" in

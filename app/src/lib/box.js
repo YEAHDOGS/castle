@@ -1487,6 +1487,27 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.post('/people/rename', { id, name })).json();
   }
 
+  /**
+   * The Owner lets a person have Master, or takes it back (castled/src/master.rs). Only the
+   * Owner's device may call it. Answers the person.
+   */
+  async peopleMaster(id, on) {
+    return (await this.post('/people/master', { id, on })).json();
+  }
+
+  /**
+   * Master on this device: { may, on, until, needsPassword }, or null on a box from before
+   * Master (there an admin has the box's storage as before).
+   */
+  async master() {
+    return (await this.sessionCheck()).master || null;
+  }
+
+  /** Turns Master on (with the person's own password) or off for this device. Answers like `master`. */
+  async masterSet(on, password = '') {
+    return (await this.post('/master', { on, password })).json();
+  }
+
   async peopleRemove(id) {
     await this.post('/people/remove', { id });
   }

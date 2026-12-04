@@ -458,7 +458,9 @@ fn base32_hex(s: &str) -> Option<String> {
 struct Qbt {
     base: String,
     key_file: PathBuf,
-    http: Client,
+    /// Made when first used, which is always on a blocking thread: a blocking client may not
+    /// be made where the box starts, inside its async runtime.
+    http: std::sync::OnceLock<Client>,
     sid: Mutex<Option<String>>,
 }
 
@@ -466,14 +468,17 @@ impl Qbt {
     fn new() -> Self {
         let base = std::env::var("CASTLE_TORRENT_WEBUI").unwrap_or_else(|_| DEFAULT_WEBUI.into());
         let key_file = std::env::var("CASTLE_TORRENT_KEY").map(PathBuf::from).unwrap_or_else(|_| DEFAULT_KEY_FILE.into());
-        let http = Client::builder().no_proxy().connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(20)).build().unwrap_or_else(|_| Client::new());
-        Self { base: base.trim_end_matches('/').to_string(), key_file, http, sid: Mutex::new(None) }
+        Self { base: base.trim_end_matches('/').to_string(), key_file, http: std::sync::OnceLock::new(), sid: Mutex::new(None) }
+    }
+
+    fn http(&self) -> &Client {
+        self.http.get_or_init(|| Client::builder().no_proxy().connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(20)).build().unwrap_or_else(|_| Client::new()))
     }
 
     fn login(&self) -> TResult<String> {
         let key = std::fs::read_to_string(&self.key_file).map_err(|_| "Castle cannot read qBittorrent's key (castle-torrent-install sets it up).".to_string())?;
         let res = self
-            .http
+            .http()
             .post(format!("{}/api/v2/auth/login", self.base))
             .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(format!("username={}&password={}", enc(WEBUI_USER), enc(key.trim())))
@@ -511,7 +516,7 @@ impl Qbt {
         for attempt in 0..2 {
             let sid = self.sid()?;
             let url = format!("{}/api/v2/{path}", self.base);
-            let mut req = if method == "GET" { self.http.get(&url) } else { self.http.post(&url) };
+            let mut req = if method == "GET" { self.http().get(&url) } else { self.http().post(&url) };
             req = req.header(reqwest::header::COOKIE, sid.clone());
             if let Some((bytes, kind)) = &body {
                 req = req.header(reqwest::header::CONTENT_TYPE, kind.clone()).body(bytes.clone());

@@ -68,6 +68,10 @@ pub struct Site {
     pub port: u16,
     pub on: bool,
     pub created: u64,
+    /// Where `folder` is: "" for the vault, "sites" for the box's public sites folder
+    /// (layout.rs), where a box that has one keeps every new folder site.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub place: String,
 }
 
 /// One request a site answered.
@@ -123,6 +127,9 @@ struct Running {
 pub struct Sites {
     file: PathBuf,
     root: PathBuf,
+    /// The box's public sites folder, when it has the storage layout (layout.rs). With it,
+    /// a new folder site is a folder in there and nowhere else: nothing private is near it.
+    public: Option<crate::layout::Layout>,
     /// The address the box listens on; every site listens there too.
     ip: IpAddr,
     /// The box's own port, which no site may take.
@@ -145,6 +152,7 @@ impl Sites {
         Self {
             file,
             root: root.to_path_buf(),
+            public: None,
             ip: listen.ip(),
             box_port: listen.port(),
             list: Mutex::new(list),
@@ -157,6 +165,27 @@ impl Sites {
                 .connect_timeout(APP_CONNECT)
                 .build()
                 .unwrap_or_default(),
+        }
+    }
+
+    /// Keeps new folder sites in the layout's public sites folder.
+    pub fn with_public(mut self, layout: Option<crate::layout::Layout>) -> Self {
+        self.public = layout;
+        self
+    }
+
+    /// Whether folder sites are named inside the public sites folder (true) or the vault.
+    pub fn public_only(&self) -> bool {
+        self.public.is_some()
+    }
+
+    /// The folder on disk a request for `id` (the site's folder plus the request's path)
+    /// stands for. None for anything outside where that site may read.
+    fn locate(&self, place: &str, id: &str) -> Option<PathBuf> {
+        match (place, &self.public) {
+            ("", _) => crate::resolve(&self.root, id).ok(),
+            (crate::layout::SITES, Some(layout)) => layout.public_folder(crate::layout::SITES, id).ok(),
+            _ => None,
         }
     }
 
@@ -193,9 +222,24 @@ impl Sites {
     }
 
     /// Checks a folder can be a site: a folder in the vault, not a person's own or a shared
-    /// space, with no link anywhere along the way.
-    fn check_folder(&self, folder: &str) -> SitesResult<String> {
+    /// space, with no link anywhere along the way. On a box with the storage layout it is a
+    /// folder inside the public sites folder instead, and nothing in the vault can be one.
+    /// Answers the folder and its place.
+    fn check_folder(&self, folder: &str) -> SitesResult<(String, String)> {
         let folder = folder.trim().trim_matches('/').to_string();
+        if let Some(layout) = &self.public {
+            let path = layout.public_folder(crate::layout::SITES, &folder).map_err(|why| format!("A site is a folder inside the box's sites folder: {why}."))?;
+            return match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => Ok((folder, crate::layout::SITES.to_string())),
+                Ok(_) => Err("That is a file; a site is a folder.".into()),
+                Err(_) => Err("That folder is not in the box's sites folder.".into()),
+            };
+        }
+        self.check_vault_folder(&folder).map(|folder| (folder, String::new()))
+    }
+
+    fn check_vault_folder(&self, folder: &str) -> SitesResult<String> {
+        let folder = folder.to_string();
         if folder.is_empty() {
             return Err("Pick a folder in the vault, not the whole vault.".into());
         }
@@ -222,10 +266,10 @@ impl Sites {
         if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(|c| c.is_control()) {
             return Err(format!("Give the site a name of up to {MAX_NAME} letters."));
         }
-        let folder = match b.app {
+        let (folder, place) = match b.app {
             None => self.check_folder(&b.folder)?,
             Some(app) if app == 0 || app == self.box_port => return Err("That is not an app's port.".into()),
-            Some(_) => String::new(),
+            Some(_) => (String::new(), String::new()),
         };
         let mut list = self.list.lock().map_err(|_| "Sites are unavailable.".to_string())?;
         // A site passing requests to itself, or to another site, would go round for ever.
@@ -247,6 +291,7 @@ impl Sites {
                 let s = list.iter_mut().find(|s| &s.id == id).ok_or("There is no such site.")?;
                 s.name = name;
                 s.folder = folder;
+                s.place = place;
                 s.app = b.app;
                 s.port = port;
                 s.on = b.on;
@@ -256,7 +301,7 @@ impl Sites {
                 if list.len() >= MAX_SITES {
                     return Err(format!("The box keeps at most {MAX_SITES} sites."));
                 }
-                let s = Site { id: crate::random_hex(8), name, folder, app: b.app, port, on: b.on, created: now() };
+                let s = Site { id: crate::random_hex(8), name, folder, app: b.app, port, on: b.on, created: now(), place };
                 list.push(s.clone());
                 s
             }
@@ -329,7 +374,7 @@ impl Sites {
         };
         let addr = listener.local_addr().unwrap_or(addr);
         let (tx, mut rx) = tokio::sync::watch::channel(false);
-        let served = Arc::new(Served { sites: self.clone(), id: site.id.clone(), folder: site.folder.clone(), app: site.app });
+        let served = Arc::new(Served { sites: self.clone(), id: site.id.clone(), folder: site.folder.clone(), place: site.place.clone(), app: site.app });
         let app = Router::new().fallback(serve).with_state(served).into_make_service_with_connect_info::<SocketAddr>();
         tokio::spawn(async move {
             let _ = axum::serve(listener, app)
@@ -359,6 +404,8 @@ struct Served {
     sites: Arc<Sites>,
     id: String,
     folder: String,
+    /// "" for a vault folder, "sites" for one in the public sites folder.
+    place: String,
     app: Option<u16>,
 }
 
@@ -456,7 +503,7 @@ async fn answer(s: &Served, path: &str, head: bool) -> Response {
     let Some(id) = file_id(&s.folder, path) else {
         return plain(StatusCode::NOT_FOUND, "Not found.\n");
     };
-    let Ok(mut file) = crate::resolve(&s.sites.root, &id) else {
+    let Some(mut file) = s.sites.locate(&s.place, &id) else {
         return plain(StatusCode::NOT_FOUND, "Not found.\n");
     };
     let Ok(mut meta) = std::fs::symlink_metadata(&file) else {
@@ -617,7 +664,14 @@ mod tests {
         std::fs::create_dir_all(dir.join("Sites").join("empty")).unwrap();
         std::fs::write(dir.join("Sites").join("outside.txt"), "planted outside").unwrap();
         let st = test_box(&dir);
-        let token = "t".repeat(64);
+        // Naming a vault folder as a site takes Master, like opening the folder would: the
+        // Owner signs in and turns it on for this device.
+        st.people.set_password(crate::people::OWNER, "", "owner-password-1").unwrap();
+        let token = crate::wallet::tests::sign_in(&st, "owner", "owner-password-1").await;
+        let refused = call(&st, "POST", "/sites/save", &token, Some(json!({ "name": "x", "folder": "Sites/recipes" }))).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
+        let on = call(&st, "POST", "/master", &token, Some(json!({ "on": true, "password": "owner-password-1" }))).await;
+        assert_eq!(on.status, StatusCode::OK, "{}", on.text);
         let port = free_port();
 
         // People's own folders and shared spaces, a file, the whole vault: never a site.

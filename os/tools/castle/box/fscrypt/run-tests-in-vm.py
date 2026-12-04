@@ -9,6 +9,10 @@ with fscrypt, ext4 and loop devices built in starts it, runs the tests in memory
 the result on the serial line and switches off. It has no disk and no network.
 
     run-tests-in-vm.py --kernel /boot/vmlinuz-... --out /tmp/castle-fscrypt-vm [--run]
+                       [--castled <castled built for this machine>]
+
+With --castled the daemon itself comes along and test_castled_fscrypt.py runs too: the
+daemon with CASTLE_FSCRYPT set, driven over HTTP on the machine's own loopback address.
 
 Without --run it only builds initramfs.gz and prints the QEMU line to use. Ubuntu's
 `generic` kernel works as it is (take vmlinuz out of the linux-image package with
@@ -34,10 +38,13 @@ for kind, where in (("proc", "/proc"), ("sysfs", "/sys"), ("devtmpfs", "/dev"), 
     subprocess.run(["/usr/sbin/mount", "-t", kind, "none", where])
 os.environ.update(CASTLE_FSCRYPT_TEST_MOUNT="1", TMPDIR="/tmp", PATH="/usr/sbin:/usr/bin")
 print("kernel", os.uname().release, flush=True)
-done = subprocess.run([sys.executable, "-m", "unittest", "-v", "test_castle_fscrypt"], cwd="/castle", capture_output=True, text=True)
-print(done.stdout + done.stderr, flush=True)
-skipped = "skipped" in done.stderr
-print("CASTLE-FSCRYPT-VM-RESULT", "PASS" if done.returncode == 0 and not skipped else "FAIL", flush=True)
+suites = ["test_castle_fscrypt"] + (["test_castled_fscrypt"] if os.path.exists("/castle/castled") else [])
+failed = False
+for suite in suites:
+    done = subprocess.run([sys.executable, "-m", "unittest", "-v", suite], cwd="/castle", capture_output=True, text=True)
+    print(done.stdout + done.stderr, flush=True)
+    failed = failed or done.returncode != 0 or "skipped" in done.stderr
+print("CASTLE-FSCRYPT-VM-RESULT", "FAIL" if failed else "PASS", "(" + ", ".join(suites) + ")", flush=True)
 os.sync()
 ctypes.CDLL(None).reboot(0x4321FEDC)
 """
@@ -93,7 +100,7 @@ def libraries(binary):
     return found
 
 
-def build(out_dir):
+def build(out_dir, castled=None):
     python = os.path.realpath(sys.executable)
     stdlib = os.path.dirname(os.__file__)
     path = os.path.join(out_dir, "initramfs.gz")
@@ -133,6 +140,11 @@ def build(out_dir):
         for extra in glob.glob("/usr/lib/python3/dist-packages/_sysconfigdata*") + glob.glob(os.path.join(stdlib, "_sysconfigdata*")):
             cpio.file(os.path.realpath(extra), extra)
 
+        if castled:
+            cpio.file(castled, "castle/castled", 0o755)
+            cpio.file(os.path.join(HERE, "test_castled_fscrypt.py"), "castle/test_castled_fscrypt.py", 0o644)
+            binaries.append(castled)
+
         for binary in binaries:
             for library in libraries(binary):
                 cpio.file(library)
@@ -149,18 +161,19 @@ def main():
     parser.add_argument("--kernel", required=True, help="a vmlinuz with fscrypt, ext4 and loop built in")
     parser.add_argument("--out", required=True, help="a folder for initramfs.gz and the serial log")
     parser.add_argument("--run", action="store_true", help="start it with qemu-system-x86_64 here")
+    parser.add_argument("--castled", help="the daemon, built for this machine: runs test_castled_fscrypt.py too")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
-    image = build(args.out)
+    image = build(args.out, args.castled)
     log = os.path.join(args.out, "serial.log")
-    command = ["qemu-system-x86_64", "-m", "1536", "-display", "none", "-no-reboot", "-nic", "none", "-kernel", args.kernel, "-initrd", image, "-append", "console=ttyS0 panic=-1 quiet", "-serial", f"file:{log}"]
+    command = ["qemu-system-x86_64", "-m", "3072" if args.castled else "1536", "-display", "none", "-no-reboot", "-nic", "none", "-kernel", args.kernel, "-initrd", image, "-append", "console=ttyS0 panic=-1 quiet", "-serial", f"file:{log}"]
     print(f"built {image} ({os.path.getsize(image) >> 20} MiB)")
     if not args.run:
         print("start it with:\n  " + " ".join(command))
         return 0
     if os.path.exists("/dev/kvm"):
         command[1:1] = ["-accel", "kvm"]
-    subprocess.run(command, timeout=900)
+    subprocess.run(command, timeout=7200 if args.castled else 900)
     with open(log) as f:
         text = f.read()
     print(text)

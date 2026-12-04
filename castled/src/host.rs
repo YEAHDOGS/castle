@@ -164,6 +164,9 @@ pub struct Host {
     rules: Arc<Rules>,
     /// The favourites, by whole path.
     stars: Mutex<BTreeSet<String>>,
+    /// The box's storage layout, when it has one: every person's vault and the box's secrets
+    /// stay closed from here too (layout.rs, `closed`).
+    closed: Vec<PathBuf>,
 }
 
 /// A search looks through this many names at most; a drive with more is searched in part.
@@ -289,7 +292,13 @@ impl Host {
         let keep_out = crate::plain_path(&vault.join(crate::META_DIR));
         let stars = std::fs::read(keep_out.join(STARS_FILE)).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
         let people = crate::plain_path(&vault.join("People"));
-        Self { keep_out, people, vault: crate::plain_path(&vault), names: Arc::default(), rules, stars: Mutex::new(stars) }
+        Self { keep_out, people, vault: crate::plain_path(&vault), names: Arc::default(), rules, stars: Mutex::new(stars), closed: Vec::new() }
+    }
+
+    /// Keeps the private folders of the box's storage layout closed from this view as well.
+    pub fn with_layout(mut self, layout: Option<crate::layout::Layout>) -> Self {
+        self.closed = layout.map(|l| l.closed()).unwrap_or_default();
+        self
     }
 
     /// The vault's folder on this computer, so "../" from My Drive lands beside it.
@@ -327,6 +336,12 @@ impl Host {
         }
         if is_within(path, &self.people) || is_within(&Self::real(path), &self.people) {
             return Err(refused("People's own spaces open only from My Drive, by the person whose they are."));
+        }
+        if !self.closed.is_empty() {
+            let led = Self::real(path);
+            if self.closed.iter().any(|dir| is_within(path, dir) || is_within(&led, dir)) {
+                return Err(refused("People's vaults and the box's own secrets cannot be opened from here."));
+            }
         }
         Ok(())
     }

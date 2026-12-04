@@ -9,6 +9,8 @@
   import { shell } from '../lib/shell.svelte.js';
   import { pop, reducedMotion } from '../lib/motion.js';
   import PeopleList from './PeopleList.svelte';
+  import MasterSwitch from './MasterSwitch.svelte';
+  import { store } from '../lib/store.svelte.js';
 
   function close() {
     shell.userMenuOpen = false;
@@ -41,6 +43,12 @@
       <div class="p-2 pb-3">
         <PeopleList ondone={close} />
       </div>
+
+      {#if store.master?.may}
+        <div class="border-t border-hairline px-3 py-3">
+          <MasterSwitch />
+        </div>
+      {/if}
 
       {#if shell.isAdmin && shell.boxSource}
         <div class="border-t border-hairline px-3 py-3">

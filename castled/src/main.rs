@@ -33,6 +33,7 @@ mod docked;
 mod download;
 mod downloads;
 mod drives;
+mod fscrypt;
 mod global;
 mod homes;
 mod host;
@@ -40,8 +41,12 @@ mod inside;
 mod inventory;
 mod jobs;
 mod landing;
+mod layout;
 mod links;
 mod lookup;
+mod master;
+#[cfg(test)]
+mod master_tests;
 mod mcp;
 mod media_tags;
 mod network;
@@ -157,6 +162,14 @@ struct AppState {
     people: people::People,
     /// Shared spaces with chosen members, and share links (see spaces.rs).
     spaces: spaces::Spaces,
+    /// Who has Master turned on, on which device (see master.rs).
+    master: master::Master,
+    /// The kernel's file encryption under each person's space, on a box set up for it
+    /// (fscrypt.rs). Off everywhere else: nothing of it runs.
+    fscrypt: fscrypt::Keeper,
+    /// The box's storage layout (/castle, /var/lib/castle, /opt/castle), when it was started
+    /// with --layout (see layout.rs).
+    layout: Option<layout::Layout>,
     /// Download links: files and zips a browser saves by itself (see download.rs).
     downloads: download::Downloads,
     /// What changed in the watched folders, day by day (see changes.rs).
@@ -240,6 +253,8 @@ impl AppState {
         self.theater.end_links_of(session);
         self.downloads.end_links_of(session);
         self.relays.close_owner(session);
+        // A session ended: whoever has no device signed in any more has their folder closed.
+        self.fscrypt.settle(|| self.sessions.space_holders());
     }
 }
 
@@ -673,7 +688,7 @@ async fn find_text(State(st): State<Shared>, Extension(who): Extension<Who>, Que
         return Err(ApiError::bad("give a word of two letters or more"));
     }
     if !may_open(&who, &q.path) {
-        return Err(ApiError(StatusCode::FORBIDDEN, NOT_YOURS.into()));
+        return Err(ApiError(StatusCode::FORBIDDEN, not_open_reason(&q.path).into()));
     }
     let answer = tokio::task::spawn_blocking(move || -> ApiResult<inside::Answer> {
         let mut nodes = Vec::new();
@@ -721,9 +736,10 @@ async fn mkdir(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b)
     if !valid_name(&b.name) {
         return Err(ApiError::bad("invalid name"));
     }
-    // A folder made at the top or in People would be the admins' or someone's own space.
-    if (b.parent.is_empty() || b.parent == PEOPLE_DIR) && !who.admin {
-        return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
+    // A folder made at the top or in People would be administrative storage or someone's
+    // own space.
+    if (b.parent.is_empty() || b.parent == PEOPLE_DIR) && !who.master {
+        return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
     }
     if b.parent == SPACES_DIR {
         return Err(ApiError(StatusCode::FORBIDDEN, "a shared space is made from Settings > People, with its members".into()));
@@ -839,7 +855,7 @@ async fn restore(State(st): State<Shared>, Extension(who): Extension<Who>, Json(
     let mut parent = parent_of(&record.path).to_string();
     if !resolve_for(&st, &who, &parent)?.is_dir() {
         // Its folder is gone: back to the top of the person's own space, or the vault's.
-        parent = if who.admin { String::new() } else { format!("{PEOPLE_DIR}/{}", who.person) };
+        parent = if who.master { String::new() } else { format!("{PEOPLE_DIR}/{}", who.person) };
     }
     let dir = resolve_for(&st, &who, &parent)?;
     st.rules.may_add(&dir)?;
@@ -946,8 +962,8 @@ async fn upload(
     if !valid_name(&q.name) {
         return Err(ApiError::bad("invalid name"));
     }
-    if (q.parent.is_empty() || q.parent == PEOPLE_DIR) && !who.admin {
-        return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
+    if (q.parent.is_empty() || q.parent == PEOPLE_DIR) && !who.master {
+        return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
     }
     let dir = resolve_for(&st, &who, &q.parent)?;
     if !dir.is_dir() {
@@ -1124,8 +1140,8 @@ const UNSEAL_ASK: &str = "this copy leaves your private space: it will not be en
 /// (a share link cannot carry the key), so it is done only with `unseal`, once the person
 /// has said yes. Without it the box answers 409 with `"unseal": true` and copies nothing.
 async fn copy_items(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<CopyBody>) -> ApiResult<Response> {
-    if (b.target.is_empty() || b.target == PEOPLE_DIR) && !who.admin {
-        return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
+    if (b.target.is_empty() || b.target == PEOPLE_DIR) && !who.master {
+        return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
     }
     let target = resolve_for(&st, &who, &b.target)?;
     if !target.is_dir() {
@@ -1178,8 +1194,12 @@ const CONVERTED_FOLDER: &str = "Converted";
 /// Converts a video into a kept copy that plays in the app and everywhere: only ever on
 /// command, never while playing. The original is never touched.
 async fn convert_start(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<ConvertBody>) -> ApiResult<Json<jobs::JobView>> {
-    if !b.host.is_empty() && !who.admin {
-        return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
+    if !b.host.is_empty() && !who.master {
+        return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
+    }
+    // Whether the file may be opened is answered before anything else is looked at.
+    if b.host.is_empty() && !may_open(&who, &b.id) {
+        return Err(ApiError(StatusCode::FORBIDDEN, not_open_reason(&b.id).into()));
     }
     let height = match b.quality.as_str() {
         "" | "original" => None,
@@ -1215,8 +1235,8 @@ async fn convert_start(State(st): State<Shared>, Extension(who): Extension<Who>,
         let dir = match beside.filter(|_| may_add_beside) {
             Some(dir) => dir,
             None => {
-                // An admin's copies go to the vault's Converted folder, a member's to their own.
-                let dir = if who.admin { st2.root.join(CONVERTED_FOLDER) } else { st2.root.join(PEOPLE_DIR).join(&who.person).join(CONVERTED_FOLDER) };
+                // With Master on copies go to the vault's Converted folder, otherwise to the person's own.
+                let dir = if who.master { st2.root.join(CONVERTED_FOLDER) } else { st2.root.join(PEOPLE_DIR).join(&who.person).join(CONVERTED_FOLDER) };
                 std::fs::create_dir_all(&dir).map_err(|_| ApiError(StatusCode::CONFLICT, "the Converted folder could not be made".into()))?;
                 dir
             }
@@ -1386,8 +1406,8 @@ struct DownloadBody {
 /// any folder. The link carries no token and works for a few minutes, while the session
 /// that asked for it is signed in.
 async fn download_link(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Json(b): Json<DownloadBody>) -> ApiResult<Json<serde_json::Value>> {
-    if !b.host.is_empty() && !who.admin {
-        return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
+    if !b.host.is_empty() && !who.master {
+        return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
     }
     let count = b.ids.len() + b.host.len();
     if count == 0 || count > MAX_DOWNLOAD_ITEMS {
@@ -1875,7 +1895,10 @@ async fn theater_overview(State(st): State<Shared>) -> ApiResult<Json<theater::O
 
 /// A folder on this computer becomes a library, then is walked straight away. Reading any
 /// folder is the same power as Storage's "../", so it is allowed exactly when that is.
-async fn theater_library_add(State(st): State<Shared>, Json(b): Json<LibraryAddBody>) -> ApiResult<Json<theater::Library>> {
+async fn theater_library_add(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<LibraryAddBody>) -> ApiResult<Json<theater::Library>> {
+    if !who.master {
+        return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
+    }
     let path = host_call(st.clone(), move |_, host| {
         let path = host::parse(&b.path)?;
         host.stat(&path)?;
@@ -3431,6 +3454,31 @@ async fn storage_place(State(st): State<Shared>, Json(b): Json<IdBody>) -> ApiRe
     Ok(Json(serde_json::json!({ "restarting": true, "vault": vault.display().to_string() })))
 }
 
+/// The storage layout (layout.rs): whether this box has one, where it is, and which of its
+/// folders are missing or have something in their way. It only looks.
+async fn storage_layout(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    let st2 = st.clone();
+    tokio::task::spawn_blocking(move || {
+        let Some(layout) = &st2.layout else { return serde_json::json!({ "configured": false }) };
+        let people: Vec<String> = st2.people.list().into_iter().map(|p| p.id).collect();
+        let report = layout.provision(&people, true);
+        let text = |p: &Path| disk_text(p);
+        serde_json::json!({
+            "configured": true,
+            "castle": text(&layout.castle),
+            "var": text(&layout.var),
+            "opt": text(&layout.opt),
+            "there": report.there.len(),
+            "missing": report.made.iter().map(|p| text(p)).collect::<Vec<_>>(),
+            "problems": report.problems.iter().map(|(p, why)| serde_json::json!({ "path": text(p), "why": why })).collect::<Vec<_>>(),
+            "sitesInPublicFolder": st2.sites.public_only(),
+        })
+    })
+    .await
+    .map(Json)
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))
+}
+
 async fn box_info(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
     let state = st.clone();
     let links = tokio::task::spawn_blocking(move || state.network.links())
@@ -3726,7 +3774,7 @@ async fn transfers_verify(State(st): State<Shared>) -> ApiResult<Json<transfers:
 
 async fn downloads_overview(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiResult<Json<downloads::Overview>> {
     run_blocking(st, move |st| {
-        let mut overview = st.downloader.overview();
+        let mut overview = st.downloader.overview(&who.person);
         // Where this person's downloads go unless they choose: their own open Downloads folder.
         overview.default_dest = homes::downloads(&who.person, &people_drives(st)).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
         Ok(overview)
@@ -3736,15 +3784,15 @@ async fn downloads_overview(State(st): State<Shared>, Extension(who): Extension<
 
 /// `/downloads/stream`: every download's state as it changes (at most twice a second),
 /// for the app's live list, with a ping every STREAM_PING.
-async fn downloads_stream(State(st): State<Shared>) -> Response {
+async fn downloads_stream(State(st): State<Shared>, Extension(who): Extension<Who>) -> Response {
     use std::time::Duration;
     let changed = st.downloader.subscribe();
     let (_, stopping) = st.global.subscribe();
-    let first = sse("downloads", &serde_json::to_value(st.downloader.overview()).unwrap_or_default());
-    let state = (Some(first), changed, stopping, st.clone());
-    let stream = futures_util::stream::unfold(state, |(first, mut changed, mut stopping, st)| async move {
+    let first = sse("downloads", &serde_json::to_value(st.downloader.overview(&who.person)).unwrap_or_default());
+    let state = (Some(first), changed, stopping, st.clone(), who.person);
+    let stream = futures_util::stream::unfold(state, |(first, mut changed, mut stopping, st, person)| async move {
         if let Some(chunk) = first {
-            return Some((chunk, (None, changed, stopping, st)));
+            return Some((chunk, (None, changed, stopping, st, person)));
         }
         enum Got {
             Changed,
@@ -3759,15 +3807,16 @@ async fn downloads_stream(State(st): State<Shared>) -> Response {
         };
         match got {
             Got::End => None,
-            Got::Ping => Some((sse("ping", &serde_json::json!({})), (None, changed, stopping, st))),
+            Got::Ping => Some((sse("ping", &serde_json::json!({})), (None, changed, stopping, st, person))),
             Got::Changed => {
                 // Several changes close together go out as one.
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 changed.borrow_and_update();
                 let st2 = st.clone();
-                let overview = tokio::task::spawn_blocking(move || st2.downloader.overview()).await.ok();
+                let requester = person.clone();
+                let overview = tokio::task::spawn_blocking(move || st2.downloader.overview(&requester)).await.ok();
                 let chunk = sse("downloads", &overview.map(|o| serde_json::to_value(o).unwrap_or_default()).unwrap_or_default());
-                Some((chunk, (None, changed, stopping, st)))
+                Some((chunk, (None, changed, stopping, st, person)))
             }
         }
     })
@@ -3802,10 +3851,29 @@ async fn downloads_check(State(st): State<Shared>, Json(b): Json<CheckBody>) -> 
     run_blocking(st, move |st| Ok(st.downloader.check(&b.url, b.route))).await
 }
 
+fn personal_download_destination(st: &AppState, person: &str, path: &Path) -> bool {
+    people_drives(st).iter().any(|drive| {
+        let expected = drive.join(homes::PEOPLE).join(person).join(homes::DOWNLOADS);
+        if path != expected {
+            return false;
+        }
+        let Ok(base) = drive.canonicalize() else { return false };
+        let trusted = base.join(homes::PEOPLE).join(person).join(homes::DOWNLOADS);
+        expected.canonicalize().is_ok_and(|actual| actual == trusted)
+    })
+}
+
 async fn downloads_start(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Json(mut ask): Json<downloads::Ask>) -> ApiResult<Json<downloads::Job>> {
     // The folder must take new files, by its type (sealed, add only, open).
     let wanted = ask.dest.clone();
-    let dir = host_call(st.clone(), move |_, host| host.folder_for_new(&host::parse(&wanted)?, "download")).await?;
+    let person = who.person.clone();
+    let dir = host_call(st.clone(), move |st, host| {
+        let path = host::parse(&wanted)?;
+        if !who.master && !personal_download_destination(st, &person, &path) {
+            return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
+        }
+        host.folder_for_new(&path, "download")
+    }).await?;
     ask.dest = dir.to_string_lossy().to_string();
     let person = who.person.clone();
     run_blocking(st, move |st| {
@@ -3825,8 +3893,15 @@ struct ActBody {
     to: String,
 }
 
-async fn downloads_act(State(st): State<Shared>, Json(b): Json<ActBody>) -> ApiResult<Json<serde_json::Value>> {
-    run_blocking(st, move |st| st.downloader.act(&b.job, &b.item, &b.action, &b.to).map(|()| serde_json::json!({ "ok": true }))).await
+async fn downloads_act(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<ActBody>) -> ApiResult<Json<serde_json::Value>> {
+    tokio::task::spawn_blocking(move || {
+        let job = st.downloader.overview(&who.person).jobs.into_iter().find(|job| job.id == b.job).ok_or_else(ApiError::not_found)?;
+        if !who.master && !personal_download_destination(&st, &who.person, Path::new(&job.dest)) {
+            return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
+        }
+        st.downloader.act(&b.job, &b.item, &b.action, &b.to).map_err(|message| ApiError::bad(&message))?;
+        Ok(Json(serde_json::json!({ "ok": true })))
+    }).await.map_err(|_| ApiError::bad("download worker stopped"))?
 }
 
 #[derive(Deserialize)]
@@ -4137,6 +4212,13 @@ struct Who {
     first: bool,
     /// The shared spaces they are in (spaces.rs).
     spaces: Vec<String>,
+    /// Master is on for this request (master.rs): the person may, and this device turned it
+    /// on. Without it everyone, the Owner included, has only what is theirs and what was
+    /// shared with them.
+    master: bool,
+    /// Why their private space stays shut for this call, on a box that keeps it under the
+    /// kernel's file encryption and could not open that (fscrypt.rs). None everywhere else.
+    shut: Option<String>,
 }
 
 const LOCKED: &str = "your private space is locked: sign in on this device with your name and password to open it";
@@ -4154,7 +4236,10 @@ fn space_key_for(who: &Who, id: &str) -> ApiResult<Option<space::Key>> {
         return Err(ApiError(StatusCode::FORBIDDEN, "choose your own password first: that is what locks your private space".into()));
     }
     match parts.next() {
-        Some(person) if person.eq_ignore_ascii_case(&who.person) && who.sealed => who.space.map(Some).ok_or_else(|| ApiError(StatusCode::FORBIDDEN, LOCKED.into())),
+        Some(person) if person.eq_ignore_ascii_case(&who.person) && who.sealed => match &who.shut {
+            Some(why) => Err(ApiError(StatusCode::FORBIDDEN, why.clone())),
+            None => who.space.map(Some).ok_or_else(|| ApiError(StatusCode::FORBIDDEN, LOCKED.into())),
+        },
         _ => Ok(None),
     }
 }
@@ -4172,10 +4257,13 @@ const SHARED_DIR: &str = "Shared";
 const SPACES_DIR: &str = "Spaces";
 const NOT_YOURS: &str = "that is someone else's private space";
 const ADMINS_ONLY: &str = "only an admin can do that";
+/// Said for anything in the box's administrative storage while Master is off.
+const MASTER_OFF: &str = "Master is off: this is the box's administrative storage. Turn Master on for this device first (the Owner, or someone the Owner allowed).";
 
 /// Whether `who` may open the vault item `id` (or look inside it). A person's own folder
-/// is theirs alone: no one else opens it, an admin included. Shared is everyone's. The
-/// rest of the vault belongs to the admins. The vault's top and the People folder itself
+/// is theirs alone: no one else opens it, an admin included, Master or not. Shared is
+/// everyone's. The rest of the vault is administrative storage: it opens only with Master on
+/// (master.rs), for the Owner like anyone else. The vault's top and the People folder itself
 /// may be listed by anyone; what is listed is filtered (`may_see`).
 fn may_open(who: &Who, id: &str) -> bool {
     let mut parts = id.split('/');
@@ -4186,16 +4274,17 @@ fn may_open(who: &Who, id: &str) -> bool {
         (SHARED_DIR, _) => true,
         (SPACES_DIR, None) => true,
         (SPACES_DIR, Some(space)) => who.spaces.iter().any(|s| s.eq_ignore_ascii_case(space)),
-        _ => who.admin,
+        _ => who.master,
     }
 }
 
-/// Whether `who` sees `id` listed at all: other people's folders show (and refuse to
-/// open); at the top a member sees only People and Shared.
+/// Whether `who` sees `id` listed at all. At the top, without Master, only People, Shared
+/// and Spaces show. In People a person sees their own folder; with Master on the others'
+/// folders are listed too (and still refuse to open).
 fn may_see(who: &Who, id: &str) -> bool {
     match id.split_once('/') {
-        None => who.admin || id == PEOPLE_DIR || id == SHARED_DIR || id == SPACES_DIR,
-        Some((PEOPLE_DIR, rest)) if !rest.contains('/') => true,
+        None => who.master || id == PEOPLE_DIR || id == SHARED_DIR || id == SPACES_DIR,
+        Some((PEOPLE_DIR, rest)) if !rest.contains('/') => who.master || rest.eq_ignore_ascii_case(&who.person),
         _ => may_open(who, id),
     }
 }
@@ -4203,21 +4292,45 @@ fn may_see(who: &Who, id: &str) -> bool {
 /// A vault item's path, if `who` may open it.
 fn resolve_for(st: &AppState, who: &Who, id: &str) -> ApiResult<PathBuf> {
     if !may_open(who, id) {
-        return Err(ApiError(StatusCode::FORBIDDEN, NOT_YOURS.into()));
+        return Err(ApiError(StatusCode::FORBIDDEN, not_open_reason(id).into()));
     }
     resolve(&st.root, id)
+}
+
+/// Why an item the asker may not open is closed: someone's own space, or administrative
+/// storage with Master off.
+fn not_open_reason(id: &str) -> &'static str {
+    match id.split('/').next() {
+        Some(PEOPLE_DIR) | Some(SPACES_DIR) => NOT_YOURS,
+        _ => MASTER_OFF,
+    }
+}
+
+/// Calls that reach administrative storage whatever they are given: the computer's drives
+/// and folders, the cloud bucket, and where the vault lives. Each needs Master on, from
+/// anyone, and with it on anyone who may have Master may make them (master.rs).
+const MASTER_CALLS: [&str; 21] = [
+    "/host/drives", "/host/list", "/host/stat", "/host/search", "/host/find/text", "/host/file", "/host/play", "/host/thumb", "/host/rules",
+    "/host/star", "/host/copy", "/host/mkdir", "/host/rename", "/host/move", "/host/trash", "/host/delete", "/host/upload", "/host/speedtest",
+    "/storage/places", "/storage/place", "/storage/layout",
+];
+
+fn is_master_call(path: &str) -> bool {
+    MASTER_CALLS.contains(&path) || path == "/bucket" || path.starts_with("/bucket/")
 }
 
 /// Calls a member may make: their own files, their account, their downloads and copies,
 /// their calendar.
 /// Everything else (this computer's drives, the bucket, Security, settings, the other
 /// sections) is an admin's.
-const MEMBER_CALLS: [&str; 48] = [
+const MEMBER_CALLS: [&str; 49] = [
     "/list", "/tree", "/find/text", "/stat", "/stats", "/file", "/thumb", "/play", "/mkdir", "/rename", "/move", "/star", "/rules", "/copy",
     "/jobs", "/jobs/stop", "/trash", "/restore", "/delete", "/upload", "/download", "/convert", "/link/down", "/link/up",
     // Their own uploads and downloads, and whether the owner sees them (transfers.rs).
     "/transfers", "/transfers/private",
     "/session", "/session/end", "/people", "/people/password", "/people/rename", "/hello",
+    // Turning Master on or off for this device: the box checks that the person may (master.rs).
+    "/master",
     "/spaces", "/spaces/add", "/spaces/members", "/spaces/remove", "/share", "/shares", "/share/end",
     // A member's calendar is their own: the box picks it from who is signed in (calendar_person).
     "/calendar", "/calendar/events", "/calendar/upcoming", "/calendar/save", "/calendar/delete", "/calendar/skip",
@@ -4409,7 +4522,9 @@ async fn share_end(State(st): State<Shared>, Extension(who): Extension<Who>, Jso
 async fn share_open(State(st): State<Shared>, UrlPath(token): UrlPath<String>, headers: HeaderMap) -> ApiResult<Response> {
     let (id, maker) = st.spaces.opens(&token).ok_or_else(ApiError::not_found)?;
     let person = st.people.get(&maker).ok_or_else(ApiError::not_found)?;
-    let who = Who { admin: person.is_admin(), sealed: person.sealed, first: false, space: None, spaces: st.spaces.of(&maker).into_iter().map(|s| s.id).collect(), person: person.id };
+    // A link into administrative storage was made with Master on; it keeps working only
+    // while its maker may still have Master, whichever device they are on now.
+    let who = Who { admin: person.is_admin(), sealed: person.sealed, first: false, space: None, spaces: st.spaces.of(&maker).into_iter().map(|s| s.id).collect(), master: person.master, shut: None, person: person.id };
     if !may_open(&who, &id) || in_sealed_space(&who, &id) {
         return Err(ApiError::not_found());
     }
@@ -4428,7 +4543,127 @@ async fn share_open(State(st): State<Shared>, UrlPath(token): UrlPath<String>, h
 /// Who is asking, and everyone on the box (names and roles only).
 async fn people_list(State(st): State<Shared>, Extension(who): Extension<Who>) -> Json<serde_json::Value> {
     // "unlocked": this device can open the person's encrypted space.
-    Json(serde_json::json!({ "me": st.people.get(&who.person), "unlocked": who.space.is_some(), "people": st.people.list() }))
+    // Who may have Master is for the Owner to see, and for each person about themselves.
+    let mut people = st.people.list();
+    if who.person != people::OWNER {
+        for p in people.iter_mut().filter(|p| p.id != who.person) {
+            p.master = false;
+        }
+    }
+    Json(serde_json::json!({ "me": st.people.get(&who.person), "unlocked": who.space.is_some(), "people": people }))
+}
+
+// ---------------------------------------------------------------------------------------
+// Master: administrative storage, off until asked for (see master.rs)
+// ---------------------------------------------------------------------------------------
+
+/// Turns Master off on every device of a person, and ends the play and download links those
+/// devices asked for while it was on: nothing opened with Master outlives it.
+fn end_master_of(st: &AppState, person: &str) {
+    for session in st.master.disable_person(person) {
+        st.theater.end_links_of(&session);
+        st.downloads.end_links_of(&session);
+    }
+}
+
+/// What a device is told about Master: whether its person may, whether it is on here, when
+/// it turns itself off, and whether turning it on takes their password.
+fn master_view(st: &AppState, caller: &Caller, who: &Who) -> serde_json::Value {
+    let person = st.people.get(&who.person);
+    let may = person.as_ref().is_some_and(|p| p.master);
+    let until = if may { st.master.until(caller.session(), &who.person) } else { None };
+    serde_json::json!({
+        "may": may,
+        "on": who.master,
+        "until": until,
+        "needsPassword": person.is_some_and(|p| p.has_password),
+    })
+}
+
+#[derive(Deserialize)]
+struct MasterBody {
+    on: bool,
+    #[serde(default)]
+    password: String,
+}
+
+/// Turns Master on or off for the asking device. On: the person must be one who may (the
+/// Owner, or someone the Owner allowed), on a signed-in device, and gives their own password
+/// again. An Owner who has no password yet can turn it on only at a box that listens on its
+/// own computer alone. Off needs nothing, and always works.
+async fn master_switch(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Json(b): Json<MasterBody>) -> ApiResult<Json<serde_json::Value>> {
+    let Caller::Session(session) = caller.clone() else {
+        return Err(ApiError::bad("the box token has no device to switch: send X-Castle-Master: on with each call that needs it"));
+    };
+    if !b.on {
+        if st.master.disable(&session) {
+            st.theater.end_links_of(&session);
+            st.downloads.end_links_of(&session);
+            st.security.record("master.off", &format!("200 by={}", who.person));
+        }
+        let who = Who { master: false, ..who };
+        return Ok(Json(master_view(&st, &caller, &who)));
+    }
+    let person = st.people.get(&who.person).ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()))?;
+    if !person.master {
+        st.security.note_denied("/master");
+        return Err(ApiError(StatusCode::FORBIDDEN, "Master is the Owner's, and theirs to allow: ask the Owner to allow it for your account".into()));
+    }
+    if person.has_password {
+        let st2 = st.clone();
+        let id = person.id.clone();
+        let checked = tokio::task::spawn_blocking(move || st2.people.sign_in(&id, &b.password))
+            .await
+            .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
+        match checked {
+            Ok(_) => {}
+            Err(people::SignInError::Wait(wait)) => {
+                st.security.note_denied("/master");
+                return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, format!("too many wrong passwords: try again in {} min", wait.as_secs().div_ceil(60))));
+            }
+            Err(people::SignInError::Wrong) => {
+                st.security.note_denied("/master");
+                return Err(ApiError(StatusCode::UNAUTHORIZED, "that is not your password".into()));
+            }
+        }
+    } else if !st.loopback {
+        return Err(ApiError(StatusCode::FORBIDDEN, "set a password first: Master is turned on with it".into()));
+    }
+    // The grant is read again after the password was checked: it may have been taken back meanwhile.
+    if !st.people.get(&person.id).is_some_and(|p| p.master) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "Master is the Owner's, and theirs to allow: ask the Owner to allow it for your account".into()));
+    }
+    st.master.enable(&session, &person.id);
+    let device = device_of(&st, &caller);
+    st.security.record("master.on", &format!("200 by={}", person.id));
+    st.global.note("master.on", &format!("{} turned Master on, on {}.", person.id, if device.is_empty() { "a device" } else { device.as_str() }));
+    let who = Who { master: true, ..who };
+    Ok(Json(master_view(&st, &caller, &who)))
+}
+
+#[derive(Deserialize)]
+struct MasterGrantBody {
+    id: String,
+    on: bool,
+}
+
+/// The Owner lets a named person have Master, or takes it back. Nobody else can, whatever
+/// their role or their own Master: a grant cannot be passed on, and nobody gives it to
+/// themselves. Taking it back turns Master off on every device of that person at once.
+async fn people_master(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<MasterGrantBody>) -> ApiResult<Json<people::Person>> {
+    if who.person != people::OWNER {
+        st.security.note_denied("/people/master");
+        return Err(ApiError(StatusCode::FORBIDDEN, "only the Owner says who may have Master".into()));
+    }
+    security_call(st, move |st| {
+        let person = st.people.set_master(&b.id, b.on)?;
+        if !b.on {
+            end_master_of(st, &person.id);
+        }
+        st.global.note(if b.on { "master.grant" } else { "master.revoke" }, &format!("The Owner {} Master for {}.", if b.on { "allowed" } else { "took back" }, person.id));
+        Ok(person)
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -4450,6 +4685,12 @@ async fn people_add(State(st): State<Shared>, Extension(who): Extension<Who>, Js
         std::fs::create_dir_all(st.root.join(PEOPLE_DIR).join(&person.id)).map_err(|_| "their folder could not be made".to_string())?;
         // Their open folder on the owner's chosen drives, ready before they first sign in.
         homes::ensure(&person.id, &people_drives(st));
+        // Their vault in the storage layout, when the box has one (layout.rs).
+        if let Some(layout) = &st.layout {
+            for (path, why) in layout.provision_person(&person.id).problems {
+                eprintln!("[castled] storage layout: {} {why}", path.display());
+            }
+        }
         Ok(serde_json::json!({ "person": person }))
     })
     .await
@@ -4468,7 +4709,9 @@ async fn people_password(State(st): State<Shared>, Extension(who): Extension<Who
     security_call(st, move |st| {
         // A first own password makes their encrypted space: its recovery key is in this answer
         // and nowhere else, ever. It is theirs to write down.
-        let recovery = st.people.set_password(&who.person, &b.old, &b.new)?;
+        let recovery = fscrypt::set_password(&st.fscrypt, &st.people, &who.person, &b.old, &b.new)?;
+        // Master was turned on with the old password: it is asked for again with the new one.
+        end_master_of(st, &who.person);
         Ok(serde_json::json!({ "ok": true, "recovery": recovery }))
     })
     .await
@@ -4496,6 +4739,7 @@ async fn people_remove(State(st): State<Shared>, Extension(who): Extension<Who>,
     }
     let _ = security_call(st, move |st| {
         st.people.remove(&b.id)?;
+        end_master_of(st, &b.id);
         st.spaces.unshare_all_of(&b.id);
         for gone in st.sessions.end_person(&b.id)? {
             st.end_links_of(&gone);
@@ -4526,12 +4770,13 @@ async fn session_start(State(st): State<Shared>, Extension(caller): Extension<Ca
 }
 
 /// The session the asking device is using; the app asks to make sure it is still signed in.
-async fn session_get(State(st): State<Shared>, Extension(caller): Extension<Caller>) -> ApiResult<Json<serde_json::Value>> {
+async fn session_get(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>) -> ApiResult<Json<serde_json::Value>> {
+    let master = master_view(&st, &caller, &who);
     match caller {
-        Caller::Owner => Ok(Json(serde_json::json!({ "owner": true }))),
+        Caller::Owner => Ok(Json(serde_json::json!({ "owner": true, "master": master }))),
         Caller::Session(id) => {
             let view = st.sessions.get(&id).ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()))?;
-            Ok(Json(serde_json::json!({ "owner": false, "session": view })))
+            Ok(Json(serde_json::json!({ "owner": false, "session": view, "master": master })))
         }
     }
 }
@@ -4542,6 +4787,7 @@ async fn session_end(State(st): State<Shared>, Extension(caller): Extension<Call
     if let Caller::Session(id) = caller {
         let _ = security_call(st, move |st| {
             st.sessions.end(&id)?;
+            st.master.disable(&id);
             st.end_links_of(&id);
             Ok(())
         })
@@ -4577,6 +4823,7 @@ async fn sessions_end(State(st): State<Shared>, Extension(caller): Extension<Cal
             Vec::new()
         };
         for id in &gone {
+            st.master.disable(id);
             st.end_links_of(id);
         }
         Ok(serde_json::json!({ "ended": gone.len() }))
@@ -4616,7 +4863,12 @@ async fn sites_list(State(st): State<Shared>) -> ApiResult<Json<serde_json::Valu
 }
 
 /// Adds or changes a site, then starts it (or stops it, when it is off).
-async fn sites_save(State(st): State<Shared>, Json(b): Json<sites::SaveBody>) -> ApiResult<Json<sites::SiteView>> {
+async fn sites_save(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<sites::SaveBody>) -> ApiResult<Json<sites::SiteView>> {
+    // A folder site publishes files from the vault: naming the folder takes Master, like
+    // opening it would.
+    if b.app.is_none() && !who.master {
+        return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
+    }
     let site = sites_call(st.clone(), move |st| st.sites.save(b)).await?;
     st.sites.restart(&site.id).await;
     let site = st.sites.site(&site.id).ok_or_else(ApiError::not_found)?;
@@ -4829,14 +5081,29 @@ fn recorded_for(path: &str, admin: bool, query: Option<&str>, body: &[u8]) -> St
 }
 
 /// The person behind a caller: the owner for the box token, a session's person otherwise.
-fn who_of(st: &AppState, caller: &Caller, space: Option<space::Key>) -> Option<Who> {
+///
+/// `asked` is whether a box-token call asked for Master with its header; a session's Master
+/// is the switch that session turned on. Either way the person must be one who may have it,
+/// read from the people file now, so a grant taken back closes it on the very next call.
+fn who_of(st: &AppState, caller: &Caller, space: Option<space::Key>, asked: bool) -> Option<Who> {
     let id = match caller {
         Caller::Owner => people::OWNER.to_string(),
         Caller::Session(session) => st.sessions.get(session)?.person,
     };
     let person = st.people.get(&id)?;
     let spaces = st.spaces.of(&person.id).into_iter().map(|s| s.id).collect();
-    Some(Who { admin: person.is_admin(), sealed: person.sealed, first: person.first_password, space, spaces, person: person.id })
+    let master = person.master
+        && match caller {
+            Caller::Owner => asked,
+            Caller::Session(session) => st.master.until(session, &person.id).is_some(),
+        };
+    // Their folder's key goes into the kernel with the first call of a device that carries
+    // what opens their space, and stays while one is signed in (fscrypt.rs).
+    let shut = match (caller, &space) {
+        (Caller::Session(session), Some(key)) => st.fscrypt.hold(&person.id, key, || st.sessions.alive_id(session)).err(),
+        _ => None,
+    };
+    Some(Who { admin: person.is_admin(), sealed: person.sealed, first: person.first_password, space, spaces, master, shut, person: person.id })
 }
 
 /// What the box says to a device whose session has ended, or that never had one.
@@ -4895,7 +5162,8 @@ async fn checked_call(st: Shared, mut req: Request, next: Next) -> Response {
         st.security.note_denied(&path);
         return ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()).into_response();
     };
-    let Some(who) = who_of(&st, &caller, space_key) else {
+    let asked = req.headers().get(master::HEADER).and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("on"));
+    let Some(who) = who_of(&st, &caller, space_key, asked) else {
         // The account behind the session is gone.
         return ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()).into_response();
     };
@@ -4903,7 +5171,13 @@ async fn checked_call(st: Shared, mut req: Request, next: Next) -> Response {
         let device = st.sessions.get(caller.session()).map(|s| s.device).unwrap_or_default();
         note.set(if matches!(caller, Caller::Owner) { "token" } else { "session" }, caller.session(), &device, &who.person, !who.admin);
     }
-    if !who.admin && !member_may_call(&path) {
+    // Administrative storage: Master on, whoever asks. Everything else: an admin, or a call
+    // a member may make.
+    if is_master_call(&path) {
+        if !who.master {
+            return ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()).into_response();
+        }
+    } else if !who.admin && !member_may_call(&path) {
         return ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()).into_response();
     }
     let by = if who.person == people::OWNER { String::new() } else { format!(" by={}", who.person) };
@@ -5072,12 +5346,16 @@ struct Config {
     state: Option<PathBuf>,
     /// The file that gives folders their types (see rules.rs).
     folder_types: Option<PathBuf>,
+    /// The top of the storage layout (/castle) and of what the box keeps for itself
+    /// (/var/lib/castle); see layout.rs. Without --layout nothing of it is made or used.
+    layout: Option<PathBuf>,
+    var: Option<PathBuf>,
 }
 
 fn usage() -> ! {
     eprintln!(
         "castled -- the Castle box daemon\n\n\
-         usage: castled [--data DIR] [--bind ADDR:PORT] [--web DIR] [--clonewars DIR] [--arcade DIR] [--host-files]\n                [--steam-cache ADDR:PORT] [--steam-cache-dir DIR] [--dns ADDR:PORT]\n                [--places DIR --state DIR] [--folder-types FILE]\n       castled owner-password [the same --data, --bind, --places, --state]: the Owner's first password,\n                one line on stdin, set at the box without the token in hand\n\n\
+         usage: castled [--data DIR] [--bind ADDR:PORT] [--web DIR] [--clonewars DIR] [--arcade DIR] [--host-files]\n                [--steam-cache ADDR:PORT] [--steam-cache-dir DIR] [--dns ADDR:PORT]\n                [--places DIR --state DIR] [--folder-types FILE] [--layout DIR [--var DIR]]\n       castled layout [--castle DIR] [--var DIR] [--opt DIR] [--data VAULT] [--person ID]... [--check]: makes the\n                storage layout's folders (or with --check says what is missing); never moves or deletes\n       castled owner-password [the same --data, --bind, --places, --state]: the Owner's first password,\n                one line on stdin, set at the box without the token in hand\n\n\
          --data  the vault directory            (default {DEFAULT_DATA_DIR}, or CASTLE_DATA_DIR)\n\
          --bind  address to listen on           (default {DEFAULT_BIND}, or CASTLE_BIND)\n\
          --web   built Castle app to serve at / (optional, or CASTLE_WEB_DIR)
@@ -5090,7 +5368,9 @@ fn usage() -> ! {
          --places           a folder whose subfolders the vault may be moved to from the app (or CASTLE_PLACES)
          --state            a folder outside the vault where that choice is kept (or CASTLE_STATE_DIR)
          --names            other names the box answers to, comma separated: the address a tunnel publishes it at (or CASTLE_NAMES)
-         --folder-types     a file saying which folders are sealed, add only or open; without it all are open (or CASTLE_FOLDER_TYPES)"
+         --folder-types     a file saying which folders are sealed, add only or open; without it all are open (or CASTLE_FOLDER_TYPES)
+         --layout           the top of the storage layout, e.g. /castle: its folders are made, sites live in its sites folder (or CASTLE_LAYOUT_ROOT)
+         --var              what the box keeps for itself in that layout (default /var/lib/castle, or CASTLE_VAR_DIR)"
     );
     std::process::exit(2)
 }
@@ -5125,6 +5405,8 @@ fn config(args: impl Iterator<Item = String>) -> Config {
         places: std::env::var("CASTLE_PLACES").ok().map(PathBuf::from),
         state: std::env::var("CASTLE_STATE_DIR").ok().map(PathBuf::from),
         folder_types: std::env::var("CASTLE_FOLDER_TYPES").ok().map(PathBuf::from),
+        layout: std::env::var("CASTLE_LAYOUT_ROOT").ok().filter(|v| !v.is_empty()).map(PathBuf::from),
+        var: std::env::var("CASTLE_VAR_DIR").ok().filter(|v| !v.is_empty()).map(PathBuf::from),
     };
     let mut args = args;
     while let Some(flag) = args.next() {
@@ -5146,6 +5428,8 @@ fn config(args: impl Iterator<Item = String>) -> Config {
             "--state" => cfg.state = Some(value.into()),
             "--names" => cfg.names = parse_names(&value),
             "--folder-types" => cfg.folder_types = Some(value.into()),
+            "--layout" => cfg.layout = Some(value.into()),
+            "--var" => cfg.var = Some(value.into()),
             _ => usage(),
         }
     }
@@ -5327,6 +5611,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/settings", get(settings_get).put(settings_put))
         .route("/storage/places", get(storage_places))
         .route("/storage/place", post(storage_place))
+        .route("/storage/layout", get(storage_layout))
         .route("/box", get(box_info))
         .route("/box/stop", post(box_stop))
         .route("/system", get(system_vitals))
@@ -5345,6 +5630,8 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/people/password", post(people_password))
         .route("/people/rename", post(people_rename))
         .route("/people/remove", post(people_remove))
+        .route("/people/master", post(people_master))
+        .route("/master", post(master_switch))
         .route("/spaces", get(spaces_list))
         .route("/spaces/add", post(spaces_add))
         .route("/spaces/members", post(spaces_members))
@@ -5468,6 +5755,12 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // First of all: the kernel never writes this process's memory to a core dump, whatever
+    // collects crashes on this computer (fscrypt.rs, `no_core_dumps`). Keys live in it.
+    let core_dumps_off = fscrypt::no_core_dumps();
+    if let Err(why) = &core_dumps_off {
+        eprintln!("[castled] {why}");
+    }
     // `castled console`: the terminal's other end, run by systemd as root once per
     // connection (see console.rs). Nothing else of the daemon starts.
     if std::env::args().nth(1).as_deref() == Some("console") {
@@ -5490,6 +5783,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    // `castled layout`: makes the storage layout's folders, or says what is missing (see
+    // layout.rs). Nothing else of the daemon starts, and nothing that exists is changed.
+    if std::env::args().nth(1).as_deref() == Some("layout") {
+        std::process::exit(layout::run(std::env::args().skip(2)));
+    }
     // `castled owner-password`: the Owner's first password, set at the box without the token
     // in hand (see owner.rs). Takes the same --data, --bind, --places and --state as the box.
     if std::env::args().nth(1).as_deref() == Some("owner-password") {
@@ -5503,6 +5801,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         std::process::exit(code);
     }
+    // Whether this box keeps private spaces under the kernel's file encryption (fscrypt.rs).
+    // A setting that is not one, or a box set up for it whose memory could still be dumped,
+    // stops here rather than run less protected than it was told to.
+    let kernel_encryption = match fscrypt::Mode::from_env() {
+        Ok(mode) if mode != fscrypt::Mode::Off && core_dumps_off.is_err() => {
+            eprintln!("[castled] {} is set, and core dumps could not be turned off: not starting", fscrypt::ENV);
+            std::process::exit(1);
+        }
+        Ok(mode) => mode,
+        Err(why) => {
+            eprintln!("[castled] {why}: not starting");
+            std::process::exit(2);
+        }
+    };
     let mut cfg = config(std::env::args().skip(1));
     let (places, missing_place) = chosen_vault(&mut cfg)?;
     if let Some(name) = &missing_place {
@@ -5550,6 +5862,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let torrents = torrents::Torrents::open(root.join(META_DIR).join("torrents"), global.clone());
     security.record("box.start", &format!("castled {} on {addr}", env!("CARGO_PKG_VERSION")));
     let folder_rules = Arc::new(rules::Rules::open(cfg.folder_types.clone(), &root));
+    let box_layout = cfg.layout.clone().map(|castle| {
+        layout::Layout::new(
+            castle,
+            cfg.var.clone().unwrap_or_else(|| layout::DEFAULT_VAR.into()),
+            std::env::var("CASTLE_OPT_DIR").unwrap_or_else(|_| layout::DEFAULT_OPT.into()),
+        )
+    });
     let state = Arc::new(AppState {
         root: root.clone(),
         rules: folder_rules.clone(),
@@ -5565,6 +5884,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sessions: sessions::Sessions::open(root.join(META_DIR).join("sessions.json")),
         people: people::People::open(root.join(META_DIR).join("people.json")),
         spaces: spaces::Spaces::open(root.join(META_DIR).join("spaces.json")),
+        master: master::Master::default(),
+        fscrypt: fscrypt::Keeper::new(kernel_encryption, root.join(PEOPLE_DIR)),
+        layout: box_layout.clone(),
         downloads: download::Downloads::default(),
         changes: changes::Changes::open(root.join(META_DIR).join("changes")),
         stars: Mutex::new(stars),
@@ -5576,7 +5898,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         system: system::System::new(),
         saves: saves::Saves::new(root.join(META_DIR).join("saves")),
         game_notes: wiki::Shelf::open(root.join(META_DIR).join("arcade").join("about.json")),
-        host: (addr.ip().is_loopback() || cfg.host_files).then(|| host::Host::new(&root, folder_rules)),
+        host: (addr.ip().is_loopback() || cfg.host_files).then(|| host::Host::new(&root, folder_rules).with_layout(box_layout.clone())),
         drives: drives::Drives::open(root.join(META_DIR).join("drives.json"), &root),
         theater: theater::Theater::open(root.join(META_DIR).join("theater")),
         contacts: contacts::Contacts::open(root.join(META_DIR).join("contacts")),
@@ -5586,7 +5908,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bucket: bucket::Bucket::open(&root.join(META_DIR)),
         presence: presence::Presence::open(root.join(META_DIR).join("presence")),
         steam: Arc::new(steam::SteamCache::open(cfg.steam_cache_dir.clone().unwrap_or_else(|| root.join(META_DIR).join("steam")))),
-        sites: Arc::new(sites::Sites::open(root.join(META_DIR).join("sites.json"), &root, addr)),
+        sites: Arc::new(sites::Sites::open(root.join(META_DIR).join("sites.json"), &root, addr).with_public(box_layout)),
         watch: Arc::new(watch::Watch::open(root.join(META_DIR).join("watch"))),
         dns: Mutex::new(None),
         ai: ai::Ai::new(addr, &root.join(META_DIR)),
@@ -5625,6 +5947,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Everyone's open folders on the chosen drives (homes.rs), made where missing.
     let homes = state.clone();
     tokio::task::spawn_blocking(move || ensure_people_homes(&homes));
+
+    // Private spaces under the kernel's file encryption (fscrypt.rs), on a box set up for it:
+    // what an earlier run left open with nobody signed in is closed, and from then on the
+    // folders of people whose sessions ran out are closed every few seconds.
+    if state.fscrypt.mode() != fscrypt::Mode::Off {
+        let st = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let report = st.fscrypt.start(|| st.sessions.space_holders());
+            println!(
+                "[castled] kernel encryption: {:?}; {} protected, {} not, {} left open by an earlier run and closed now",
+                st.fscrypt.mode(),
+                report.protected.len(),
+                report.plain.len(),
+                report.closed.len()
+            );
+            if let Some(why) = &report.problem {
+                eprintln!("[castled] kernel encryption: nothing can be protected here as things are: {why}");
+                st.global.note("fscrypt.problem", &format!("Private spaces cannot be encrypted under the kernel on this box as it is: {why}"));
+            }
+        });
+        let st = state.clone();
+        let every = std::env::var("CASTLE_FSCRYPT_SWEEP_SECS").ok().and_then(|v| v.parse().ok()).filter(|secs| *secs > 0).unwrap_or(fscrypt::SWEEP_SECS);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(every)).await;
+                let st = st.clone();
+                let _ = tokio::task::spawn_blocking(move || st.fscrypt.sweep(|| st.sessions.space_holders())).await;
+            }
+        });
+    }
+
+    // The storage layout's folders (layout.rs), made where missing: every person's vault, the
+    // shared and public trees, the box's own. What is there is never touched.
+    if state.layout.is_some() {
+        let st = state.clone();
+        tokio::task::spawn_blocking(move || {
+            let Some(layout) = &st.layout else { return };
+            let people: Vec<String> = st.people.list().into_iter().map(|p| p.id).collect();
+            let report = layout.provision(&people, false);
+            if !report.made.is_empty() {
+                println!("[castled] storage layout: made {} folders under {}", report.made.len(), layout.castle.display());
+            }
+            for (path, why) in &report.problems {
+                eprintln!("[castled] storage layout: {} {why}", path.display());
+            }
+        });
+    }
 
     // The global log reads the system journal at start (what happened while Castle was not
     // running, such as a power cut), records that Castle started, then looks every minute.
@@ -5959,8 +6328,9 @@ mod tests {
 
     #[test]
     fn a_private_space_opens_for_its_person_alone_an_admin_included() {
-        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: vec![] };
-        let mom = Who { person: "mom".into(), admin: false, sealed: true, space: None, first: false, spaces: vec!["mom-and-me".into()] };
+        // The Owner with Master on: administrative storage opens, people's spaces still do not.
+        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: vec![], master: true, shut: None };
+        let mom = Who { person: "mom".into(), admin: false, sealed: true, space: None, first: false, spaces: vec!["mom-and-me".into()], master: false, shut: None };
         // A shared space opens for its members alone; an admin who is not one is refused.
         assert!(may_open(&mom, "Spaces/mom-and-me/beach.jpg"));
         assert!(!may_open(&owner, "Spaces/mom-and-me/beach.jpg"));
@@ -5987,8 +6357,23 @@ mod tests {
         assert!(!may_see(&owner, "People/mom/photos"));
         // A member reaches only their own things.
         assert!(member_may_call("/list") && member_may_call("/upload") && member_may_call("/people/password") && member_may_call("/calendar/save"));
-        for admin_only in ["/host/list", "/host/file", "/security", "/security/access", "/security/access/export", "/security/logins", "/settings", "/people/add", "/sessions", "/theater/items", "/comms", "/bucket/list"] {
+        for admin_only in ["/host/list", "/host/file", "/security", "/security/access", "/security/access/export", "/security/logins", "/settings", "/people/add", "/people/master", "/sessions", "/theater/items", "/comms", "/bucket/list"] {
             assert!(!member_may_call(admin_only), "{admin_only} is an admin's");
+        }
+        // With Master off the Owner has what a member has in the vault: their own, Shared, their spaces.
+        let owner_off = Who { master: false, ..owner.clone() };
+        assert!(!may_open(&owner_off, "Projects/plan.txt") && !may_see(&owner_off, "Projects"));
+        assert!(may_open(&owner_off, "People/owner/x") && may_open(&owner_off, "Shared/x") && !may_open(&owner_off, "People/mom"));
+        assert!(!may_see(&owner_off, "People/mom") && may_see(&owner_off, "People/owner") && !may_see(&mom, "People/owner"));
+        // A member the Owner allowed, with Master on: administrative storage, never another's space.
+        let mom_on = Who { master: true, ..mom.clone() };
+        assert!(may_open(&mom_on, "Projects/plan.txt") && may_see(&mom_on, "Projects") && !may_open(&mom_on, "People/owner/x") && !may_open(&mom_on, "Spaces/other/x"));
+        // Every call into the drives, the bucket and the vault's place needs Master.
+        for call in ["/host/drives", "/host/list", "/host/file", "/host/upload", "/host/delete", "/bucket", "/bucket/list", "/bucket/upload", "/bucket/write", "/storage/places", "/storage/place", "/storage/layout"] {
+            assert!(is_master_call(call), "{call}");
+        }
+        for call in ["/list", "/file", "/master", "/people/master", "/session", "/host/console", "/host/terminal/open", "/host/inventory", "/bucketx"] {
+            assert!(!is_master_call(call), "{call}");
         }
     }
 
@@ -6178,6 +6563,8 @@ break"))] {
                 .uri(format!("/api/v1/host/upload?parent={parent}&name=beach.jpg{query}"))
                 .header(header::HOST, "127.0.0.1")
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                // A box folder is administrative storage: the box token asks for Master by name.
+                .header(master::HEADER, "on")
                 .body(Body::from(bytes.clone()))
                 .unwrap()
         };

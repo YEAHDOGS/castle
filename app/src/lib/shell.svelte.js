@@ -127,11 +127,10 @@ class Shell {
     store.member = !this.isAdmin;
     alerts.follow(adapter, this.isAdmin);
     torrentNotices.follow(adapter, this.isAdmin);
-    if (store.member) {
-      store.loadComputer();
-      store.loadBucket();
-      if (!this.sections.some((s) => s.id === this.section)) this.setSection('storage');
-    }
+    // Master (store.master): whether this device may open the box's administrative storage.
+    // It was off while nobody was known; the drives and the bucket follow what the box says now.
+    await store.loadMaster();
+    if (store.member && !this.sections.some((s) => s.id === this.section)) this.setSection('storage');
   }
 
   setSection(id) {

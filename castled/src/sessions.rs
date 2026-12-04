@@ -211,6 +211,13 @@ impl Sessions {
         self.inner.lock().is_ok_and(|inner| inner.by_hash.values().any(|s| s.id == id && alive(s, now)))
     }
 
+    /// The people who have a device signed in with what opens their private space. While
+    /// someone is in here, their folder's key stays in the kernel (fscrypt.rs).
+    pub fn space_holders(&self) -> std::collections::HashSet<String> {
+        let now = now_ms();
+        self.inner.lock().map(|inner| inner.by_hash.values().filter(|s| alive(s, now) && !s.space.is_empty()).map(|s| s.person.clone()).collect()).unwrap_or_default()
+    }
+
     /// Every device signed in, the one used most recently first.
     pub fn list(&self, current: Option<&str>) -> Vec<SessionView> {
         let now = now_ms();

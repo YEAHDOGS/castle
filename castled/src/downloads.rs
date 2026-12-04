@@ -1049,8 +1049,9 @@ impl Downloads {
         }
     }
 
-    pub fn overview(&self) -> Overview {
+    pub fn overview(&self, person: &str) -> Overview {
         let mut jobs = self.jobs.lock().map(|j| j.clone()).unwrap_or_default();
+        jobs.retain(|job| job.person == person);
         jobs.reverse();
         Overview { jobs, tunnel: tunnel(), speeds: self.speeds(), convert: self.ffmpeg.is_some(), version: *self.changed.borrow(), default_dest: String::new() }
     }

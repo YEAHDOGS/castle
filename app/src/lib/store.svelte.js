@@ -87,6 +87,15 @@ class DriveStore {
   verifiedAt = 0;
   /** Signed in as a member, not an admin: the computer's drives and the bucket are not theirs (shell.loadPeople). */
   member = $state(false);
+  /**
+   * Master on this device, as the box says it: { may, on, until, needsPassword }. Off, the box
+   * shows everyone (the Owner too) only their own files and what is shared with them; on, the
+   * box's administrative storage as well: the rest of the vault, This computer, the bucket.
+   * null on a backend without Master (the demo, a browser-only drive, an older box).
+   * The box decides on every call; this only says what to offer.
+   */
+  master = $state(this.adapter.isBox ? { may: false, on: false, until: null, needsPassword: true } : null);
+  masterTimer = null;
   boxUrl = $state(this.adapter.isBox ? this.adapter.url : null); // null = not on a box
   isDemo = $state(!!this.adapter.isDemo); // true on /demo: fixed sample files, nothing saved
   connectOpen = $state(false);
@@ -153,6 +162,11 @@ class DriveStore {
 
   get isTrash() {
     return this.view === 'trash';
+  }
+
+  /** This device may open the box's administrative storage now. */
+  get adminStorage() {
+    return this.master ? !!this.master.on : !this.member;
   }
 
   /** A view with folders to walk through: My Drive, This computer, or the bucket. */
@@ -458,9 +472,74 @@ class DriveStore {
     this.computer = null;
     this.computerOff = '';
     this.bucket = null;
+    // Another box, another person or nobody: Master starts off until that box says otherwise.
+    this.takeMaster(adapter.isBox ? { may: false, on: false, until: null, needsPassword: true } : null);
     this.clearSelection();
     this.loadComputer();
     this.loadBucket();
+  }
+
+  /** Keeps what the box said about Master, and asks again when it turns itself off. */
+  takeMaster(master) {
+    clearTimeout(this.masterTimer);
+    this.masterTimer = null;
+    this.master = master;
+    const left = master?.on && master.until ? master.until - Date.now() : 0;
+    // setTimeout holds at most about 24 days; Master lasts hours.
+    if (left > 0 && left < 2 ** 31) this.masterTimer = setTimeout(() => this.loadMaster(), left + 1000);
+  }
+
+  /** Asks the box about Master on this device, then shows or hides what goes with it. */
+  async loadMaster() {
+    const adapter = this.adapter;
+    if (typeof adapter.master !== 'function') {
+      this.takeMaster(null);
+      return;
+    }
+    let next;
+    try {
+      next = await adapter.master();
+    } catch {
+      return; // not answering now: what is shown stays, and the box still decides each call
+    }
+    if (adapter !== this.adapter) return; // switched box while asking
+    const was = !!this.master?.on;
+    this.takeMaster(next);
+    await this.masterChanged(was);
+  }
+
+  /**
+   * Turns Master on (with the person's own password) or off for this device. Throws with
+   * words fit to show beside the form.
+   */
+  async setMaster(on, password = '') {
+    if (SHOWCASE) throw new Error(REFUSED);
+    const adapter = this.adapter;
+    const was = !!this.master?.on;
+    const next = await adapter.masterSet(on, password);
+    if (adapter !== this.adapter) return;
+    this.takeMaster(next);
+    await this.masterChanged(was);
+    this.toast(next.on ? 'Master is on for this device' : 'Master is off');
+  }
+
+  /** After Master went on or off: the drives and the bucket come or go, and the open folder is read again. */
+  async masterChanged(was) {
+    const on = !!this.master?.on;
+    if (!on && (this.view === 'computer' || this.view === 'bucket')) {
+      this.view = 'drive';
+      this.path = [{ id: 'root', name: 'My Drive' }];
+      this.clearSelection();
+    }
+    await Promise.all([this.loadComputer(), this.loadBucket()]);
+    if (on === was) return;
+    try {
+      // In My Drive the folder that was open may be one Master showed: back to the top.
+      if (!on && this.view === 'drive' && this.path.length > 1) this.path = [{ id: 'root', name: 'My Drive' }];
+      await this.refresh();
+    } catch (err) {
+      this.toast(err?.message || GENERIC_ERROR);
+    }
   }
 
   savePrefs() {
@@ -708,7 +787,7 @@ class DriveStore {
   /** Asks the box whether it has a bucket. Leaves `bucket` null when this backend has none to offer. */
   async loadBucket() {
     const adapter = this.adapter;
-    if (!adapter.bucketStatus || this.member) {
+    if (!adapter.bucketStatus || !this.adminStorage) {
       this.bucket = null;
       return;
     }
@@ -744,8 +823,9 @@ class DriveStore {
    * Leaves `computer` null when this backend has none or the box does not allow it.
    */
   async loadComputer() {
-    if (!this.adapter.hostDrives || this.member) {
+    if (!this.adapter.hostDrives || !this.adminStorage) {
       this.computer = null;
+      this.computerOff = '';
       return;
     }
     const adapter = this.adapter;
@@ -763,6 +843,13 @@ class DriveStore {
     } catch (err) {
       if (adapter !== this.adapter) return;
       this.computer = null;
+      // Refused while this device thought Master was on: it ran out, or the Owner took it
+      // back. The box is asked, and what goes with Master is put away without a word here.
+      if (err?.status === 403 && this.master?.on) {
+        this.computerOff = '';
+        this.loadMaster();
+        return;
+      }
       this.computerOff = err?.message || GENERIC_ERROR;
     }
   }

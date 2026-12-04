@@ -37,6 +37,36 @@ almost nothing out, and a daily update window that undoes itself when it breaks 
 /var/log/castle-update/          one log per window
 ```
 
+### Storage layout
+
+The layout the box is moving to (`castled/src/layout.rs`; `castled/README.md`, Storage layout):
+
+```text
+/castle/vaults/<person>/{files,mail,backups/gmail,money}   each person's own
+/castle/{shared,sites,inboxes}                             shared; public sites; public drop folders
+/var/lib/castle/{config,identity,db,mail,sync,secrets,notify,clones,apps,cache}
+/opt/castle/{bin,web}                                      as above
+```
+
+Root makes the tops once and hands the two data ones to the daemon's account; the rest is
+made by `castled layout`, run as that account. It only makes folders: nothing that exists is
+moved, deleted or given other permissions, so it is safe on a box with data, and to run again.
+
+```sh
+# /castle must be the mounted data drive first: check with findmnt /castle
+install -d -o castle -g castle -m 0711 /castle
+install -d -o castle -g castle /var/lib/castle          # there already on a running box
+runuser -u castle -- /opt/castle/bin/castled layout --check --data /var/lib/castle/vault   # says what is missing
+runuser -u castle -- /opt/castle/bin/castled layout --data /var/lib/castle/vault           # makes it
+```
+
+`--data` is the vault in use (the chosen drive's `Castle` folder when one is chosen): its
+people are read so each gets a vault. Then uncomment the two `CASTLE_LAYOUT_*` lines in
+`castle.service` and restart the daemon: new people get their vault when they are added,
+folder sites live in `/castle/sites`, and This computer keeps `/castle/vaults` and the box's
+secrets closed. People's Drives are still read from the vault (`People/<id>`); moving them
+into `/castle/vaults/<id>/files` is not built, and nothing does it by itself.
+
 Incoming connections are firewalld's job: its `block` zone with only `ssh` allowed, and a
 `tailnet` zone on `tailscale0` with only `https`. Castle listens on the box itself only, so
 other devices reach it through an SSH tunnel or `tailscale serve --bg 8787`, never a port on

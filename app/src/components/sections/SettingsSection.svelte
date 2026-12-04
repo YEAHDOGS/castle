@@ -14,6 +14,7 @@
   import { SETTING_GROUPS, SETTINGS, defaultsFor } from '../../lib/settings.js';
   import SectionFrame from '../SectionFrame.svelte';
   import AddonsView from '../settings/AddonsView.svelte';
+  import MasterSwitch from '../MasterSwitch.svelte';
   import { tour } from '../tour/tour.svelte.js';
   import { THEMES, COLOR_PARTS, currentTheme, customColors, themeColors, pickTheme, setColor } from '../../lib/theme.svelte.js';
   import madeByDogs from '../../assets/made-by-dogs-sticker.webp';
@@ -149,6 +150,27 @@
     }
     adding = false;
   }
+
+  /** The Owner lets a person have Master, or takes it back. The box refuses anyone else. */
+  let granting = $state('');
+  async function grantMaster(person, on) {
+    if (granting) return;
+    if (on) {
+      const question = `Let ${person.name} use Master? With it on, on a device where they give their password, they can open the box's administrative storage: the rest of the vault, This computer and the bucket. Never anyone's own folder. You can take it back at any time.`;
+      if (!(await ask(question, { yes: `Allow ${person.name}` }))) return;
+    }
+    granting = person.id;
+    try {
+      await store.adapter.peopleMaster(person.id, on);
+      await shell.loadPeople();
+      store.toast(on ? `${person.name} may turn Master on now` : `Master is off for ${person.name}, on all their devices`);
+    } catch (err) {
+      store.toast(err?.message || 'That could not be changed');
+    }
+    granting = '';
+  }
+  const isOwner = $derived(shell.me?.id === 'owner');
+  const masterKnown = $derived(!!store.master);
 
   async function removePerson(person) {
     const question = `Take ${person.name} off the box? Their devices are signed out. Their folder stays, and nobody can open it.`;
@@ -333,15 +355,30 @@
         <h2 class="text-[15px] font-bold text-white">People on this box</h2>
         <p class="mt-1 text-[13px] leading-relaxed text-text-dim">
           Each person signs in with their own name and password, and has a private folder, People/&lt;name&gt;, that only they can open. An
-          admin cannot open it either. Shared is everyone's. The rest of the drive is the admins'.
+          admin cannot open it either. Shared is everyone's.
+          {#if masterKnown}
+            The rest of the drive, This computer and the bucket are the box's administrative storage: closed to everyone, the Owner
+            included, until Master is turned on for a device.
+          {:else}
+            The rest of the drive is the admins'.
+          {/if}
         </p>
         <ul class="mt-3 border border-hairline">
           {#each shell.people as person (person.id)}
             <li class="flex items-center gap-3 border-b border-hairline-faint px-3 py-2.5 last:border-0">
               <div class="min-w-0 flex-1">
                 <p class="truncate text-[14px] font-semibold text-white">{person.name}{#if person.id === shell.me?.id}<span class="micro ml-2 text-live">YOU</span>{/if}</p>
-                <p class="micro text-text-faint">{person.role.toUpperCase()} · PEOPLE/{person.id.toUpperCase()}{person.sealed ? ' · ENCRYPTED' : ''}{person.firstPassword ? ' · HAS NOT CHOSEN A PASSWORD YET' : ''}{person.hasPassword ? '' : ' · SIGNS IN WITH THE BOX TOKEN'}</p>
+                <p class="micro text-text-faint">{person.role.toUpperCase()} · PEOPLE/{person.id.toUpperCase()}{person.sealed ? ' · ENCRYPTED' : ''}{person.firstPassword ? ' · HAS NOT CHOSEN A PASSWORD YET' : ''}{person.hasPassword ? '' : ' · SIGNS IN WITH THE BOX TOKEN'}{masterKnown && person.master ? ' · MAY USE MASTER' : ''}</p>
               </div>
+              {#if masterKnown && isOwner && person.id !== 'owner'}
+                <button
+                  class="micro expo t-hover h-8 shrink-0 border px-3 disabled:opacity-40 {person.master ? 'border-chiral/60 text-chiral hover:bg-chiral hover:text-black' : 'border-hairline text-text-dim hover:border-chiral/60 hover:text-chiral'}"
+                  disabled={granting === person.id}
+                  aria-pressed={!!person.master}
+                  title={person.master ? `Take Master back from ${person.name}` : `Let ${person.name} use Master`}
+                  onclick={() => grantMaster(person, !person.master)}
+                >{person.master ? 'MASTER: ALLOWED' : 'ALLOW MASTER'}</button>
+              {/if}
               {#if shell.isAdmin && person.id !== shell.me?.id && person.id !== 'owner'}
                 <button class="micro expo t-hover h-8 shrink-0 border border-hairline px-3 text-text-dim hover:border-red-400/60 hover:text-red-400" onclick={() => removePerson(person)}>REMOVE</button>
               {/if}
@@ -361,6 +398,17 @@
           <p class="mt-2 text-[12px] text-text-dim">Give them the name and this temporary password. When they first sign in they choose their own, which encrypts their folder with a key only they hold, and they get a recovery key to write down. Nobody, an admin included, can change someone else's password or open their folder.</p>
         {/if}
       </section>
+      {#if store.master?.may}
+        <section class="glass mb-4 p-5" aria-label="Master">
+          <h2 class="text-[15px] font-bold text-white">Master</h2>
+          <p class="mb-3 mt-1 text-[13px] leading-relaxed text-text-dim">
+            Off, this device shows only your own files and what is shared with you. On, it also shows the box's administrative storage: the
+            rest of the vault, This computer and the bucket. It is turned on with your password, for this device only, and turns itself off
+            after 12 hours, when you sign out, or when the box restarts. {isOwner ? 'The Owner always may; you choose who else may, in the list above.' : 'The Owner allowed it for your account and can take it back.'}
+          </p>
+          <MasterSwitch />
+        </section>
+      {/if}
       <section class="glass mb-4 p-5" aria-label="Shared spaces">
         <h2 class="text-[15px] font-bold text-white">Shared spaces</h2>
         <p class="mt-1 text-[13px] leading-relaxed text-text-dim">

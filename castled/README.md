@@ -32,6 +32,8 @@ that, because `docker compose logs` is how a Docker box is joined.
 | `--state` a folder outside the vault where that choice is kept (goes with `--places`) | none | `CASTLE_STATE_DIR` |
 | `--names` other names the box answers to while it listens on this computer only, comma separated: the address a tunnel such as `tailscale serve` publishes it at | none | `CASTLE_NAMES` |
 | `--folder-types` a file saying which folders are sealed (view only), add only, or open. Without it every folder is open. Castle only reads it: see `src/rules.rs` | none | `CASTLE_FOLDER_TYPES` |
+| `--layout` the top of the storage layout (`/castle`): its folders are made at start and for each new person, and folder sites live in its `sites` folder. See Storage layout below | none | `CASTLE_LAYOUT_ROOT` |
+| `--var` what the box keeps for itself in that layout (goes with `--layout`) | `/var/lib/castle` | `CASTLE_VAR_DIR` |
 
 ## Run it in Docker
 
@@ -78,8 +80,8 @@ forwarded from the router.
 
 - **No TLS.** Use it on this machine, or through a tunnel such as Tailscale that encrypts
   the link. Do not expose it to the internet as is.
-- **One token, one user.** No per-person vaults, no pairing by code or QR, no revoking one
-  device without changing the token for all.
+- **No pairing by code or QR.** People, their own spaces and per-device sessions are
+  built (`src/people.rs`, `src/sessions.rs`); see also Who sees what below.
 - **No resumable uploads.** A dropped upload starts again from the beginning.
 - **Delete is an ordinary delete.** It is not a secure erase.
 - **No file sync.** It is a drive you browse, not a folder that mirrors itself.
@@ -118,6 +120,82 @@ rights of the person who signed it in: a member is offered and allowed only
 `list_folder` and `calendar_upcoming` on what is theirs. A request with an `Origin` that
 is not one of Castle's apps is refused, so no web page can use the door from a browser.
 Nothing that changes anything is offered yet.
+
+## Who sees what: Master
+
+Everyone signed in, **the Owner included**, sees only their own files and what was shared
+with them: `People/<their id>/`, `Shared/`, and the shared spaces they are in. Everything
+else is the box's **administrative storage** and stays closed until Master is on:
+
+- the rest of the vault (any top folder that is not `People`, `Shared` or `Spaces`),
+- the computer's drives and folders (every `/host/...` file call),
+- the cloud bucket (`/bucket...`),
+- where the vault lives (`/storage/places`, `/storage/place`, `/storage/layout`),
+- naming a folder for another section: a Theater library, a folder site.
+
+Master needs two things, both checked on the box on every request (`src/master.rs`):
+
+1. **The person may.** The Owner always may, and that cannot be taken away. Anyone else may
+   only while the Owner's grant stands. A role gives nothing: a new admin starts without it,
+   like a new member. Only the Owner grants and takes back; a grant cannot be passed on and
+   nobody gives it to themselves.
+2. **This device turned it on**, with the person's own password. It lasts 12 hours at most,
+   is kept in memory only (a restart of the box turns it off everywhere), and ends when the
+   device signs out, when the person changes their password, and when the grant is taken
+   back, on every device of that person at once. Play and download links a device asked for
+   with Master on end with it; a share link into administrative storage works only while its
+   maker may still have Master.
+
+A session belongs to one person, so another account on the same device starts with Master
+off. Master never opens someone else's `People/<id>/` or a shared space the asker is not in.
+
+| Call | Does |
+|---|---|
+| `GET /session` | Now also `master: {may, on, until, needsPassword}` for the asking device. |
+| `POST /master` `{on, password}` | Turns Master on (their own password; `403` unless they may) or off for the asking device. An Owner with no password yet can turn it on only at a box that listens on its own computer alone. |
+| `POST /people/master` `{id, on}` | The Owner grants or takes back. `403` for anyone else; `409` for the Owner's own. |
+| `GET /people` | Each person now carries `master` (may they). Other people's is shown only to the Owner. |
+
+Whoever holds the box token is the Owner with no device to switch: such a call asks for
+Master by name, with the header `X-Castle-Master: on`. The header does nothing for a session.
+
+Refusals say which it is: `Master is off: ...` for administrative storage, `that is someone
+else's private space` for a person's own.
+
+## Storage layout (needs `--layout`)
+
+```text
+/castle/vaults/<person>/{files,mail,backups/gmail,money}   each person's own, closed to all others
+/castle/shared                                             what people share
+/castle/sites                                              folder sites: public, nothing private in it
+/castle/inboxes                                            where files sent in from outside land
+/opt/castle/{bin,web}                                      the programs
+/var/lib/castle/{config,identity,db,mail,sync,secrets,notify,clones,apps,cache}
+```
+
+`castled layout [--castle DIR] [--var DIR] [--opt DIR] [--data VAULT] [--person ID]... [--check]`
+makes the folders (`src/layout.rs`). People are the ones in the vault named by `--data`
+(read, never written) plus each `--person`. `--check` changes nothing and lists what is
+missing. A box started with `--layout` does the same at start, and makes a person's vault
+when they are added. On Linux the folders are made `0700` (vaults, `secrets`, `identity`,
+`mail`), `2770` (`shared`), `0755` (`sites`, `inboxes`, `/opt/castle`), `0750` (the rest of
+`/var/lib/castle`) and `0711` (`/castle` itself).
+
+- **Only makes.** Nothing that exists is moved, renamed, deleted or given other permissions.
+  A file or a link where a folder belongs is reported and left alone, with everything under it.
+- **The vault is where it was.** `People/<id>/`, `Shared/` and `.castle/` (the encrypted
+  spaces' keys, sessions, settings) stay in `--data`, and the apps keep reading them there.
+  `Layout::new_home` says where each belongs in the layout (`People/<id>/x` is
+  `vaults/<id>/files/x`, `Shared/x` is `shared/x`); moving them, and reading people's Drives
+  from `/castle/vaults`, is not built.
+- **Private stays closed from the computer's view.** With `--layout`, Storage's This computer
+  refuses `/castle/vaults` and `/var/lib/castle/{identity,mail,secrets}`, by their paths and
+  by any link that leads there, Master or not.
+- **Sites are public and apart.** With `--layout`, a folder site is a folder inside
+  `/castle/sites` and nowhere else (`place: "sites"`): a vault folder, a hidden name, `..` or
+  a link out of the sites folder is refused when the site is saved and again on every
+  request. Sites saved from the vault before stay as they were. `GET /storage/layout`
+  (Master) says what is there and what is missing.
 
 ## Phoenix
 

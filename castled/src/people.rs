@@ -65,6 +65,11 @@ struct Stored {
     /// Signed in only with the password an admin gave them so far: they choose their own next.
     #[serde(default)]
     first: bool,
+    /// The Owner let them use Master (main.rs, master.rs): the box's administrative storage.
+    /// False for everyone unless the Owner says so, whatever their role. Not read for the
+    /// Owner, who always may.
+    #[serde(default)]
+    master: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -128,6 +133,9 @@ pub struct Person {
     pub sealed: bool,
     /// They still have the password an admin gave them, and choose their own on signing in.
     pub first_password: bool,
+    /// They may turn Master on (master.rs): always the Owner, anyone else only while the
+    /// Owner's grant stands.
+    pub master: bool,
 }
 
 impl Person {
@@ -156,7 +164,7 @@ fn now_ms() -> u64 {
 }
 
 fn view(s: &Stored) -> Person {
-    Person { id: s.id.clone(), name: s.name.clone(), role: s.role.clone(), has_password: !s.hash.is_empty(), created: s.created, sealed: s.space.is_some(), first_password: s.first }
+    Person { id: s.id.clone(), name: s.name.clone(), role: s.role.clone(), has_password: !s.hash.is_empty(), created: s.created, sealed: s.space.is_some(), first_password: s.first, master: s.id == OWNER || s.master }
 }
 
 /// "Mom", "Ana María" -> "mom", "ana-maria": a person's id, also their folder's name.
@@ -225,7 +233,7 @@ impl People {
     pub fn open(file: PathBuf) -> Self {
         let mut list: Vec<Stored> = std::fs::read(&file).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
         if !list.iter().any(|p| p.id == OWNER) {
-            list.insert(0, Stored { id: OWNER.into(), name: "Owner".into(), role: ADMIN.into(), hash: String::new(), created: now_ms(), space: None, first: false });
+            list.insert(0, Stored { id: OWNER.into(), name: "Owner".into(), role: ADMIN.into(), hash: String::new(), created: now_ms(), space: None, first: false, master: false });
         }
         Self { file, list: Mutex::new(list), misses: Mutex::new(HashMap::new()) }
     }
@@ -254,7 +262,7 @@ impl People {
             return Err("a person is an admin or a member".into());
         }
         check_password(password)?;
-        let stored = Stored { id: id.clone(), name: name.to_string(), role: role.to_string(), hash: hash(password)?, created: now_ms(), space: None, first: true };
+        let stored = Stored { id: id.clone(), name: name.to_string(), role: role.to_string(), hash: hash(password)?, created: now_ms(), space: None, first: true, master: false };
         let mut list = self.lock()?;
         if list.iter().any(|p| p.id == id) {
             return Err(format!("there is already someone called {name}"));
@@ -325,6 +333,13 @@ impl People {
     /// space key is sealed again under the new one. A first password (the owner's) makes their
     /// encrypted space: the recovery key comes back, to show once.
     pub fn set_password(&self, id: &str, old: &str, new: &str) -> Result<Option<String>, String> {
+        self.set_password_with(id, old, new, &mut |_| Ok(()))
+    }
+
+    /// `set_password`, for a box that keeps private spaces under the kernel's file encryption
+    /// as well (fscrypt.rs). When this makes the person's space, `made` is given its key
+    /// before anything is kept; if it refuses, the password is not changed and no space is made.
+    pub fn set_password_with(&self, id: &str, old: &str, new: &str, made: &mut dyn FnMut(&crate::space::Key) -> Result<(), String>) -> Result<Option<String>, String> {
         check_password(new)?;
         if too_long(old) {
             return Err("the current password is not right".into());
@@ -344,7 +359,8 @@ impl People {
                 person.space = Some(SpaceKeys { salt: to_hex(&salt), by_password: to_hex(&crate::space::seal(&pass_key, &key)), by_recovery: keys.by_recovery.clone() });
             }
             None => {
-                let (keys, _, recovery) = new_space(new)?;
+                let (keys, key, recovery) = new_space(new)?;
+                made(&key)?;
                 person.space = Some(keys);
                 shown = Some(recovery);
             }
@@ -411,6 +427,20 @@ impl People {
         let mut list = self.lock()?;
         let person = list.iter_mut().find(|p| p.id == id).ok_or("no such person")?;
         person.name = name.to_string();
+        let shown = view(person);
+        self.save(&list)?;
+        Ok(shown)
+    }
+
+    /// The Owner's grant of Master to one person, given or taken back. The Owner's own is not
+    /// a grant: it cannot be taken away, by anyone, the Owner included.
+    pub fn set_master(&self, id: &str, on: bool) -> Result<Person, String> {
+        if id == OWNER {
+            return if on { self.get(OWNER).ok_or_else(|| "no such person".to_string()) } else { Err("the Owner always has Master: it cannot be taken away".into()) };
+        }
+        let mut list = self.lock()?;
+        let person = list.iter_mut().find(|p| p.id == id).ok_or("no such person")?;
+        person.master = on;
         let shown = view(person);
         self.save(&list)?;
         Ok(shown)

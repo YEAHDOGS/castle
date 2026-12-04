@@ -18,6 +18,10 @@ Environment=CASTLE_WEB_DIR=/opt/castle/web
 # What may be done in each folder (sealed, add only, open). Root owns the file and the daemon
 # cannot write to /etc, so a folder's type changes only at the box, never through Castle.
 Environment=CASTLE_FOLDER_TYPES=/etc/castle/folders.json
+# The storage layout (README, Storage layout): uncomment once /castle is mounted and handed to
+# the castle account. Its folders are then made at start; nothing that exists is changed.
+#Environment=CASTLE_LAYOUT_ROOT=/castle
+#Environment=CASTLE_VAR_DIR=/var/lib/castle
 ExecStart=/opt/castle/bin/castled
 # always: a desktop app that connects through a tunnel asks the box to stop when it closes.
 Restart=always
@@ -33,7 +37,8 @@ ProtectKernelModules=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
-ReadWritePaths=/var/lib/castle /srv/castle/drives
+# "-": ignored while /castle is not there yet.
+ReadWritePaths=/var/lib/castle /srv/castle/drives -/castle
 
 [Install]
 WantedBy=multi-user.target
