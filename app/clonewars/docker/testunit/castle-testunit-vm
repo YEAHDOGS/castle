@@ -1,0 +1,66 @@
+#!/bin/bash
+# Castle's test unit, as a VM: one check. systemd starts this on every boot of the
+# built disk (castle-testunit.service). testunit.ps1 attaches three things:
+#
+#   castlesample    a read-only disk that is a tar archive of the sample,
+#   castlescratch   an empty disk to unpack onto (deleted on the host afterwards),
+#   castle.report   a one-way port: what is written there lands in a file on the host.
+#
+# The VM has no network card and its system disk is a snapshot, so nothing it does
+# outlives it. The sample is unpacked and read by the unprivileged account `scan`;
+# nothing from it is ever run. When the report is written the VM powers itself off.
+
+set -u
+
+port=/dev/virtio-ports/castle.report
+sample=/dev/disk/by-id/virtio-castlesample
+scratch=/dev/disk/by-id/virtio-castlescratch
+
+udevadm settle --timeout=30 || true
+for wait in $(seq 1 30); do
+    [ -e "$port" ] && [ -e "$sample" ] && [ -e "$scratch" ] && break
+    sleep 1
+done
+# Without the port there is nobody to report to: say so on the console instead.
+[ -e "$port" ] && exec > "$port" 2>&1
+
+finish() {
+    sync
+    systemctl poweroff --no-block
+    exit 0
+}
+
+if [ ! -e "$sample" ] || [ ! -e "$scratch" ]; then
+    echo "CASTLE-UNIT-FAILED: the sample or the scratch disk is not attached"
+    finish
+fi
+
+cards=$(ls /sys/class/net 2>/dev/null | grep -v '^lo$' | tr '\n' ' ')
+echo "[unit] the VM is up; network cards in it: ${cards:-none}; unpacking the sample"
+if ! mkfs.ext4 -q -F -E lazy_itable_init=1,lazy_journal_init=1,nodiscard "$scratch" \
+    || ! mount -o nosuid,nodev,noexec "$scratch" /work; then
+    echo "CASTLE-UNIT-FAILED: the scratch disk could not be prepared"
+    finish
+fi
+mkdir -p /work/sample /work/unpack
+chown scan: /work /work/sample /work/unpack
+
+# root opens the disk, `scan` unpacks from it: the account never gets the device itself.
+if ! runuser -u scan -- tar -xf - -C /work/sample --no-same-owner --no-same-permissions --delay-directory-restore < "$sample"; then
+    echo "[unit] the archive did not unpack completely; reading what did"
+fi
+chmod -R u+rwX /work/sample 2>/dev/null || true
+
+if [ -e /work/sample/.castle-selftest ]; then
+    runuser -u scan -- /usr/local/bin/castle-scan --self-test --work /work/unpack --engine vm
+else
+    # The archive holds exactly one entry: the file or folder that was handed over.
+    item=$(find /work/sample -mindepth 1 -maxdepth 1 | head -n 1)
+    if [ -z "$item" ]; then
+        echo "CASTLE-UNIT-FAILED: the sample arrived empty"
+        finish
+    fi
+    runuser -u scan -- /usr/local/bin/castle-scan "$item" --work /work/unpack --engine vm
+fi
+[ $? -eq 0 ] || echo "CASTLE-UNIT-FAILED: the scanner stopped early"
+finish

@@ -1,0 +1,15 @@
+# Castle's test unit, as a VM: do one check on boot, then power off (castle-testunit-vm).
+[Unit]
+Description=Castle test unit: read the attached sample, report, power off
+After=local-fs.target systemd-udev-settle.service
+ConditionPathExists=/var/lib/castle-testunit/built
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/castle-testunit-vm
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

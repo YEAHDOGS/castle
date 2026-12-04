@@ -1,0 +1,23 @@
+#cloud-config
+# Castle's test unit, as a VM: what cloud-init does on the base disk's first boot.
+# testunit.ps1 fills in the two @@ lines (the package names from castle-packages, and
+# the unit's own files) and serves the result to the VM as its NoCloud seed.
+#
+# Nobody logs in to this machine: no password is set and no SSH is installed.
+
+package_update: true
+package_upgrade: false
+packages:
+@@PACKAGES@@
+
+write_files:
+@@FILES@@
+
+runcmd:
+  - [bash, /usr/local/sbin/castle-testunit-build]
+
+power_state:
+  mode: poweroff
+  delay: now
+  timeout: 60
+  condition: true

@@ -1,0 +1,6 @@
+# What a test unit needs besides Debian itself. Read by the Dockerfile and by
+# testunit.ps1 when it builds the VM. One name per line.
+clamav
+clamav-freshclam
+innoextract
+python3

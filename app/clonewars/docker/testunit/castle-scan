@@ -1,0 +1,839 @@
+#!/usr/bin/env python3
+"""castle-scan: reads the files it is given and says what it found. It never runs them.
+
+The one scanner of Castle's test unit. The same file runs in both engines: in the
+container (docker/testunit/Dockerfile) and in the VM (castle-testunit-vm), each offline
+and thrown away afterwards. Only Python's own library is used; ClamAV and innoextract are
+programs it calls when they are there.
+
+What it does, in order:
+  1. walks the sample (links are noted, never followed), takes each file's size, SHA-256
+     and real type from its first bytes,
+  2. reads Windows programs (PE files): sections, imports, packers, signature, overlay,
+  3. looks through every file for text that malware tends to carry (miner addresses,
+     commands that switch Defender off, shadow-copy deletion, ...),
+  4. unpacks Inno Setup installers with innoextract, since ClamAV cannot open them, and
+     treats what comes out the same way,
+  5. runs ClamAV over all of it.
+
+Progress goes to standard output as "[scan] ..." lines. The last line is
+"CASTLE-REPORT:" followed by the report: JSON, gzipped, base64. testunit.ps1 reads it.
+
+A verdict of "nothing-found" means exactly that. Reading a file cannot prove it safe.
+"""
+
+import argparse
+import base64
+import gzip
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+
+REPORT_VERSION = 1
+MARK = "CASTLE-REPORT:"
+
+MAX_FILES_LISTED = 5000          # files described one by one in the report
+MAX_INDICATORS = 2000
+TEXT_HEAD = 48 * 1024 * 1024     # bytes of a file searched for telling text: the start...
+TEXT_TAIL = 8 * 1024 * 1024      # ...and the end (installers keep their scripts there)
+ENTROPY_CAP = 1024 * 1024        # bytes of one PE section measured
+TEXT_ANY_FILE = 16 * 1024 * 1024 # a file of no known kind is searched for text up to this size
+CLAM_MAX_FILE_MB = 2000          # ClamAV does not read files larger than this
+CLAM_DB = "/var/lib/clamav"
+UNPACK_TIMEOUT = 15 * 60
+
+# Extensions that say "this is a picture, a document, a song": a program wearing one is hiding.
+HARMLESS_EXT = {
+    "jpg", "jpeg", "png", "gif", "bmp", "webp", "pdf", "txt", "rtf", "doc", "docx", "xls",
+    "xlsx", "ppt", "pptx", "mp3", "flac", "wav", "ogg", "mp4", "mkv", "avi", "mov", "srt",
+    "nfo", "csv", "epub", "md",
+}
+SCRIPT_EXT = {
+    "ps1", "psm1", "bat", "cmd", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "sh",
+    "py", "pl", "rb", "lua", "ahk", "au3", "reg", "scr",
+}
+RUNNABLE = {"pe", "elf", "macho", "script", "shortcut", "msi"}
+TEXT_KINDS = RUNNABLE | {"dos-program", "text", "office-old", "java-class", "pdf"}
+
+# Section names packers and protectors leave behind. Weight 1: common in honest software
+# too (UPX). Weight 2: commercial protectors, the usual wrapping of cracks and of malware.
+PACKER_SECTIONS = {
+    "upx0": ("UPX", 1), "upx1": ("UPX", 1), "upx2": ("UPX", 1),
+    ".mpress1": ("MPRESS", 1), ".mpress2": ("MPRESS", 1),
+    ".aspack": ("ASPack", 2), ".adata": ("ASPack", 2),
+    ".vmp0": ("VMProtect", 2), ".vmp1": ("VMProtect", 2), ".vmp2": ("VMProtect", 2),
+    ".themida": ("Themida", 2), ".winlice": ("WinLicense", 2),
+    ".enigma1": ("Enigma", 2), ".enigma2": ("Enigma", 2),
+    ".petite": ("Petite", 2), ".nsp0": ("NsPack", 2), ".nsp1": ("NsPack", 2),
+    "pec1": ("PECompact", 2), "pec2": ("PECompact", 2), ".perplex": ("Perplex", 2),
+    ".svmp": ("VMProtect", 2), ".arch": ("Obsidium", 2),
+}
+
+# Sets of Windows functions that together make one ability. (kind, weight, all of, any of, words)
+IMPORT_RULES = [
+    ("writes-into-other-programs", 3, {"virtualallocex", "writeprocessmemory"},
+     {"createremotethread", "createremotethreadex", "ntcreatethreadex", "rtlcreateuserthread",
+      "queueuserapc", "setthreadcontext"},
+     "can write code into another running program and start it there (process injection)"),
+    ("hollows-a-process", 3, {"writeprocessmemory"},
+     {"ntunmapviewofsection", "zwunmapviewofsection"},
+     "can empty out another program and run inside it (process hollowing)"),
+    ("watches-the-keyboard", 1, set(),
+     None,  # a hook plus a key reader, see check_pe
+     "can watch every key pressed (games and window libraries do this too)"),
+    ("downloads-and-runs", 1, set(),
+     None,
+     "can download a file and start a program (installers and updaters do this too)"),
+    ("hides-from-debuggers", 1, set(),
+     {"checkremotedebuggerpresent", "ntsetinformationthread", "zwsetinformationthread"},
+     "checks whether it is being watched by a debugger"),
+]
+KEY_HOOK = {"setwindowshookexa", "setwindowshookexw"}
+KEY_READ = {"getasynckeystate", "getkeyboardstate", "getrawinputdata"}
+NET_GET = {"urldownloadtofilea", "urldownloadtofilew", "internetopenurla", "internetopenurlw",
+           "internetreadfile", "winhttpopen", "winhttpreaddata", "urldownloadtocachefilea",
+           "urldownloadtocachefilew"}
+RUNS = {"shellexecutea", "shellexecutew", "shellexecuteexa", "shellexecuteexw", "winexec",
+        "createprocessa", "createprocessw", "createprocessasusera", "createprocessasuserw"}
+
+# Text that tells. (kind, weight, anchors, pattern, words). A pattern is only tried on a
+# file that holds one of its anchors (plain lower-case text, found at memory speed), which
+# keeps gigabytes of game data from being walked by a dozen patterns. Matching is on
+# bytes, without regard to case, in the file as it is and again with zero bytes removed,
+# which is how Windows programs keep most of their text (UTF-16).
+TEXT_RULES = [
+    ("coin-miner", 3, (b"stratum+", b"--donate-level", b"xmrig", b"cryptonight", b"randomx"),
+     rb"stratum\+(?:tcp|ssl|tls)://|--donate-level|\bxmrig\b|cryptonight|randomx[^a-z]{0,3}(?:mode|1gb)",
+     "carries a coin miner's address or settings"),
+    ("blinds-defender", 3, (b"mppreference", b"disableantispyware", b"disablerealtimemonitoring", b"windefend"),
+     rb"Add-MpPreference[^\r\n]{0,80}-Exclusion|Set-MpPreference[^\r\n]{0,80}-Disable|DisableAntiSpyware|DisableRealtimeMonitoring|sc(?:\.exe)?\s+(?:stop|delete|config)\s+WinDefend",
+     "switches Windows Defender off, or tells it not to look at a folder"),
+    ("destroys-backups", 3, (b"vssadmin", b"shadowcopy", b"wbadmin", b"recoveryenabled"),
+     rb"vssadmin(?:\.exe)?[^\r\n]{0,40}delete\s+shadows|wmic[^\r\n]{0,40}shadowcopy[^\r\n]{0,20}delete|wbadmin[^\r\n]{0,40}delete\s+catalog|bcdedit[^\r\n]{0,60}recoveryenabled\s+no",
+     "deletes Windows' own backups (what ransomware does first)"),
+    ("sends-to-a-chat-hook", 3, (b"/api/webhooks/",), rb"discord(?:app)?\.com/api/webhooks/\d",
+     "posts to a Discord webhook (how password stealers send what they took)"),
+    ("sends-to-telegram", 2, (b"api.telegram.org",), rb"api\.telegram\.org/bot\d",
+     "posts through a Telegram bot"),
+    ("hidden-powershell", 2, (b"powershell", b"frombase64string", b"invoke-expression", b"downloadstring", b"hidden"),
+     rb"powershell(?:\.exe)?[^\r\n]{0,120}-(?:e|ec|enc|encodedcommand)\s+[A-Za-z0-9+/=]{40}|FromBase64String[^\r\n]{0,200}(?:IEX|Invoke-Expression)|(?:IEX|Invoke-Expression)[^\r\n]{0,200}DownloadString|-w(?:indowstyle)?\s+hidden[^\r\n]{0,120}(?:DownloadFile|DownloadString|Invoke-WebRequest|iwr\b)",
+     "runs PowerShell that is encoded, hidden, or fetched from the internet"),
+    ("opens-the-firewall", 2, (b"advfirewall", b"opmode"),
+     rb"netsh(?:\.exe)?\s+advfirewall\s+set[^\r\n]{0,40}state\s+off|netsh(?:\.exe)?\s+firewall\s+set\s+opmode\s+(?:mode=)?disable",
+     "switches the Windows firewall off"),
+    ("reads-saved-passwords", 2, (b"login data", b"logins.json", b"wallet.dat", b"exodus.wallet", b"electrum", b"nkbihfbeogaeaoehlefnkodbefgpgknn"),
+     rb"\\User Data\\[^\r\n]{0,40}\\Login Data|\\Firefox\\Profiles[^\r\n]{0,80}logins\.json|wallet\.dat|\\Exodus\\exodus\.wallet|\\Electrum\\wallets|Local Extension Settings\\nkbihfbeogaeaoehlefnkodbefgpgknn",
+     "names the files where browsers keep passwords, or where wallets are kept"),
+    ("tor-address", 2, (b".onion",), rb"[a-z2-7]{56}\.onion\b", "carries a Tor address"),
+    ("stays-after-restart", 1, (b"schtasks", b"currentversion\\run", b"programs\\startup"),
+     rb"schtasks(?:\.exe)?\s+/create|\\CurrentVersion\\Run(?:Once)?\b|\\Start Menu\\Programs\\Startup",
+     "can set itself to start with Windows (honest programs do this too)"),
+    ("bare-address", 1, (b"://1", b"://2", b"://3", b"://4", b"://5", b"://6", b"://7", b"://8", b"://9"),
+     rb"https?://\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?::\d{2,5})?/",
+     "talks to a bare IP address instead of a named site"),
+]
+TEXT_RULES = [(k, w, anchors, re.compile(p, re.IGNORECASE), words) for k, w, anchors, p, words in TEXT_RULES]
+URL = re.compile(rb"https?://([a-z0-9][a-z0-9.-]{2,80}\.[a-z]{2,12})(?=[/:\"'\s\x00<>)]|$)", re.IGNORECASE)
+PUA_PACKER = re.compile(r"^PUA\.[^.]*\.Packer", re.IGNORECASE)
+
+
+def say(text):
+    print("[scan] " + text, flush=True)
+
+
+def human(size):
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit == "bytes" else f"{size:.1f} {unit}"
+        size /= 1024
+
+
+def entropy(data):
+    """Bits per byte: 8 is noise (encrypted or compressed), ordinary code sits near 6."""
+    if not data:
+        return 0.0
+    total = len(data)
+    # bytes.count runs at memory speed; 256 passes beat a Python loop over every byte by far.
+    counts = (data.count(bytes((b,))) for b in range(256))
+    return round(-sum(c / total * math.log2(c / total) for c in counts if c), 2)
+
+
+def file_type(head, at_iso, name):
+    """The kind of file its first bytes say it is, whatever its name claims."""
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if head[:2] == b"MZ":
+        return "pe" if _pe_offset(head) is not None else "dos-program"
+    if head[:4] == b"\x7fELF":
+        return "elf"
+    if head[:4] in (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe"):
+        return "macho"
+    if head[:4] == b"\xca\xfe\xba\xbe":
+        return "macho" if len(head) >= 8 and struct.unpack(">I", head[4:8])[0] < 30 else "java-class"
+    if head[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        return "msi" if ext in ("msi", "msp") else "office-old"
+    if head[:4] == b"L\x00\x00\x00" and head[4:8] == b"\x01\x14\x02\x00":
+        return "shortcut"
+    if head[:4] in (b"PK\x03\x04", b"PK\x05\x06"):
+        return "zip"
+    if head[:6] == b"Rar!\x1a\x07":
+        return "rar"
+    if head[:6] == b"7z\xbc\xaf\x27\x1c":
+        return "7z"
+    if head[:4] == b"MSCF":
+        return "cab"
+    if head[:2] == b"\x1f\x8b":
+        return "gzip"
+    if head[:6] == b"\xfd7zXZ\x00":
+        return "xz"
+    if head[:3] == b"BZh":
+        return "bzip2"
+    if head[:4] == b"\x28\xb5\x2f\xfd":
+        return "zstd"
+    if head[:5] == b"%PDF-":
+        return "pdf"
+    if at_iso == b"CD001":
+        return "iso"
+    if head[:2] == b"#!" or ext in SCRIPT_EXT:
+        return "script"
+    if head[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if head[:4] in (b"GIF8",):
+        return "gif"
+    if not head:
+        return "empty"
+    sample = head[:4096]
+    if b"\x00" not in sample and sum(1 for b in sample if b < 9 or 13 < b < 32) < len(sample) / 50:
+        return "text"
+    return "data"
+
+
+def _pe_offset(head):
+    if len(head) < 0x40:
+        return None
+    at = struct.unpack_from("<I", head, 0x3C)[0]
+    if at + 4 <= len(head) and head[at:at + 4] == b"PE\x00\x00":
+        return at
+    return None
+
+
+class Pe:
+    """A Windows program, read with every offset checked: these files lie."""
+
+    def __init__(self, path, size):
+        self.path = path
+        self.size = size
+        self.ok = False
+        self.info = {}
+        self.sections = []
+        self.imports = {}   # dll -> [function, ...]
+        self.problem = ""
+        try:
+            with open(path, "rb") as f:
+                self._read(f)
+            self.ok = True
+        except (struct.error, ValueError, OSError) as e:
+            self.problem = str(e) or type(e).__name__
+
+    def _read(self, f):
+        head = f.read(4096)
+        at = _pe_offset(head)
+        if at is None:
+            f.seek(struct.unpack_from("<I", head, 0x3C)[0])
+            if f.read(4) != b"PE\x00\x00":
+                raise ValueError("no PE header where the file says it is")
+            at = struct.unpack_from("<I", head, 0x3C)[0]
+        f.seek(at + 4)
+        coff = f.read(20)
+        machine, count, stamp, _, _, opt_size, flags = struct.unpack("<HHIIIHH", coff)
+        opt = f.read(opt_size)
+        if len(opt) < 96:
+            raise ValueError("optional header cut short")
+        magic = struct.unpack_from("<H", opt, 0)[0]
+        plus = magic == 0x20B
+        if magic not in (0x10B, 0x20B):
+            raise ValueError("unknown optional header")
+        subsystem = struct.unpack_from("<H", opt, 68)[0]
+        dirs_at = 112 if plus else 96
+        dir_count = min(struct.unpack_from("<I", opt, dirs_at - 4)[0], 16)
+        dirs = []
+        for i in range(dir_count):
+            if dirs_at + i * 8 + 8 <= len(opt):
+                dirs.append(struct.unpack_from("<II", opt, dirs_at + i * 8))
+        dirs += [(0, 0)] * (16 - len(dirs))
+
+        end_of_sections = 0
+        for i in range(min(count, 96)):
+            raw = f.read(40)
+            if len(raw) < 40:
+                break
+            name = raw[:8].rstrip(b"\x00").decode("latin-1")
+            vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", raw, 8)
+            chars = struct.unpack_from("<I", raw, 36)[0]
+            self.sections.append({"name": name, "vaddr": vaddr, "vsize": vsize, "rptr": rptr,
+                                  "rsize": rsize, "exec": bool(chars & 0x20000000),
+                                  "write": bool(chars & 0x80000000)})
+            if rsize and rptr + rsize <= self.size:
+                end_of_sections = max(end_of_sections, rptr + rsize)
+        for s in self.sections:
+            data = b""
+            if s["rsize"] and s["rptr"] < self.size:
+                # A large section is measured at its start and its end.
+                f.seek(s["rptr"])
+                data = f.read(min(s["rsize"], ENTROPY_CAP // 2))
+                if s["rsize"] > ENTROPY_CAP:
+                    f.seek(s["rptr"] + s["rsize"] - ENTROPY_CAP // 2)
+                    data += f.read(ENTROPY_CAP // 2)
+            s["entropy"] = entropy(data)
+
+        sig_at, sig_size = dirs[4]
+        overlay = max(0, self.size - end_of_sections) if end_of_sections else 0
+        if sig_size and sig_at >= end_of_sections:
+            overlay = max(0, sig_at - end_of_sections)
+        self.info = {
+            "machine": {0x14C: "x86", 0x8664: "x64", 0xAA64: "arm64", 0x1C0: "arm"}.get(machine, hex(machine)),
+            "kind": "dll" if flags & 0x2000 else ("driver" if subsystem == 1 else "program"),
+            "built": time.strftime("%Y-%m-%d", time.gmtime(stamp)) if 0 < stamp < 0x7FFFFFFF else "",
+            "dotnet": bool(dirs[14][0]),
+            "signed": bool(sig_size),
+            "overlay": overlay,
+        }
+        if dirs[1][0]:
+            self._imports(f, dirs[1][0], plus)
+
+    def _offset(self, rva):
+        for s in self.sections:
+            span = max(s["vsize"], s["rsize"])
+            if s["vaddr"] <= rva < s["vaddr"] + span:
+                return s["rptr"] + (rva - s["vaddr"])
+        return None
+
+    def _text(self, f, rva, limit=256):
+        at = self._offset(rva)
+        if at is None or at >= self.size:
+            return ""
+        f.seek(at)
+        raw = f.read(limit).split(b"\x00", 1)[0]
+        return raw.decode("latin-1") if all(32 <= b < 127 for b in raw) else ""
+
+    def _imports(self, f, rva, plus):
+        at = self._offset(rva)
+        if at is None:
+            return
+        total = 0
+        for i in range(512):
+            f.seek(at + i * 20)
+            raw = f.read(20)
+            if len(raw) < 20:
+                break
+            lookup, _, _, name_rva, thunk = struct.unpack("<IIIII", raw)
+            if not name_rva and not thunk:
+                break
+            dll = self._text(f, name_rva).lower()
+            if not dll:
+                continue
+            names = self.imports.setdefault(dll, [])
+            table = self._offset(lookup or thunk)
+            if table is None:
+                continue
+            width = 8 if plus else 4
+            for j in range(4096):
+                f.seek(table + j * width)
+                cell = f.read(width)
+                if len(cell) < width:
+                    break
+                value = struct.unpack("<Q" if plus else "<I", cell)[0]
+                if not value:
+                    break
+                if value >> (63 if plus else 31):
+                    continue   # by number, no name
+                name = self._text(f, (value & 0x7FFFFFFF) + 2)
+                if name:
+                    names.append(name)
+                    total += 1
+            if total > 20000:
+                break
+
+    def summary(self):
+        out = dict(self.info)
+        out["sections"] = [{"name": s["name"], "size": s["rsize"], "entropy": s["entropy"],
+                            "exec": s["exec"], "write": s["write"]} for s in self.sections[:32]]
+        out["imports"] = {dll: len(names) for dll, names in list(self.imports.items())[:64]}
+        return out
+
+
+class Scan:
+    def __init__(self, args):
+        self.args = args
+        self.started = time.time()
+        self.files = []
+        self.file_count = 0
+        self.byte_count = 0
+        self.indicators = []
+        self.detections = []
+        self.unpacked = []
+        self.limits = []
+        self.hosts = {}
+        self.too_big_for_clam = 0
+        self.inno = []          # (path on disk, name shown)
+        self.unpack_bytes = 0
+
+    # -- what was found ----------------------------------------------------------
+
+    def indicator(self, shown, kind, weight, words):
+        if len(self.indicators) < MAX_INDICATORS:
+            self.indicators.append({"path": shown, "kind": kind, "weight": weight, "detail": words})
+
+    # -- one file ---------------------------------------------------------------
+
+    def read_file(self, path, shown):
+        try:
+            st = os.lstat(path)
+        except OSError as e:
+            self.limits.append(f"{shown}: could not be read ({e.strerror})")
+            return
+        entry = {"path": shown, "size": st.st_size}
+        if os.path.islink(path):
+            entry["type"] = "link"
+            try:
+                entry["target"] = os.readlink(path)
+            except OSError:
+                pass
+            self.keep(entry)
+            return
+        if not os.path.isfile(path):
+            entry["type"] = "special"
+            self.keep(entry)
+            return
+        self.file_count += 1
+        self.byte_count += st.st_size
+        name = os.path.basename(shown)
+        try:
+            digest = hashlib.sha256()
+            with open(path, "rb") as f:
+                head = f.read(65536)
+                at_iso = b""
+                if st.st_size > 0x8006:
+                    f.seek(0x8001)
+                    at_iso = f.read(5)
+                f.seek(0)
+                while True:
+                    block = f.read(4 * 1024 * 1024)
+                    if not block:
+                        break
+                    digest.update(block)
+                entry["sha256"] = digest.hexdigest()
+                kind = file_type(head, at_iso, name)
+                entry["type"] = kind
+                # Programs, scripts and documents are searched for telling text. Archives
+                # and media are ClamAV's to open; big files of no known kind are skipped.
+                text = b""
+                if kind in TEXT_KINDS or (kind == "data" and st.st_size <= TEXT_ANY_FILE):
+                    text = self.read_text(f, st.st_size)
+        except OSError as e:
+            self.limits.append(f"{shown}: could not be read ({e.strerror})")
+            return
+
+        self.check_name(shown, name, kind)
+        if kind == "pe":
+            pe = Pe(path, st.st_size)
+            if pe.ok:
+                entry["pe"] = pe.summary()
+                self.check_pe(shown, pe)
+            else:
+                entry["pe"] = {"problem": pe.problem}
+                self.indicator(shown, "broken-program", 1, "is a Windows program whose header does not read properly: " + pe.problem)
+            if b"Inno Setup Setup Data" in text or b"InnoSetupLdrWindow" in text:
+                entry["installer"] = "Inno Setup"
+                self.inno.append((path, shown))
+            elif b"Nullsoft.NSIS" in text or b"NullsoftInst" in text:
+                entry["installer"] = "NSIS"
+        self.check_text(shown, text, kind)
+        if st.st_size > CLAM_MAX_FILE_MB * 1024 * 1024:
+            self.too_big_for_clam += 1
+            entry["clamav"] = "not read (too large)"
+        self.keep(entry)
+
+    def keep(self, entry):
+        if len(self.files) < MAX_FILES_LISTED:
+            self.files.append(entry)
+
+    @staticmethod
+    def read_text(f, size):
+        f.seek(0)
+        if size <= TEXT_HEAD + TEXT_TAIL:
+            return f.read()
+        head = f.read(TEXT_HEAD)
+        f.seek(size - TEXT_TAIL)
+        return head + b"\n" + f.read(TEXT_TAIL)
+
+    def check_name(self, shown, name, kind):
+        parts = name.lower().split(".")
+        ext = parts[-1] if len(parts) > 1 else ""
+        if "‮" in name or "⁦" in name or "⁧" in name:
+            self.indicator(shown, "name-written-backwards", 3, "its name uses a hidden character that reverses the letters, to disguise the ending")
+        if kind in ("pe", "elf", "macho", "shortcut") and ext in HARMLESS_EXT:
+            self.indicator(shown, "disguised-program", 3, f"is a program, though its name ends in .{ext}")
+        elif kind in RUNNABLE and len(parts) > 2 and parts[-2] in HARMLESS_EXT:
+            self.indicator(shown, "double-ending", 2, f"is something that runs, named to look like a .{parts[-2]} file")
+        if kind == "shortcut":
+            self.indicator(shown, "shortcut", 1, "is a Windows shortcut, which can carry a command of its own")
+
+    def check_pe(self, shown, pe):
+        seen = set()
+        for s in pe.sections:
+            packer = PACKER_SECTIONS.get(s["name"].lower())
+            if packer and packer[0] not in seen:
+                seen.add(packer[0])
+                self.indicator(shown, "packed", packer[1], f"is wrapped with {packer[0]}, so its real code cannot be read from outside")
+            if s["exec"] and s["write"] and s["rsize"]:
+                seen.add("wx:" + s["name"])
+        names = {n.lower() for group in pe.imports.values() for n in group}
+        count = len(names)
+        hot = [s for s in pe.sections if s["exec"] and s["rsize"] > 4096 and s["entropy"] >= 7.2]
+        if hot and not seen and count < 30 and not pe.info.get("dotnet"):
+            self.indicator(shown, "packed", 1, f"its code is compressed or encrypted (section {hot[0]['name'] or '?'}, entropy {hot[0]['entropy']}) and it names only {count} Windows functions")
+        for kind, weight, need, any_of, words in IMPORT_RULES:
+            if kind == "watches-the-keyboard":
+                hit = bool(names & KEY_HOOK) and bool(names & KEY_READ)
+            elif kind == "downloads-and-runs":
+                hit = bool(names & NET_GET) and bool(names & RUNS)
+            else:
+                hit = need <= names and (not any_of or bool(names & any_of))
+            if hit:
+                self.indicator(shown, kind, weight, words)
+
+    def check_text(self, shown, text, kind):
+        if not text:
+            return
+        # Manuals and web pages talk about addresses and start-up entries; only in
+        # something that runs do the weak signs mean anything.
+        reading = kind in ("text", "pdf")
+        blobs = [text, text.replace(b"\x00", b"")] if b"\x00" in text else [text]
+        blobs = [(blob, blob.lower()) for blob in blobs]
+        for kind, weight, anchors, pattern, words in TEXT_RULES:
+            if reading and weight < 2:
+                continue
+            found = None
+            for blob, low in blobs:
+                found = _near_anchor(blob, low, anchors, pattern)
+                if found:
+                    break
+            if found:
+                seen = found[:120].decode("latin-1")
+                seen = "".join(c if 32 <= ord(c) < 127 else "." for c in seen)
+                self.indicator(shown, kind, weight, f"{words}: {seen}")
+        if len(self.hosts) < 400:
+            for blob, low in blobs:
+                if b"http" not in low:
+                    continue
+                for found in URL.finditer(blob):
+                    host = found.group(1).decode("latin-1").lower()
+                    if len(self.hosts) >= 400:
+                        break
+                    self.hosts.setdefault(host, shown)
+
+    # -- the walk ---------------------------------------------------------------
+
+    def walk(self, root, shown_root):
+        if os.path.isdir(root) and not os.path.islink(root):
+            last = time.time()
+            for folder, dirs, names in os.walk(root, followlinks=False):
+                dirs.sort()
+                rel = os.path.relpath(folder, root)
+                for name in sorted(names) + [d for d in dirs if os.path.islink(os.path.join(folder, d))]:
+                    shown = "/".join(p for p in (shown_root, "" if rel == "." else rel.replace(os.sep, "/"), name) if p)
+                    self.read_file(os.path.join(folder, name), shown)
+                    if time.time() - last > 10:
+                        last = time.time()
+                        say(f"{self.file_count} files read so far ({human(self.byte_count)})")
+        else:
+            self.read_file(root, shown_root)
+
+    # -- unpacking --------------------------------------------------------------
+
+    def unpack(self):
+        tool = shutil.which("innoextract")
+        if not self.inno:
+            return
+        if not tool:
+            self.limits.append("Inno Setup installers were not unpacked: innoextract is not installed here")
+            return
+        cap = self.args.max_unpack_mb * 1024 * 1024
+        for n, (path, shown) in enumerate(self.inno[:20]):
+            into = os.path.join(self.args.work, f"unpacked-{n}")
+            os.makedirs(into, exist_ok=True)
+            say(f"unpacking the installer {shown}")
+            note = {"path": shown, "tool": "innoextract", "files": 0, "bytes": 0}
+            try:
+                done = subprocess.run([tool, "--silent", "--extract", "--output-dir", into, path],
+                                      capture_output=True, timeout=UNPACK_TIMEOUT, preexec_fn=_file_cap(cap))
+                if done.returncode != 0:
+                    note["error"] = (done.stderr or done.stdout).decode("utf-8", "replace").strip()[-400:] or f"exit code {done.returncode}"
+            except subprocess.TimeoutExpired:
+                note["error"] = "took too long and was stopped"
+            except OSError as e:
+                note["error"] = str(e)
+            before = (self.file_count, self.byte_count)
+            self.walk(into, shown + " >")
+            note["files"] = self.file_count - before[0]
+            note["bytes"] = self.byte_count - before[1]
+            self.unpack_bytes += note["bytes"]
+            self.unpacked.append(note)
+            if self.unpack_bytes > cap:
+                self.limits.append(f"unpacking stopped at {human(self.unpack_bytes)}: more than the unit's limit")
+                break
+        if len(self.inno) > 20:
+            self.limits.append(f"only the first 20 of {len(self.inno)} installers were unpacked")
+
+    # -- ClamAV -----------------------------------------------------------------
+
+    def clam_version(self):
+        tool = shutil.which("clamscan")
+        if not tool:
+            return None
+        try:
+            # "ClamAV 1.4.3/27839/Thu Dec  3 09:25:14 2026"
+            out = subprocess.run([tool, "--version"], capture_output=True, timeout=60).stdout.decode("utf-8", "replace").strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        parts = out.split("/")
+        info = {"clamav": parts[0].replace("ClamAV", "").strip(), "signatures": "", "signaturesDate": "", "signatureAgeDays": None}
+        if len(parts) >= 3:
+            info["signatures"] = parts[1]
+            try:
+                stamp = time.mktime(time.strptime(" ".join(parts[2].split()), "%a %b %d %H:%M:%S %Y"))
+                info["signaturesDate"] = time.strftime("%Y-%m-%d", time.localtime(stamp))
+                info["signatureAgeDays"] = max(0, int((time.time() - stamp) // 86400))
+            except ValueError:
+                pass
+        return info
+
+    def clam(self, roots):
+        tool = shutil.which("clamscan")
+        info = self.clam_version()
+        if not tool or not info:
+            self.limits.append("ClamAV is not installed here: no file was checked against known malware")
+            return {"clamav": "", "signatures": "", "signaturesDate": "", "signatureAgeDays": None}
+        if not info["signatures"]:
+            self.limits.append("ClamAV has no signatures here: no file was checked against known malware")
+            return info
+        say(f"ClamAV {info['clamav']} is reading {self.file_count} files (signatures of {info['signaturesDate'] or 'unknown date'})")
+        command = [tool, "--recursive", "--infected", "--no-summary", "--stdout", "--detect-pua=yes",
+                   "--alert-macros=yes", f"--max-filesize={CLAM_MAX_FILE_MB}M", "--max-scansize=4000M",
+                   "--max-recursion=24", "--max-files=200000", "--database=" + self.args.clam_db]
+        command += [root for root, _ in roots]
+        try:
+            done = subprocess.run(command, capture_output=True, timeout=self.args.clam_minutes * 60)
+        except subprocess.TimeoutExpired:
+            self.limits.append(f"ClamAV was stopped after {self.args.clam_minutes} minutes: its check is incomplete")
+            return info
+        except OSError as e:
+            self.limits.append(f"ClamAV could not be started: {e}")
+            return info
+        out = done.stdout.decode("utf-8", "replace")
+        for line in out.splitlines():
+            if not line.endswith(" FOUND"):
+                continue
+            path, _, name = line[:-6].rpartition(": ")
+            shown = path
+            for root, label in roots:
+                if path == root or path.startswith(root.rstrip("/") + "/"):
+                    shown = (label + path[len(root.rstrip("/")):]) if label else path
+                    break
+            if name.startswith("PUA."):
+                weight = 1 if PUA_PACKER.match(name) else 2
+                self.indicator(shown, "unwanted-program", weight, f"ClamAV calls it a possibly unwanted program: {name}")
+            else:
+                self.detections.append({"path": shown, "signature": name, "engine": "clamav"})
+        if done.returncode == 2:
+            # Unreadable files and limits come here too; say so without dropping what was found.
+            problem = (done.stderr.decode("utf-8", "replace").strip().splitlines() or ["no message"])[-1]
+            self.limits.append("ClamAV reported a problem, so its check may be incomplete: " + problem[:300])
+        if self.too_big_for_clam:
+            self.limits.append(f"{self.too_big_for_clam} file(s) are larger than {CLAM_MAX_FILE_MB} MB: ClamAV did not read them (the other checks did)")
+        if info["signatureAgeDays"] is not None and info["signatureAgeDays"] > 7:
+            self.limits.append(f"ClamAV's signatures are {info['signatureAgeDays']} days old; new malware will be missed until they are refreshed (testunit.ps1 -Update)")
+        return info
+
+    # -- the answer -------------------------------------------------------------
+
+    def report(self, scanner, name):
+        # One strong sign, or several weaker ones in the same file. Signs are never added
+        # up across files: a large folder of honest programs would always look bad.
+        strong = [i for i in self.indicators if i["weight"] >= 3]
+        per_file = {}
+        for i in self.indicators:
+            per_file[i["path"]] = per_file.get(i["path"], 0) + i["weight"]
+        if self.detections:
+            verdict = "malware"
+        elif strong or any(score >= 4 for score in per_file.values()):
+            verdict = "suspicious"
+        else:
+            verdict = "nothing-found"
+        return {
+            "version": REPORT_VERSION,
+            "engine": self.args.engine,
+            "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.started)),
+            "seconds": round(time.time() - self.started, 1),
+            "sample": {"name": name, "files": self.file_count, "bytes": self.byte_count},
+            "scanner": scanner,
+            "verdict": verdict,
+            "detections": self.detections,
+            "indicators": sorted(self.indicators, key=lambda i: -i["weight"]),
+            "unpacked": self.unpacked,
+            "hosts": sorted(self.hosts)[:200],
+            "files": self.files,
+            "filesOmitted": max(0, self.file_count - len([f for f in self.files if f.get("sha256")])),
+            "limits": self.limits,
+            "note": "The files were read, never run. A program can still do harm that reading it does not show: 'nothing-found' is not 'safe'.",
+        }
+
+
+def _near_anchor(blob, low, anchors, pattern):
+    """The pattern's first match close to one of its anchors, or None. Only the few
+    hundred bytes around each anchor are handed to the pattern, never the whole file."""
+    for anchor in anchors:
+        at = low.find(anchor)
+        tries = 0
+        while at != -1 and tries < 200:
+            found = pattern.search(blob, max(0, at - 320), at + len(anchor) + 480)
+            if found:
+                return found.group(0)
+            at = low.find(anchor, at + len(anchor))
+            tries += 1
+    return None
+
+
+def _file_cap(limit):
+    def apply():
+        try:
+            import resource
+            resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+        except (ImportError, ValueError, OSError):
+            pass
+    return apply if os.name == "posix" else None
+
+
+# -- self-test: known-bad files made inside the unit, so none ever sits on the host ----
+
+def _test_program():
+    """A tiny Windows program that names the three functions of process injection."""
+    funcs = [b"VirtualAllocEx", b"WriteProcessMemory", b"CreateRemoteThread"]
+    base = 0x1000
+    table_at = 40                                    # after two import descriptors
+    names_at = table_at + (len(funcs) + 1) * 4
+    blob = b""
+    rvas = []
+    for name in funcs:
+        rvas.append(base + names_at + len(blob))
+        entry = b"\x00\x00" + name + b"\x00"
+        blob += entry + (b"\x00" if len(entry) % 2 else b"")
+    dll_at = names_at + len(blob)
+    blob += b"KERNEL32.dll\x00"
+    section = struct.pack("<IIIII", base + table_at, 0, 0, base + dll_at, base + table_at) + b"\x00" * 20
+    section += b"".join(struct.pack("<I", r) for r in rvas) + b"\x00" * 4 + blob
+    section += b"\x00stratum+tcp://pool.castle-test.invalid:3333\x00"
+    section = section.ljust(512, b"\x00")
+    dos = b"MZ" + b"\x00" * 58 + struct.pack("<I", 64)
+    coff = struct.pack("<HHIIIHH", 0x14C, 1, 0x5F000000, 0, 0, 224, 0x0102)
+    opt = struct.pack("<HBBIIIIII", 0x10B, 14, 0, 512, 0, 0, base, base, base)
+    opt += struct.pack("<IIIHHHHHHIIIIHHIIIIII", 0x400000, 0x1000, 512, 6, 0, 0, 0, 6, 0, 0,
+                       0x2000, 512, 0, 3, 0, 0x100000, 0x1000, 0x100000, 0x1000, 0, 16)
+    dirs = [(0, 0)] * 16
+    dirs[1] = (base, 40)
+    opt += b"".join(struct.pack("<II", *d) for d in dirs)
+    header = struct.pack("<8sIIIIIIHHI", b"UPX0", 0x1000, base, 512, 512, 0, 0, 0, 0, 0xE0000020)
+    return (dos + b"PE\x00\x00" + coff + opt + header).ljust(512, b"\x00") + section
+
+
+def make_self_test(into):
+    os.makedirs(into, exist_ok=True)
+    # The harmless file every scanner agrees to call a virus (eicar.org). Kept in two
+    # halves so this script itself is never mistaken for it.
+    eicar = "X5O!P%@AP[4\\PZX54(P^)7CC)7}$" + "EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+    with open(os.path.join(into, "eicar.com"), "w", newline="") as f:
+        f.write(eicar)
+    with open(os.path.join(into, "invoice.pdf.exe"), "wb") as f:
+        f.write(_test_program())
+    with open(os.path.join(into, "notes.txt"), "w") as f:
+        f.write("An ordinary note. Nothing in it.\n")
+    return into
+
+
+def check_self_test(report, have_clam):
+    kinds = {(i["path"].rsplit("/", 1)[-1], i["kind"]) for i in report["indicators"]}
+    checks = [
+        ("the injection imports of the test program are seen", ("invoice.pdf.exe", "writes-into-other-programs") in kinds),
+        ("its miner address is seen", ("invoice.pdf.exe", "coin-miner") in kinds),
+        ("its packer section is seen", ("invoice.pdf.exe", "packed") in kinds),
+        ("its double ending is seen", ("invoice.pdf.exe", "double-ending") in kinds),
+        ("the ordinary note raises nothing", not any(p == "notes.txt" for p, _ in kinds)
+         and not any(d["path"].endswith("notes.txt") for d in report["detections"])),
+    ]
+    if have_clam:
+        checks.append(("ClamAV names the EICAR test file", any(d["path"].endswith("eicar.com") for d in report["detections"])))
+        checks.append(("the verdict is malware", report["verdict"] == "malware"))
+    else:
+        checks.append(("the verdict is suspicious (no ClamAV here)", report["verdict"] == "suspicious"))
+    for name, ok in checks:
+        say(("ok    " if ok else "FAIL  ") + name)
+    return {"passed": all(ok for _, ok in checks), "checks": [{"name": n, "ok": ok} for n, ok in checks]}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Read files and report what is found. Nothing is run.")
+    parser.add_argument("sample", nargs="?", help="the file or folder to read")
+    parser.add_argument("--name", default="", help="what to call the sample in the report")
+    parser.add_argument("--work", default="/work", help="a folder to unpack into (thrown away with the unit)")
+    parser.add_argument("--engine", default="", help="container | vm, for the report")
+    parser.add_argument("--max-unpack-mb", type=int, default=8192)
+    parser.add_argument("--clam-minutes", type=int, default=240)
+    parser.add_argument("--clam-db", default=CLAM_DB)
+    parser.add_argument("--self-test", action="store_true", help="make known-bad test files inside the unit and check they are caught")
+    parser.add_argument("--plain", action="store_true", help="print the report as readable JSON instead of the packed line")
+    args = parser.parse_args()
+
+    scan = Scan(args)
+    if args.self_test:
+        root = make_self_test(os.path.join(args.work, "self-test"))
+        name = "self-test"
+        shown = ""
+    elif args.sample:
+        root = args.sample
+        name = args.name or os.path.basename(os.path.normpath(root))
+        shown = name if not os.path.isdir(root) else ""
+    else:
+        parser.error("give a file or folder to read, or --self-test")
+    if not os.path.lexists(root):
+        say(f"there is nothing at {root}")
+        return 2
+
+    say(f"reading {name}")
+    scan.walk(root, shown)
+    say(f"{scan.file_count} files read ({human(scan.byte_count)})")
+    scan.unpack()
+    roots = [(root, shown)] + [(os.path.join(args.work, f"unpacked-{n}"), note["path"] + " >") for n, note in enumerate(scan.unpacked)]
+    scanner = scan.clam(roots)
+    report = scan.report(scanner, name)
+    if args.self_test:
+        report["selfTest"] = check_self_test(report, bool(scanner.get("signatures")))
+    say(f"verdict: {report['verdict']} ({len(report['detections'])} known malware, {len(report['indicators'])} signs)")
+    if args.plain:
+        print(json.dumps(report, indent=2))
+    else:
+        packed = base64.b64encode(gzip.compress(json.dumps(report, separators=(",", ":")).encode("utf-8"))).decode("ascii")
+        print(MARK + packed, flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

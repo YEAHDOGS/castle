@@ -1,0 +1,43 @@
+#!/bin/bash
+# Castle's test unit, as a VM: the one-time setup. cloud-init runs this on the first boot
+# of the base disk, the only boot that has a network. It fetches ClamAV's signatures,
+# makes the account the scanner runs as, turns on the service that does a check
+# (castle-testunit-vm), and tells testunit.ps1 how it went through the report port.
+# After this the disk is only ever started as a snapshot, with no network card.
+
+set -Eeuo pipefail
+
+port=/dev/virtio-ports/castle.report
+say() {
+    echo "$*"
+    [ -e "$port" ] && echo "$*" > "$port" || true
+}
+trap 'say "CASTLE-BUILD-FAILED: line $LINENO: $BASH_COMMAND"' ERR
+
+say "[build] fetching ClamAV's signatures"
+# The package starts its own updater; it would hold the lock freshclam needs.
+systemctl disable --now clamav-freshclam.service >/dev/null 2>&1 || true
+ok=0
+for try in 1 2 3; do
+    if freshclam --stdout; then ok=1; break; fi
+    sleep 15
+done
+[ "$ok" = 1 ]
+ls /var/lib/clamav/main.c?d /var/lib/clamav/daily.c?d >/dev/null
+chmod -R a+rX /var/lib/clamav
+
+say "[build] setting the unit up"
+id scan >/dev/null 2>&1 || useradd --system --home-dir /work --shell /usr/sbin/nologin scan
+mkdir -p /work /var/lib/castle-testunit
+chmod 755 /usr/local/bin/castle-scan /usr/local/sbin/castle-testunit-vm
+systemctl enable castle-testunit.service >/dev/null 2>&1
+
+# Later boots have no network card and nothing to configure: neither wait for one nor
+# look for cloud-init data again.
+systemctl mask systemd-networkd-wait-online.service >/dev/null 2>&1 || true
+touch /etc/cloud/cloud-init.disabled
+apt-get clean
+
+date -u +%Y-%m-%dT%H:%M:%SZ > /var/lib/castle-testunit/built
+sync
+say "CASTLE-BUILD-OK $(clamscan --version)"
