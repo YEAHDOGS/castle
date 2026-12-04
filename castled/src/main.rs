@@ -2805,7 +2805,7 @@ fn arcade_candidates() -> Vec<PathBuf> {
         found.extend(('C'..='Z').map(|letter| PathBuf::from(format!(r"{letter}:\Games"))));
     } else {
         // Removable disks mount one or two folders deep under these.
-        for base in ["/media", "/run/media", "/mnt"] {
+        for base in ["/media", "/run/media", "/mnt", "/mount"] {
             let Ok(first) = std::fs::read_dir(base) else { continue };
             for mount in first.flatten().map(|entry| entry.path()) {
                 found.push(mount.join("Games"));
@@ -3300,7 +3300,7 @@ fn pin_allowed(st: &AppState, person: &people::Person, target: &Path) -> Result<
     }
     // The storage layout: their own vault and the shared tree; the public trees with Master allowed.
     if let Some(layout) = &st.layout {
-        if layout.vault(&person.id).is_some_and(|v| within(&canon(&v))) || within(&canon(&layout.shared())) {
+        if layout.vault(&castle_name(st, &person.id)).is_some_and(|v| within(&canon(&v))) || within(&canon(&layout.shared())) {
             return Ok(real);
         }
         if within(&canon(&layout.sites())) || within(&canon(&layout.inboxes())) {
@@ -3320,6 +3320,11 @@ fn pin_allowed(st: &AppState, person: &people::Person, target: &Path) -> Result<
         }
     }
     Err("a pin leads into your Drive, the shared folders or the drives, nowhere else on the box".into())
+}
+
+/// A person's folder name, in /castle and /home alike: the name they chose, else their id.
+fn castle_name(st: &AppState, id: &str) -> String {
+    home::folder_name(id, home::read_pins(&st.root.join(META_DIR).join(home::PINS_FILE)).get(id))
 }
 
 /// What a person's home holds: its links, and the pins that cannot be made, with why.
@@ -3606,7 +3611,7 @@ async fn storage_layout(State(st): State<Shared>) -> ApiResult<Json<serde_json::
     let st2 = st.clone();
     tokio::task::spawn_blocking(move || {
         let Some(layout) = &st2.layout else { return serde_json::json!({ "configured": false }) };
-        let people: Vec<String> = st2.people.list().into_iter().map(|p| p.id).collect();
+        let people: Vec<String> = st2.people.list().into_iter().map(|p| castle_name(&st2, &p.id)).collect();
         let report = layout.provision(&people, true);
         let text = |p: &Path| disk_text(p);
         serde_json::json!({
@@ -6246,7 +6251,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let st = state.clone();
         tokio::task::spawn_blocking(move || {
             let Some(layout) = &st.layout else { return };
-            let people: Vec<String> = st.people.list().into_iter().map(|p| p.id).collect();
+            let people: Vec<String> = st.people.list().into_iter().map(|p| castle_name(&st, &p.id)).collect();
             let report = layout.provision(&people, false);
             if !report.made.is_empty() {
                 println!("[castled] storage layout: made {} folders under {}", report.made.len(), layout.castle.display());

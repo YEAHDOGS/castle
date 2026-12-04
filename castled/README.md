@@ -166,7 +166,10 @@ else's private space` for a person's own.
 ## Storage layout (needs `--layout`)
 
 ```text
-/castle/vaults/<person>/{files,mail,backups/gmail,money}   each person's own, closed to all others
+/mount/<drive>                                             where the drives really are (--places): data, bigship
+/castle/<person>/files/{Documents,Music,Pictures,Videos,Games,Projects,Devices}
+/castle/<person>/{mail,backups/gmail,backups/devices}      each person's own, closed to all others
+/castle/<person>/money/{ledger,receipts,insights,exports}
 /castle/shared                                             what people share
 /castle/sites                                              folder sites: public, nothing private in it
 /castle/inboxes                                            where files sent in from outside land
@@ -178,7 +181,7 @@ else's private space` for a person's own.
 makes the folders (`src/layout.rs`). People are the ones in the vault named by `--data`
 (read, never written) plus each `--person`. `--check` changes nothing and lists what is
 missing. A box started with `--layout` does the same at start, and makes a person's vault
-when they are added. On Linux the folders are made `0700` (vaults, `secrets`, `identity`,
+when they are added. On Linux the folders are made `0700` (people's, `secrets`, `identity`,
 `mail`), `2770` (`shared`), `0755` (`sites`, `inboxes`, `/opt/castle`), `0750` (the rest of
 `/var/lib/castle`) and `0711` (`/castle` itself).
 
@@ -187,10 +190,11 @@ when they are added. On Linux the folders are made `0700` (vaults, `secrets`, `i
 - **The vault is where it was.** `People/<id>/`, `Shared/` and `.castle/` (the encrypted
   spaces' keys, sessions, settings) stay in `--data`, and the apps keep reading them there.
   `Layout::new_home` says where each belongs in the layout (`People/<id>/x` is
-  `vaults/<id>/files/x`, `Shared/x` is `shared/x`); moving them, and reading people's Drives
-  from `/castle/vaults`, is not built.
+  `<name>/files/x`, `Shared/x` is `shared/x`); moving them, and reading people's Drives
+  from `/castle/<name>`, is not built.
 - **Private stays closed from the computer's view.** With `--layout`, Storage's This computer
-  refuses `/castle/vaults` and `/var/lib/castle/{identity,mail,secrets}`, by their paths and
+  refuses every folder at the top of `/castle` but `shared`, `sites` and `inboxes` (so a
+  person added a minute ago is closed too) and `/var/lib/castle/{identity,mail,secrets}`, by their paths and
   by any link that leads there, Master or not.
 - **Sites are public and apart.** With `--layout`, a folder site is a folder inside
   `/castle/sites` and nowhere else (`place: "sites"`): a vault folder, a hidden name, `..` or
@@ -207,7 +211,7 @@ as links (`src/home.rs`). Nothing is copied; the files stay on their drives.
 /home/sam/
   Documents/ Music/ Pictures/ Videos/ Games/ Projects/
       private -> that folder in their private Drive (People/<id>/Videos, ...)
-      movies  -> /mnt/bigship/Videos/Movies        a pin (POST /home/pin)
+      movies  -> /mount/bigship/Videos/Movies      a pin (POST /home/pin)
   Devices/<drive>  -> their folder on each drive; the whole drive for someone who may have Master
   Downloads        -> their Downloads on the fast drive
   Shared           -> the vault's Shared
@@ -229,7 +233,7 @@ as links (`src/home.rs`). Nothing is copied; the files stay on their drives.
 - **Names.** A home is called by the person's id; anyone may choose another with
   `POST /home/pin {"home": "sam"}` (lower-case; not someone else's). The Owner's id is
   `owner`, so that is how `/home/sam` comes about.
-- **Pins** (`POST /home/pin {"name": "Videos/movies", "path": "/mnt/bigship/Videos/Movies"}`,
+- **Pins** (`POST /home/pin {"name": "Videos/movies", "path": "/mount/bigship/Videos/Movies"}`,
   no `path` to take one away; kept in `.castle/homes.json`): only somewhere the person could
   open themselves. In the vault: their own Drive, Shared, their spaces. On the drives: their own
   folder on each, or anything for someone who may have Master. Never another person's space or
@@ -238,8 +242,8 @@ as links (`src/home.rs`). Nothing is copied; the files stay on their drives.
   box's own desktop they show sealed files, and only Castle opens them, for their person.
 - Every private Drive gets `Documents`, `Music`, `Pictures`, `Videos`, `Games` and `Projects`
   where they are missing, with or without `--homes`, and Storage in the app opens there.
-- **Drives in `/mnt`.** Homes link the drives under `--places`. A box whose drives are mounted
-  at `/mnt/<drive>` sets `CASTLE_PLACES=/mnt` (and `ReadWritePaths`, the arcade folder and the
+- **Drives in `/mount`.** Homes link the drives under `--places`. A box whose drives are mounted
+  at `/mount/<drive>` sets `CASTLE_PLACES=/mount` (and `ReadWritePaths`, the arcade folder and the
   folder rules to match).
 
 ## Phoenix

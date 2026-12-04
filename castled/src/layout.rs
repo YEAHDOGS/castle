@@ -1,12 +1,15 @@
 //! Where a Castle box keeps things on its disks, and how those folders are made.
 //!
 //! ```text
-//! /castle/                        the data drive
-//!   vaults/<person>/              one per person, theirs alone
-//!     files/                      their Drive
+//! /mount/<drive>/                 where the drives really are (--places): data, bigship, ...
+//! /castle/                        on the data drive (a bind mount of /mount/data/castle)
+//!   <person>/                     one per person, theirs alone, named as their home is
+//!     files/                      their Drive: Documents Music Pictures Videos Games
+//!                                 Projects Devices
 //!     mail/                       their mail
-//!     backups/gmail/              copies taken from their Gmail
-//!     money/                      their money records
+//!     backups/gmail/<account>/    copies taken from their Gmail
+//!     backups/devices/<device>/   their phones' and PCs' backups (Phoenix)
+//!     money/                      ledger/ receipts/ insights/ exports/
 //!   shared/                       what people share with each other
 //!   sites/                        websites the box serves: public, nothing private in it
 //!   inboxes/                      where files sent in from outside land: public to write to
@@ -14,6 +17,12 @@
 //! /var/lib/castle/                what the box keeps for itself
 //!   config/ identity/ db/ mail/ sync/ secrets/ notify/ clones/ apps/ cache/
 //! ```
+//!
+//! **People sit at the top of /castle**, beside the box's own trees. So the box's names
+//! (`RESERVED`) are never a person's, and the rule for what is private is the other way
+//! round: everything at the top of /castle is someone's own and closed, except the trees
+//! named public or shared (`OPEN_TREES`). A person added a minute ago is closed before
+//! anyone has listed them.
 //!
 //! `castled layout` makes the folders (see `run`), and a box started with `--layout` makes
 //! them at start and for each person who is added. Making is all it does: it never moves,
@@ -28,8 +37,8 @@
 //!
 //! **Public and private stay apart.** `sites/` and `inboxes/` are the only public trees, and
 //! `public_folder` gives out a folder in them only when it really is inside one: no link out,
-//! no hidden name, no `..`. `is_private` names everything the rest of the computer's view
-//! (host.rs) must keep closed: every person's vault, and the box's secrets and identity.
+//! no hidden name, no `..`. `is_private` says what the rest of the computer's view (host.rs)
+//! must keep closed: every person's folder, and the box's secrets, identity and mail.
 
 use std::path::{Path, PathBuf};
 
@@ -37,14 +46,35 @@ pub const DEFAULT_CASTLE: &str = "/castle";
 pub const DEFAULT_VAR: &str = "/var/lib/castle";
 pub const DEFAULT_OPT: &str = "/opt/castle";
 
-pub const VAULTS: &str = "vaults";
 pub const SHARED: &str = "shared";
 pub const SITES: &str = "sites";
 pub const INBOXES: &str = "inboxes";
-/// A person's Drive, inside their vault.
+/// A person's Drive, inside their folder.
 pub const FILES: &str = "files";
-/// Inside each person's vault. Each line is one folder to make, parents first.
-const PERSON_DIRS: [&str; 5] = [FILES, "mail", "backups", "backups/gmail", "money"];
+/// The trees at the top of /castle that are not someone's own: everything else there is.
+const OPEN_TREES: [&str; 3] = [SHARED, SITES, INBOXES];
+/// Names at the top of /castle that are the box's, now or later, and never a person's.
+pub const RESERVED: [&str; 8] = [SHARED, SITES, INBOXES, "spaces", "archive", "vaults", "lost+found", "public"];
+/// Inside each person's folder. Each line is one folder to make, parents first.
+const PERSON_DIRS: [&str; 17] = [
+    FILES,
+    "files/Documents",
+    "files/Music",
+    "files/Pictures",
+    "files/Videos",
+    "files/Games",
+    "files/Projects",
+    "files/Devices",
+    "mail",
+    "backups",
+    "backups/gmail",
+    "backups/devices",
+    "money",
+    "money/ledger",
+    "money/receipts",
+    "money/insights",
+    "money/exports",
+];
 /// Under /var/lib/castle. The second is whether only the daemon's own account may look in.
 const VAR_DIRS: [(&str, bool); 10] = [
     ("config", false),
@@ -73,7 +103,7 @@ pub enum Reach {
     /// Anyone on the box may read (0755): programs, and the public trees.
     Open,
     /// Anyone may pass through to a folder they were given, nobody may list (0711): the top
-    /// of the data drive, so `sites/` is reachable and `vaults/` stays closed.
+    /// of the data drive, so `sites/` is reachable and nobody can list who has a folder.
     Pass,
 }
 
@@ -115,10 +145,11 @@ pub struct Report {
     pub problems: Vec<(PathBuf, String)>,
 }
 
-/// A person's id as their vault is named: the id people.rs makes ("mom", "ana-maria"), and
-/// nothing that could name another folder.
+/// A person's folder name: an id as people.rs makes them ("mom", "ana-maria") or the name
+/// they chose for their home, never one of the box's own (`RESERVED`), nor anything that
+/// could name another folder.
 pub fn valid_person(id: &str) -> bool {
-    !id.is_empty() && crate::people::slug(id) == id
+    !id.is_empty() && crate::people::slug(id) == id && !RESERVED.contains(&id)
 }
 
 /// Whether `path` is `dir` or inside it, comparing whole names (so "vaults2" is not in "vaults").
@@ -136,13 +167,9 @@ impl Layout {
         Self { castle: castle.into(), var: var.into(), opt: opt.into() }
     }
 
-    pub fn vaults(&self) -> PathBuf {
-        self.castle.join(VAULTS)
-    }
-
-    /// A person's vault, or None for an id that is not one.
+    /// A person's folder (by its name: their home's), or None for a name that is not one.
     pub fn vault(&self, person: &str) -> Option<PathBuf> {
-        valid_person(person).then(|| self.vaults().join(person))
+        valid_person(person).then(|| self.castle.join(person))
     }
 
     pub fn shared(&self) -> PathBuf {
@@ -162,13 +189,12 @@ impl Layout {
         let dir = |path: PathBuf, reach: Reach| Dir { path, reach };
         let mut out = vec![
             dir(self.castle.clone(), Reach::Pass),
-            dir(self.vaults(), Reach::Own),
             dir(self.shared(), Reach::Group),
             dir(self.sites(), Reach::Open),
             dir(self.inboxes(), Reach::Open),
         ];
         for person in people.iter().filter(|p| valid_person(p)) {
-            let vault = self.vaults().join(person);
+            let vault = self.castle.join(person);
             out.push(dir(vault.clone(), Reach::Own));
             out.extend(PERSON_DIRS.iter().map(|d| dir(vault.join(d), Reach::Own)));
         }
@@ -185,7 +211,7 @@ impl Layout {
     pub fn provision(&self, people: &[String], dry: bool) -> Report {
         let mut report = Report::default();
         for person in people.iter().filter(|p| !valid_person(p)) {
-            report.problems.push((self.vaults().join(person), "not a person's id: no vault was made".into()));
+            report.problems.push((self.castle.join(person), "not a person's name, or one of the box's own: no folder was made".into()));
         }
         // Folders that could not be made or are something else: nothing is made under them.
         let mut blocked: Vec<PathBuf> = Vec::new();
@@ -224,13 +250,13 @@ impl Layout {
     pub fn provision_person(&self, person: &str) -> Report {
         let mut report = Report::default();
         let Some(vault) = self.vault(person) else {
-            report.problems.push((self.vaults().join(person), "not a person's id: no vault was made".into()));
+            report.problems.push((self.castle.join(person), "not a person's name, or one of the box's own: no folder was made".into()));
             return report;
         };
-        // Only where the layout itself is there: a box whose data drive is not mounted gets
-        // no vault made on the disk underneath.
-        if !self.vaults().is_dir() {
-            report.problems.push((self.vaults(), "is not there (is the drive mounted? run: castled layout)".into()));
+        // Only where the layout itself is there: a box whose data drive is not mounted (an
+        // empty /castle mount point) gets no one's folder made on the disk underneath.
+        if !self.shared().is_dir() {
+            report.problems.push((self.shared(), "is not there (is the drive mounted? run: castled layout)".into()));
             return report;
         }
         for path in std::iter::once(vault.clone()).chain(PERSON_DIRS.iter().map(|d| vault.join(d))) {
@@ -253,26 +279,26 @@ impl Layout {
         report
     }
 
-    /// Whether `path` is somewhere only its owner or the box itself may read: any person's
-    /// vault, the box's secrets, its identity and its mail. By the path as written and by
-    /// where links lead, like the vault's own private folder (host.rs).
+    /// Whether `path` is somewhere only its owner or the box itself may read: anything at the
+    /// top of /castle but the open trees (so every person's folder, listed or not), and the
+    /// box's secrets, identity and mail. By the path as written and by where links lead (a
+    /// data drive is often reached through a link or a mount with another name).
     pub fn is_private(&self, path: &Path) -> bool {
         let led = real(path);
-        self.closed().iter().any(|dir| within(path, dir) || within(&led, dir))
-    }
-
-    /// The private folders, as written and as the system resolves them (a data drive is
-    /// often reached through a link or a mount with another name).
-    pub fn closed(&self) -> Vec<PathBuf> {
-        let mut out: Vec<PathBuf> = Vec::new();
-        for dir in std::iter::once(self.vaults()).chain(VAR_DIRS.iter().filter(|(_, own)| *own).map(|(d, _)| self.var.join(d))) {
-            let led = real(&dir);
-            if led != dir {
-                out.push(led);
+        let tops = [self.castle.clone(), real(&self.castle)];
+        for p in [path, led.as_path()] {
+            for top in &tops {
+                if let Ok(rest) = p.strip_prefix(top) {
+                    if let Some(first) = rest.components().next() {
+                        let name = first.as_os_str().to_string_lossy();
+                        if !OPEN_TREES.iter().any(|t| name.eq_ignore_ascii_case(t)) {
+                            return true;
+                        }
+                    }
+                }
             }
-            out.push(dir);
         }
-        out
+        VAR_DIRS.iter().filter(|(_, own)| *own).map(|(d, _)| self.var.join(d)).any(|dir| within(path, &dir) || within(&led, &dir) || within(&led, &real(&dir)))
     }
 
     /// A folder inside one of the public trees (`sites` or `inboxes`), named as the vault names
@@ -297,8 +323,9 @@ impl Layout {
     }
 
     /// Where a folder of today's vault belongs in this layout: `People/<id>/...` is that
-    /// person's `files`, `Shared/...` is `shared`. None for everything else (a shared space
-    /// with chosen members and administrative folders have no place in it yet).
+    /// person's `files` (under their folder name, which the caller gives for the id),
+    /// `Shared/...` is `shared`. None for everything else (a shared space with chosen members
+    /// and administrative folders have no place in it yet).
     pub fn new_home(&self, vault_id: &str) -> Option<PathBuf> {
         let mut parts = vault_id.split('/');
         let top = parts.next()?;
@@ -375,9 +402,12 @@ pub fn run(args: impl Iterator<Item = String>) -> i32 {
             eprintln!("castled layout: no people file at {}", file.display());
             return 1;
         }
+        // Each person's folder is named as their home is (home.rs): the Owner's "owner" can be "sam".
+        let pins = crate::home::read_pins(&vault.join(crate::META_DIR).join(crate::home::PINS_FILE));
         for person in crate::people::People::open(file).list() {
-            if !people.contains(&person.id) {
-                people.push(person.id);
+            let name = crate::home::folder_name(&person.id, pins.get(&person.id));
+            if !people.contains(&name) {
+                people.push(name);
             }
         }
     }
@@ -436,12 +466,15 @@ mod tests {
         let made = l.provision(&people, false);
         assert!(made.problems.is_empty(), "{:?}", made.problems);
         for dir in [
-            "castle/vaults/owner/files",
-            "castle/vaults/owner/mail",
-            "castle/vaults/owner/backups/gmail",
-            "castle/vaults/owner/money",
-            "castle/vaults/mom/files",
-            "castle/vaults/mom/backups/gmail",
+            "castle/owner/files/Documents",
+            "castle/owner/files/Devices",
+            "castle/owner/mail",
+            "castle/owner/backups/gmail",
+            "castle/owner/backups/devices",
+            "castle/owner/money/ledger",
+            "castle/owner/money/exports",
+            "castle/mom/files/Videos",
+            "castle/mom/backups/gmail",
             "castle/shared",
             "castle/sites",
             "castle/inboxes",
@@ -454,15 +487,15 @@ mod tests {
             assert!(l.var.join(dir).is_dir(), "{dir} was not made");
         }
         // What is in it stays, and a second run makes nothing.
-        std::fs::write(top.join("castle/vaults/mom/files/letter.txt"), "hers").unwrap();
+        std::fs::write(top.join("castle/mom/files/letter.txt"), "hers").unwrap();
         let again = l.provision(&people, false);
         assert!(again.made.is_empty() && again.problems.is_empty());
         assert_eq!(again.there.len(), made.made.len());
-        assert_eq!(std::fs::read_to_string(top.join("castle/vaults/mom/files/letter.txt")).unwrap(), "hers");
+        assert_eq!(std::fs::read_to_string(top.join("castle/mom/files/letter.txt")).unwrap(), "hers");
         // A person added later gets their vault, and only that.
         let dad = l.provision_person("dad");
-        assert_eq!(dad.made.len(), 6);
-        assert!(top.join("castle/vaults/dad/backups/gmail").is_dir());
+        assert_eq!(dad.made.len(), 1 + PERSON_DIRS.len());
+        assert!(top.join("castle/dad/backups/gmail").is_dir() && top.join("castle/dad/files/Projects").is_dir());
         assert!(l.provision_person("dad").made.is_empty());
         let _ = std::fs::remove_dir_all(&top);
     }
@@ -477,8 +510,8 @@ mod tests {
         let l = layout(&top);
         assert!(l.provision(&["mom".to_string()], false).problems.is_empty());
         let mode = |p: PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
-        assert_eq!(mode(l.vaults()), 0o700);
-        assert_eq!(mode(l.vaults().join("mom/files")), 0o700);
+        assert_eq!(mode(l.castle.join("mom")), 0o700);
+        assert_eq!(mode(l.castle.join("mom/files/Documents")), 0o700);
         assert_eq!(mode(l.var.join("secrets")), 0o700);
         assert_eq!(mode(l.var.join("identity")), 0o700);
         assert_eq!(mode(l.sites()), 0o755);
@@ -497,24 +530,24 @@ mod tests {
         std::fs::create_dir_all(top.join("var/lib")).unwrap();
         std::fs::create_dir_all(top.join("opt")).unwrap();
         let l = layout(&top);
-        for bad in ["", "..", "../x", "a/b", ".hidden", "Mom", "mom "] {
+        for bad in ["", "..", "../x", "a/b", ".hidden", "Mom", "mom ", "shared", "sites", "inboxes", "spaces", "archive"] {
             assert!(l.vault(bad).is_none(), "{bad:?} must not name a vault");
             assert!(!l.provision_person(bad).problems.is_empty());
         }
         let report = l.provision(&["../escape".to_string(), "mom".to_string()], false);
         assert_eq!(report.problems.len(), 1);
         assert!(!top.join("castle/escape").exists() && !top.join("escape").exists());
-        assert!(l.vaults().join("mom/files").is_dir());
+        assert!(l.castle.join("mom/files").is_dir());
         // A file where a folder belongs: reported, left as it is, and nothing made under it.
         let top2 = scratch("in-the-way");
         std::fs::create_dir_all(top2.join("var/lib")).unwrap();
         std::fs::create_dir_all(top2.join("opt")).unwrap();
         let l2 = layout(&top2);
         std::fs::create_dir_all(&l2.castle).unwrap();
-        std::fs::write(l2.vaults(), "not a folder").unwrap();
+        std::fs::write(l2.castle.join("mom"), "not a folder").unwrap();
         let report = l2.provision(&["mom".to_string()], false);
-        assert!(report.problems.iter().any(|(p, _)| *p == l2.vaults()));
-        assert_eq!(std::fs::read_to_string(l2.vaults()).unwrap(), "not a folder");
+        assert!(report.problems.iter().any(|(p, _)| *p == l2.castle.join("mom")));
+        assert_eq!(std::fs::read_to_string(l2.castle.join("mom")).unwrap(), "not a folder");
         assert!(l2.shared().is_dir(), "the rest is still made");
         // With no data drive there, a new person's vault is not made on the disk underneath.
         let l3 = layout(&scratch("unmounted"));
@@ -533,24 +566,27 @@ mod tests {
         std::fs::create_dir_all(l.sites().join("recipes")).unwrap();
         assert_eq!(l.public_folder(SITES, "recipes").unwrap(), l.sites().join("recipes"));
         assert!(l.public_folder(INBOXES, "drop").is_ok(), "a folder not made yet is still inside");
-        for bad in ["", "..", "../vaults/mom/files", "recipes/../../vaults", ".castle", "a\\b"] {
+        for bad in ["", "..", "../mom/files", "recipes/../../mom", ".castle", "a\\b"] {
             assert!(l.public_folder(SITES, bad).is_err(), "{bad:?} must be refused");
         }
-        assert!(l.public_folder(VAULTS, "mom").is_err());
+        assert!(l.public_folder("mom", "files").is_err());
         assert!(l.public_folder("shared", "x").is_err());
         // What is private, by any spelling that leads there.
-        assert!(l.is_private(&l.vaults()));
-        assert!(l.is_private(&l.vaults().join("mom/files/letter.txt")));
+        assert!(l.is_private(&l.castle.join("mom")));
+        assert!(l.is_private(&l.castle.join("mom/files/letter.txt")));
+        // Someone added a minute ago, never listed anywhere: closed all the same.
+        assert!(l.is_private(&l.castle.join("newcomer/files")));
+        assert!(!l.is_private(&l.castle), "the top itself is only passed through");
         assert!(l.is_private(&l.var.join("secrets/key")));
         assert!(l.is_private(&l.var.join("identity")));
         assert!(!l.is_private(&l.sites().join("recipes")));
         assert!(!l.is_private(&l.shared()));
-        assert!(!l.is_private(&l.castle.join("vaults2")));
+        assert!(!l.is_private(&l.inboxes().join("wedding")));
         assert!(!l.is_private(&l.var.join("cache")));
         #[cfg(unix)]
         {
             // A link planted in a site that points into someone's vault is refused, never followed.
-            std::os::unix::fs::symlink(l.vaults().join("mom/files"), l.sites().join("leak")).unwrap();
+            std::os::unix::fs::symlink(l.castle.join("mom/files"), l.sites().join("leak")).unwrap();
             assert!(l.public_folder(SITES, "leak").is_err());
             assert!(l.public_folder(SITES, "leak/letter.txt").is_err());
             assert!(l.is_private(&l.sites().join("leak")));
@@ -561,8 +597,8 @@ mod tests {
     #[test]
     fn todays_vault_folders_have_a_place_in_the_layout() {
         let l = Layout::new("/castle", "/var/lib/castle", "/opt/castle");
-        assert_eq!(l.new_home("People/mom"), Some(PathBuf::from("/castle/vaults/mom/files")));
-        assert_eq!(l.new_home("People/mom/Photos/a.jpg"), Some(PathBuf::from("/castle/vaults/mom/files/Photos/a.jpg")));
+        assert_eq!(l.new_home("People/mom"), Some(PathBuf::from("/castle/mom/files")));
+        assert_eq!(l.new_home("People/mom/Photos/a.jpg"), Some(PathBuf::from("/castle/mom/files/Photos/a.jpg")));
         assert_eq!(l.new_home("Shared/trip"), Some(PathBuf::from("/castle/shared/trip")));
         for none in ["", "People", "People/../x", "People/mom/../../x", "Spaces/us", "Projects/x", "People/Mom/x"] {
             assert_eq!(l.new_home(none), None, "{none:?}");

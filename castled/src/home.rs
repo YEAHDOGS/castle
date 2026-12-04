@@ -6,10 +6,10 @@
 //! /home/sam/
 //!   Documents/ Music/ Pictures/ Videos/ Games/ Projects/
 //!       private -> that folder in their private Drive
-//!       movies  -> /mnt/bigship/Videos/Movies        a pin they added (Settings > Home)
+//!       movies  -> /mount/bigship/Videos/Movies      a pin they added (Settings > Home)
 //!   Devices/
-//!       ssd -> /mnt/ssd/People/sam                their folder on each drive; with
-//!       bigship -> /mnt/bigship                      Master allowed, the whole drive
+//!       data -> /mount/data/People/sam              their folder on each drive; with
+//!       bigship -> /mount/bigship                    Master allowed, the whole drive
 //!   Downloads -> their Downloads on the fast drive
 //!   Shared    -> what everyone on the box shares
 //!   Spaces/<space> -> each shared space they are in

@@ -258,6 +258,10 @@ impl People {
         if !plain_name(name) {
             return Err(NAME_LETTERS.into());
         }
+        // A person's folder sits beside the box's own at the top of /castle (layout.rs).
+        if crate::layout::RESERVED.contains(&id.as_str()) {
+            return Err(format!("{name} is the name of one of Castle's own folders: choose another"));
+        }
         if role != ADMIN && role != MEMBER {
             return Err("a person is an admin or a member".into());
         }

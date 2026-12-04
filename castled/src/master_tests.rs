@@ -483,10 +483,10 @@ async fn the_layouts_private_folders_stay_closed_and_sites_stay_public() {
     // A person added through the box gets their vault in the layout.
     let added = post(&st, "/people/add", &owner, json!({ "name": "Mom", "password": "first-password-1" })).await;
     assert_eq!(added.status, StatusCode::OK, "{}", added.text);
-    for dir in ["files", "mail", "backups/gmail", "money"] {
-        assert!(layout.vaults().join("mom").join(dir).is_dir(), "{dir}");
+    for dir in ["files", "files/Documents", "files/Devices", "mail", "backups/gmail", "backups/devices", "money/ledger"] {
+        assert!(layout.castle.join("mom").join(dir).is_dir(), "{dir}");
     }
-    std::fs::write(layout.vaults().join("mom/files/letter.txt"), "hers").unwrap();
+    std::fs::write(layout.castle.join("mom/files/letter.txt"), "hers").unwrap();
     std::fs::write(layout.var.join("secrets/key"), "the box's").unwrap();
     std::fs::create_dir_all(layout.sites().join("recipes")).unwrap();
     std::fs::write(layout.sites().join("recipes/index.html"), "<h1>Soup</h1>").unwrap();
@@ -494,10 +494,10 @@ async fn the_layouts_private_folders_stay_closed_and_sites_stay_public() {
     let coded = |p: &Path| p.to_string_lossy().replace('\\', "%5C").replace(':', "%3A").replace('/', "%2F");
     // The public trees open from the computer's view; the private ones never do.
     assert_eq!(get(&st, &format!("/host/list?path={}", coded(&layout.sites())), &owner).await.status, StatusCode::OK);
-    for closed in [layout.vaults(), layout.vaults().join("mom"), layout.vaults().join("mom/files"), layout.var.join("secrets"), layout.var.join("identity")] {
+    for closed in [layout.castle.join("mom"), layout.castle.join("mom/files"), layout.castle.join("owner"), layout.var.join("secrets"), layout.var.join("identity")] {
         assert_eq!(get(&st, &format!("/host/list?path={}", coded(&closed)), &owner).await.status, StatusCode::FORBIDDEN, "{}", closed.display());
     }
-    for file in [layout.vaults().join("mom/files/letter.txt"), layout.var.join("secrets/key")] {
+    for file in [layout.castle.join("mom/files/letter.txt"), layout.var.join("secrets/key")] {
         assert_eq!(get(&st, &format!("/host/file?path={}", coded(&file)), &owner).await.status, StatusCode::FORBIDDEN, "{}", file.display());
         assert_eq!(post(&st, "/download", &owner, json!({ "host": [file.to_string_lossy()] })).await.status, StatusCode::FORBIDDEN);
     }
@@ -507,7 +507,7 @@ async fn the_layouts_private_folders_stay_closed_and_sites_stay_public() {
 
     // A site: a folder in the sites folder. Nothing in the vault, nothing private, no way out.
     std::fs::create_dir_all(vault.join("Shared/web")).unwrap();
-    for bad in ["Shared/web", "../vaults/mom/files", "..", "", "People/mom"] {
+    for bad in ["Shared/web", "../mom/files", "..", "", "People/mom"] {
         let a = post(&st, "/sites/save", &owner, json!({ "name": "Bad", "folder": bad, "on": false })).await;
         assert_eq!(a.status, StatusCode::CONFLICT, "{bad:?}: {}", a.text);
     }
