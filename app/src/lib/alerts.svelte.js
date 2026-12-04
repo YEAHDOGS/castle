@@ -9,6 +9,7 @@
 // shows a toast. Only admins watch: the stream is theirs.
 
 import { store } from './store.svelte.js';
+import { heardEntry, heardLog } from './outage.js';
 
 const API_BASE = '/api/v1';
 /** No answer for this long while nothing was announced: the box stopped answering. */
@@ -176,12 +177,14 @@ class Alerts {
 
   #heard(event, data) {
     if (event === 'hello') {
+      heardLog(this.#url, data?.recent, data?.boot);
       if (this.#downSince && (this.#told || this.#announced)) store.toast(backSentence(data, this.#lastBoot));
       this.#lastBoot = data?.boot || this.#lastBoot;
       this.#downSince = 0;
       this.#announced = false;
       this.#told = false;
     } else if (event === 'entry') {
+      heardEntry(this.#url, data);
       const said = goingSentence(data);
       if (said) {
         this.#announced = true;

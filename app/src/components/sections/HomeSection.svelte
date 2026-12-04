@@ -22,6 +22,8 @@
   import ConnectPanel from '../ConnectPanel.svelte';
   import SpecsView, { specViews, SPEC_SUBTITLES } from '../home/SpecsView.svelte';
   import UpdatesCard from '../UpdatesCard.svelte';
+  import OutageView from '../home/OutageView.svelte';
+  import { lastContact, heardVitals, heardLog, heardFrom } from '../../lib/outage.js';
 
   const HOME = 'home';
   const GLANCE = 'home'; // the view with the clock, the meters and the tiles
@@ -44,9 +46,14 @@
   // the time the reading took to arrive, and following them would make the digits jitter.
   const CLOCK_DRIFT_MS = 750;
   const STILL_TICK_MS = 1000; // with motion reduced the clock steps once a second
+  const DOWN_AFTER_MISSES = 3; // readings in a row without an answer before Home shows the outage
+  const LOG_KEPT = 20; // global log entries kept on this device for the outage page (lib/outage.js)
 
   let vitals = $state(null);
   let problem = $state('');
+  // What this device last knew of the box, once it stops answering: Home becomes the outage page.
+  let outage = $state(null);
+  const down = $derived(!!problem && !vitals);
   let statuses = $state({}); // section id -> one line about its state now
   let upcoming = $state([]); // the next few times on the calendar
   // "Today", "Tomorrow" or the weekday, for a time in the coming week.
@@ -135,6 +142,7 @@
   const since = $derived(vitals ? new Date(vitals.at - uptimeOf(vitals)).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '');
 
   let reading = false; // a vitals reading is on its way: a slow box is not asked again meanwhile
+  let misses = 0; // readings in a row the box did not answer
   async function readVitals(from) {
     if (reading) return;
     reading = true;
@@ -145,8 +153,17 @@
       if (!clock || Math.abs(clock.base + (now - clock.at) - base) > CLOCK_DRIFT_MS) clock = { base, at: now };
       vitals = reading;
       problem = '';
+      outage = null;
+      misses = 0;
+      heardVitals(store.boxUrl, reading);
     } catch (err) {
       problem = err?.message || 'The box did not answer';
+      // A box that stops answering for a few readings in a row (one slow reading is not an
+      // outage) gets its outage page, if it ever answered on this device.
+      misses += 1;
+      if (vitals && misses < DOWN_AFTER_MISSES) return;
+      vitals = null;
+      outage = lastContact(store.boxUrl);
     } finally {
       reading = false;
     }
@@ -235,21 +252,57 @@
     statuses = next;
   }
 
+  /** Keeps the newest entries of the box's global log on this device, for a later outage page. */
+  async function keepLog(from) {
+    if (store.isDemo || !from?.globalLog) return;
+    try {
+      const { entries, boot } = await from.globalLog({ limit: LOG_KEPT });
+      heardLog(store.boxUrl, entries, boot);
+    } catch {
+      /* not answering: what was kept stays */
+    }
+  }
+
+  /** A member's Home has no vitals: a quick question to the box tells whether it answers. */
+  async function checkIn() {
+    try {
+      await store.adapter.stats();
+      problem = '';
+      outage = null;
+      heardFrom(store.boxUrl);
+    } catch (err) {
+      problem = err?.message || 'The box did not answer';
+      outage = lastContact(store.boxUrl);
+    }
+  }
+
   $effect(() => {
     const from = source;
     // The box's health and the sections' states are an admin's to read; a member's Home is
     // their own tiles only.
-    if (!from || !shell.isAdmin || !glance) return;
+    if (!from || !glance) return;
+    if (!shell.isAdmin) {
+      if (store.isDemo) return;
+      untrack(checkIn);
+      const timer = setInterval(checkIn, STATUS_MS);
+      return () => clearInterval(timer);
+    }
     untrack(() => {
       vitals = null;
       statuses = {};
       clock = null;
       upMs = null;
+      misses = 0;
       readVitals(from);
       readStatuses();
+      keepLog(from);
     });
     const fast = setInterval(() => readVitals(from), VITALS_MS);
-    const slow = setInterval(readStatuses, STATUS_MS);
+    const slow = setInterval(() => {
+      if (!vitals) return; // down: the outage page needs no tiles, and the kept log must stay
+      readStatuses();
+      keepLog(from);
+    }, STATUS_MS);
     const stopClock = runClock();
     return () => {
       clearInterval(fast);
@@ -268,8 +321,12 @@
     <!-- no box: the way in comes first -->
     <div class="py-2 md:py-6"><ConnectPanel /></div>
     <UpdatesCard />
+  {:else if down && outage}
+    <!-- the box answered here before and now does not: Home is the outage page until it answers -->
+    <OutageView record={outage} />
+    <UpdatesCard />
   {:else}
-    {#if problem && !vitals}
+    {#if down}
       <!-- the box this device remembers does not answer: say so, with the ways to reach one -->
       <div class="mb-4"><ConnectPanel down /></div>
     {/if}

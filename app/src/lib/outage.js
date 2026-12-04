@@ -1,0 +1,121 @@
+// Outage memory: the last time this device heard from its box, and what the box was doing then.
+//
+// Home writes it while the box answers (the vitals every few seconds, the global log now and
+// then), and the alert stream adds anything the box says as it goes (a shutdown, a restart).
+// When the box stops answering, Home reads it back: how long the box has been off, counting up,
+// and its last words. A box that is down cannot be asked anything, so all of this has to be
+// kept beforehand, on the device.
+
+const KEY = 'castle.outage';
+/** The newest entries of the box's global log kept for the outage page. */
+const KEEP_ENTRIES = 20;
+/** Vitals arrive every two seconds; the record is written at most this often. */
+const SAVE_EVERY_MS = 10_000;
+/** Address labels that never name a box. */
+const NOT_NAMES = ['www', 'localhost', 'ts', 'net', 'tail'];
+/** Last words count as the reason only if the box said them this close to going quiet. */
+const SAID_WITHIN_MS = 5 * 60_000;
+const SECOND_MS = 1000;
+/** Global log entries that mean the box lost its own network (castled/src/global.rs). */
+const NETWORK_GONE = ['network.lost', 'network.reconnect', 'network.bounce'];
+
+let savedAt = 0;
+
+/** Every box this device remembers, by address: { [url]: Record }. */
+function readAll() {
+  try {
+    return JSON.parse(localStorage.getItem(KEY) || '{}') || {};
+  } catch {
+    return {};
+  }
+}
+
+function writeAll(all) {
+  try {
+    localStorage.setItem(KEY, JSON.stringify(all));
+  } catch {
+    /* storage full or off: the outage page shows less */
+  }
+}
+
+/**
+ * What this device last knew of the box at `url`, or null.
+ * @returns {{ url: string, name: string, host: string, at: number, upSince: number, cpu: number, memory: number, boot: string, entries: { at: number, action: string, detail: string }[] } | null}
+ */
+export function lastContact(url) {
+  if (!url) return null;
+  return readAll()[url] || null;
+}
+
+function update(url, change) {
+  if (!url) return;
+  const all = readAll();
+  all[url] = { url, name: boxName(url, ''), host: '', at: 0, upSince: 0, cpu: 0, memory: 0, boot: '', entries: [], ...all[url], ...change };
+  writeAll(all);
+}
+
+/** The box answered with its vitals. Kept every SAVE_EVERY_MS, or at once when `now` is set. */
+export function heardVitals(url, vitals, now = false) {
+  const at = Date.now();
+  if (!now && at - savedAt < SAVE_EVERY_MS) return;
+  savedAt = at;
+  const uptime = vitals.uptimeMillis ?? vitals.uptimeSeconds * SECOND_MS;
+  const memory = vitals.memoryTotal > 0 ? (vitals.memoryUsed / vitals.memoryTotal) * 100 : 0;
+  update(url, { at, host: vitals.host || '', name: boxName(url, vitals.host), upSince: at - uptime, cpu: vitals.cpuPercent || 0, memory });
+}
+
+/** The box answered something else: only the time is kept (a member's Home has no vitals). */
+export function heardFrom(url) {
+  const at = Date.now();
+  if (at - savedAt < SAVE_EVERY_MS) return;
+  savedAt = at;
+  update(url, { at });
+}
+
+/** The newest entries of the box's global log, newest first. */
+export function heardLog(url, entries, boot = '') {
+  const kept = (entries || []).slice(0, KEEP_ENTRIES).map(({ at, action, detail }) => ({ at, action, detail }));
+  update(url, { entries: kept, ...(boot ? { boot } : {}) });
+}
+
+/** One entry the box sent as it happened (the alert stream): added to the front. */
+export function heardEntry(url, entry) {
+  if (!entry?.action) return;
+  const had = lastContact(url)?.entries || [];
+  const { at, action, detail } = entry;
+  update(url, { at: Date.now(), entries: [{ at, action, detail }, ...had].slice(0, KEEP_ENTRIES) });
+}
+
+/**
+ * A box's name from its address, "castle.dogs.red" -> "Castle dogs"; its host name where the
+ * address is a number or this machine.
+ */
+export function boxName(url, host) {
+  let hostname = '';
+  try {
+    hostname = new URL(url).hostname;
+  } catch {
+    /* not an address */
+  }
+  const labels = hostname.split('.').filter((l) => l && !NOT_NAMES.includes(l) && !/^\d+$/.test(l));
+  const words = labels.length > 1 ? labels.slice(0, -1) : labels;
+  const name = words.join(' ') || host || 'Castle';
+  return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+/**
+ * Why the box went quiet, as far as this device can tell: its last words if it said any.
+ * @returns {{ said: boolean, text: string }}
+ */
+export function whyDown(record, deviceOnline) {
+  if (!deviceOnline) return { said: false, text: 'This device is offline. The box may be fine: connect this device to a network first.' };
+  const last = record?.entries?.[0];
+  const recent = last && record.at - last.at < SAID_WITHIN_MS;
+  if (recent && last.action === 'box.shutdown') return { said: true, text: `It said it was going: ${last.detail}` };
+  if (recent && last.action === 'castle.stopping') return { said: true, text: 'Castle said it was restarting, with the box staying on. It has not come back since.' };
+  if (recent && NETWORK_GONE.includes(last.action)) return { said: true, text: `Its last words were about its network: ${last.detail} The box may still be on with no way to reach it. Check its cable and router.` };
+  return {
+    said: false,
+    text: 'It went quiet without saying goodbye: the power was cut, it froze, or the network between it and this device dropped. When it answers again, it reads its own journal and says which (Security > Global log).',
+  };
+}
