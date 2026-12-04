@@ -34,6 +34,7 @@ that, because `docker compose logs` is how a Docker box is joined.
 | `--folder-types` a file saying which folders are sealed (view only), add only, or open. Without it every folder is open. Castle only reads it: see `src/rules.rs` | none | `CASTLE_FOLDER_TYPES` |
 | `--layout` the top of the storage layout (`/castle`): its folders are made at start and for each new person, and folder sites live in its `sites` folder. See Storage layout below | none | `CASTLE_LAYOUT_ROOT` |
 | `--var` what the box keeps for itself in that layout (goes with `--layout`) | `/var/lib/castle` | `CASTLE_VAR_DIR` |
+| `--homes` where each person's home of links is kept (`/home`): see Homes below | none | `CASTLE_HOMES` |
 
 ## Run it in Docker
 
@@ -196,6 +197,50 @@ when they are added. On Linux the folders are made `0700` (vaults, `secrets`, `i
   a link out of the sites folder is refused when the site is saved and again on every
   request. Sites saved from the vault before stay as they were. `GET /storage/layout`
   (Master) says what is there and what is missing.
+
+## Homes (needs `--homes`)
+
+Each person's one place: `/home/<name>` gathers what is theirs wherever it physically lives,
+as links (`src/home.rs`). Nothing is copied; the files stay on their drives.
+
+```text
+/home/sam/
+  Documents/ Music/ Pictures/ Videos/ Games/ Projects/
+      private -> that folder in their private Drive (People/<id>/Videos, ...)
+      movies  -> /mnt/bigship/Videos/Movies        a pin (POST /home/pin)
+  Devices/<drive>  -> their folder on each drive; the whole drive for someone who may have Master
+  Downloads        -> their Downloads on the fast drive
+  Shared           -> the vault's Shared
+  Spaces/<space>   -> each shared space they are in
+  Public, Inboxes  -> /castle/sites and /castle/inboxes (with --layout, Master allowed only)
+```
+
+- **Only links.** Castle adds its links, repoints its own when they should lead elsewhere, and
+  takes its own away when they stop being the person's (a space left, a pin removed, a Master
+  grant taken back, the person removed). A file, a folder or someone else's link in a home is
+  never touched; it is reported.
+- **A home Castle made, or none.** `.castle-home` says whose home it is and which links are
+  Castle's. A folder without it is taken only while empty, so a Linux account's own home
+  (`/home/alex`) is never touched.
+- **Root makes the homes.** `/home` is root's: `castled layout homes` (run as root, by
+  `ExecStartPre=+` in `castle.service`) makes each missing home and gives it to the `castle`
+  account. People are read from the vault the daemon would use. A person added while the box
+  runs gets their home at the next start.
+- **Names.** A home is called by the person's id; anyone may choose another with
+  `POST /home/pin {"home": "sam"}` (lower-case; not someone else's). The Owner's id is
+  `owner`, so that is how `/home/sam` comes about.
+- **Pins** (`POST /home/pin {"name": "Videos/movies", "path": "/mnt/bigship/Videos/Movies"}`,
+  no `path` to take one away; kept in `.castle/homes.json`): only somewhere the person could
+  open themselves. In the vault: their own Drive, Shared, their spaces. On the drives: their own
+  folder on each, or anything for someone who may have Master. Never another person's space or
+  the box's own folders. A pin may not take a name Castle uses. `GET /home` lists the links.
+- **A link opens nothing by itself.** The `private` links lead into an encrypted space: on the
+  box's own desktop they show sealed files, and only Castle opens them, for their person.
+- Every private Drive gets `Documents`, `Music`, `Pictures`, `Videos`, `Games` and `Projects`
+  where they are missing, with or without `--homes`, and Storage in the app opens there.
+- **Drives in `/mnt`.** Homes link the drives under `--places`. A box whose drives are mounted
+  at `/mnt/<drive>` sets `CASTLE_PLACES=/mnt` (and `ReadWritePaths`, the arcade folder and the
+  folder rules to match).
 
 ## Phoenix
 

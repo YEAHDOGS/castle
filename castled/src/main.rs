@@ -35,6 +35,7 @@ mod downloads;
 mod drives;
 mod fscrypt;
 mod global;
+mod home;
 mod homes;
 mod host;
 mod inside;
@@ -170,6 +171,9 @@ struct AppState {
     /// The box's storage layout (/castle, /var/lib/castle, /opt/castle), when it was started
     /// with --layout (see layout.rs).
     layout: Option<layout::Layout>,
+    /// Where each person's home of links is kept (/home), when the box was started with
+    /// --homes (see home.rs). None: no homes.
+    home_root: Option<PathBuf>,
     /// Download links: files and zips a browser saves by itself (see download.rs).
     downloads: download::Downloads,
     /// What changed in the watched folders, day by day (see changes.rs).
@@ -3262,7 +3266,149 @@ fn ensure_people_homes(st: &AppState) {
     let drives = people_drives(st);
     for person in st.people.list() {
         homes::ensure(&person.id, &drives);
+        // Documents, Music, Pictures, ... in their private Drive, where Storage opens.
+        home::ensure_categories(&st.root.join(PEOPLE_DIR).join(&person.id));
     }
+    refresh_homes(st, true);
+}
+
+/// After anything that changes what a person's home should hold (people, spaces, Master
+/// grants, drives, pins): every home is brought up to date, off the request.
+fn homes_changed(st: &Shared) {
+    if st.home_root.is_some() {
+        let st = st.clone();
+        tokio::task::spawn_blocking(move || refresh_homes(&st, true));
+    }
+}
+
+/// Whether `person` may pin `target` in their home: somewhere they could open themselves.
+/// Answers where it really leads, links followed.
+fn pin_allowed(st: &AppState, person: &people::Person, target: &Path) -> Result<PathBuf, String> {
+    if !target.is_absolute() {
+        return Err("give a full path on the box".into());
+    }
+    let canon = |p: &Path| plain_path(&p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+    let real = plain_path(&target.canonicalize().map_err(|_| "that is not there".to_string())?);
+    let within = |dir: &Path| drives::is_within(&real, dir);
+    // In the vault: their own Drive, Shared, and the spaces they are in. Nothing else of it.
+    let vault = canon(&st.root);
+    if within(&vault) {
+        let theirs = within(&vault.join(PEOPLE_DIR).join(&person.id))
+            || within(&vault.join(SHARED_DIR))
+            || st.spaces.of(&person.id).iter().any(|s| within(&vault.join(SPACES_DIR).join(&s.id)));
+        return if theirs { Ok(real) } else { Err("that is someone else's or the box's own".into()) };
+    }
+    // The storage layout: their own vault and the shared tree; the public trees with Master allowed.
+    if let Some(layout) = &st.layout {
+        if layout.vault(&person.id).is_some_and(|v| within(&canon(&v))) || within(&canon(&layout.shared())) {
+            return Ok(real);
+        }
+        if within(&canon(&layout.sites())) || within(&canon(&layout.inboxes())) {
+            return if person.master { Ok(real) } else { Err("the public folders are for someone who may have Master".into()) };
+        }
+        if layout.is_private(&real) || within(&canon(&layout.castle)) || within(&canon(&layout.var)) {
+            return Err("that is someone else's or the box's own".into());
+        }
+    }
+    // The drives: all of them with Master allowed, otherwise their own folder on each.
+    if let Some(places) = st.places.as_ref().map(|p| canon(&p.places)) {
+        if within(&places) {
+            if person.master || people_drives(st).iter().any(|d| within(&canon(&d.join(homes::PEOPLE).join(&person.id)))) {
+                return Ok(real);
+            }
+            return Err("that is not yours on the drives: someone who may have Master can pin it".into());
+        }
+    }
+    Err("a pin leads into your Drive, the shared folders or the drives, nowhere else on the box".into())
+}
+
+/// What a person's home holds: its links, and the pins that cannot be made, with why.
+fn home_plan(st: &AppState, person: &people::Person, pins: Option<&home::Pins>) -> (Vec<home::Link>, Vec<(String, String)>) {
+    let drives = people_drives(st);
+    let mut devices: Vec<(String, PathBuf)> = Vec::new();
+    if person.master {
+        // Someone who may have Master: every drive, whole.
+        if let Some(places) = &st.places {
+            let mut all: Vec<PathBuf> = std::fs::read_dir(&places.places).map(|d| d.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default();
+            all.sort();
+            for path in all {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|n| !n.starts_with('.')) {
+                    devices.push((name.to_string(), path.clone()));
+                }
+            }
+        }
+    } else {
+        for drive in &drives {
+            if let Some(name) = drive.file_name().and_then(|n| n.to_str()) {
+                devices.push((name.to_string(), drive.join(homes::PEOPLE).join(&person.id)));
+            }
+        }
+    }
+    let mut refused = Vec::new();
+    let mut pinned = Vec::new();
+    for (name, target) in pins.map(|p| p.links.iter()).into_iter().flatten() {
+        match pin_allowed(st, person, Path::new(target)) {
+            Ok(real) => pinned.push(home::Link { name: name.clone(), target: real }),
+            Err(why) => refused.push((name.clone(), why)),
+        }
+    }
+    let plan = home::Plan {
+        private: Some(st.root.join(PEOPLE_DIR).join(&person.id)),
+        shared: Some(st.root.join(SHARED_DIR)),
+        spaces: st.spaces.of(&person.id).into_iter().map(|s| (s.id.clone(), st.root.join(SPACES_DIR).join(&s.id))).collect(),
+        downloads: drives.first().map(|d| d.join(homes::PEOPLE).join(&person.id).join(homes::DOWNLOADS)),
+        drives: devices,
+        public: st.layout.as_ref().filter(|_| person.master).map(|l| l.sites()),
+        inboxes: st.layout.as_ref().filter(|_| person.master).map(|l| l.inboxes()),
+        pins: pinned,
+    };
+    let (links, more) = home::links(&plan);
+    refused.extend(more);
+    (links, refused)
+}
+
+/// Brings every home up to date (home.rs, `reconcile`), and takes Castle's links out of the
+/// homes of people no longer on the box. `say`: write what was done and what is in the way.
+fn refresh_homes(st: &AppState, say: bool) {
+    let Some(root) = &st.home_root else { return };
+    let pins = home::read_pins(&st.root.join(META_DIR).join(home::PINS_FILE));
+    let people = st.people.list();
+    for person in &people {
+        let mine = pins.get(&person.id);
+        let (links, refused) = home_plan(st, person, mine);
+        let folder = home::folder_name(&person.id, mine);
+        let report = home::reconcile(&root.join(&folder), &person.id, &links);
+        if say {
+            if !report.made.is_empty() || !report.removed.is_empty() {
+                println!("[castled] home {folder}: {} links made, {} taken away", report.made.len(), report.removed.len());
+            }
+            for (name, why) in report.problems.iter().chain(refused.iter()) {
+                eprintln!("[castled] home {folder}: {name} {why}");
+            }
+        }
+    }
+    for path in std::fs::read_dir(root).map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default() {
+        if let Some(id) = home::home_person(&path).filter(|id| !people.iter().any(|p| &p.id == id)) {
+            home::reconcile(&path, &id, &[]);
+        }
+    }
+}
+
+/// A person's own home: where it is, its links, their pins, and what cannot be made.
+fn home_view(st: &AppState, id: &str) -> Result<serde_json::Value, String> {
+    let person = st.people.get(id).ok_or_else(|| SIGNED_OUT.to_string())?;
+    let pins = home::read_pins(&st.root.join(META_DIR).join(home::PINS_FILE));
+    let mine = pins.get(id);
+    let (links, refused) = home_plan(st, &person, mine);
+    let folder = home::folder_name(id, mine);
+    Ok(serde_json::json!({
+        "configured": st.home_root.is_some(),
+        "name": folder,
+        "path": st.home_root.as_ref().map(|r| disk_text(&r.join(&folder))),
+        "links": links.iter().map(|l| serde_json::json!({ "name": l.name, "target": disk_text(&l.target) })).collect::<Vec<_>>(),
+        "pins": mine.map(|p| p.links.clone()).unwrap_or_default(),
+        "refused": refused.iter().map(|(name, why)| serde_json::json!({ "name": name, "why": why })).collect::<Vec<_>>(),
+    }))
 }
 
 fn settings_file(root: &Path) -> PathBuf {
@@ -4323,7 +4469,7 @@ fn is_master_call(path: &str) -> bool {
 /// their calendar.
 /// Everything else (this computer's drives, the bucket, Security, settings, the other
 /// sections) is an admin's.
-const MEMBER_CALLS: [&str; 49] = [
+const MEMBER_CALLS: [&str; 51] = [
     "/list", "/tree", "/find/text", "/stat", "/stats", "/file", "/thumb", "/play", "/mkdir", "/rename", "/move", "/star", "/rules", "/copy",
     "/jobs", "/jobs/stop", "/trash", "/restore", "/delete", "/upload", "/download", "/convert", "/link/down", "/link/up",
     // Their own uploads and downloads, and whether the owner sees them (transfers.rs).
@@ -4331,6 +4477,8 @@ const MEMBER_CALLS: [&str; 49] = [
     "/session", "/session/end", "/people", "/people/password", "/people/rename", "/hello",
     // Turning Master on or off for this device: the box checks that the person may (master.rs).
     "/master",
+    // Their own home of links (home.rs): what is in it, and the links they pin there.
+    "/home", "/home/pin",
     "/spaces", "/spaces/add", "/spaces/members", "/spaces/remove", "/share", "/shares", "/share/end",
     // A member's calendar is their own: the box picks it from who is signed in (calendar_person).
     "/calendar", "/calendar/events", "/calendar/upcoming", "/calendar/save", "/calendar/delete", "/calendar/skip",
@@ -4447,25 +4595,32 @@ struct SpaceBody {
 
 /// Anyone signed in makes a shared space and picks its members; its folder is made with it.
 async fn spaces_add(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<SpaceBody>) -> ApiResult<Json<spaces::Space>> {
-    security_call(st, move |st| {
+    let done = st.clone();
+    let answer = security_call(st, move |st| {
         let known = |p: &str| st.people.get(p).is_some();
         let space = st.spaces.add(&b.name, &who.person, &b.members, &known)?;
         std::fs::create_dir_all(st.root.join(SPACES_DIR).join(&space.id)).map_err(|_| "its folder could not be made".to_string())?;
         Ok(space)
     })
-    .await
+    .await;
+    homes_changed(&done);
+    answer
 }
 
 async fn spaces_members(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<SpaceBody>) -> ApiResult<Json<spaces::Space>> {
-    security_call(st, move |st| {
+    let done = st.clone();
+    let answer = security_call(st, move |st| {
         let known = |p: &str| st.people.get(p).is_some();
         st.spaces.set_members(&b.id, &who.person, &b.members, &known)
     })
-    .await
+    .await;
+    homes_changed(&done);
+    answer
 }
 
 /// Its maker deletes a space once its folder is empty: nothing in it is lost this way.
 async fn spaces_remove(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<SpaceBody>) -> ApiResult<StatusCode> {
+    let done = st.clone();
     let _ = security_call(st, move |st| {
         let dir = st.root.join(SPACES_DIR).join(crate::people::slug(&b.id));
         if std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
@@ -4476,6 +4631,7 @@ async fn spaces_remove(State(st): State<Shared>, Extension(who): Extension<Who>,
         Ok(())
     })
     .await?;
+    homes_changed(&done);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4551,6 +4707,76 @@ async fn people_list(State(st): State<Shared>, Extension(who): Extension<Who>) -
         }
     }
     Json(serde_json::json!({ "me": st.people.get(&who.person), "unlocked": who.space.is_some(), "people": people }))
+}
+
+async fn home_get(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiResult<Json<serde_json::Value>> {
+    run_blocking(st, move |st| home_view(st, &who.person)).await
+}
+
+#[derive(Deserialize)]
+struct PinBody {
+    /// The link's name in their home ("Videos/movies"); with no `path`, the pin is taken away.
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    path: String,
+    /// Another name for their home's folder ("sam"); it is made when the box next starts.
+    #[serde(default)]
+    home: Option<String>,
+}
+
+/// A person pins a folder into their own home, or takes a pin away, or names their home.
+/// Only somewhere they could open themselves (`pin_allowed`).
+async fn home_pin(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<PinBody>) -> ApiResult<Json<serde_json::Value>> {
+    let done = st.clone();
+    let answer = run_blocking(st, move |st| {
+        let person = st.people.get(&who.person).ok_or_else(|| SIGNED_OUT.to_string())?;
+        let _writing = st.settings.lock().map_err(|_| "the box is busy".to_string())?;
+        let file = st.root.join(META_DIR).join(home::PINS_FILE);
+        let mut all = home::read_pins(&file);
+        let old_folder = home::folder_name(&person.id, all.get(&person.id));
+        if let Some(name) = &b.home {
+            let name = name.trim().to_string();
+            if !(home::valid_part(&name) && layout::valid_person(&name)) {
+                return Err("a home's name is lower-case letters, digits and -".into());
+            }
+            let taken = st.people.list().iter().any(|p| p.id != person.id && (p.id == name || home::folder_name(&p.id, all.get(&p.id)) == name));
+            if taken {
+                return Err("someone else's home is called that".into());
+            }
+            all.entry(person.id.clone()).or_default().name = Some(name);
+        }
+        if !b.name.is_empty() {
+            if b.path.trim().is_empty() {
+                if let Some(mine) = all.get_mut(&person.id) {
+                    mine.links.remove(&b.name);
+                }
+            } else {
+                if !home::valid_link_name(&b.name) {
+                    return Err("a pin's name is letters, digits, - _ . with at most one folder (Videos/movies)".into());
+                }
+                let real = pin_allowed(st, &person, Path::new(b.path.trim()))?;
+                let mut mine = all.get(&person.id).cloned().unwrap_or_default();
+                mine.links.insert(b.name.clone(), real.to_string_lossy().to_string());
+                // A name Castle uses, or a link inside one of Castle's, is refused before it is kept.
+                let (_, refused) = home_plan(st, &person, Some(&mine));
+                if let Some((_, why)) = refused.iter().find(|(n, _)| *n == b.name) {
+                    return Err(format!("{} {why}", b.name));
+                }
+                all.insert(person.id.clone(), mine);
+            }
+        }
+        home::write_pins(&file, &all).map_err(|e| format!("the pins could not be kept: {e}"))?;
+        // A home renamed: Castle's links come out of the old folder (root makes the new one).
+        let new_folder = home::folder_name(&person.id, all.get(&person.id));
+        if let (Some(root), true) = (&st.home_root, new_folder != old_folder) {
+            home::reconcile(&root.join(&old_folder), &person.id, &[]);
+        }
+        home_view(st, &person.id)
+    })
+    .await?;
+    homes_changed(&done);
+    Ok(answer)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -4655,7 +4881,8 @@ async fn people_master(State(st): State<Shared>, Extension(who): Extension<Who>,
         st.security.note_denied("/people/master");
         return Err(ApiError(StatusCode::FORBIDDEN, "only the Owner says who may have Master".into()));
     }
-    security_call(st, move |st| {
+    let done = st.clone();
+    let answer = security_call(st, move |st| {
         let person = st.people.set_master(&b.id, b.on)?;
         if !b.on {
             end_master_of(st, &person.id);
@@ -4663,7 +4890,10 @@ async fn people_master(State(st): State<Shared>, Extension(who): Extension<Who>,
         st.global.note(if b.on { "master.grant" } else { "master.revoke" }, &format!("The Owner {} Master for {}.", if b.on { "allowed" } else { "took back" }, person.id));
         Ok(person)
     })
-    .await
+    .await;
+    // Their home gets, or loses, the whole drives and the public folders.
+    homes_changed(&done);
+    answer
 }
 
 #[derive(Deserialize)]
@@ -4679,7 +4909,8 @@ async fn people_add(State(st): State<Shared>, Extension(who): Extension<Who>, Js
     if !who.admin {
         return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
     }
-    security_call(st, move |st| {
+    let done = st.clone();
+    let answer = security_call(st, move |st| {
         let role = if b.role.is_empty() { people::MEMBER } else { b.role.as_str() };
         let person = st.people.add(&b.name, &b.password, role)?;
         std::fs::create_dir_all(st.root.join(PEOPLE_DIR).join(&person.id)).map_err(|_| "their folder could not be made".to_string())?;
@@ -4693,7 +4924,9 @@ async fn people_add(State(st): State<Shared>, Extension(who): Extension<Who>, Js
         }
         Ok(serde_json::json!({ "person": person }))
     })
-    .await
+    .await;
+    homes_changed(&done);
+    answer
 }
 
 #[derive(Deserialize)]
@@ -4737,6 +4970,7 @@ async fn people_remove(State(st): State<Shared>, Extension(who): Extension<Who>,
     if !who.admin || b.id == who.person {
         return Err(ApiError(StatusCode::FORBIDDEN, "an admin removes other people, not themselves".into()));
     }
+    let done = st.clone();
     let _ = security_call(st, move |st| {
         st.people.remove(&b.id)?;
         end_master_of(st, &b.id);
@@ -4747,6 +4981,7 @@ async fn people_remove(State(st): State<Shared>, Extension(who): Extension<Who>,
         Ok(())
     })
     .await?;
+    homes_changed(&done);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -5350,6 +5585,8 @@ struct Config {
     /// (/var/lib/castle); see layout.rs. Without --layout nothing of it is made or used.
     layout: Option<PathBuf>,
     var: Option<PathBuf>,
+    /// Where people's homes of links are (home.rs), e.g. /home.
+    homes: Option<PathBuf>,
 }
 
 fn usage() -> ! {
@@ -5407,6 +5644,7 @@ fn config(args: impl Iterator<Item = String>) -> Config {
         folder_types: std::env::var("CASTLE_FOLDER_TYPES").ok().map(PathBuf::from),
         layout: std::env::var("CASTLE_LAYOUT_ROOT").ok().filter(|v| !v.is_empty()).map(PathBuf::from),
         var: std::env::var("CASTLE_VAR_DIR").ok().filter(|v| !v.is_empty()).map(PathBuf::from),
+        homes: std::env::var("CASTLE_HOMES").ok().filter(|v| !v.is_empty()).map(PathBuf::from),
     };
     let mut args = args;
     while let Some(flag) = args.next() {
@@ -5430,6 +5668,7 @@ fn config(args: impl Iterator<Item = String>) -> Config {
             "--folder-types" => cfg.folder_types = Some(value.into()),
             "--layout" => cfg.layout = Some(value.into()),
             "--var" => cfg.var = Some(value.into()),
+            "--homes" => cfg.homes = Some(value.into()),
             _ => usage(),
         }
     }
@@ -5632,6 +5871,8 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/people/remove", post(people_remove))
         .route("/people/master", post(people_master))
         .route("/master", post(master_switch))
+        .route("/home", get(home_get))
+        .route("/home/pin", post(home_pin))
         .route("/spaces", get(spaces_list))
         .route("/spaces/add", post(spaces_add))
         .route("/spaces/members", post(spaces_members))
@@ -5786,6 +6027,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `castled layout`: makes the storage layout's folders, or says what is missing (see
     // layout.rs). Nothing else of the daemon starts, and nothing that exists is changed.
     if std::env::args().nth(1).as_deref() == Some("layout") {
+        // `castled layout homes`: root makes people's homes and hands them to the daemon (home.rs).
+        if std::env::args().nth(2).as_deref() == Some("homes") {
+            // The vault the daemon would use: its environment, and the drive chosen for it.
+            let mut cfg = config(std::iter::empty());
+            let vault = chosen_vault(&mut cfg).ok().map(|_| cfg.data.clone());
+            std::process::exit(home::run(std::env::args().skip(3), vault));
+        }
         std::process::exit(layout::run(std::env::args().skip(2)));
     }
     // `castled owner-password`: the Owner's first password, set at the box without the token
@@ -5887,6 +6135,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         master: master::Master::default(),
         fscrypt: fscrypt::Keeper::new(kernel_encryption, root.join(PEOPLE_DIR)),
         layout: box_layout.clone(),
+        home_root: cfg.homes.clone(),
         downloads: download::Downloads::default(),
         changes: changes::Changes::open(root.join(META_DIR).join("changes")),
         stars: Mutex::new(stars),
@@ -5974,6 +6223,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 tokio::time::sleep(std::time::Duration::from_secs(every)).await;
                 let st = st.clone();
                 let _ = tokio::task::spawn_blocking(move || st.fscrypt.sweep(|| st.sessions.space_holders())).await;
+            }
+        });
+    }
+
+    // People's homes (home.rs): kept up to date every ten minutes as well, for what changes
+    // without a call (a drive mounted, a folder made where a pin leads).
+    if state.home_root.is_some() {
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                let st = st.clone();
+                let _ = tokio::task::spawn_blocking(move || refresh_homes(&st, false)).await;
             }
         });
     }

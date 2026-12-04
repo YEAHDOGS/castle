@@ -22,6 +22,13 @@ Environment=CASTLE_FOLDER_TYPES=/etc/castle/folders.json
 # the castle account. Its folders are then made at start; nothing that exists is changed.
 #Environment=CASTLE_LAYOUT_ROOT=/castle
 #Environment=CASTLE_VAR_DIR=/var/lib/castle
+# People's homes of links (README, Homes): /home/<name> gathers each person's Drive, shared
+# folders and drives in one place. To turn on: uncomment these two lines, set ProtectHome=no
+# below and add -/home to ReadWritePaths. Root makes the homes before each start ("+": this
+# one step runs as root) and hands them to the castle account; the daemon only keeps links in
+# them, and Linux permissions keep it out of every other home.
+#Environment=CASTLE_HOMES=/home
+#ExecStartPre=+/opt/castle/bin/castled layout homes
 ExecStart=/opt/castle/bin/castled
 # always: a desktop app that connects through a tunnel asks the box to stop when it closes.
 Restart=always

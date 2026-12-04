@@ -125,12 +125,22 @@ class Shell {
     }
     this.peopleKnown = true;
     store.member = !this.isAdmin;
+    // Storage opens in the person's own folder (Documents, Music, Pictures, ...), not the vault's top.
+    store.myFolder = this.me && !store.isDemo ? { id: `People/${this.me.id}`, name: this.me.name || 'My files' } : null;
     alerts.follow(adapter, this.isAdmin);
     torrentNotices.follow(adapter, this.isAdmin);
     // Master (store.master): whether this device may open the box's administrative storage.
     // It was off while nobody was known; the drives and the bucket follow what the box says now.
     await store.loadMaster();
     if (store.member && !this.sections.some((s) => s.id === this.section)) this.setSection('storage');
+    if (store.myFolder && store.view === 'drive' && store.path.length === 1) {
+      store.path = store.homeTrail();
+      try {
+        await store.refresh();
+      } catch (err) {
+        store.toast(err?.message || 'Could not open your files');
+      }
+    }
   }
 
   setSection(id) {

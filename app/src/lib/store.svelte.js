@@ -96,6 +96,8 @@ class DriveStore {
    */
   master = $state(this.adapter.isBox ? { may: false, on: false, until: null, needsPassword: true } : null);
   masterTimer = null;
+  /** The person's own folder in My Drive ({ id, name }), where Storage opens on a box; null elsewhere (shell.loadPeople). */
+  myFolder = $state(null);
   boxUrl = $state(this.adapter.isBox ? this.adapter.url : null); // null = not on a box
   isDemo = $state(!!this.adapter.isDemo); // true on /demo: fixed sample files, nothing saved
   connectOpen = $state(false);
@@ -162,6 +164,12 @@ class DriveStore {
 
   get isTrash() {
     return this.view === 'trash';
+  }
+
+  /** My Drive's trail down to the person's own folder: where Storage starts. */
+  homeTrail() {
+    const top = { id: 'root', name: 'My Drive' };
+    return this.adapter.isBox && this.myFolder ? [top, this.myFolder] : [top];
   }
 
   /** This device may open the box's administrative storage now. */
@@ -528,14 +536,14 @@ class DriveStore {
     const on = !!this.master?.on;
     if (!on && (this.view === 'computer' || this.view === 'bucket')) {
       this.view = 'drive';
-      this.path = [{ id: 'root', name: 'My Drive' }];
+      this.path = this.homeTrail();
       this.clearSelection();
     }
     await Promise.all([this.loadComputer(), this.loadBucket()]);
     if (on === was) return;
     try {
       // In My Drive the folder that was open may be one Master showed: back to the top.
-      if (!on && this.view === 'drive' && this.path.length > 1) this.path = [{ id: 'root', name: 'My Drive' }];
+      if (!on && this.view === 'drive' && this.path.length > 1) this.path = this.homeTrail();
       await this.refresh();
     } catch (err) {
       this.toast(err?.message || GENERIC_ERROR);
@@ -897,7 +905,7 @@ class DriveStore {
     if (this.view === v && !deep) return;
     this.view = v;
     this.slideDir = 1;
-    if (v === 'drive') this.path = [{ id: 'root', name: 'My Drive' }];
+    if (v === 'drive') this.path = this.homeTrail();
     if (v === 'computer') this.path = hostTrail('');
     else if (v === 'bucket') this.path = bucketTrail('', this.bucket?.bucket || undefined);
     // Recent, Starred and the rest add new files to My Drive, never to a computer folder or a bucket.

@@ -200,6 +200,7 @@ pub(crate) fn test_box(root: &Path) -> Shared {
         master: crate::master::Master::default(),
         fscrypt: crate::fscrypt::Keeper::off(),
         layout: None,
+        home_root: None,
         downloads: crate::download::Downloads::default(),
         changes: crate::changes::Changes::open(meta.join("changes")),
         stars: Mutex::new(BTreeSet::new()),
