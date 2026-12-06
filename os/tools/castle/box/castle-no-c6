@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# castle-no-c6: keeps a first-generation Ryzen box out of the C6 sleep state it can freeze in.
+#
+# Zen 1 Ryzen CPUs (the 1000 series, family 17h model 01h) are known to lock up hard while idle
+# on Linux when the cores or the package drop into C6: no panic, no log line, the fans keep
+# turning and nothing answers. The fixed BIOSes add "Power Supply Idle Control: Typical Current
+# Idle"; without that this does the same thing from Linux, the way zenstates --c6-disable does,
+# by clearing the C6 enable bits in the CPU's own registers:
+#
+#   0xC0010292 bit 32           package C6
+#   0xC0010296 bits 22, 14, 6   core C6, per core complex
+#
+# The registers reset at every power-on, so castle-no-c6.service runs this at every boot. The box
+# then uses a little more power while idle (a few watts). Run as root.
+#
+#   castle-no-c6            turn C6 off on every CPU
+#   castle-no-c6 --status   what is set now, changing nothing
+
+set -u
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+PKG_MSR=$((0xC0010292)); PKG_BITS=$((1 << 32))
+CORE_MSR=$((0xC0010296)); CORE_BITS=$(((1 << 22) | (1 << 14) | (1 << 6)))
+
+read_msr() {   # cpu, register -> value in hex
+  dd if="/dev/cpu/$1/msr" bs=8 count=1 iflag=skip_bytes skip="$2" 2>/dev/null | od -An -tx8 | tr -d ' \n'
+}
+
+write_msr() {  # cpu, register, value (a bash number); writes 8 bytes little-endian
+  local hex bytes='' i
+  hex=$(printf '%016x' "$3")
+  for i in 14 12 10 8 6 4 2 0; do bytes+="\\x${hex:$i:2}"; done
+  printf "$bytes" | dd of="/dev/cpu/$1/msr" bs=8 count=1 oflag=seek_bytes seek="$2" conv=notrunc 2>/dev/null
+}
+
+family=$(awk -F': ' '/^cpu family/{print $2; exit}' /proc/cpuinfo)
+model=$(awk -F': ' '/^model\t/{print $2; exit}' /proc/cpuinfo)
+vendor=$(awk -F': ' '/^vendor_id/{print $2; exit}' /proc/cpuinfo)
+if [ "$vendor" != AuthenticAMD ] || [ "$family" != 23 ]; then
+  echo "not an AMD family 17h CPU ($vendor family $family model $model): nothing to do"
+  exit 0
+fi
+
+modprobe msr 2>/dev/null
+[ -e /dev/cpu/0/msr ] || { echo "no /dev/cpu/0/msr (the msr module did not load)"; exit 1; }
+
+status=0
+for d in /dev/cpu/[0-9]*; do
+  cpu=${d##*/}
+  pkg=$((0x$(read_msr "$cpu" "$PKG_MSR")))
+  core=$((0x$(read_msr "$cpu" "$CORE_MSR")))
+  if [ "${1:-}" = --status ]; then
+    printf 'cpu %s: package C6 %s, core C6 %s\n' "$cpu" \
+      "$([ $((pkg & PKG_BITS)) -ne 0 ] && echo on || echo off)" \
+      "$([ $((core & CORE_BITS)) -ne 0 ] && echo on || echo off)"
+    continue
+  fi
+  [ $((pkg & PKG_BITS)) -ne 0 ] && write_msr "$cpu" "$PKG_MSR" $((pkg & ~PKG_BITS))
+  [ $((core & CORE_BITS)) -ne 0 ] && write_msr "$cpu" "$CORE_MSR" $((core & ~CORE_BITS))
+  pkg=$((0x$(read_msr "$cpu" "$PKG_MSR"))); core=$((0x$(read_msr "$cpu" "$CORE_MSR")))
+  if [ $((pkg & PKG_BITS)) -ne 0 ] || [ $((core & CORE_BITS)) -ne 0 ]; then
+    echo "cpu $cpu: C6 is still on after writing"; status=1
+  fi
+done
+[ "${1:-}" = --status ] || [ $status -ne 0 ] || echo "C6 off on every CPU (family $family model $model)"
+exit $status

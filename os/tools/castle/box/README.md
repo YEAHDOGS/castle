@@ -150,6 +150,35 @@ systemctl enable --now castle-link-watch.timer
 castle-link-watch --status
 ```
 
+## When the box freezes
+
+The first box (Ryzen 5 1400, MSI B350M Bazooka on BIOS 1.51 from 2017) froze hard twice while
+idle and headless: 2026-12-03 01:56 and 2026-12-04 01:25. Fans on, network port lit, no address
+on the network, and the journal just stops: no panic, no shutdown. The boot after the first one
+carried a fatal machine-check (`[Hardware Error]: System Fatal error`, MC5, CPUs 3 and 6). That
+is the known first-generation Ryzen idle freeze (the cores or package in C6). Three pieces:
+
+| File | Goes to | Does |
+| --- | --- | --- |
+| `castle-no-c6`, `castle-no-c6.service` | `/opt/castle/bin/`, `/etc/systemd/system/` | At every boot, clears the C6 enable bits on every CPU (what `zenstates --c6-disable` does). `castle-no-c6 --status` shows them. Does nothing on other CPUs. |
+| `castle-watchdog.conf` | `/etc/systemd/system.conf.d/` | The chipset watchdog (`sp5100_tco`) resets the box if it stops answering for 30 seconds, so a freeze becomes a reboot. |
+| `90-castle-crash.conf` | `/etc/sysctl.d/` | A kernel panic or oops reboots after 10 seconds. |
+
+The real fix is in the BIOS, at the box: update it, then set **Power Supply Idle Control** to
+**Typical Current Idle** (the old 1.51 may not have the setting). After a freeze, read
+`journalctl --list-boots` (a boot that ends without a shutdown) and
+`journalctl -b -1 -p err` for `Hardware Error`.
+
+```sh
+install -m 755 castle-no-c6 /opt/castle/bin/
+install -m 644 castle-no-c6.service /etc/systemd/system/
+install -D -m 644 castle-watchdog.conf /etc/systemd/system.conf.d/castle-watchdog.conf
+install -m 644 90-castle-crash.conf /etc/sysctl.d/
+systemctl daemon-reload && systemctl daemon-reexec && sysctl --system
+systemctl enable --now castle-no-c6.service
+castle-no-c6 --status
+```
+
 ## What is tested and what is not
 
 - Tested on the first box: the outgoing rules (Castle and Money24 connect, root and a
