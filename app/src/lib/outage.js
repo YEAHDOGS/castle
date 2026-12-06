@@ -54,6 +54,39 @@ function update(url, change) {
   writeAll(all);
 }
 
+/**
+ * A box this device has never heard from (a new install, or storage cleared) that does not
+ * answer: the outage page still shows, counting from `since`, the first unanswered try here.
+ */
+export function noContact(url, since) {
+  return { url, name: boxName(url, ''), host: '', at: since, upSince: 0, cpu: 0, memory: 0, boot: '', entries: [], unknown: true };
+}
+
+/**
+ * The box's latest time off, from its global log (newest first): the newest start and the stop
+ * before it (a clean shutdown, or its last record before a power cut or freeze). Null if the log
+ * holds no such pair.
+ * @returns {{ from: number, to: number, ms: number, clean: boolean } | null}
+ */
+export function lastDown(entries) {
+  const list = entries || [];
+  const i = list.findIndex((e) => e.action === 'box.started');
+  if (i < 0) return null;
+  const ended = list.slice(i + 1).find((e) => e.action === 'box.power-lost' || e.action === 'box.shutdown');
+  if (!ended || ended.at >= list[i].at) return null;
+  return { from: ended.at, to: list[i].at, ms: list[i].at - ended.at, clean: ended.action === 'box.shutdown' };
+}
+
+/** A length of time in words for a label: "1 d 20 h", "3 h 07 min", "42 s". */
+export function spanWords(ms) {
+  const s = Math.max(0, Math.floor(ms / SECOND_MS));
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
+  if (d) return `${d} d ${h} h`;
+  if (h) return `${h} h ${String(m).padStart(2, '0')} min`;
+  if (m) return `${m} min`;
+  return `${s} s`;
+}
+
 /** The box answered with its vitals. Kept every SAVE_EVERY_MS, or at once when `now` is set. */
 export function heardVitals(url, vitals, now = false) {
   const at = Date.now();

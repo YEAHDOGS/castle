@@ -23,7 +23,7 @@
   import SpecsView, { specViews, SPEC_SUBTITLES } from '../home/SpecsView.svelte';
   import UpdatesCard from '../UpdatesCard.svelte';
   import OutageView from '../home/OutageView.svelte';
-  import { lastContact, heardVitals, heardLog, heardFrom } from '../../lib/outage.js';
+  import { lastContact, heardVitals, heardLog, heardFrom, noContact, lastDown, spanWords } from '../../lib/outage.js';
 
   const HOME = 'home';
   const GLANCE = 'home'; // the view with the clock, the meters and the tiles
@@ -53,6 +53,10 @@
   let problem = $state('');
   // What this device last knew of the box, once it stops answering: Home becomes the outage page.
   let outage = $state(null);
+  let firstMiss = 0; // when this device first got no answer, for a box it never heard from
+  // The box's latest time off, from its own log, shown under the uptime once it is back.
+  let lastOff = $state(null);
+  const RECENT_OFF_MS = 7 * 24 * 60 * 60_000; // a time off this recent is shown in the outage colour
   const down = $derived(!!problem && !vitals);
   let statuses = $state({}); // section id -> one line about its state now
   let upcoming = $state([]); // the next few times on the calendar
@@ -139,6 +143,7 @@
     const minutes = Math.floor((ms % HOUR_MS) / MINUTE_MS);
     return `Up ${days ? `${days} days, ` : ''}${hours} hours, ${minutes} minutes`;
   });
+  const offWhen = (ms) => new Date(ms).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).toUpperCase();
   const since = $derived(vitals ? new Date(vitals.at - uptimeOf(vitals)).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '');
 
   let reading = false; // a vitals reading is on its way: a slow box is not asked again meanwhile
@@ -155,15 +160,17 @@
       problem = '';
       outage = null;
       misses = 0;
+      firstMiss = 0;
       heardVitals(store.boxUrl, reading);
     } catch (err) {
       problem = err?.message || 'The box did not answer';
       // A box that stops answering for a few readings in a row (one slow reading is not an
       // outage) gets its outage page, if it ever answered on this device.
       misses += 1;
+      firstMiss ||= Date.now();
       if (vitals && misses < DOWN_AFTER_MISSES) return;
       vitals = null;
-      outage = lastContact(store.boxUrl);
+      outage = lastContact(store.boxUrl) || noContact(store.boxUrl, firstMiss);
     } finally {
       reading = false;
     }
@@ -258,6 +265,9 @@
     try {
       const { entries, boot } = await from.globalLog({ limit: LOG_KEPT });
       heardLog(store.boxUrl, entries, boot);
+      // Starts and stops only, so the last time off is found however busy the log is.
+      const box = await from.globalLog({ limit: 12, group: 'box' });
+      lastOff = lastDown(box.entries);
     } catch {
       /* not answering: what was kept stays */
     }
@@ -269,10 +279,12 @@
       await store.adapter.stats();
       problem = '';
       outage = null;
+      firstMiss = 0;
       heardFrom(store.boxUrl);
     } catch (err) {
       problem = err?.message || 'The box did not answer';
-      outage = lastContact(store.boxUrl);
+      firstMiss ||= Date.now();
+      outage = lastContact(store.boxUrl) || noContact(store.boxUrl, firstMiss);
     }
   }
 
@@ -345,6 +357,12 @@
             <p class="sr-only" role="timer">{upSpoken}</p>
           </div>
           <p class="micro pb-1 text-right text-text-faint">RUNNING SINCE {since.toUpperCase()}</p>
+          {#if lastOff}
+            {@const recent = Date.now() - lastOff.to < RECENT_OFF_MS}
+            <p class="micro w-full border-t border-hairline pt-2 {recent ? 'text-down' : 'text-text-faint'}">
+              LAST DOWN {spanWords(lastOff.ms).toUpperCase()} · {offWhen(lastOff.from)} TO {offWhen(lastOff.to)} · {lastOff.clean ? 'SHUT DOWN CLEANLY' : 'LOST POWER OR FROZE'}
+            </p>
+          {/if}
         </div>
       {/if}
 

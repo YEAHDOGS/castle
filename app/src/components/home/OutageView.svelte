@@ -49,7 +49,7 @@
   // In words for a screen reader, once a minute rather than every second.
   const spoken = $derived.by(() => {
     const { days } = clock;
-    return `${record.name} has been off for ${days ? `${days} days, ` : ''}${Number(clock.hours)} hours and ${Number(clock.minutes)} minutes`;
+    return `${record.name} ${record.unknown ? 'has not answered' : 'has been off'} for ${days ? `${days} days, ` : ''}${Number(clock.hours)} hours and ${Number(clock.minutes)} minutes`;
   });
   const when = (ms) => new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
   const ranFor = $derived.by(() => {
@@ -67,14 +67,14 @@
 <section class="outage hud-corners glass mb-3 px-5 py-4" aria-labelledby="outage-title">
   <div class="flex flex-wrap items-end justify-between gap-x-6 gap-y-2">
     <div class="min-w-0">
-      <p id="outage-title" class="micro flex items-center gap-2 text-down"><span class="beacon"></span> {record.name.toUpperCase()} HAS BEEN OFF FOR</p>
+      <p id="outage-title" class="micro flex items-center gap-2 text-down"><span class="beacon"></span> {record.name.toUpperCase()} {record.unknown ? 'HAS NOT ANSWERED FOR' : 'HAS BEEN OFF FOR'}</p>
       <p class="clock mt-1" aria-hidden="true">
         {#if clock.days}<span class="days">{clock.days}<span class="unit">D</span></span>{/if}
         <span>{clock.hours}</span><span class="colon">:</span><span>{clock.minutes}</span><span class="colon">:</span><span>{clock.seconds}</span>
       </p>
       <p class="sr-only" role="timer">{spoken}</p>
     </div>
-    <p class="micro pb-1 text-right text-text-faint">LAST HEARD {when(record.at).toUpperCase()}</p>
+    <p class="micro pb-1 text-right text-text-faint">{record.unknown ? 'FIRST TRIED' : 'LAST HEARD'} {when(record.at).toUpperCase()}</p>
   </div>
 
   <p class="mt-3 flex items-start gap-2 text-[13px] {why.said ? 'text-white' : 'text-text-dim'}">
