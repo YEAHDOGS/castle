@@ -163,6 +163,49 @@ Master by name, with the header `X-Castle-Master: on`. The header does nothing f
 Refusals say which it is: `Master is off: ...` for administrative storage, `that is someone
 else's private space` for a person's own.
 
+## The public door (needs CASTLE_DOOR_NAME)
+
+How a member reaches the box from a phone's browser with nothing installed (`src/door.rs`;
+the whole flow, and c.dogs.red's side, is in `accounts/README.md`). A second listener, on
+`127.0.0.1:8788`, published to the internet by Tailscale Funnel on port 8443. It is a router
+of its own, not a filter on the full one: the member page (`src/door/`), `/enter` (the
+hand-off from c.dogs.red), `/me`, `/signout`, and `list`, `stat`, `file`, `thumb` and `upload`
+inside `Shared`. Nothing else exists on it. Admins and the Owner are refused there.
+
+| Environment | What |
+| --- | --- |
+| `CASTLE_DOOR_NAME` | The castle's address name at c.dogs.red. Turns the door on. |
+| `CASTLE_DOOR_URL` | The door's public address, `https://<box>.<tailnet>.ts.net:8443`. Requests under any other name are refused. |
+| `CASTLE_DOOR_BIND` | Where it listens, `127.0.0.1:8788` by default; this computer only. |
+| `CASTLE_DOOR_KEY` | The file holding the box's secret (64 hex characters a line, newest first). Default `<CASTLE_STATE_DIR>/door.key`. The same secret is in c.dogs.red's `DOOR_BOX_KEYS`. |
+| `CASTLE_DOOR_CLOUD` | `https://c.dogs.red` by default. |
+
+A wrong setting leaves the door shut and the box running, and says why in the log.
+
+- **Sign-in by ticket only.** `/enter?t=` checks the HMAC-SHA256, a 60-second expiry, a nonce
+  used once, this castle's name, and that the person is one this box approved
+  (`<vault>/.castle/door.json`). Then an ordinary session starts (`sessions.rs`) as a
+  `__Host-castle` cookie: HttpOnly, Secure, SameSite=Strict. Every sign-in and refused ticket
+  goes to the Global log.
+- **Calls that change something** need the page's own `X-Castle-Door` header, which no other
+  site can send without asking first (the door never answers such a question).
+- **Tailscale's own headers** (`Tailscale-User-*`) are removed from every request before
+  anything reads it, the access log included.
+- **Limits.** 600 calls a minute per address (20 for `/enter`), 6,000 for everyone; 64 KB
+  bodies except uploads; one minute for any call but a download or an upload.
+
+The Owner's calls, on the full API (admins only):
+
+| Call | Does |
+| --- | --- |
+| `GET /door` | `{on, name, address, door, requests, invites}`: the join requests and invite links, from c.dogs.red. |
+| `POST /door/invites` `{expiresIn, maxUses}` | A new invite link (seconds or null for never; a cap or null for none). The link is in this answer only. |
+| `POST /door/invites/revoke` `{id}` | Ends an invite link. |
+| `POST /door/decide` `{person, approve}` | Approve makes them a member of this box and tells c.dogs.red; deny refuses a request, or ends an approved member's way in (their sessions end; their files stay). |
+
+The box asks c.dogs.red for join requests every 20 seconds; each new one is a `door.join-request`
+entry in the Global log, which the Owner's app turns into an Approve / Deny prompt.
+
 ## Storage layout (needs `--layout`)
 
 ```text

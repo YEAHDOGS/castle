@@ -74,6 +74,28 @@ other devices reach it through an SSH tunnel or `tailscale serve --bg 8787`, nev
 the home network. The daemon refuses requests that arrive under a name it was not given,
 so the published name goes in `CASTLE_NAMES` in `castle.service`.
 
+## The public door
+
+Members reach the box from a browser through Tailscale Funnel (castled/README.md, The public
+door; accounts/README.md). Funnel forwards port 8443 to the door's own listener, which offers
+the member page and Shared only. The full API stays on the tailnet. As root:
+
+```sh
+umask 077; openssl rand -hex 32 > /var/lib/castle/state/door.key    # the same hex goes into DOOR_BOX_KEYS at Cloudflare
+chown castle:castle /var/lib/castle/state/door.key
+install -d /etc/systemd/system/castle.service.d
+printf '[Service]\nEnvironment=CASTLE_DOOR_NAME=<castle>\nEnvironment=CASTLE_DOOR_URL=https://<box>.<tailnet>.ts.net:8443\n' > /etc/systemd/system/castle.service.d/door.conf
+systemctl daemon-reload && systemctl restart castle
+tailscale funnel --bg --https=8443 http://127.0.0.1:8788   # the tailnet's policy must allow Funnel for this machine
+tailscale funnel status
+```
+
+Before the first invite goes out, from outside the tailnet (a phone on mobile data, or
+`curl --resolve <box>.<tailnet>.ts.net:8443:<funnel address>`): a forged `X-Forwarded-For`
+must not reach the box as the last hop, and `Tailscale-User-Login` / `Tailscale-User-Name`
+sent by a visitor must not reach the access log (the door also removes them). To shut the
+door: `tailscale funnel --https=8443 off`.
+
 ## First sign-in
 
 The Owner starts with no password, so at first only the box token signs them in, and the

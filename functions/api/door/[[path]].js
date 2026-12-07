@@ -18,7 +18,7 @@ const TOO_MANY = 'Too many tries from here. Wait a few minutes and try again.';
 /** Whether a form post came from c.dogs.red itself (or from a provider for its callback). */
 function sameSite(request) {
   const origin = request.headers.get('Origin');
-  return !origin || origin === SITE;
+  return !origin || origin === SITE || origin === new URL(request.url).origin;
 }
 
 async function human(env, token, ip) {
