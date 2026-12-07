@@ -53,5 +53,14 @@ for (const page of readdirSync(out).filter((f) => f.endsWith('.html'))) {
   });
   writeFileSync(path, html);
 }
+// Which addresses run the Pages Functions (functions/): a castle's address is any single
+// name (c.dogs.red/<castle>), so every request would reach the function. The site's own files
+// and folders are listed as excluded here, so they are served straight from the edge and
+// count against no function quota (Cloudflare allows 100 rules in all).
+const ROUTE_RULES_MAX = 100;
+const excluded = ['/', ...readdirSync(out, { withFileTypes: true }).map((entry) => (entry.isDirectory() ? `/${entry.name}/*` : `/${entry.name}`))];
+if (excluded.length + 3 > ROUTE_RULES_MAX) fail('too many top-level files for _routes.json');
+writeFileSync(join(out, '_routes.json'), JSON.stringify({ version: 1, include: ['/*'], exclude: excluded }, null, 2));
+
 console.log(`build-site: ${out} is ready (landing at /, the demo at /demo/)`);
 console.log('deploy:     push to master (Cloudflare Pages builds it from git)');
