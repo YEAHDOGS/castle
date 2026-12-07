@@ -45,6 +45,7 @@
   import { watchReminders, notifyDevice, AHEAD_DAYS } from './lib/reminders.js';
   import UpdateNotice from './components/UpdateNotice.svelte';
   import YourPassword from './components/YourPassword.svelte';
+  import JoinPrompt from './components/JoinPrompt.svelte';
 
   const SECTION_VIEWS = { home: HomeSection, storage: StorageSection, ai: AiSection, arcade: ArcadeSection, theater: TheaterSection, comms: CommsSection, contacts: ContactsSection, links: LinksSection, clones: ClonesSection, phoenix: PhoenixSection, network: NetworkSection, security: SecuritySection, settings: SettingsSection, wallet: WalletSection, transfers: TransfersSection, calendar: CalendarSection };
   const Section = $derived(SECTION_VIEWS[shell.section] || StorageSection);
@@ -110,6 +111,7 @@
 <ConnectModal />
 <AskDialog />
 <Toasts />
+<JoinPrompt />
 <DropZone />
 <TransfersPanel />
 <UpdateNotice />

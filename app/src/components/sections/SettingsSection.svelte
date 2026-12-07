@@ -14,6 +14,7 @@
   import { SETTING_GROUPS, SETTINGS, defaultsFor } from '../../lib/settings.js';
   import SectionFrame from '../SectionFrame.svelte';
   import AddonsView from '../settings/AddonsView.svelte';
+  import InvitesPanel from '../settings/InvitesPanel.svelte';
   import MasterSwitch from '../MasterSwitch.svelte';
   import { tour } from '../tour/tour.svelte.js';
   import { THEMES, COLOR_PARTS, currentTheme, customColors, themeColors, pickTheme, setColor } from '../../lib/theme.svelte.js';
@@ -398,6 +399,9 @@
           <p class="mt-2 text-[12px] text-text-dim">Give them the name and this temporary password. When they first sign in they choose their own, which encrypts their folder with a key only they hold, and they get a recovery key to write down. Nobody, an admin included, can change someone else's password or open their folder.</p>
         {/if}
       </section>
+      {#if shell.isAdmin}
+        <InvitesPanel />
+      {/if}
       {#if store.master?.may}
         <section class="glass mb-4 p-5" aria-label="Master">
           <h2 class="text-[15px] font-bold text-white">Master</h2>

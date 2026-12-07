@@ -10,6 +10,7 @@
 
 import { store } from './store.svelte.js';
 import { heardEntry, heardLog } from './outage.js';
+import { door } from './door.svelte.js';
 
 const API_BASE = '/api/v1';
 /** No answer for this long while nothing was announced: the box stopped answering. */
@@ -189,6 +190,9 @@ class Alerts {
       if (said) {
         this.#announced = true;
         store.toast(said);
+      } else if (data?.action === 'door.join-request') {
+        // The prompt (JoinPrompt.svelte) offers Approve and Deny once the request is fetched.
+        door.load();
       } else if (data?.action === 'download.finished' || data?.action === 'download.failed') {
         store.toast(data.detail, 6000);
       }

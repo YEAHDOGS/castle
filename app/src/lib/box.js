@@ -1512,6 +1512,27 @@ export class HttpAdapter extends StorageAdapter {
     await this.post('/people/remove', { id });
   }
 
+  // ---- The public door: invites and join requests (castled/src/door.rs, kept at c.dogs.red) ----
+
+  /** { on, name, address, door, requests: [{ person, name, status, asked, providers, local }], invites } */
+  async doorStatus() {
+    return (await this.call('/door')).json();
+  }
+
+  /** A new invite link. `expiresIn` in seconds or null for never; `maxUses` or null for no cap. Answers { invite, url }. */
+  async doorInvite(expiresIn, maxUses) {
+    return (await this.post('/door/invites', { expiresIn, maxUses })).json();
+  }
+
+  async doorRevoke(id) {
+    return (await this.post('/door/invites/revoke', { id })).json();
+  }
+
+  /** Approve or deny a join request (or end an approved member's way in). */
+  async doorDecide(person, approve) {
+    return (await this.post('/door/decide', { person, approve })).json();
+  }
+
   // ---- Shared spaces and share links (castled/src/spaces.rs) ----
 
   /** The shared spaces this person is in: [{ id, name, members, madeBy, created }]. */
