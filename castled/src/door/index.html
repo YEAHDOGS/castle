@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Castle">
+<title>Castle</title>
+<link rel="stylesheet" href="/door.css">
+<script src="/door.js" defer></script>
+</head>
+<body>
+<!--door-message-->
+<header class="bar">
+  <div class="who">
+    <p class="mark">CASTLE</p>
+    <h1 id="castle">Shared</h1>
+  </div>
+  <div class="tools">
+    <label class="btn primary" id="upload-label" hidden>
+      <input type="file" id="upload" multiple hidden>
+      <span>Upload</span>
+    </label>
+    <button class="btn" type="button" id="signout" hidden>Sign out</button>
+  </div>
+</header>
+<nav class="crumbs" id="crumbs" aria-label="Folders"></nav>
+<div class="progress" id="progress" hidden><div class="fill" id="fill"></div><p id="progress-text"></p></div>
+<main id="main">
+  <p class="empty" id="status">Opening…</p>
+  <ul class="grid" id="grid" aria-label="Files"></ul>
+</main>
+<div class="viewer" id="viewer" hidden role="dialog" aria-modal="true" aria-label="Preview">
+  <div class="stage" id="stage"></div>
+  <div class="viewer-bar">
+    <button class="btn" type="button" id="prev" aria-label="Previous">‹</button>
+    <p id="viewer-name"></p>
+    <a class="btn" id="download" download>Download</a>
+    <button class="btn" type="button" id="next" aria-label="Next">›</button>
+    <button class="btn" type="button" id="close" aria-label="Close">Close</button>
+  </div>
+</div>
+</body>
+</html>

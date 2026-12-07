@@ -84,7 +84,7 @@ pub fn level(action: &str) -> &'static str {
     match action {
         "box.power-lost" | "box.shutdown" | "castle.stopping" | "network.lost" => "alert",
         "box.started" | "castle.started" | "network.back" => "notice",
-        "download.finished" => "notice",
+        "download.finished" | "door.join-request" => "notice",
         "update.failed" | "update.rolled-back" | "network.reconnect" | "network.bounce" | "network.tailscale" | "download.failed" => "warn",
         a if a.ends_with(".refused") => "warn",
         _ => "info",

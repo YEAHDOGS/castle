@@ -237,6 +237,7 @@ pub(crate) fn test_box(root: &Path) -> Shared {
         places: None,
         missing_place: None,
         stop: tokio::sync::Notify::new(),
+        door: None,
     })
 }
 

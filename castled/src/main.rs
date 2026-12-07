@@ -30,6 +30,7 @@ mod contacts;
 mod deployments;
 mod dns;
 mod docked;
+mod door;
 mod download;
 mod downloads;
 mod drives;
@@ -247,6 +248,8 @@ struct AppState {
     missing_place: Option<String>,
     /// Told when the box is asked to stop (POST /box/stop).
     stop: tokio::sync::Notify,
+    /// The public door (door.rs), when the box was started with CASTLE_DOOR_NAME.
+    door: Option<Arc<door::Door>>,
 }
 
 type Shared = Arc<AppState>;
@@ -5871,6 +5874,11 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/sessions/end", post(sessions_end))
         .route("/people", get(people_list))
         .route("/people/add", post(people_add))
+        // The public door (door.rs): invites and join requests, kept at c.dogs.red.
+        .route("/door", get(door::status))
+        .route("/door/invites", post(door::invite))
+        .route("/door/invites/revoke", post(door::revoke))
+        .route("/door/decide", post(door::decide))
         .route("/people/password", post(people_password))
         .route("/people/rename", post(people_rename))
         .route("/people/remove", post(people_remove))
@@ -6085,6 +6093,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_default();
 
     let addr: SocketAddr = cfg.bind.parse().map_err(|_| format!("bad --bind address: {}", cfg.bind))?;
+    // The public door is optional: a setting that is wrong leaves it shut and the box running.
+    let door_config = match door::Config::from_env(cfg.state.as_deref()) {
+        Ok(config) => config,
+        Err(why) => {
+            eprintln!("[castled] public door shut: {why}");
+            None
+        }
+    };
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let clones = match &cfg.clonewars {
         Some(dir) => {
@@ -6181,6 +6197,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         places,
         missing_place,
         stop: tokio::sync::Notify::new(),
+        door: door_config.map(|config| Arc::new(door::Door::open(config, &root.join(META_DIR)))),
     });
     state.access.spawn_writer();
 
@@ -6440,6 +6457,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::sleep(global::ALERT_GRACE).await;
         let _ = told.send(true);
     };
+    // The public door listens beside the box and stops with it; it also asks c.dogs.red for
+    // join requests (door.rs).
+    tokio::spawn(door::serve(state.clone(), heard.clone()));
+    tokio::spawn(door::watch_requests(state.clone()));
     // With each connection's address, for the access log.
     let app = router(state, cfg.web).into_make_service_with_connect_info::<SocketAddr>();
     let server = axum::serve(listener, app).with_graceful_shutdown(signal);

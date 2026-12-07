@@ -229,7 +229,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn hmac(key: &[u8], message: &[u8]) -> Vec<u8> {
+pub(crate) fn hmac(key: &[u8], message: &[u8]) -> Vec<u8> {
     let mut block = [0u8; SHA256_BLOCK];
     if key.len() > SHA256_BLOCK {
         let digest = Sha256::digest(key);
