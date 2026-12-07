@@ -6077,6 +6077,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let mut cfg = config(std::env::args().skip(1));
+    // The state folder, before choosing the vault takes it: the public door keeps its secret there.
+    let state_dir = cfg.state.clone();
     let (places, missing_place) = chosen_vault(&mut cfg)?;
     if let Some(name) = &missing_place {
         eprintln!("[castled] the chosen storage place \"{name}\" is not there (is the drive plugged in?); using {}", cfg.data.display());
@@ -6094,7 +6096,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let addr: SocketAddr = cfg.bind.parse().map_err(|_| format!("bad --bind address: {}", cfg.bind))?;
     // The public door is optional: a setting that is wrong leaves it shut and the box running.
-    let door_config = match door::Config::from_env(cfg.state.as_deref()) {
+    let door_config = match door::Config::from_env(state_dir.as_deref()) {
         Ok(config) => config,
         Err(why) => {
             eprintln!("[castled] public door shut: {why}");
