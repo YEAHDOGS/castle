@@ -2,62 +2,128 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Page not found — Castle</title>
-  <meta name="description" content="That page could not be found on Castle. A dog probably buried it.">
-  <meta name="robots" content="noindex">
-  <meta name="theme-color" content="#faf9f5">
-  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
-  <link rel="canonical" href="https://castle.dogs.red/404.html">
-  <meta property="og:site_name" content="Castle">
-  <meta property="og:type" content="website">
-  <meta property="og:title" content="Page not found — Castle">
-  <meta property="og:description" content="That page could not be found on Castle. A dog probably buried it.">
-  <meta property="og:url" content="https://castle.dogs.red/404.html">
-  <meta property="og:image" content="https://castle.dogs.red/og.png">
-  <meta property="og:image:width" content="1200">
-  <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Castle — Your data, your keep — work in progress, more information by 2027">
-  <meta name="twitter:card" content="summary_large_image">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>404 — Page not found — Castle</title>
+  <meta name="description" content="That page could not be found on Castle.">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#050608">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@500;600;700&family=Lora:ital,wght@0,400;0,500;1,400&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="./styles.css">
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/home.css">
+  <style>
+    .err-main {
+      min-height: calc(100dvh - 76px);
+      display: grid;
+      place-items: center;
+      padding: clamp(2.5rem, 6vw, 5rem) 1.5rem;
+    }
+    .err-card {
+      width: 100%;
+      max-width: 640px;
+      padding: clamp(2rem, 4vw, 3.25rem);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      border-radius: 20px;
+      background: rgba(255, 255, 255, 0.025);
+    }
+    .err-logos {
+      display: flex;
+      align-items: center;
+      gap: 0.9rem;
+      margin-bottom: 1.75rem;
+    }
+    .err-logos img.castle-logo {
+      height: 44px;
+      width: auto;
+    }
+    .err-logos img.dogs-logo {
+      height: 30px;
+      width: auto;
+      opacity: 0.85;
+    }
+    .err-sep {
+      color: rgba(255, 255, 255, 0.25);
+      font-family: "JetBrains Mono", monospace;
+    }
+    .err-code {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.8rem;
+      font-weight: 700;
+      letter-spacing: 0.22em;
+      text-transform: uppercase;
+      color: #ff6a13;
+      margin: 0 0 0.75rem;
+    }
+    .err-card h1 {
+      font-size: clamp(2rem, 5vw, 3.1rem);
+      line-height: 1.05;
+      letter-spacing: -0.025em;
+      margin: 0 0 1rem;
+      color: #f4f3ef;
+    }
+    .err-lede {
+      font-size: 1.05rem;
+      line-height: 1.6;
+      color: rgba(244, 243, 239, 0.7);
+      margin: 0 0 2rem;
+    }
+    .err-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      margin-bottom: 2rem;
+    }
+    .err-help {
+      margin: 0;
+      padding-top: 1.5rem;
+      border-top: 1px solid rgba(255, 255, 255, 0.1);
+      font-size: 0.95rem;
+      color: rgba(244, 243, 239, 0.65);
+    }
+    .err-help a {
+      color: #ff8a42;
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+  </style>
 </head>
 <body>
   <a class="skip" href="#content">Skip to content</a>
-  <header class="site">
-    <div class="nav">
-      <div class="brand">
-        <a class="wordmark" href="https://wearedogs.net">
-          <img src="./dogs-logo.svg" alt="DOGS logo: a black-and-white Labrador with its tongue out" width="34" height="34" decoding="async">
-          <span>DOGS</span>
-        </a>
-        <span class="sep" aria-hidden="true">/</span>
-        <a class="project" href="./">Castle</a>
-      </div>
-      <nav aria-label="Primary">
-        <a href="./privacy.html">Privacy</a>
+
+  <header class="site-head" data-head>
+    <div class="wrap head-row">
+      <a class="brand" href="/" aria-label="Castle by DOGS, home">
+        <img src="/dogs-logo.svg" alt="" width="34" height="34">
+        <span class="word">CASTLE</span>
+        <span class="micro by">by DOGS</span>
+      </a>
+      <nav class="head-nav" aria-label="Primary">
+        <a href="/#cloud">Cloud</a>
+        <a href="/demo/">Demo</a>
+        <a href="/privacy.html">Privacy</a>
         <a href="https://github.com/YEAHDOGS/castle">GitHub</a>
       </nav>
+      <a class="btn btn-primary btn-sm head-launch" href="https://castle.dogs.red/account"><span>Launch<span class="head-launch-more"> Castle</span></span></a>
     </div>
   </header>
-  <main id="content">
-    <section class="panel" aria-label="Page not found">
-      <div class="wrap">
-        <div class="stage">
-          <p class="big" role="img" aria-label="A service dog looking sideways">🐕‍🦺</p>
-          <h1>404 &mdash; page not found</h1>
-          <p class="lede">This page doesn't exist. Either it was never here, or a dog buried it in the yard.</p>
-          <p><a href="./">Take me back to Castle</a></p>
-          <p class="madeby-light">
-            <img src="./dogs-logo.svg" alt="DOGS logo: a black-and-white Labrador with its tongue out" width="22" height="22" loading="lazy" decoding="async">
-            This product was made by <a href="https://wearedogs.net">DOGS</a>
-          </p>
-        </div>
+
+  <main id="content" class="err-main">
+    <section class="err-card" aria-label="Page not found">
+      <div class="err-logos">
+        <img class="castle-logo" src="/logo-castle.svg" alt="Castle" height="44" decoding="async">
+        <span class="err-sep" aria-hidden="true">/</span>
+        <img class="dogs-logo" src="/dogs-logo.svg" alt="DOGS" width="30" height="30" decoding="async">
       </div>
+      <p class="err-code">Error 404</p>
+      <h1>Page not found</h1>
+      <p class="lede err-lede">This address does not exist, or you do not have access to view it.</p>
+      <div class="err-actions">
+        <a class="btn btn-primary" href="/">Back to Castle</a>
+        <a class="btn btn-ghost" href="/account">Launch Castle</a>
+      </div>
+      <p class="err-help">Having problems? Email Brando: <a href="mailto:brando@dogs.red">brando@dogs.red</a></p>
     </section>
   </main>
-
 </body>
 </html>

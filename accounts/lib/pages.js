@@ -34,8 +34,11 @@ const STYLE = `
 html, body { margin: 0; min-height: 100%; background: var(--cream); color: var(--ink); font: 17px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; -webkit-text-size-adjust: 100%; }
 main { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; justify-content: center; padding: max(24px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom)); max-width: 520px; margin: 0 auto; }
 .spine { border-left: 1px solid var(--line); padding-left: 20px; animation: rise .5s cubic-bezier(.2,.8,.2,1) both; }
-.mark { font-weight: 700; letter-spacing: .3em; font-size: 13px; color: var(--soft); margin: 0 0 28px; }
-.mark a { color: inherit; text-decoration: none; }
+.mark { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: .3em; font-size: 13px; color: var(--soft); margin: 0 0 28px; }
+.mark a { display: inline-flex; align-items: center; gap: 10px; color: inherit; text-decoration: none; }
+.mark img { height: 26px; width: auto; display: block; }
+.help-line { margin: 28px 0 0; padding-top: 16px; border-top: 1px solid var(--line); font-size: 14px; color: var(--soft); }
+.help-line a { color: var(--accent); text-underline-offset: 3px; }
 h1 { font-size: clamp(26px, 7vw, 34px); line-height: 1.15; margin: 0 0 12px; letter-spacing: -.01em; overflow-wrap: anywhere; }
 h2 { font-size: 13px; letter-spacing: .14em; text-transform: uppercase; color: var(--soft); margin: 36px 0 12px; font-weight: 700; }
 h4 { font-size: 14px; letter-spacing: .06em; text-transform: uppercase; color: var(--soft); margin: 0 0 8px; }
@@ -172,7 +175,7 @@ export function page({ title, body, status = 200, script = '', clerk = null, ui 
 ${scripts}
 </head>
 <body${bodyClass}>
-${castle ? body : `<main><div class="spine">\n<p class="mark"><a href="/">CASTLE</a></p>\n${body}\n</div></main>`}
+${castle ? body : `<main><div class="spine">\n<p class="mark"><a href="/"><img src="/logo-castle.svg" alt="" height="26"><span>CASTLE</span></a></p>\n${body}\n</div></main>`}
 ${script ? `<script nonce="${nonce}">${script}</script>` : ''}
 </body>
 </html>`;
@@ -190,7 +193,8 @@ ${script ? `<script nonce="${nonce}">${script}</script>` : ''}
 }
 
 export function messagePage(heading, text, status = 400, { back = '', backText = 'Back' } = {}) {
-  return page({ title: heading, status, body: `<h1>${e(heading)}</h1><p>${e(text)}</p>${back ? `<a class="quiet" href="${e(back)}">${e(backText)}</a>` : ''}` });
+  const help = status >= 400 ? '<p class="help-line">Having problems? Email Brando: <a href="mailto:brando@dogs.red">brando@dogs.red</a></p>' : '';
+  return page({ title: heading, status, body: `<h1>${e(heading)}</h1><p>${e(text)}</p>${back ? `<a class="quiet" href="${e(back)}">${e(backText)}</a>` : ''}${help}` });
 }
 
 /** Plain, uniform 404 for /u/<username> (never leaks whether a handle exists). */
