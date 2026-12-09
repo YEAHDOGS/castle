@@ -263,7 +263,7 @@ class DriveStore {
     if (await this.connectLocalBox()) return;
     // A box remembered by an older version of the app, with its token: traded for a session
     // of this device's own, so the token is no longer kept here.
-    if (this.adapter.isBox && !this.adapter.session) {
+    if (this.adapter.isBox && !this.adapter.session && !this.adapter.cookie) {
       try {
         await this.connect(this.adapter.url, this.adapter.token, { quiet: true });
         return;
@@ -271,11 +271,11 @@ class DriveStore {
         /* not answering now: the next start tries again */
       }
     }
-    this.loadComputer();
-    this.loadBucket();
     // In a castle through its public door, what may be listed is not known until the box has
     // said what this person may open (shell.loadPeople reads the first folder then).
     if (this.adapter.door) return;
+    this.loadComputer();
+    this.loadBucket();
     try {
       await this.refresh();
     } catch (err) {
@@ -584,7 +584,7 @@ class DriveStore {
   /** Asks the box about Master on this device, then shows or hides what goes with it. */
   async loadMaster() {
     const adapter = this.adapter;
-    if (typeof adapter.master !== 'function') {
+    if (adapter.door || typeof adapter.master !== 'function') {
       this.takeMaster(null);
       return;
     }

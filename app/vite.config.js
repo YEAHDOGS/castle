@@ -21,7 +21,7 @@ export default defineConfig(({ mode }) => ({
   // `vite build --mode showcase` (npm run build:showcase) makes the public, read-only demo
   // served at castle.dogs.red/demo/: .env.showcase turns VITE_SHOWCASE on (see
   // src/lib/showcase.js), and every address in it starts with /demo/.
-  base: mode === 'showcase' ? '/demo/' : '/',
+  base: mode === 'showcase' ? '/demo/' : './',
   // When this build was made, for the installed app to tell a newer one from itself (src/lib/update.svelte.js).
   define: { __CASTLE_BUILT__: Date.now(), __CASTLE_BUILD_ID__: Number(process.env.GITHUB_RUN_NUMBER || 0) },
   // Tauri expects a fixed dev port; the web build works on any static host.

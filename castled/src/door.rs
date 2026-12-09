@@ -110,7 +110,7 @@ const GUEST: &str = "Guest";
 const MAX_GUESTS: usize = 50;
 /// Headers only Tailscale may set on the private door; stripped on the public door.
 const TAILNET_HEADERS: [&str; 4] = ["tailscale-user-login", "tailscale-user-name", "tailscale-user-profile-pic", "tailscale-headers-info"];
-const CONTENT_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const CONTENT_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' https://castle.dogs.red; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 const PAGE_HTML: &str = include_str!("door/index.html");
 const PAGE_JS: &str = include_str!("door/door.js");
@@ -1525,9 +1525,90 @@ fn render_index(door: &Door) -> String {
     PAGE_HTML.replace("<!--door-base-->", &format!("/{}", door.config.name))
 }
 
-async fn index_page(State(st): State<Shared>) -> Response {
+fn escape_attr(text: &str) -> String {
+    text.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn render_web_index(dir: &Path, door: &Door) -> Option<String> {
+    let html = std::fs::read_to_string(dir.join("index.html")).ok()?;
+    let title = std::env::var("CASTLE_DOOR_TITLE").ok().map(|t| clean_label(&t)).filter(|t| !t.is_empty()).unwrap_or_else(|| door.config.name.clone());
+    let metas = format!(
+        "<meta name=\"castle-door\" content=\"/{}\"><meta name=\"castle-door-title\" content=\"{}\">",
+        escape_attr(&door.config.name),
+        escape_attr(&title),
+    );
+    if let Some(at) = html.find("</head>") {
+        let mut out = String::with_capacity(html.len() + metas.len());
+        out.push_str(&html[..at]);
+        out.push_str(&metas);
+        out.push_str(&html[at..]);
+        Some(out)
+    } else {
+        Some(format!("{metas}{html}"))
+    }
+}
+
+async fn index_page(State(st): State<Shared>, headers: HeaderMap) -> Response {
     let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
+    if let Some(dir) = &st.web_dir {
+        if let Some(html) = render_web_index(dir, &door) {
+            if door_caller(&st, &headers).is_none() {
+                let again = format!("{}/{}", door.config.cloud, door.config.name);
+                let mut res = StatusCode::FOUND.into_response();
+                if let Ok(loc) = HeaderValue::from_str(&again) {
+                    res.headers_mut().insert(header::LOCATION, loc);
+                }
+                return res;
+            }
+            return ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], html).into_response();
+        }
+    }
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], render_index(&door)).into_response()
+}
+
+fn web_mime(name: &str) -> &'static str {
+    match Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "jpg" | "jpeg" => "image/jpeg",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "json" | "webmanifest" => "application/json; charset=utf-8",
+        "wasm" => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Serves static files from `web_dir` (strictly read-only, no traversal, no index.html).
+async fn web_static(State(st): State<Shared>, axum::extract::Path(file): axum::extract::Path<String>, assets: bool) -> Response {
+    let Some(dir) = &st.web_dir else { return refuse(StatusCode::NOT_FOUND, "not found") };
+    if file.is_empty() || file.contains('\0') || file.contains('\\') || file.starts_with('/') {
+        return refuse(StatusCode::NOT_FOUND, "not found");
+    }
+    let rel = Path::new(&file);
+    if rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        return refuse(StatusCode::NOT_FOUND, "not found");
+    }
+    if !assets && file == "index.html" {
+        return refuse(StatusCode::NOT_FOUND, "not found");
+    }
+    let full = if assets { dir.join("assets").join(rel) } else { dir.join(rel) };
+    let Ok(bytes) = tokio::fs::read(&full).await else { return refuse(StatusCode::NOT_FOUND, "not found") };
+    let cache = if assets { "public, max-age=31536000, immutable" } else { "public, max-age=3600" };
+    ([(header::CONTENT_TYPE, web_mime(&file)), (header::CACHE_CONTROL, cache)], bytes).into_response()
+}
+
+async fn web_asset(st: State<Shared>, p: axum::extract::Path<String>) -> Response {
+    web_static(st, p, true).await
+}
+
+async fn web_root_file(st: State<Shared>, p: axum::extract::Path<String>) -> Response {
+    web_static(st, p, false).await
 }
 
 fn expired_page(door: &Door) -> String {
@@ -1623,6 +1704,7 @@ pub fn router(st: Shared) -> Router {
     if !name.is_empty() {
         r = r
             .route(&format!("/{name}/"), get(index_page))
+            .route(&format!("/{name}/assets/{{*file}}"), get(web_asset))
             .route(&format!("/{name}/door.js"), get(|| async { asset("text/javascript; charset=utf-8", PAGE_JS) }))
             .route(&format!("/{name}/door.css"), get(|| async { asset("text/css; charset=utf-8", PAGE_CSS) }))
             .route(&format!("/{name}/door-wait.js"), get(|| async { asset("text/javascript; charset=utf-8", WAIT_JS) }))
@@ -1632,7 +1714,8 @@ pub fn router(st: Shared) -> Router {
             .route(&format!("/{name}/apps/{{app}}"), any(apps::bare))
             .route(&format!("/{name}/apps/{{app}}/"), any(apps::proxy))
             .route(&format!("/{name}/apps/{{app}}/{{*rest}}"), any(apps::proxy))
-            .nest(&format!("/{name}/api/v1"), api);
+            .nest(&format!("/{name}/api/v1"), api)
+            .route(&format!("/{name}/{{file}}"), get(web_root_file));
     }
     r.fallback(|| async { refuse(StatusCode::NOT_FOUND, "not found") })
         .layer(DefaultBodyLimit::max(MAX_BODY))

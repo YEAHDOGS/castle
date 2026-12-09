@@ -456,6 +456,7 @@ export class HttpAdapter extends StorageAdapter {
     this.token = secretOf(box); // what is sent: the session, or a session-less box's token
     // Came in through the castle's public door with a Castle account: which castle, by name.
     this.door = !!box.door;
+    this.cookie = !!box.cookie;
     this.castle = box.castle || '';
     this.castleTitle = box.title || '';
     // Set once this device keeps the session (writeBox): from then on, losing it here signs out.
@@ -468,18 +469,23 @@ export class HttpAdapter extends StorageAdapter {
 
   /** Whether this device still keeps the session this adapter was made with. */
   stillHeld() {
+    if (this.cookie) return true;
     return !this.guarded || secretOf(readBox()) === this.token;
   }
 
   /** The box, or this device, says the session is over: the app drops what it shows. */
   lost() {
+    if (this.cookie) {
+      if (typeof location !== 'undefined') location.assign(this.url);
+      return;
+    }
     this.token = '';
     if (this.guarded) onLost?.(this.door ? DOOR_SIGNED_OUT : SIGNED_OUT);
   }
 
   /** One request to the box. Throws an Error whose message is fit to show in a toast. */
   async call(path, { within = 0, ...init } = {}) {
-    if (!this.token || !this.stillHeld()) {
+    if (!this.cookie && (!this.token || !this.stillHeld())) {
       this.lost();
       throw new Error(SIGNED_OUT);
     }
@@ -499,10 +505,14 @@ export class HttpAdapter extends StorageAdapter {
     }
     let res;
     try {
+      const headers = this.cookie
+        ? { ...init.headers, 'X-Castle-Door': '1' }
+        : { ...init.headers, Authorization: `Bearer ${this.token}` };
       res = await fetch(this.url + API_BASE + path, {
         cache: 'no-store',
+        ...(this.cookie ? { credentials: 'same-origin' } : {}),
         ...init,
-        headers: { ...init.headers, Authorization: `Bearer ${this.token}` },
+        headers,
       });
     } catch {
       throw Object.assign(new Error(late ? slowWords(within) : UNREACHABLE), { slow: late });
@@ -1707,6 +1717,21 @@ export class HttpAdapter extends StorageAdapter {
 
   /** Signs this device out: the box ends the session, then this device forgets it. */
   async signOut() {
+    if (this.cookie) {
+      let heard = false;
+      try {
+        const res = await fetch(`${this.url}${API_BASE}/signout`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'X-Castle-Door': '1' },
+        });
+        heard = res.ok;
+      } catch {
+        /* redirect either way */
+      }
+      if (typeof location !== 'undefined') location.assign(`${location.origin}/account`);
+      return heard;
+    }
     const box = { url: this.url, session: this.session, door: this.door };
     this.token = '';
     this.guarded = false;
@@ -2497,9 +2522,28 @@ export function fixedDemoAdapter(person = null) {
   return readOnly(adapter); // the showcase build: look, don't touch (see showcase.js)
 }
 
-/** The backend to start with: the /demo drive, the remembered box, or the local drive. */
+/** Reads the door base path injected by castled when serving the full app at /<castle>/. */
+function readCookieDoor() {
+  if (typeof document === 'undefined' || typeof location === 'undefined') return null;
+  const base = document.querySelector('meta[name="castle-door"]')?.getAttribute('content') || '';
+  if (!/^\/[a-z0-9-]{4,30}$/.test(base)) return null;
+  const title = document.querySelector('meta[name="castle-door-title"]')?.getAttribute('content') || '';
+  return { base, name: base.slice(1), title };
+}
+
+/** The backend to start with: the /demo drive, the public door, the remembered box, or the local drive. */
 export function startingAdapter() {
   if (isDemoRoute() || SHOWCASE) return fixedDemoAdapter(); // the showcase is always the demo
+  const cookieDoor = readCookieDoor();
+  if (cookieDoor) {
+    return new HttpAdapter({
+      url: location.origin + cookieDoor.base,
+      door: true,
+      cookie: true,
+      castle: cookieDoor.name,
+      title: cookieDoor.title,
+    });
+  }
   const box = readBox();
   if (box) {
     const adapter = new HttpAdapter(box);

@@ -253,6 +253,8 @@ struct AppState {
     door: Option<Arc<door::Door>>,
     /// What each person may reach (grants.rs).
     grants: grants::Store,
+    /// Built web app directory (--web / CASTLE_WEB_DIR), served on both the private box and the public door.
+    web_dir: Option<PathBuf>,
 }
 
 type Shared = Arc<AppState>;
@@ -6397,6 +6399,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         stop: tokio::sync::Notify::new(),
         door: door_config.map(|config| Arc::new(door::Door::open(config, &root.join(META_DIR)))),
         grants: grants::Store::open(root.join(META_DIR).join("grants.json")),
+        web_dir: cfg.web.clone(),
     });
     state.access.spawn_writer();
 
