@@ -278,6 +278,35 @@ async function nameCall(env, request, caller) {
   return redirect(then, {}, 303);
 }
 
+/**
+ * Pulls the signed-in person's latest username (handle) and sign-in providers directly from
+ * Clerk's Backend API so edits made inside Clerk's UserProfile widget take effect immediately.
+ */
+async function syncCall(env, request, caller) {
+  if (!caller.person) return json({ error: 'signed out' }, 401);
+  if (caller.kind !== 'browser') return json({ error: 'browser session required' }, 403);
+  const clerk = clerkConfig(env);
+  if (!clerk) return json({ error: 'Sign-in is not switched on yet.' }, 503);
+  if (!(await allow(env.DB, 'auth', clientIp(request)))) return slow();
+  const ident = await env.DB
+    .prepare("SELECT subject FROM identities WHERE provider = 'clerk' AND person = ?")
+    .bind(caller.person.id)
+    .first();
+  if (!ident?.subject) return json({ error: 'no linked Clerk identity' }, 404);
+  const seen = await clerkPerson(clerk, ident.subject);
+  if (!seen) return json({ error: 'Castle could not reach the sign-in service. Try again in a minute.' }, 503);
+  const updated = await personFor(env.DB, ident.subject, seen);
+  if (!updated) return json({ error: 'sync failed' }, 500);
+  const changed =
+    (updated.handle || null) !== (caller.person.handle || null) ||
+    (seen.providers || '') !== (caller.person.providers || '');
+  return json({
+    ok: true,
+    changed,
+    person: { id: updated.id, name: updated.name, handle: updated.handle || null, providers: seen.providers || '' },
+  });
+}
+
 async function joinCall(env, request, caller) {
   const db = env.DB;
   if (!(await allow(db, 'auth', clientIp(request)))) return messagePage('Slow down', TOO_MANY, 429);
@@ -478,6 +507,7 @@ export async function doorApi({ request, env, params }) {
       'POST device/cancel',
       'POST claim',
       'POST name',
+      'POST sync',
       'POST join',
       'POST ask',
       'POST sessions/revoke',
@@ -499,6 +529,7 @@ export async function doorApi({ request, env, params }) {
     if (route === 'POST device/cancel') return answer(await deviceAnswer(env, request, caller, false), caller);
     if (route === 'POST claim') return answer(await claimCall(env, request, caller), caller);
     if (route === 'POST name') return answer(await nameCall(env, request, caller), caller);
+    if (route === 'POST sync') return answer(await syncCall(env, request, caller), caller);
     if (route === 'POST join') return answer(await joinCall(env, request, caller), caller);
     if (route === 'POST ask') return answer(await askCall(env, request, caller), caller);
     if (route === 'POST sessions/revoke') return answer(await revokeSessionCall(env, request, caller), caller);

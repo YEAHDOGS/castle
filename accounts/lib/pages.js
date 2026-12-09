@@ -472,10 +472,49 @@ ${securitySection}
 
   const script = clerk
     ? `(function () {
-  var cfg = ${scriptValue({ look: clerkLook(), mountProfile: mountSecurity })};
+  var cfg = ${scriptValue({
+    look: clerkLook(),
+    mountProfile: mountSecurity,
+    handle: person.handle || '',
+    providers: person.providers || '',
+    section: section || '',
+  })};
   ${APPEARANCE_JS}
   var look = appearance(cfg.look);
-  var said = document.getElementById('said'), out = document.getElementById('signout'), going = false;
+  var said = document.getElementById('said'), out = document.getElementById('signout'), going = false, syncing = false;
+  function syncFromClerk() {
+    if (syncing) return;
+    syncing = true;
+    fetch('/api/door/sync', { method: 'POST', credentials: 'same-origin' })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (data) {
+        syncing = false;
+        if (!data || !data.person) return;
+        var nextHandle = data.person.handle || '';
+        if (nextHandle && nextHandle !== cfg.handle) {
+          location.replace('/u/' + nextHandle + (cfg.section ? '/' + cfg.section : '') + location.hash);
+          return;
+        }
+        if (data.changed) location.reload();
+      })
+      .catch(function () { syncing = false; });
+  }
+  function checkClerkUser(user) {
+    if (!user) return;
+    var u = (user.username || '').toLowerCase();
+    if (u && u !== cfg.handle) { syncFromClerk(); return; }
+    var ways = [];
+    if (Array.isArray(user.externalAccounts)) {
+      user.externalAccounts.forEach(function (a) {
+        var p = String((a && (a.provider || a.strategy)) || '').replace(/^oauth_/, '');
+        if (p && ways.indexOf(p) < 0) ways.push(p);
+      });
+    }
+    if (user.passwordEnabled && ways.indexOf('password') < 0) ways.push('password');
+    ways.sort();
+    var currentWays = (cfg.providers || '').split(',').filter(Boolean).sort();
+    if (ways.join(',') !== currentWays.join(',')) syncFromClerk();
+  }
   if (out) {
     out.addEventListener('submit', function (event) {
       if (going || !window.Clerk || !Clerk.loaded || !Clerk.session) return;
@@ -488,6 +527,10 @@ ${securitySection}
   window.addEventListener('load', function () {
     if (!window.Clerk) { if (said) said.textContent = 'This part could not load. Check the connection, then open this page again.'; return; }
     Clerk.load({ ui: { ClerkUI: window.__internal_ClerkUICtor }, appearance: look, telemetry: false, signInUrl: '/account?again', afterSignOutUrl: '/account' }).then(function () {
+      if (Clerk.user) checkClerkUser(Clerk.user);
+      if (typeof Clerk.addListener === 'function') {
+        Clerk.addListener(function (res) { if (res && res.user) checkClerkUser(res.user); });
+      }
       if (!cfg.mountProfile) return;
       if (said) said.textContent = '';
       if (!Clerk.session) { var a = document.getElementById('again'); if (a) a.hidden = false; return; }
