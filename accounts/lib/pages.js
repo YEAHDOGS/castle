@@ -29,6 +29,8 @@ const STYLE = `
 :root[data-theme="dark"] { color-scheme: dark; ${DARK} }
 :root[data-theme="light"] { color-scheme: light; }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
+.cl-socialButtonsBlockButtonText { display: none !important; }
 html, body { margin: 0; min-height: 100%; background: var(--cream); color: var(--ink); font: 17px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; -webkit-text-size-adjust: 100%; }
 main { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; justify-content: center; padding: max(24px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom)); max-width: 520px; margin: 0 auto; }
 .spine { border-left: 1px solid var(--line); padding-left: 20px; animation: rise .5s cubic-bezier(.2,.8,.2,1) both; }
@@ -201,7 +203,7 @@ export function doneUrl(ctx) {
   return `/sso-callback${text ? `?${text}` : ''}`;
 }
 
-const LAYOUT = { socialButtonsPlacement: 'top', socialButtonsVariant: 'blockButton', privacyPageUrl: PRIVACY, unsafe_disableDevelopmentModeWarnings: true };
+const LAYOUT = { socialButtonsPlacement: 'top', socialButtonsVariant: 'iconButton', privacyPageUrl: PRIVACY, unsafe_disableDevelopmentModeWarnings: true };
 const FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
 const ELEMENTS = { rootBox: { width: '100%' }, cardBox: { width: '100%', maxWidth: '100%', boxShadow: 'none', border: '0' }, card: { boxShadow: 'none', background: 'transparent' } };
 
@@ -243,12 +245,12 @@ const APPEARANCE_JS = `function appearance(look) {
 function signInScript(cfg) {
   return `(function () {
   var cfg = ${scriptValue(cfg)};
-  var box = document.getElementById('clerk-box'), said = document.getElementById('said'), already = document.getElementById('already');
+  var box = document.getElementById('clerk-box'), said = document.getElementById('said');
   ${APPEARANCE_JS}
   var look = appearance(cfg.look);
   function say(text) { said.textContent = text || ''; }
   function mount() {
-    already.hidden = true; say('');
+    say('');
     Clerk.mountSignIn(box, { routing: 'hash', withSignUp: true, forceRedirectUrl: cfg.done, signUpForceRedirectUrl: cfg.done, fallbackRedirectUrl: cfg.done, signUpFallbackRedirectUrl: cfg.done, appearance: look });
   }
   function shortcut() {
@@ -258,19 +260,17 @@ function signInScript(cfg) {
   function start() {
     var midway = location.hash.indexOf('#/') === 0;
     if (Clerk.session && !midway) {
-      var name = Clerk.user && (Clerk.user.firstName || Clerk.user.username);
-      document.getElementById('go').textContent = name ? 'Continue as ' + name : 'Continue';
-      already.hidden = false; say('');
+      if (cfg.again) {
+        say('One moment\\u2026');
+        Clerk.signOut(function () {}).then(mount, mount);
+        return;
+      }
+      location.assign(cfg.done);
       return;
     }
     if (cfg.provider && !midway) return shortcut();
     mount();
   }
-  document.getElementById('go').addEventListener('click', function () { location.assign(cfg.done); });
-  document.getElementById('other').addEventListener('click', function () {
-    already.hidden = true; say('One moment\\u2026');
-    Clerk.signOut(function () {}).then(mount, mount);
-  });
   window.addEventListener('load', function () {
     if (!window.Clerk) return say('Sign-in could not load. Check the connection, then open this page again.');
     Clerk.load({ ui: { ClerkUI: window.__internal_ClerkUICtor }, appearance: look, localization: cfg.words, telemetry: false, signInUrl: cfg.here, signUpUrl: cfg.here, afterSignOutUrl: cfg.here })
@@ -286,13 +286,13 @@ export function signInBlock({ clerk, ctx, here, title, subtitle = '', provider =
   const cfg = {
     done: doneUrl(ctx),
     here,
+    again: Boolean(ctx?.account),
     provider: PROVIDER_NAMES[provider] ? provider : '',
     providerName: PROVIDER_NAMES[provider] || '',
     look: clerkLook(accent),
     words: { signIn: { start }, signUp: { start: { ...start, title: 'Create your Castle account', titleCombined: 'Create your Castle account' } } },
   };
   const html = `<div class="signin">
-<div id="already" class="actions" hidden><button class="btn primary" id="go" type="button">Continue</button><button class="btn" id="other" type="button">Use another account</button></div>
 <div id="clerk-box" class="clerk"></div>
 <p class="note" id="said" aria-live="polite">Loading sign-in…</p>
 <noscript><p>Signing in needs JavaScript switched on in this browser.</p></noscript>
