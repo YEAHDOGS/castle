@@ -85,7 +85,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Linux dependencies
         if: matrix.platform == 'linux'
-        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev librsvg2-dev patchelf
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev librsvg2-dev libayatana-appindicator3-dev patchelf
       - uses: actions/setup-go@v6
         with:
           go-version-file: tunnel/go.mod
@@ -109,11 +109,13 @@ jobs:
     name: android
     if: inputs.android
     uses: ./.github/workflows/android.yml
+    secrets: inherit
 
   ios:
     name: ios
     if: inputs.ios
     uses: ./.github/workflows/ios.yml
+    secrets: inherit
 
   # Gathers whatever was built into one GitHub release. Platforms that failed are skipped.
   release:
