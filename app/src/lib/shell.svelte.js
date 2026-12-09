@@ -5,7 +5,7 @@ import { store } from './store.svelte.js';
 import { alerts } from './alerts.svelte.js';
 import { door } from './door.svelte.js';
 import { torrentNotices } from './torrents.svelte.js';
-import { SECTIONS, DEFAULT_SECTION } from './sections.js';
+import { SECTIONS, DEFAULT_SECTION, sectionById } from './sections.js';
 import { DEMO_USERS, DEMO_PIN, OWNER, DemoArcade, DemoClones, DemoNetwork, DemoBox, DemoSecurity, DemoTheater } from './demo-shell.js';
 import { DemoPresence } from './demo-presence.js';
 import { DemoContacts } from './demo-contacts.js';
@@ -134,13 +134,17 @@ class Shell {
   }
 
   /**
-   * The sections this person may open, then the apps on the box they were given (each an
-   * entry that opens the app instead of a section: `app` set, see openApp).
+   * The sections this person may open. Granted box apps live inside the single Apps section
+   * rather than taking individual spokes on the wheel.
    */
   get sections() {
-    if (this.held) return [...visibleSections(SECTIONS, this.access || { door: true, grants: null }), ...this.appTiles];
-    const own = this.isAdmin ? SECTIONS : SECTIONS.filter((s) => MEMBER_SECTIONS.includes(s.id));
-    return this.appTiles.length ? [...own, ...this.appTiles] : own;
+    if (this.held) {
+      const base = visibleSections(SECTIONS, this.access || { door: true, grants: null }).filter((s) => s.id !== 'apps');
+      return this.appTiles.length ? [...base, sectionById('apps')] : base;
+    }
+    if (this.isAdmin) return SECTIONS;
+    const own = SECTIONS.filter((s) => MEMBER_SECTIONS.includes(s.id));
+    return this.appTiles.length ? [...own, sectionById('apps')] : own;
   }
 
   /** The apps on the box this person may open, as entries for the wheel and Home. */

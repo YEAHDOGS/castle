@@ -33,7 +33,7 @@
   const preset = $derived(presetOf(g));
   const apps = $derived(door.registry);
   // Sections as the wheel names them; the Owner's own tools are no one else's.
-  const offered = SECTIONS.filter((s) => s.id !== 'home' && !s.adminOnly);
+  const offered = SECTIONS.filter((s) => s.id !== 'home' && s.id !== 'apps' && !s.adminOnly);
 
   onMount(async () => {
     if (!loading) return;

@@ -16,6 +16,7 @@
   import CommsSection from './components/sections/CommsSection.svelte';
   import ContactsSection from './components/sections/ContactsSection.svelte';
   import CalendarSection from './components/sections/CalendarSection.svelte';
+  import AppsSection from './components/sections/AppsSection.svelte';
   import InvitesSection from './components/sections/InvitesSection.svelte';
   import LinksSection from './components/sections/LinksSection.svelte';
   import ClonesSection from './components/sections/ClonesSection.svelte';
@@ -51,7 +52,7 @@
   import { isDesktopApp } from './lib/box.js';
   import { sectionById } from './lib/sections.js';
 
-  const SECTION_VIEWS = { home: HomeSection, storage: StorageSection, ai: AiSection, arcade: ArcadeSection, theater: TheaterSection, comms: CommsSection, contacts: ContactsSection, links: LinksSection, clones: ClonesSection, phoenix: PhoenixSection, network: NetworkSection, security: SecuritySection, settings: SettingsSection, wallet: WalletSection, transfers: TransfersSection, calendar: CalendarSection, invites: InvitesSection };
+  const SECTION_VIEWS = { home: HomeSection, storage: StorageSection, ai: AiSection, arcade: ArcadeSection, theater: TheaterSection, comms: CommsSection, contacts: ContactsSection, links: LinksSection, clones: ClonesSection, phoenix: PhoenixSection, network: NetworkSection, security: SecuritySection, settings: SettingsSection, wallet: WalletSection, transfers: TransfersSection, calendar: CalendarSection, apps: AppsSection, invites: InvitesSection };
   const Section = $derived(SECTION_VIEWS[shell.section] || StorageSection);
   // Not in a castle (no box, not the demo): the Welcome screen is all there is. The desktop
   // app first tries the box on its own computer, so it waits for that before saying Welcome.
