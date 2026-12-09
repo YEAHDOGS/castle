@@ -165,45 +165,58 @@ else's private space` for a person's own.
 
 ## The public door (needs CASTLE_DOOR_NAME)
 
-How a member reaches the box from a phone's browser with nothing installed (`src/door.rs`;
-the whole flow, and c.dogs.red's side, is in `accounts/README.md`). A second listener, on
-`127.0.0.1:8788`, published to the internet by Tailscale Funnel on port 8443. It is a router
-of its own, not a filter on the full one: the member page (`src/door/`), `/enter` (the
-hand-off from c.dogs.red), `/me`, `/signout`, and `list`, `stat`, `file`, `thumb` and `upload`
-inside `Shared`. Nothing else exists on it. Admins and the Owner are refused there.
+How a member reaches the box from a phone's browser with nothing installed, or from the Castle
+app away from home (`src/door.rs`, `src/door/apps.rs`, `src/grants.rs`; the cloud side is in
+`accounts/README.md`). A second listener on `127.0.0.1:8788`, reached from
+`https://castle.dogs.red/<castle>/` over a Cloudflare Tunnel (`castle-cloudflared.service`)
+with no public hostname of its own. Every request must carry a valid, fresh (±90 s)
+`X-Castle-Edge` HMAC signature (401 without it). It is a router of its own serving everything
+under `/<castle>/` (404 outside it): the member page (`src/door/`), `/<castle>/enter`,
+`/<castle>/me`, `/<castle>/signout`, `/<castle>/api/v1/*` (`enter`, `me`, `signout`, `list`,
+`stat`, `file`, `thumb`, `mkdir`, `upload` up to 100 MB, `apps/{app}/approval`), and the apps
+proxy `/<castle>/apps/<app>/...`. Nothing else exists on it. Nobody has admin powers there.
 
 | Environment | What |
 | --- | --- |
-| `CASTLE_DOOR_NAME` | The castle's address name at c.dogs.red. Turns the door on. |
-| `CASTLE_DOOR_URL` | The door's public address, `https://<box>.<tailnet>.ts.net:8443`. Requests under any other name are refused. |
+| `CASTLE_DOOR_NAME` | The castle's address name at castle.dogs.red (4–30 chars, `[a-z0-9-]`, not reserved). Turns the door on. |
+| `CASTLE_DOOR_URL` | Optional; defaults to `https://castle.dogs.red/<castle>`. Tailscale Funnel (`*.ts.net`) is refused. |
 | `CASTLE_DOOR_BIND` | Where it listens, `127.0.0.1:8788` by default; this computer only. |
-| `CASTLE_DOOR_KEY` | The file holding the box's secret (64 hex characters a line, newest first). Default `<CASTLE_STATE_DIR>/door.key`. The same secret is in c.dogs.red's `DOOR_BOX_KEYS`. |
-| `CASTLE_DOOR_CLOUD` | `https://c.dogs.red` by default. |
+| `CASTLE_DOOR_KEY` | The file holding the box's secret (64 hex characters a line, newest first). Default `<CASTLE_STATE_DIR>/door.key`. The same secret is in castle.dogs.red's `DOOR_BOX_KEYS`. |
+| `CASTLE_DOOR_CLOUD` | `https://castle.dogs.red` by default. |
+| `CASTLE_APPS` | Optional JSON registry of loopback apps behind `/<castle>/apps/<app>/`. Default `<CASTLE_STATE_DIR>/apps.json`. |
 
 A wrong setting leaves the door shut and the box running, and says why in the log.
 
-- **Sign-in by ticket only.** `/enter?t=` checks the HMAC-SHA256, a 60-second expiry, a nonce
-  used once, this castle's name, and that the person is one this box approved
-  (`<vault>/.castle/door.json`). Then an ordinary session starts (`sessions.rs`) as a
-  `__Host-castle` cookie: HttpOnly, Secure, SameSite=Strict. Every sign-in and refused ticket
-  goes to the Global log.
-- **Calls that change something** need the page's own `X-Castle-Door` header, which no other
-  site can send without asking first (the door never answers such a question).
-- **Tailscale's own headers** (`Tailscale-User-*`) are removed from every request before
-  anything reads it, the access log included.
-- **Limits.** 600 calls a minute per address (20 for `/enter`), 6,000 for everyone; 64 KB
-  bodies except uploads; one minute for any call but a download or an upload.
+- **Edge authentication.** Every request to the door router must carry a fresh (±90 s)
+  `X-Castle-Edge: <secs>.<b64url_hmac_sha256>` over `"castle-edge\n" + secs + "\n" + METHOD + "\n" + path_and_query`.
+  `X-Forwarded-For` is trusted only after that signature passes.
+- **Sign-in by one-use ticket only.** `/<castle>/enter?t=` (browser) and `POST /<castle>/api/v1/enter`
+  (app, `a: "app"`) check the HMAC-SHA256, 60-second expiry, one-use nonce (kept until `exp`),
+  castle name, and that the person was approved by this box (`<vault>/.castle/door.json`).
+  Browser sessions use `__Secure-castle` with `Path=/<castle>/; HttpOnly; Secure; SameSite=Lax`.
+  Door sessions expire after 2 hours idle or 24 hours absolute; sensitive apps (`money24`) also
+  require a session younger than 12 hours and an admin's device approval.
+- **Grants and CSRF.** Non-admins and all door sessions are bound by `<vault>/.castle/grants.json`
+  (narrowing grants ends affected door sessions at once). Cookie-authenticated mutations require
+  `X-Castle-Door` and `Origin: https://castle.dogs.red` (apps proxy requires matching `Origin`).
+- **Limits.** 600 calls a minute per address (20 for enter), 6,000 for everyone; 64 KB bodies
+  except uploads and app requests (100 MB cap with 413); one minute timeout for non-streamed calls.
 
 The Owner's calls, on the full API (admins only):
 
 | Call | Does |
 | --- | --- |
-| `GET /door` | `{on, name, address, door, requests, invites}`: the join requests and invite links, from c.dogs.red. |
-| `POST /door/invites` `{expiresIn, maxUses}` | A new invite link (seconds or null for never; a cap or null for none). The link is in this answer only. |
+| `GET /door` | `{on, name, address, door, requests, invites, members}`: join requests, invites (with uses, who used them, bound person, state, grants, label, note), and members with grants. |
+| `POST /door/invites` | `{label?, expires\|expiresIn (max 90d), maxUses? (1-50), onePerson?, grants?, note?}`: makes an invite and sends its plain-word grant summary to castle.dogs.red. |
+| `POST /door/invites/edit` | `{id, label?, expires?, maxUses?, onePerson?, grants?, note?}`: edits an existing invite. |
 | `POST /door/invites/revoke` `{id}` | Ends an invite link. |
-| `POST /door/decide` `{person, approve}` | Approve makes them a member of this box and tells c.dogs.red; deny refuses a request, or ends an approved member's way in (their sessions end; their files stay). |
+| `POST /door/decide` `{person, approve, grants?}` | Approves (applying optional `grants` override or invite preset) or denies/revokes (ending sessions; files stay). |
+| `GET/PUT /door/page` | Reads or sets the castle's customizable base page. |
+| `POST /door/link` | Creates a one-use claim code to link the Owner's Castle account. |
+| `GET /door/apps`, `POST /door/apps/decide` | Lists apps behind the door and approves or refuses devices for sensitive apps. |
+| `GET/PUT /people/{id}/grants` | Reads or sets a person's grants (narrowing ends their door sessions immediately). |
 
-The box asks c.dogs.red for join requests every 20 seconds; each new one is a `door.join-request`
+The box asks castle.dogs.red for join requests every 20 seconds; each new one is a `door.join-request`
 entry in the Global log, which the Owner's app turns into an Approve / Deny prompt.
 
 ## Storage layout (needs `--layout`)

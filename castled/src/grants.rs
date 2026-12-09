@@ -35,7 +35,8 @@
 //!   and their own space write, and the sections a member has (storage, calendar, wallet,
 //!   transfers, home).
 //!
-//! A change takes effect on the person's next call: nothing is cached, and no session ends.
+//! A widening change takes effect on the person's next call; narrowing or revoking any grant
+//! ends the person's door sessions at once so a removed permission stops immediately.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -374,6 +375,80 @@ pub fn on_the_way(g: &Grants, person: &str, id: &str) -> bool {
     opened.iter().any(|open| id.is_empty() || open.strip_prefix(id).is_some_and(|rest| rest.starts_with('/')))
 }
 
+/// Whether `new` removes or lowers any permission that `old` granted (storage or apps).
+/// Used to end affected door sessions immediately when an admin narrows someone's grants.
+pub fn narrowed(old: &Grants, new: &Grants) -> bool {
+    if new.storage.shared < old.storage.shared || new.storage.home < old.storage.home {
+        return true;
+    }
+    if old.apps.iter().any(|app| !new.has_app(app)) {
+        return true;
+    }
+    for f in &old.storage.folders {
+        if f.mode == Level::None {
+            continue;
+        }
+        let top = f.path.split('/').next().unwrap_or("");
+        let mut covered = new.storage.folders.iter().filter(|nf| covers(&nf.path, &f.path)).map(|nf| nf.mode).max().unwrap_or(Level::None);
+        if top == crate::SHARED_DIR {
+            covered = covered.max(new.storage.shared);
+        }
+        if covered < f.mode {
+            return true;
+        }
+    }
+    false
+}
+
+/// Plain-word summary of a grant preset for the invite page, e.g.
+/// `["Shared folder: add files", "Money24 (needs approval of each device)"]`.
+pub fn summarize(grants: &Grants, apps: &[crate::door::apps::App]) -> Vec<String> {
+    let mut lines = Vec::new();
+    if grants.has_app(STORAGE) {
+        match grants.storage.shared {
+            Level::Write => lines.push("Shared folder: add files".into()),
+            Level::Read => lines.push("Shared folder: view and download".into()),
+            Level::None => {}
+        }
+        match grants.storage.home {
+            Level::Write => lines.push("Your own folder: add files".into()),
+            Level::Read => lines.push("Your own folder: view and download".into()),
+            Level::None => {}
+        }
+        for f in &grants.storage.folders {
+            match f.mode {
+                Level::Write => lines.push(format!("Folder {}: add files", f.path)),
+                Level::Read => lines.push(format!("Folder {}: view and download", f.path)),
+                Level::None => {}
+            }
+        }
+    }
+    for id in &grants.apps {
+        if id == STORAGE {
+            continue;
+        }
+        if let Some(app_id) = id.strip_prefix("app:") {
+            if let Some(app) = apps.iter().find(|a| a.id == app_id) {
+                if app.sensitive {
+                    lines.push(format!("{} (needs approval of each device)", app.title));
+                } else {
+                    lines.push(app.title.clone());
+                }
+            } else {
+                lines.push(format!("App: {app_id}"));
+            }
+        } else {
+            let mut chars = id.chars();
+            let label = match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => continue,
+            };
+            lines.push(label);
+        }
+    }
+    lines
+}
+
 // ---------------------------------------------------------------------------------------
 // The store
 // ---------------------------------------------------------------------------------------
@@ -528,6 +603,43 @@ mod tests {
         assert_eq!(door_need_of("/upload"), Some(Storage(Add)));
         assert_eq!(door_need_of("/apps/money24/approval"), Some(Anyone));
         assert_eq!(door_need_of("/delete"), None);
+    }
+
+    #[test]
+    fn narrowing_and_summarizing_grants() {
+        let base = Grants {
+            storage: StorageGrant { shared: Level::Write, home: Level::None, folders: vec![Folder { path: "Shared/Photos".into(), mode: Level::Read }] },
+            apps: vec![STORAGE.into(), "app:money24".into()],
+        };
+        assert!(!narrowed(&base, &base));
+        // Widening is not narrowing.
+        let mut wider = base.clone();
+        wider.storage.home = Level::Read;
+        wider.apps.push("calendar".into());
+        assert!(!narrowed(&base, &wider));
+        // Lowering shared or removing an app IS narrowing.
+        let mut less_shared = base.clone();
+        less_shared.storage.shared = Level::Read;
+        assert!(narrowed(&base, &less_shared));
+        let mut less_app = base.clone();
+        less_app.apps.retain(|a| a != "app:money24");
+        assert!(narrowed(&base, &less_app));
+        // Removing a folder that is NOT covered by shared IS narrowing.
+        let with_space = Grants {
+            storage: StorageGrant { shared: Level::None, home: Level::None, folders: vec![Folder { path: "Spaces/trip".into(), mode: Level::Write }] },
+            apps: vec![STORAGE.into()],
+        };
+        let mut less_folder = with_space.clone();
+        less_folder.storage.folders[0].mode = Level::Read;
+        assert!(narrowed(&with_space, &less_folder));
+
+        let registry = vec![
+            crate::door::apps::App { id: "money24".into(), title: "Money24".into(), upstream: "http://127.0.0.1:8025".into(), sensitive: true },
+            crate::door::apps::App { id: "notes".into(), title: "Notes".into(), upstream: "http://127.0.0.1:8026".into(), sensitive: false },
+        ];
+        let mut preset = Grants::door_default();
+        preset.apps.push("app:money24".into());
+        assert_eq!(summarize(&preset, &registry), vec!["Shared folder: add files", "Money24 (needs approval of each device)"]);
     }
 
     #[test]

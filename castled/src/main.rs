@@ -5024,8 +5024,12 @@ async fn people_remove(State(st): State<Shared>, Extension(who): Extension<Who>,
         st.people.remove(&b.id)?;
         end_master_of(st, &b.id);
         st.spaces.unshare_all_of(&b.id);
+        let _ = st.grants.remove(&b.id);
         for gone in st.sessions.end_person(&b.id)? {
             st.end_links_of(&gone);
+        }
+        if let Some(door) = &st.door {
+            door.prune_approved(st);
         }
         Ok(())
     })
@@ -5103,15 +5107,25 @@ async fn grants_get(State(st): State<Shared>, Extension(who): Extension<Who>, Ur
     })))
 }
 
-/// `PUT /people/<id>/grants`: sets what a person may reach. Nothing is signed out: it binds
-/// them from their next call on. For an admin it binds their door sessions only.
+/// `PUT /people/<id>/grants`: sets what a person may reach. Widening takes effect on their
+/// next call; narrowing or removing any grant ends their door sessions immediately. For an
+/// admin it binds their door sessions only.
 async fn grants_put(State(st): State<Shared>, Extension(who): Extension<Who>, UrlPath(id): UrlPath<String>, Json(b): Json<grants::Grants>) -> ApiResult<Json<serde_json::Value>> {
     if !who.admin {
         return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
     }
     let person = st.people.get(&id).ok_or_else(ApiError::not_found)?;
     let grants = b.cleaned().map_err(|e| ApiError::bad(&e))?;
+    let old = st.grants.of(&person.id, true);
     st.grants.set(&person.id, grants.clone()).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if grants::narrowed(&old, &grants) {
+        for session in st.sessions.end_person_door(&person.id).unwrap_or_default() {
+            st.end_links_of(&session);
+        }
+        if let Some(door) = &st.door {
+            door.prune_approved(&st);
+        }
+    }
     st.global.note("people.grants", &format!("what {} may reach was changed by {}", person.id, who.person));
     Ok(Json(serde_json::json!({ "person": person.id, "set": true, "grants": grants })))
 }
@@ -6045,9 +6059,10 @@ fn calls(state: &Shared) -> Calls {
         .route("/sessions/end", post(sessions_end))
         .route("/people", get(people_list))
         .route("/people/add", post(people_add))
-        // The public door (door.rs): invites and join requests, kept at c.dogs.red.
+        // The public door (door.rs): invites and join requests, kept at castle.dogs.red.
         .route("/door", get(door::status))
         .route("/door/invites", post(door::invite))
+        .route("/door/invites/edit", post(door::invite_edit))
         .route("/door/invites/revoke", post(door::revoke))
         .route("/door/decide", post(door::decide))
         .route("/door/page", get(door::page_get).put(door::page_put).layer(DefaultBodyLimit::max(door::page::MAX_REQUEST)))
@@ -6641,7 +6656,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::sleep(global::ALERT_GRACE).await;
         let _ = told.send(true);
     };
-    // The public door listens beside the box and stops with it; it also asks c.dogs.red for
+    // The public door listens beside the box and stops with it; it also asks castle.dogs.red for
     // join requests (door.rs).
     tokio::spawn(door::serve(state.clone(), heard.clone()));
     tokio::spawn(door::watch_requests(state.clone()));
@@ -7203,5 +7218,447 @@ break"))] {
         let other = std::io::Error::from_raw_os_error(if cfg!(windows) { 17 } else { 18 });
         assert!(is_other_drive(&other));
         assert!(!is_other_drive(&std::io::Error::from(std::io::ErrorKind::NotFound)));
+    }
+
+    #[test]
+    fn every_route_on_both_routers_is_mapped_in_grants() {
+        let root = std::env::temp_dir().join(format!("castled-routes-{}", random_hex(6)));
+        let st = crate::wallet::tests::test_box(&root);
+        for path in calls(&st).paths() {
+            assert!(grants::need_of(path).is_some(), "private route {path} has no mapping in grants::need_of");
+        }
+        for path in door::door_calls().paths() {
+            assert!(grants::door_need_of(path).is_some(), "door route {path} has no mapping in grants::door_need_of");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn test_box_with_door(root: &Path, cloud: &str, apps_file: Option<PathBuf>) -> (Shared, Vec<u8>) {
+        let key = vec![9u8; 32];
+        let base = crate::wallet::tests::test_box(root);
+        let meta = root.join(META_DIR);
+        let cfg = door::Config {
+            name: "home".into(),
+            url: "https://castle.dogs.red/home".into(),
+            origin: "https://castle.dogs.red".into(),
+            bind: door::DEFAULT_BIND.parse().unwrap(),
+            cloud: cloud.into(),
+            keys: vec![key.clone()],
+            apps: apps_file,
+        };
+        let door = Arc::new(door::Door::open(cfg, &meta));
+        let mut st = Arc::try_unwrap(base).ok().expect("unique test box");
+        st.door = Some(door);
+        (Arc::new(st), key)
+    }
+
+    fn edge_req(key: &[u8], method: &str, uri: &str) -> axum::http::request::Builder {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let sig = door::sign_edge(key, secs, method, uri);
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:8788")
+            .header("x-forwarded-host", "castle.dogs.red")
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-for", "203.0.113.42")
+            .header("x-castle-edge", sig)
+    }
+
+    #[tokio::test]
+    async fn public_door_enforces_prefix_edge_auth_sessions_grants_and_upload_limit() {
+        use tower::ServiceExt;
+        let owner_token = "t".repeat(64);
+        let root = std::env::temp_dir().join(format!("castled-door-e2e-{}", random_hex(6)));
+        std::fs::create_dir_all(root.join(SHARED_DIR)).unwrap();
+        let apps_file = root.join(META_DIR).join("apps.json");
+        let (st, key) = test_box_with_door(&root, "https://castle.dogs.red", Some(apps_file.clone()));
+        std::fs::write(&apps_file, r#"{"money24":{"title":"Money24","upstream":"http://127.0.0.1:18025","sensitive":true}}"#).unwrap();
+        st.people.add("Sam", "sam-password-1", people::MEMBER).unwrap();
+        st.door.as_ref().unwrap().remember("cloud-sam", Some("sam")).unwrap();
+        let mut sam_grants = grants::Grants::door_default();
+        sam_grants.apps.push("app:money24".into());
+        st.grants.set("sam", sam_grants).unwrap();
+
+        // 1. Without X-Castle-Edge, every request gets 401.
+        let no_edge = door::router(st.clone())
+            .oneshot(Request::builder().uri("/home/").header(header::HOST, "castle.dogs.red").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(no_edge.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Outside /<castle>/ gets 404 even with valid X-Castle-Edge.
+        for outside in ["/", "/home", "/enter", "/api/v1/me", "/other/"] {
+            let res = door::router(st.clone()).oneshot(edge_req(&key, "GET", outside).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{outside}");
+        }
+
+        // 3. Browser ticket at /home/enter sets __Secure-castle with Path=/home/; SameSite=Lax.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let bt = door::mint_test_ticket(&key, "home", "cloud-sam", "browsernonce0001", now + 60, false);
+        let enter_uri = format!("/home/enter?t={bt}&next=%2Fhome%2Fapps%2Fmoney24%2Fdesk");
+        let entered = door::router(st.clone()).oneshot(edge_req(&key, "GET", &enter_uri).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(entered.status(), StatusCode::SEE_OTHER);
+        assert_eq!(entered.headers().get(header::LOCATION).unwrap(), "/home/apps/money24/desk");
+        let set_cookie = entered.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().to_string();
+        assert!(set_cookie.starts_with("__Secure-castle="), "{set_cookie}");
+        assert!(set_cookie.contains("Path=/home/"), "{set_cookie}");
+        assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("Secure") && set_cookie.contains("SameSite=Lax"), "{set_cookie}");
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        // Replaying the same ticket fails.
+        let replay = door::router(st.clone()).oneshot(edge_req(&key, "GET", &enter_uri).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+
+        // 4. App ticket at POST /home/api/v1/enter returns bearer session; works on door, refused on private router.
+        let at = door::mint_test_ticket(&key, "home", "cloud-sam", "appticketnonce01", now + 60, true);
+        let app_res = door::router(st.clone())
+            .oneshot(
+                edge_req(&key, "POST", "/home/api/v1/enter")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::json!({ "t": at }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(app_res.status(), StatusCode::OK);
+        let app_body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(app_res.into_body(), 1024 * 64).await.unwrap()).unwrap();
+        let door_bearer = app_body["session"].as_str().unwrap().to_string();
+
+        // Door session refused on private router.
+        let priv_refused = router(st.clone(), None)
+            .oneshot(Request::builder().uri("/api/v1/me").header(header::HOST, "127.0.0.1").header(header::AUTHORIZATION, format!("Bearer {door_bearer}")).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(priv_refused.status(), StatusCode::UNAUTHORIZED);
+
+        // Private session refused on door router.
+        let home_sess = st.sessions.start("Laptop", "sam", None).unwrap();
+        let door_refused = door::router(st.clone())
+            .oneshot(edge_req(&key, "GET", "/home/api/v1/me").header(header::AUTHORIZATION, format!("Bearer {}", home_sess.secret)).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(door_refused.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. GET /home/api/v1/me returns { admin, door, grants, apps } with /<castle>/apps/<id>/.
+        let me_res = door::router(st.clone())
+            .oneshot(edge_req(&key, "GET", "/home/api/v1/me").header(header::COOKIE, &cookie_pair).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(me_res.status(), StatusCode::OK);
+        let me_json: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(me_res.into_body(), 1024 * 64).await.unwrap()).unwrap();
+        assert_eq!(me_json["admin"], false);
+        assert_eq!(me_json["door"], true);
+        assert_eq!(me_json["apps"][0]["path"], "/home/apps/money24/");
+
+        // 6. Upload past 100 MB through the door returns clear 413.
+        let over = door::MAX_DOOR_UPLOAD + 1;
+        let big = door::router(st.clone())
+            .oneshot(
+                edge_req(&key, "PUT", &format!("/home/api/v1/upload?parent=Shared&name=huge.bin&size={over}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {door_bearer}"))
+                    .header(header::CONTENT_LENGTH, over.to_string())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 7. Narrowing grants via PUT /api/v1/people/sam/grants ends Sam's door sessions immediately.
+        let narrow = router(st.clone(), None)
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/people/sam/grants")
+                    .header(header::HOST, "127.0.0.1")
+                    .header(header::AUTHORIZATION, format!("Bearer {owner_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::json!({ "storage": { "shared": "read", "home": "none", "folders": [] }, "apps": ["storage"] }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(narrow.status(), StatusCode::OK);
+
+        let after_narrow = door::router(st.clone())
+            .oneshot(edge_req(&key, "GET", "/home/api/v1/me").header(header::AUTHORIZATION, format!("Bearer {door_bearer}")).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(after_narrow.status(), StatusCode::UNAUTHORIZED, "narrowing grants ends door sessions immediately");
+        assert!(st.sessions.check(&home_sess.secret).is_some(), "home sessions survive");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn public_door_apps_proxy_checks_headers_cookies_sensitive_device_and_12h_age() {
+        use tower::ServiceExt;
+        let owner_token = "t".repeat(64);
+        let root = std::env::temp_dir().join(format!("castled-door-apps-{}", random_hex(6)));
+        std::fs::create_dir_all(root.join(META_DIR)).unwrap();
+
+        // Start a tiny mock upstream app on loopback.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = listener.local_addr().unwrap();
+        let up_app = Router::new().fallback(|req: Request| async move {
+            let path = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("").to_string();
+            let person = req.headers().get("x-castle-person").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let xfh = req.headers().get("x-forwarded-host").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let xfp = req.headers().get("x-forwarded-proto").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let xff = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let cookie = req.headers().get(header::COOKIE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let has_edge = req.headers().contains_key("x-castle-edge");
+            let mut res = Json(serde_json::json!({
+                "path": path, "person": person, "xfh": xfh, "xfp": xfp, "xff": xff, "cookie": cookie, "has_edge": has_edge
+            }))
+            .into_response();
+            res.headers_mut().append(header::SET_COOKIE, "ok=1; Path=/home/apps/money24/".parse().unwrap());
+            res.headers_mut().append(header::SET_COOKIE, "bad=1; Path=/".parse().unwrap());
+            res
+        });
+        let up_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, up_app).await;
+        });
+
+        let apps_file = root.join(META_DIR).join("apps.json");
+        std::fs::write(&apps_file, serde_json::json!({ "money24": { "title": "Money24", "upstream": format!("http://{up_addr}"), "sensitive": true } }).to_string()).unwrap();
+
+        let (st, key) = test_box_with_door(&root, "https://castle.dogs.red", Some(apps_file));
+        st.people.add("Sam", "sam-password-1", people::MEMBER).unwrap();
+        let mut g = grants::Grants::door_default();
+        g.apps.push("app:money24".into());
+        st.grants.set("sam", g).unwrap();
+        let sess = st.sessions.start_door("iPhone Safari", "sam").unwrap();
+
+        // 1. Before device approval, sensitive app shows waiting page (403).
+        let wait = door::router(st.clone())
+            .oneshot(edge_req(&key, "GET", "/home/apps/money24/desk?a=1").header(header::COOKIE, format!("__Secure-castle={}; __Host-door=secret; ui=dark", sess.secret)).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(wait.status(), StatusCode::FORBIDDEN);
+        let wait_html = String::from_utf8_lossy(&axum::body::to_bytes(wait.into_body(), 1024 * 64).await.unwrap()).to_string();
+        assert!(wait_html.contains("/home/door-wait.js") && wait_html.contains("data-base=\"/home\""), "{wait_html}");
+
+        // 2. Admin approves device on private router.
+        let approve = router(st.clone(), None)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/door/apps/decide")
+                    .header(header::HOST, "127.0.0.1")
+                    .header(header::AUTHORIZATION, format!("Bearer {owner_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::json!({ "session": sess.view.id, "app": "money24", "approve": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approve.status(), StatusCode::OK);
+
+        // 3. Now request proxies cleanly with path unchanged, stripped cookies/edge header, and filtered Set-Cookie.
+        let proxied = door::router(st.clone())
+            .oneshot(edge_req(&key, "GET", "/home/apps/money24/desk?a=1").header(header::COOKIE, format!("__Secure-castle={}; __Host-door=secret; ui=dark", sess.secret)).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(proxied.status(), StatusCode::OK);
+        let set_cookies: Vec<&str> = proxied.headers().get_all(header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok()).collect();
+        assert_eq!(set_cookies, vec!["ok=1; Path=/home/apps/money24/; Secure; HttpOnly"]);
+        let echoed: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(proxied.into_body(), 1024 * 64).await.unwrap()).unwrap();
+        assert_eq!(echoed["path"], "/home/apps/money24/desk?a=1");
+        assert_eq!(echoed["person"], "sam");
+        assert_eq!(echoed["xfh"], "castle.dogs.red");
+        assert_eq!(echoed["xfp"], "https");
+        assert_eq!(echoed["xff"], "203.0.113.42");
+        assert_eq!(echoed["cookie"], "ui=dark");
+        assert_eq!(echoed["has_edge"], false);
+
+        // 4. Non-GET with cookie requires Origin == https://castle.dogs.red.
+        let bad_origin = door::router(st.clone())
+            .oneshot(
+                edge_req(&key, "POST", "/home/apps/money24/order")
+                    .header(header::COOKIE, format!("__Secure-castle={}", sess.secret))
+                    .header(header::ORIGIN, "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+        // 5. Session older than 12 hours is refused (401) for sensitive app even when approved.
+        st.sessions.backdate_created(&sess.view.id, std::time::Duration::from_secs(12 * 60 * 60 + 5));
+        let stale = door::router(st.clone())
+            .oneshot(edge_req(&key, "GET", "/home/apps/money24/desk").header(header::COOKIE, format!("__Secure-castle={}", sess.secret)).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
+
+        up_task.abort();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn public_door_invites_create_edit_status_and_decide_with_grants_override() {
+        use tower::ServiceExt;
+        let owner_token = "t".repeat(64);
+        let root = std::env::temp_dir().join(format!("castled-door-inv-{}", random_hex(6)));
+        std::fs::create_dir_all(root.join(META_DIR)).unwrap();
+        std::fs::create_dir_all(root.join(SHARED_DIR)).unwrap();
+
+        let captured: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap = captured.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_addr = listener.local_addr().unwrap();
+        let cloud_app = Router::new().fallback(move |req: Request| {
+            let cap = cap.clone();
+            async move {
+                let path = req.uri().path().to_string();
+                let bytes = axum::body::to_bytes(req.into_body(), 1024 * 64).await.unwrap();
+                let body: serde_json::Value = if bytes.is_empty() { serde_json::json!({}) } else { serde_json::from_slice(&bytes).unwrap_or_default() };
+                cap.lock().unwrap().push((path.clone(), body.clone()));
+                match path.as_str() {
+                    "/api/door/box/invites" => {
+                        if body.is_object() && body.get("expires").is_some() {
+                            Json(serde_json::json!({
+                                "invite": { "id": "inv-1", "key": "secretkey", "expires": body["expires"], "maxUses": body["maxUses"], "onePerson": body["onePerson"], "uses": 0, "revoked": false },
+                                "url": "https://castle.dogs.red/home/invite?k=secretkey"
+                            }))
+                            .into_response()
+                        } else {
+                            Json(serde_json::json!({
+                                "invites": [
+                                    { "id": "inv-1", "expires": 2_000_000_000u64, "maxUses": 3, "uses": 1, "revoked": false },
+                                    { "id": "inv-old", "expires": 1_000_000_000u64, "maxUses": 1, "uses": 0, "revoked": false },
+                                    { "id": "inv-used", "expires": 2_000_000_000u64, "maxUses": 1, "uses": 1, "revoked": false },
+                                    { "id": "inv-rev", "expires": 2_000_000_000u64, "maxUses": 5, "uses": 0, "revoked": true }
+                                ]
+                            }))
+                            .into_response()
+                        }
+                    }
+                    "/api/door/box/invites/edit" => Json(serde_json::json!({ "ok": true, "id": body["id"] })).into_response(),
+                    "/api/door/box/requests" => Json(serde_json::json!({
+                        "requests": [{ "person": "cloud-mom", "name": "Mom", "status": "pending", "invite": "inv-1", "role": "member" }]
+                    }))
+                    .into_response(),
+                    "/api/door/box/decide" => Json(serde_json::json!({ "ok": true })).into_response(),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        let cloud_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, cloud_app).await;
+        });
+
+        let apps_file = root.join(META_DIR).join("apps.json");
+        std::fs::write(&apps_file, r#"{"money24":{"title":"Money24","upstream":"http://127.0.0.1:8025","sensitive":true}}"#).unwrap();
+        let (st, _key) = test_box_with_door(&root, &format!("http://{cloud_addr}"), Some(apps_file));
+
+        // 1. Create invite with grants, note, maxUses, onePerson, label.
+        let make = router(st.clone(), None)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/door/invites")
+                    .header(header::HOST, "127.0.0.1")
+                    .header(header::AUTHORIZATION, format!("Bearer {owner_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "label": "For Mom",
+                            "expiresIn": 86400,
+                            "maxUses": 2,
+                            "onePerson": true,
+                            "note": "Welcome home!",
+                            "grants": { "storage": { "shared": "write", "home": "none", "folders": [] }, "apps": ["storage", "app:money24"] }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(make.status(), StatusCode::OK);
+        {
+            let log = captured.lock().unwrap();
+            let (p, body) = log.last().unwrap();
+            assert_eq!(p, "/api/door/box/invites");
+            assert_eq!(body["maxUses"], 2);
+            assert_eq!(body["onePerson"], true);
+            assert_eq!(body["label"], "For Mom");
+            assert_eq!(body["note"], "Welcome home!");
+            assert_eq!(body["summary"], serde_json::json!(["Shared folder: add files", "Money24 (needs approval of each device)"]));
+        }
+
+        // 2. Edit invite via POST /api/v1/door/invites/edit.
+        let edit = router(st.clone(), None)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/door/invites/edit")
+                    .header(header::HOST, "127.0.0.1")
+                    .header(header::AUTHORIZATION, format!("Bearer {owner_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::json!({ "id": "inv-1", "maxUses": 3, "note": "Updated note" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(edit.status(), StatusCode::OK);
+        {
+            let log = captured.lock().unwrap();
+            let (p, body) = log.last().unwrap();
+            assert_eq!(p, "/api/door/box/invites/edit");
+            assert_eq!(body["id"], "inv-1");
+            assert_eq!(body["maxUses"], 3);
+            assert_eq!(body["note"], "Updated note");
+        }
+
+        // 3. GET /api/v1/door returns invites with state, usedBy, boundPerson, label, note, grants.
+        let status_res = router(st.clone(), None)
+            .oneshot(Request::builder().uri("/api/v1/door").header(header::HOST, "127.0.0.1").header(header::AUTHORIZATION, format!("Bearer {owner_token}")).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(status_res.status(), StatusCode::OK);
+        let status_json: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(status_res.into_body(), 1024 * 64).await.unwrap()).unwrap();
+        let invites = status_json["invites"].as_array().unwrap();
+        assert_eq!(invites[0]["state"], "live");
+        assert_eq!(invites[0]["label"], "For Mom");
+        assert_eq!(invites[0]["note"], "Updated note");
+        assert_eq!(invites[0]["boundPerson"], "cloud-mom");
+        assert_eq!(invites[0]["usedBy"][0]["person"], "cloud-mom");
+        assert_eq!(invites[1]["state"], "expired");
+        assert_eq!(invites[2]["state"], "used");
+        assert_eq!(invites[3]["state"], "revoked");
+
+        // 4. Approve with explicit grants override via POST /api/v1/door/decide.
+        let decide_res = router(st.clone(), None)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/door/decide")
+                    .header(header::HOST, "127.0.0.1")
+                    .header(header::AUTHORIZATION, format!("Bearer {owner_token}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "person": "cloud-mom",
+                            "approve": true,
+                            "grants": { "storage": { "shared": "read", "home": "none", "folders": [] }, "apps": ["storage"] }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(decide_res.status(), StatusCode::OK);
+        let mom_grants = st.grants.kept("mom").unwrap();
+        assert_eq!(mom_grants.storage.shared, grants::Level::Read);
+        assert_eq!(mom_grants.apps, vec!["storage"]);
+
+        cloud_task.abort();
+        let _ = std::fs::remove_dir_all(root);
     }
 }

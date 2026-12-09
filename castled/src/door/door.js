@@ -3,7 +3,8 @@
 (function () {
   'use strict';
 
-  var API = '/api/v1';
+  var BASE = document.body.getAttribute('data-base') || '';
+  var API = BASE + '/api/v1';
   var ROOT = 'Shared';
   var DOOR_HEADER = 'X-Castle-Door';
   var SWIPE_MIN = 50;
@@ -190,7 +191,7 @@
   function start() {
     $('upload').addEventListener('change', function (e) { upload(e.target.files); e.target.value = ''; });
     $('signout').addEventListener('click', function () {
-      fetch('/signout', { method: 'POST', credentials: 'same-origin', headers: { 'X-Castle-Door': '1' } }).then(function () { location.href = again || '/'; });
+      fetch(BASE + '/signout', { method: 'POST', credentials: 'same-origin', headers: { 'X-Castle-Door': '1' } }).then(function () { location.href = again || (BASE + '/'); });
     });
     $('close').addEventListener('click', closeViewer);
     $('prev').addEventListener('click', function () { step(-1); });
@@ -214,7 +215,7 @@
       if (e.state && e.state.path) open(e.state.path);
     });
 
-    fetch('/me', { credentials: 'same-origin', cache: 'no-store' }).then(function (r) {
+    fetch(BASE + '/me', { credentials: 'same-origin', cache: 'no-store' }).then(function (r) {
       return r.json().then(function (b) { return { ok: r.ok, body: b }; });
     }).then(function (me) {
       again = me.body.again || '';

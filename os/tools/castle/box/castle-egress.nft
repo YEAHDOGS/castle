@@ -6,6 +6,7 @@
 #
 #   who may connect out        why
 #   castle, money24            the two services this box exists for, each under its own account
+#   cloudflared                the Cloudflare Tunnel that connects castle.dogs.red to the public door
 #   tailscaled                 the private link: its marked packets (0x80000), and everything
 #                              else its service sends (sign-in, relays, its HTTPS certificate),
 #                              matched by its control group in the "tailscale_out" chain, which
@@ -41,7 +42,7 @@ table inet castle_egress {
         # Torrents leave only through castle-net's Mullvad tunnel (loopback, above).
         meta skuid "castle-torrent" counter reject
 
-        meta skuid { "castle", "money24" } counter accept
+        meta skuid { "castle", "money24", "cloudflared" } counter accept
         meta skuid "castle-tether" counter accept
         meta mark & 0x00ff0000 == 0x00080000 counter accept
         jump tailscale_out

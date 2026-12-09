@@ -33,6 +33,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const IDLE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// A device is signed out this long after it signed in, however much it is used.
 pub const LONGEST: Duration = Duration::from_secs(180 * 24 * 60 * 60);
+/// A public-door session not used for this long is signed out.
+pub const DOOR_IDLE: Duration = Duration::from_secs(2 * 60 * 60);
+/// A public-door session ends this long after it started, however much it is used.
+pub const DOOR_LONGEST: Duration = Duration::from_secs(24 * 60 * 60);
+/// A sensitive app behind the door needs a door session younger than this.
+pub const DOOR_SENSITIVE_MAX_AGE: Duration = Duration::from_secs(12 * 60 * 60);
 /// The most devices signed in at once; the one used longest ago makes room for a new one.
 const MAX_SESSIONS: usize = 64;
 /// How stale "last used" may be in the file. It is exact in memory; the file is written
@@ -136,7 +142,8 @@ fn clean_device(raw: &str) -> String {
 }
 
 fn ends_at(s: &Stored) -> u64 {
-    (s.last_seen + ms(IDLE)).min(s.created + ms(LONGEST))
+    let (idle, longest) = if s.door { (DOOR_IDLE, DOOR_LONGEST) } else { (IDLE, LONGEST) };
+    (s.last_seen + ms(idle)).min(s.created + ms(longest))
 }
 
 fn alive(s: &Stored, now: u64) -> bool {
@@ -164,11 +171,12 @@ impl Sessions {
         let list: Vec<Stored> = std::fs::read(&file).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
         let by_hash = list
             .into_iter()
-            .filter(|s| alive(s, now))
             .map(|mut s| {
                 s.door |= s.device.ends_with(DOOR_DEVICE_SUFFIX);
-                (s.hash.clone(), s)
+                s
             })
+            .filter(|s| alive(s, now))
+            .map(|s| (s.hash.clone(), s))
             .collect();
         Self { file, inner: Mutex::new(Inner { by_hash, written: now }) }
     }
@@ -244,6 +252,23 @@ impl Sessions {
     pub fn alive_id(&self, id: &str) -> bool {
         let now = now_ms();
         self.inner.lock().is_ok_and(|inner| inner.by_hash.values().any(|s| s.id == id && alive(s, now)))
+    }
+
+    /// Whether the door session `id` is alive and young enough for a sensitive app (< 12 h old).
+    pub fn fresh_for_sensitive(&self, id: &str) -> bool {
+        let now = now_ms();
+        self.inner
+            .lock()
+            .is_ok_and(|inner| inner.by_hash.values().any(|s| s.id == id && s.door && alive(s, now) && now.saturating_sub(s.created) < ms(DOOR_SENSITIVE_MAX_AGE)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backdate_created(&self, id: &str, age: Duration) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if let Some(s) = inner.by_hash.values_mut().find(|s| s.id == id) {
+                s.created = now_ms().saturating_sub(ms(age));
+            }
+        }
     }
 
     /// The people who have a device signed in with what opens their private space. While
@@ -450,6 +475,29 @@ mod tests {
         let gone = sessions.end_person_door("sam").unwrap();
         assert!(gone.contains(&door.view.id) && !gone.contains(&home.view.id));
         assert!(sessions.check(&door.secret).is_none() && sessions.check(&home.secret).is_some());
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn door_sessions_have_tight_lifetimes_and_sensitive_age_limit() {
+        let now = now_ms();
+        let door = Stored { id: "d".into(), hash: "h".into(), person: "sam".into(), space: String::new(), device: "Phone (public door)".into(), created: now, last_seen: now, door: true };
+        assert!(alive(&door, now));
+        let idle = Stored { last_seen: now - ms(DOOR_IDLE) - 1, created: now - ms(DOOR_IDLE) - 1, ..door.clone() };
+        assert!(!alive(&idle, now), "door session expires after 2h idle");
+        let old = Stored { created: now - ms(DOOR_LONGEST) - 1, last_seen: now, ..door.clone() };
+        assert!(!alive(&old, now), "door session expires after 24h absolute even when active");
+        // Home sessions keep their own lifetimes.
+        let home_idle = Stored { door: false, ..idle };
+        assert!(alive(&home_idle, now));
+
+        let file = scratch();
+        let sessions = Sessions::open(file.clone());
+        let s = sessions.start_door("Phone", "sam").unwrap();
+        assert!(sessions.fresh_for_sensitive(&s.view.id));
+        sessions.backdate_created(&s.view.id, Duration::from_secs(12 * 60 * 60 + 1));
+        assert!(sessions.alive_id(&s.view.id), "still alive under 24h");
+        assert!(!sessions.fresh_for_sensitive(&s.view.id), "too old for sensitive app past 12h");
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 

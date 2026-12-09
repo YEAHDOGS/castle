@@ -5,3 +5,6 @@
 # Container entrypoints are read by bash inside Linux images.
 app/clonewars/docker/**/castle-* text eol=lf
 app/clonewars/docker/**/Dockerfile text eol=lf
+
+# Box scripts, units and firewall rules are installed on Linux and must keep LF line endings.
+os/tools/castle/box/* text eol=lf

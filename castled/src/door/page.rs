@@ -1,5 +1,5 @@
-//! The castle's base page at c.dogs.red/<castle> (accounts/): the Owner writes it in the app,
-//! the box checks it here, then sends it to c.dogs.red (`PUT /api/door/box/page`), which
+//! The castle's base page at castle.dogs.red/<castle> (accounts/): the Owner writes it in the app,
+//! the box checks it here, then sends it to castle.dogs.red (`PUT /api/door/box/page`), which
 //! renders it with everything escaped. Only the fields below, each bounded:
 //!
 //! ```json

@@ -7,12 +7,13 @@
   var FIRST_LOOK = 3000;
   var LOOK_EVERY = 4000;
   var AFTER_ERROR = 10000;
+  var base = document.body.getAttribute('data-base') || '';
   var app = document.body.getAttribute('data-app');
   var text = document.getElementById('wait-text');
   if (!app || !text) return;
 
   function look() {
-    fetch('/api/v1/apps/' + encodeURIComponent(app) + '/approval', { credentials: 'same-origin', cache: 'no-store' }).then(function (r) {
+    fetch(base + '/api/v1/apps/' + encodeURIComponent(app) + '/approval', { credentials: 'same-origin', cache: 'no-store' }).then(function (r) {
       if (r.status === 401) { text.textContent = 'You are signed out. Open it again from Castle.'; return null; }
       if (!r.ok) throw new Error('not now');
       return r.json();

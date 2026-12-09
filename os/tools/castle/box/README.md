@@ -75,25 +75,23 @@ so the published name goes in `CASTLE_NAMES` in `castle.service`.
 
 ## The public door
 
-Members reach the box from a browser through Tailscale Funnel (castled/README.md, The public
-door; accounts/README.md). Funnel forwards port 8443 to the door's own listener, which offers
-the member page and Shared only. The full API stays on the tailnet. As root:
+Members reach the box at `https://castle.dogs.red/<castle>/` over a Cloudflare Tunnel
+(`castle-cloudflared.service`) + Workers VPC binding (castled/README.md, The public door;
+accounts/README.md). `castle-egress.nft` lets the `cloudflared` user connect out to Cloudflare
+while keeping `castle-torrent` and adb port 5037 blocked. The door listens on `127.0.0.1:8788`
+only and refuses any request without a valid `X-Castle-Edge` signature. Tailscale Funnel is not
+used. As root:
 
 ```sh
 umask 077; openssl rand -hex 32 > /var/lib/castle/state/door.key    # the same hex goes into DOOR_BOX_KEYS at Cloudflare
 chown castle:castle /var/lib/castle/state/door.key
 install -d /etc/systemd/system/castle.service.d
-printf '[Service]\nEnvironment=CASTLE_DOOR_NAME=<castle>\nEnvironment=CASTLE_DOOR_URL=https://<box>.<tailnet>.ts.net:8443\n' > /etc/systemd/system/castle.service.d/door.conf
-systemctl daemon-reload && systemctl restart castle
-tailscale funnel --bg --https=8443 http://127.0.0.1:8788   # the tailnet's policy must allow Funnel for this machine
-tailscale funnel status
+printf '[Service]\nEnvironment=CASTLE_DOOR_NAME=<castle>\n' > /etc/systemd/system/castle.service.d/door.conf
+install -m 644 -o root -g root castle-cloudflared.service /etc/systemd/system/castle-cloudflared.service
+systemctl daemon-reload && systemctl restart castle && systemctl enable --now castle-cloudflared
 ```
 
-Before the first invite goes out, from outside the tailnet (a phone on mobile data, or
-`curl --resolve <box>.<tailnet>.ts.net:8443:<funnel address>`): a forged `X-Forwarded-For`
-must not reach the box as the last hop, and `Tailscale-User-Login` / `Tailscale-User-Name`
-sent by a visitor must not reach the access log (the door also removes them). To shut the
-door: `tailscale funnel --https=8443 off`.
+To shut the door: `systemctl stop castle-cloudflared`.
 
 ## First sign-in
 
