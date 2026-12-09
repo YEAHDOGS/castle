@@ -112,6 +112,14 @@ body.castle main { justify-content: flex-start; max-width: 620px; padding-top: 0
 .prose a { text-decoration: underline; text-decoration-color: var(--accent); text-decoration-thickness: 2px; text-underline-offset: 3px; }
 .foot { margin: 48px 0 0; padding: 20px 0 8px; border-top: 1px solid var(--line); font-size: 14px; color: var(--soft); display: flex; gap: 8px 18px; flex-wrap: wrap; justify-content: space-between; }
 .foot form { display: inline; }
+
+/* Private account hub (/u/<username>): wide, straightforward layout with full room for Clerk UserProfile. */
+body.hub main { justify-content: flex-start; max-width: 1080px; width: 100%; padding: max(36px, env(safe-area-inset-top)) clamp(20px, 4vw, 48px) max(48px, env(safe-area-inset-bottom)); }
+body.hub .spine { border-left: 0; padding-left: 0; }
+body.hub .inline-form { max-width: 520px; }
+body.hub .actions { max-width: 440px; }
+body.hub #clerk-box { width: 100%; overflow-x: auto; }
+body.hub .cl-rootBox, body.hub .cl-cardBox { width: 100% !important; max-width: 100% !important; }
 `;
 
 /**
@@ -143,13 +151,14 @@ function look({ theme = 'auto', accent = '' } = {}) {
   return { forced, colour };
 }
 
-export function page({ title, body, status = 200, script = '', clerk = null, ui = false, style = {}, castle = false }) {
+export function page({ title, body, status = 200, script = '', clerk = null, ui = false, style = {}, castle = false, wide = false }) {
   const nonce = crypto.randomUUID().replace(/-/g, '');
   const { forced, colour } = look(style);
   const from = clerk ? `https://${clerk.host}/` : '';
   const scripts = clerk
     ? `${ui ? `<script nonce="${nonce}" defer crossorigin="anonymous" src="${from}${CLERK_UI}"></script>\n` : ''}<script nonce="${nonce}" defer crossorigin="anonymous" data-clerk-publishable-key="${e(clerk.publishableKey)}" src="${from}${CLERK_JS}"></script>`
     : '';
+  const bodyClass = castle ? ' class="castle"' : wide ? ' class="hub"' : '';
   const html = `<!doctype html>
 <html lang="en"${forced}>
 <head>
@@ -162,7 +171,7 @@ export function page({ title, body, status = 200, script = '', clerk = null, ui 
 <style>${STYLE}</style>${colour}
 ${scripts}
 </head>
-<body${castle ? ' class="castle"' : ''}>
+<body${bodyClass}>
 ${castle ? body : `<main><div class="spine">\n<p class="mark"><a href="/">CASTLE</a></p>\n${body}\n</div></main>`}
 ${script ? `<script nonce="${nonce}">${script}</script>` : ''}
 </body>
@@ -494,6 +503,7 @@ ${securitySection}
     ui: mountSecurity,
     body,
     script,
+    wide: true,
   });
 }
 
