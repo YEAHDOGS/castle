@@ -1,24 +1,37 @@
-//! The public door: how a member reaches this box from a phone's browser with nothing installed.
+//! The public door: how a member reaches this box from a phone's browser with nothing installed,
+//! or from the Castle app away from home.
 //!
 //! The box stays closed to the internet but for this one listener, published by Tailscale
 //! Funnel (`tailscale funnel --bg --https=8443 http://127.0.0.1:8788`). It is a router of its
-//! own, built here, not a filter on the full one: it offers a member page and the few calls
-//! that page makes (list, look at, download and upload in Shared), and nothing else. The box
-//! terminal and screen, updates, people admin, the computer's drives, the box token and every
-//! other section do not exist on it. Neither the Owner nor an admin signs in here.
+//! own, built here, not a filter on the full one: it offers a member page, the few storage
+//! calls that page and the app make (list, look at, download, upload and new folder), the
+//! apps the box's admin put behind it (door/apps.rs), and nothing else. The box terminal and
+//! screen, updates, people admin, the computer's drives, the box token and every other
+//! section do not exist on it. Nobody has an admin's powers here, the Owner included.
 //!
-//! Signing in happens at c.dogs.red (accounts/ in this repo). An approved member's browser
-//! arrives at `/enter?t=<ticket>`: person, castle, nonce, a 60-second expiry, signed
-//! HMAC-SHA256 with this box's secret (the file named by CASTLE_DOOR_KEY, one hex secret per
-//! line, newest first, so the secret can rotate). The box checks the signature, refuses a used
-//! nonce or an old ticket, and lets in only a person it approved itself (`door.json`), then
-//! starts an ordinary session (sessions.rs) as a `__Host-` cookie: HttpOnly, Secure,
-//! SameSite=Strict. So a compromised Cloudflare account could mint tickets, but only for
-//! people this box already let in, and never for an admin.
+//! Signing in happens at c.dogs.red (accounts/ in this repo). c.dogs.red hands over a ticket:
+//! person, castle, nonce, a 60-second expiry, signed HMAC-SHA256 with this box's secret (the
+//! file named by CASTLE_DOOR_KEY, one hex secret per line, newest first, so the secret can
+//! rotate). Two kinds, each taken at one address only:
+//! - a browser ticket (no `a`) at `GET /enter?t=<ticket>[&next=/apps/...]`, which starts a
+//!   session as a `__Host-` cookie: HttpOnly, Secure, SameSite=Strict;
+//! - an app ticket (`a: "app"`) at `POST /api/v1/enter` with `{ t }`, which answers the
+//!   session itself, for the app to send as `Authorization: Bearer`. Only the app origins
+//!   may call the door from another page (CORS, never with cookies).
 //!
-//! The same secret signs the box's own calls to c.dogs.red: join requests (each new one goes
-//! to the Global log, so the Owner's app shows it at once), approving and denying them, and
-//! the invites the Owner makes in the app.
+//! The box checks the signature, refuses a used nonce, an old ticket or one of the wrong
+//! kind, and lets in only a person it approved itself (`door.json`). The session it starts is
+//! a door session (sessions.rs): valid on this router alone. The private router refuses it,
+//! and this router refuses every session started at home. A door session has no admin powers
+//! and no Master whoever it is, and is bound by the person's grants (grants.rs), where
+//! "write" means add only. So a compromised Cloudflare account could mint tickets, but only
+//! for people this box already let in, only with their grants, and never with an admin's
+//! powers; a sensitive app needs, on top, an admin's approval of the device (door/apps.rs).
+//!
+//! The same secret signs the box's own calls to c.dogs.red: join requests and owner links
+//! (each new one goes to the Global log, so the Owner's app shows it at once), approving and
+//! denying them, the invites the Owner makes in the app, the castle's base page, and the
+//! box's own shown name and door address.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -31,17 +44,20 @@ use std::{
 use axum::{
     Extension, Json, Router,
     body::Body,
-    extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path as UrlPath, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{any, get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use subtle::ConstantTimeEq;
 
-use crate::{ApiError, ApiResult, Caller, SHARED_DIR, Shared, people};
+use crate::{ApiError, ApiResult, Caller, Shared, grants, people};
+
+pub mod apps;
+pub mod page;
 
 /// Where the door listens unless CASTLE_DOOR_BIND says otherwise. Funnel forwards to it.
 pub const DEFAULT_BIND: &str = "127.0.0.1:8788";
@@ -86,6 +102,13 @@ const CONTENT_POLICY: &str = "default-src 'self'; script-src 'self'; style-src '
 const PAGE_HTML: &str = include_str!("door/index.html");
 const PAGE_JS: &str = include_str!("door/door.js");
 const PAGE_CSS: &str = include_str!("door/door.css");
+const WAIT_JS: &str = include_str!("door/wait.js");
+/// Pages from other sites that may call the door's API: the Castle app's own webviews, and
+/// a Castle app served from a tailnet name. Never with cookies: they send a bearer session.
+const APP_ORIGINS: [&str; 3] = ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"];
+/// An invite's label, shown to the Owner only.
+const MAX_LABEL_CHARS: usize = 60;
+const MAX_PRESETS: usize = 500;
 
 /// What a box with a public door was started with.
 pub struct Config {
@@ -97,6 +120,8 @@ pub struct Config {
     pub cloud: String,
     /// Secrets, newest first.
     pub keys: Vec<Vec<u8>>,
+    /// The apps registry (door/apps.rs): CASTLE_APPS, or `apps.json` in the state folder.
+    pub apps: Option<PathBuf>,
 }
 
 impl Config {
@@ -124,7 +149,8 @@ impl Config {
             return Err(format!("{} holds no secret of 64 hex characters", key_file.display()));
         }
         let cloud = std::env::var("CASTLE_DOOR_CLOUD").unwrap_or_else(|_| DEFAULT_CLOUD.into()).trim_end_matches('/').to_string();
-        Ok(Some(Self { name: name.trim().to_ascii_lowercase(), origin, bind, cloud, keys }))
+        let apps = std::env::var("CASTLE_APPS").map(PathBuf::from).ok().or_else(|| state_dir.map(|d| d.join(apps::FILE)));
+        Ok(Some(Self { name: name.trim().to_ascii_lowercase(), origin, bind, cloud, keys, apps }))
     }
 
     /// The Host header browsers send to the door.
@@ -192,16 +218,41 @@ struct Ticket {
     n: String,
     nonce: String,
     exp: u64,
+    /// "app": made for the Castle app (`POST /api/v1/enter`). None: for a browser (`/enter`).
+    #[serde(default)]
+    a: Option<String>,
+}
+
+/// Which kind of ticket an address takes. A ticket of the other kind is refused there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TicketKind {
+    Browser,
+    App,
+}
+
+/// What the Owner said about an invite when making it: who it is for, and the grants the
+/// person who uses it gets when approved.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Preset {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    grants: Option<grants::Grants>,
 }
 
 /// Who this box let in through the door: c.dogs.red person id -> person id on this box. And
-/// which join requests the Owner was already told about.
+/// which join requests the Owner was already told about, the presets of the invites made
+/// here, and the devices an admin approved for a sensitive app (door/apps.rs).
 #[derive(Default, Serialize, Deserialize)]
 struct Kept {
     #[serde(default)]
     members: BTreeMap<String, String>,
     #[serde(default)]
     seen: Vec<String>,
+    #[serde(default)]
+    invites: BTreeMap<String, Preset>,
+    #[serde(default)]
+    approved: Vec<apps::Approved>,
 }
 
 pub struct Door {
@@ -213,6 +264,14 @@ pub struct Door {
     /// Calls counted per address (and "" for everyone) in the current minute.
     counts: Mutex<(Instant, HashMap<String, u32>)>,
     http: reqwest::Client,
+    /// The apps behind the door (door/apps.rs).
+    pub apps: apps::Registry,
+    /// Devices waiting for an admin to let them open a sensitive app, and ones refused.
+    asks: Mutex<apps::Asks>,
+    /// The talk to the apps' upstreams on this computer.
+    upstream: reqwest::Client,
+    /// Whether c.dogs.red has the box's door address and shown name since it started.
+    told_castle: std::sync::atomic::AtomicBool,
 }
 
 /// Why a ticket was refused, for the Global log. The visitor only hears that it did not work.
@@ -224,6 +283,7 @@ pub enum Refused {
     Expired,
     Used,
     NotMember,
+    WrongKind,
 }
 
 impl Door {
@@ -231,7 +291,19 @@ impl Door {
         let file = meta.join(MEMBERS_FILE);
         let kept = std::fs::read(&file).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
         let http = reqwest::Client::builder().timeout(CLOUD_TIMEOUT).https_only(!config.cloud.starts_with("http://127.0.0.1")).build().unwrap_or_default();
-        Self { config, file, kept: Mutex::new(kept), nonces: Mutex::new(HashMap::new()), counts: Mutex::new((Instant::now(), HashMap::new())), http }
+        let apps = apps::Registry::new(config.apps.clone());
+        Self {
+            config,
+            file,
+            kept: Mutex::new(kept),
+            nonces: Mutex::new(HashMap::new()),
+            counts: Mutex::new((Instant::now(), HashMap::new())),
+            http,
+            apps,
+            asks: Mutex::new(apps::Asks::default()),
+            upstream: apps::client(),
+            told_castle: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     fn save(&self, kept: &Kept) -> Result<(), String> {
@@ -243,6 +315,40 @@ impl Door {
     /// The person on this box that a c.dogs.red person is, if this box let them in.
     pub fn member(&self, cloud_person: &str) -> Option<String> {
         self.kept.lock().ok()?.members.get(cloud_person).cloned()
+    }
+
+    /// Whether the person on this box came in through the door (some c.dogs.red person maps
+    /// to them).
+    pub fn lets_in(&self, local: &str) -> bool {
+        self.kept.lock().is_ok_and(|kept| kept.members.values().any(|id| id == local))
+    }
+
+    /// Keeps what the Owner said about an invite, by its id.
+    fn keep_preset(&self, id: &str, preset: Preset) -> Result<(), String> {
+        let mut kept = self.kept.lock().map_err(|_| "the door's list is busy".to_string())?;
+        kept.invites.insert(id.to_string(), preset);
+        while kept.invites.len() > MAX_PRESETS {
+            let Some(first) = kept.invites.keys().next().cloned() else { break };
+            kept.invites.remove(&first);
+        }
+        self.save(&kept)
+    }
+
+    fn preset(&self, id: &str) -> Option<Preset> {
+        self.kept.lock().ok()?.invites.get(id).cloned()
+    }
+
+    fn drop_preset(&self, id: &str) {
+        if let Ok(mut kept) = self.kept.lock() {
+            if kept.invites.remove(id).is_some() {
+                let _ = self.save(&kept);
+            }
+        }
+    }
+
+    /// Every c.dogs.red person this box let in, and who they are here.
+    fn members(&self) -> Vec<(String, String)> {
+        self.kept.lock().map(|kept| kept.members.iter().map(|(c, l)| (c.clone(), l.clone())).collect()).unwrap_or_default()
     }
 
     fn remember(&self, cloud_person: &str, local: Option<&str>) -> Result<(), String> {
@@ -268,8 +374,9 @@ impl Door {
         fresh
     }
 
-    /// Checks a ticket from c.dogs.red. Ok((cloud person, name, person on this box)).
-    pub fn check_ticket(&self, ticket: &str) -> Result<(String, String, String), Refused> {
+    /// Checks a ticket from c.dogs.red, which must be of `kind`. Ok((cloud person, name,
+    /// person on this box)).
+    pub fn check_ticket(&self, ticket: &str, kind: TicketKind) -> Result<(String, String, String), Refused> {
         if ticket.len() > MAX_TICKET_CHARS {
             return Err(Refused::Malformed);
         }
@@ -284,6 +391,13 @@ impl Door {
         let t: Ticket = serde_json::from_slice(&raw).map_err(|_| Refused::Malformed)?;
         if t.v != 1 || t.nonce.len() < 16 || t.nonce.len() > 64 {
             return Err(Refused::Malformed);
+        }
+        let is_kind = match kind {
+            TicketKind::Browser => t.a.is_none(),
+            TicketKind::App => t.a.as_deref() == Some("app"),
+        };
+        if !is_kind {
+            return Err(Refused::WrongKind);
         }
         if t.c != self.config.name {
             return Err(Refused::OtherCastle);
@@ -354,15 +468,24 @@ fn door_of(st: &Shared) -> ApiResult<Arc<Door>> {
     st.door.clone().ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "this box has no public door: set CASTLE_DOOR_NAME and CASTLE_DOOR_URL".into()))
 }
 
+/// Every Owner call checks this itself too, on top of grants.rs mapping it to admins: none of
+/// them is ever a member's, and none is on the door's router.
 fn owner_only(who: &crate::Who) -> ApiResult<()> {
-    if who.admin { Ok(()) } else { Err(ApiError(StatusCode::FORBIDDEN, crate::ADMINS_ONLY.into())) }
+    if who.admin && !who.door { Ok(()) } else { Err(ApiError(StatusCode::FORBIDDEN, crate::ADMINS_ONLY.into())) }
 }
 
 fn cloud_error(msg: String) -> ApiError {
     ApiError(StatusCode::BAD_GATEWAY, msg)
 }
 
-/// `GET /door`: whether the door is on, its addresses, the join requests and the invites.
+/// The grants that bind a person let in through the door.
+fn grants_of(st: &crate::AppState, local: &str) -> grants::Grants {
+    st.grants.of(local, true)
+}
+
+/// `GET /door`: whether the door is on, its addresses, the join requests and owner links
+/// (each with the invite used, its label, the role asked for, and the grants of whoever it
+/// already let in), the invites, and everyone the door lets in with their grants.
 pub async fn status(State(st): State<Shared>, Extension(who): Extension<crate::Who>) -> ApiResult<Json<serde_json::Value>> {
     owner_only(&who)?;
     let Some(door) = st.door.clone() else { return Ok(Json(serde_json::json!({ "on": false }))) };
@@ -371,10 +494,41 @@ pub async fn status(State(st): State<Shared>, Extension(who): Extension<crate::W
     if let Some(list) = requests.get_mut("requests").and_then(|r| r.as_array_mut()) {
         for item in list.iter_mut() {
             let local = item.get("person").and_then(|p| p.as_str()).and_then(|p| door.member(p));
+            let label = item.get("invite").and_then(|i| i.as_str()).and_then(|i| door.preset(i)).map(|p| p.label).filter(|l| !l.is_empty());
+            item["grants"] = serde_json::json!(local.as_deref().map(|l| grants_of(&st, l)));
             item["local"] = serde_json::json!(local);
+            item["label"] = serde_json::json!(label);
+            for (field, empty) in [("invite", serde_json::Value::Null), ("role", serde_json::json!("member")), ("providers", serde_json::json!([]))] {
+                if item.get(field).is_none() {
+                    item[field] = empty;
+                }
+            }
         }
     }
-    let invites = invites.map_err(cloud_error)?;
+    let mut invites = invites.map_err(cloud_error)?;
+    if let Some(list) = invites.get_mut("invites").and_then(|r| r.as_array_mut()) {
+        for item in list.iter_mut() {
+            let preset = item.get("id").and_then(|i| i.as_str()).and_then(|i| door.preset(i));
+            if item.get("label").is_none_or(|l| l.is_null()) {
+                item["label"] = serde_json::json!(preset.as_ref().map(|p| p.label.clone()).filter(|l| !l.is_empty()));
+            }
+            item["grants"] = serde_json::json!(preset.and_then(|p| p.grants));
+        }
+    }
+    let members: Vec<serde_json::Value> = door
+        .members()
+        .into_iter()
+        .map(|(cloud, local)| {
+            let person = st.people.get(&local);
+            serde_json::json!({
+                "cloud": cloud,
+                "person": local,
+                "name": person.as_ref().map(|p| p.name.clone()),
+                "admin": person.as_ref().is_some_and(|p| p.is_admin()),
+                "grants": grants_of(&st, &local),
+            })
+        })
+        .collect();
     Ok(Json(serde_json::json!({
         "on": true,
         "name": door.config.name,
@@ -382,6 +536,7 @@ pub async fn status(State(st): State<Shared>, Extension(who): Extension<crate::W
         "door": door.config.origin,
         "requests": requests.get("requests").cloned().unwrap_or_default(),
         "invites": invites.get("invites").cloned().unwrap_or_default(),
+        "members": members,
     })))
 }
 
@@ -393,13 +548,33 @@ pub struct InviteBody {
     /// How many people may use it; none: no cap.
     #[serde(default, rename = "maxUses")]
     max_uses: Option<u32>,
+    /// Who it is for, shown to the Owner only.
+    #[serde(default)]
+    label: Option<String>,
+    /// What whoever uses it may reach once approved; none: the door's default.
+    #[serde(default)]
+    grants: Option<grants::Grants>,
 }
 
-/// `POST /door/invites`: a new invite link. Its key is in this answer and nowhere else.
+/// An invite's label: one line, printable, at most MAX_LABEL_CHARS.
+fn clean_label(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).take(MAX_LABEL_CHARS).collect::<String>().trim().to_string()
+}
+
+/// `POST /door/invites`: a new invite link. Its key is in this answer and nowhere else. The
+/// box keeps the invite's label and grants by its id, and applies them when it approves a
+/// request that used it.
 pub async fn invite(State(st): State<Shared>, Extension(who): Extension<crate::Who>, Json(b): Json<InviteBody>) -> ApiResult<Json<serde_json::Value>> {
     owner_only(&who)?;
     let door = door_of(&st)?;
-    let made = door.cloud(Method::POST, "/api/door/box/invites", Some(serde_json::json!({ "expiresIn": b.expires_in, "maxUses": b.max_uses }))).await.map_err(cloud_error)?;
+    let label = b.label.as_deref().map(clean_label).unwrap_or_default();
+    let grants = b.grants.map(grants::Grants::cleaned).transpose().map_err(|e| ApiError::bad(&e))?;
+    let made = door
+        .cloud(Method::POST, "/api/door/box/invites", Some(serde_json::json!({ "expiresIn": b.expires_in, "maxUses": b.max_uses, "label": (!label.is_empty()).then_some(&label) })))
+        .await
+        .map_err(cloud_error)?;
+    let id = made.get("invite").and_then(|i| i.get("id")).and_then(|i| i.as_str()).ok_or_else(|| cloud_error("c.dogs.red gave an invite without an id".into()))?;
+    door.keep_preset(id, Preset { label: label.clone(), grants }).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     st.global.note("door.invite", &format!("an invite link was made by {}", who.person));
     Ok(Json(made))
 }
@@ -414,6 +589,7 @@ pub async fn revoke(State(st): State<Shared>, Extension(who): Extension<crate::W
     owner_only(&who)?;
     let door = door_of(&st)?;
     door.cloud(Method::POST, "/api/door/box/invites/revoke", Some(serde_json::json!({ "id": b.id }))).await.map_err(cloud_error)?;
+    door.drop_preset(&b.id);
     st.global.note("door.invite", &format!("an invite link was taken back by {}", who.person));
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -426,8 +602,12 @@ pub struct DecideBody {
 }
 
 /// `POST /door/decide`: Approve makes them a member of this box (a person with no password
-/// anyone knows, who signs in only through the door) and tells c.dogs.red. Deny refuses the
-/// request, or ends a member's way in: their devices are signed out, their files stay.
+/// anyone knows, who signs in only through the door), with the grants of the invite they used
+/// (or the door's default), and tells c.dogs.red. An owner link (`role: "owner"`, made with
+/// `POST /door/link`) maps their c.dogs.red account to the admin approving it instead: their
+/// door sessions are still door sessions, bound by grants, never an admin's. Deny refuses the
+/// request, or ends a way in: the door sessions are signed out (every session of a member the
+/// door made), their files stay.
 pub async fn decide(State(st): State<Shared>, Extension(who): Extension<crate::Who>, Json(b): Json<DecideBody>) -> ApiResult<Json<serde_json::Value>> {
     owner_only(&who)?;
     let door = door_of(&st)?;
@@ -439,22 +619,32 @@ pub async fn decide(State(st): State<Shared>, Extension(who): Extension<crate::W
         .cloned()
         .ok_or_else(ApiError::not_found)?;
     let name = request.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
+    let owner_link = request.get("role").and_then(|r| r.as_str()) == Some("owner");
     let mut local = door.member(&b.person);
-    if b.approve && local.is_none() {
+    if b.approve && owner_link {
+        door.remember(&b.person, Some(&who.person)).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        local = Some(who.person.clone());
+    } else if b.approve && local.is_none() {
         let st2 = st.clone();
         let made = tokio::task::spawn_blocking(move || add_member(&st2, &name)).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
         let id = made.map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
+        // The invite's grants, or the door's default, written down so they show and can be changed.
+        let preset = request.get("invite").and_then(|i| i.as_str()).and_then(|i| door.preset(i)).and_then(|p| p.grants);
+        st.grants.set(&id, preset.unwrap_or_else(grants::Grants::door_default)).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         door.remember(&b.person, Some(&id)).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         crate::homes_changed(&st);
         local = Some(id);
     }
     door.cloud(Method::POST, "/api/door/box/decide", Some(serde_json::json!({ "person": b.person, "approve": b.approve }))).await.map_err(cloud_error)?;
     let shown = local.clone().unwrap_or_else(|| "someone".into());
-    if b.approve {
+    if b.approve && owner_link {
+        st.global.note("door.owner-linked", &format!("{shown}'s Castle account may now come in through the public door (approved by {})", who.person));
+    } else if b.approve {
         st.global.note("door.approved", &format!("{shown} may come in through the public door (approved by {})", who.person));
     } else {
         if let Some(id) = &local {
-            let ended = st.sessions.end_person(id).unwrap_or_default();
+            let admin = st.people.get(id).is_some_and(|p| p.is_admin());
+            let ended = if admin { st.sessions.end_person_door(id) } else { st.sessions.end_person(id) }.unwrap_or_default();
             for session in ended {
                 st.end_links_of(&session);
             }
@@ -484,6 +674,74 @@ fn add_member(st: &crate::AppState, name: &str) -> Result<String, String> {
     Ok(person.id)
 }
 
+/// `GET /door/page`: the castle's base page at c.dogs.red, as the box last set it.
+pub async fn page_get(State(st): State<Shared>, Extension(who): Extension<crate::Who>) -> ApiResult<Json<serde_json::Value>> {
+    owner_only(&who)?;
+    let door = door_of(&st)?;
+    Ok(Json(door.cloud(Method::GET, "/api/door/box/page", None).await.map_err(cloud_error)?))
+}
+
+/// `PUT /door/page`: checked here first (door/page.rs: known fields only, every one bounded),
+/// then sent to c.dogs.red, which renders it with everything escaped.
+pub async fn page_put(State(st): State<Shared>, Extension(who): Extension<crate::Who>, Json(b): Json<serde_json::Value>) -> ApiResult<Json<serde_json::Value>> {
+    owner_only(&who)?;
+    let door = door_of(&st)?;
+    let checked = page::check(&b).map_err(|e| ApiError::bad(&e))?;
+    let answer = door.cloud(Method::PUT, "/api/door/box/page", Some(checked)).await.map_err(cloud_error)?;
+    st.global.note("door.page", &format!("the castle's page was changed by {}", who.person));
+    Ok(Json(answer))
+}
+
+/// `POST /door/link`: a one-use code for the Owner to link this castle to their Castle account
+/// (`https://c.dogs.red/claim?code=...`). The claim comes back as a request with role
+/// "owner", which an admin approves here like any other (`decide`).
+pub async fn link(State(st): State<Shared>, Extension(who): Extension<crate::Who>) -> ApiResult<Json<serde_json::Value>> {
+    owner_only(&who)?;
+    let door = door_of(&st)?;
+    let made = door.cloud(Method::POST, "/api/door/box/link", Some(serde_json::json!({}))).await.map_err(cloud_error)?;
+    st.global.note("door.link", &format!("a code to link this castle to a Castle account was made by {}", who.person));
+    Ok(Json(made))
+}
+
+/// `GET /door/apps`: the apps behind the door, who is granted each, the devices waiting for
+/// approval to open a sensitive one, and the devices approved.
+pub async fn apps_status(State(st): State<Shared>, Extension(who): Extension<crate::Who>) -> ApiResult<Json<serde_json::Value>> {
+    owner_only(&who)?;
+    let door = door_of(&st)?;
+    Ok(Json(apps::status(&st, &door)))
+}
+
+#[derive(Deserialize)]
+pub struct AppDecideBody {
+    /// The door session (its id, as Security lists devices).
+    session: String,
+    app: String,
+    approve: bool,
+}
+
+/// `POST /door/apps/decide`: lets one door session open a sensitive app, or ends that (and
+/// refuses it while it waits). An approval lasts as long as the session.
+pub async fn apps_decide(State(st): State<Shared>, Extension(who): Extension<crate::Who>, Json(b): Json<AppDecideBody>) -> ApiResult<Json<serde_json::Value>> {
+    owner_only(&who)?;
+    let door = door_of(&st)?;
+    apps::decide(&st, &door, &who.person, &b.session, &b.app, b.approve).map_err(|(status, why)| ApiError(status, why))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Tells c.dogs.red the box's door address, and its shown name when CASTLE_DOOR_TITLE gives
+/// one, so nobody edits the castle's row by hand after the first set-up.
+async fn tell_castle(door: &Door) {
+    use std::sync::atomic::Ordering;
+    if door.told_castle.load(Ordering::Relaxed) {
+        return;
+    }
+    let title = std::env::var("CASTLE_DOOR_TITLE").ok().map(|t| clean_label(&t)).filter(|t| !t.is_empty());
+    let body = serde_json::json!({ "door": door.config.origin, "title": title });
+    if door.cloud(Method::POST, "/api/door/box/castle", Some(body)).await.is_ok() {
+        door.told_castle.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Asks c.dogs.red for join requests every LOOK_EVERY; each new one goes to the Global log
 /// (and so to every admin's app watching the box, which offers Approve and Deny).
 pub async fn watch_requests(st: Shared) {
@@ -492,6 +750,7 @@ pub async fn watch_requests(st: Shared) {
     let mut said_down = false;
     loop {
         every.tick().await;
+        tell_castle(&door).await;
         let listed = match door.cloud(Method::GET, "/api/door/box/requests", None).await {
             Ok(listed) => {
                 said_down = false;
@@ -505,20 +764,26 @@ pub async fn watch_requests(st: Shared) {
                 continue;
             }
         };
-        let pending: Vec<(String, String)> = listed
+        let pending: Vec<(String, String, bool)> = listed
             .get("requests")
             .and_then(|r| r.as_array())
             .map(|list| {
                 list.iter()
                     .filter(|r| r.get("status").and_then(|s| s.as_str()) == Some("pending"))
-                    .filter_map(|r| Some((r.get("person")?.as_str()?.to_string(), r.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string())))
+                    .filter_map(|r| {
+                        let owner = r.get("role").and_then(|s| s.as_str()) == Some("owner");
+                        Some((r.get("person")?.as_str()?.to_string(), r.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(), owner))
+                    })
                     .collect()
             })
             .unwrap_or_default();
-        let ids: Vec<String> = pending.iter().map(|(id, _)| id.clone()).collect();
+        let ids: Vec<String> = pending.iter().map(|(id, _, _)| id.clone()).collect();
         for fresh in door.first_heard(&ids) {
-            let name = pending.iter().find(|(id, _)| *id == fresh).map(|(_, n)| n.as_str()).filter(|n| !n.is_empty()).unwrap_or("Someone");
-            st.global.note("door.join-request", &format!("New member wishes to join: {}", name.chars().filter(|c| !c.is_control()).take(60).collect::<String>()));
+            let Some((_, name, owner)) = pending.iter().find(|(id, _, _)| *id == fresh) else { continue };
+            let name: String = name.chars().filter(|c| !c.is_control()).take(60).collect();
+            let name = if name.is_empty() { "Someone".to_string() } else { name };
+            let said = if *owner { format!("Link this castle to a Castle account: {name}") } else { format!("New member wishes to join: {name}") };
+            st.global.note("door.join-request", &said);
         }
     }
 }
@@ -547,6 +812,12 @@ fn refuse(status: StatusCode, msg: &str) -> Response {
     ApiError(status, msg.into()).into_response()
 }
 
+/// Whether a call is under an app's path (door/apps.rs): its answers are streamed and keep
+/// the app's own content policy.
+fn is_app_path(path: &str) -> bool {
+    path.starts_with("/apps/")
+}
+
 /// Every request: the right name, the rate limit, Tailscale's own headers removed, and the
 /// headers that keep pages and answers private.
 async fn guard(State(st): State<Shared>, mut req: Request, next: Next) -> Response {
@@ -561,11 +832,13 @@ async fn guard(State(st): State<Shared>, mut req: Request, next: Next) -> Respon
     }
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
     let from = visitor(peer, req.headers());
-    let limit = if req.uri().path() == "/enter" { ENTER_PER_ADDRESS } else { PER_ADDRESS };
+    let path = req.uri().path().to_string();
+    let limit = if path == "/enter" || path == "/api/v1/enter" { ENTER_PER_ADDRESS } else { PER_ADDRESS };
     if !door.allow(&from, limit) {
         return refuse(StatusCode::TOO_MANY_REQUESTS, "too many calls: wait a minute");
     }
-    let streamed = req.uri().path().starts_with("/api/v1/file") || req.uri().path().starts_with("/api/v1/upload");
+    let app = is_app_path(&path);
+    let streamed = app || path.starts_with("/api/v1/file") || path.starts_with("/api/v1/upload");
     let mut res = if streamed {
         next.run(req).await
     } else {
@@ -575,7 +848,10 @@ async fn guard(State(st): State<Shared>, mut req: Request, next: Next) -> Respon
         }
     };
     let h = res.headers_mut();
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CONTENT_POLICY));
+    // An app behind the door keeps its own content policy when it sends one.
+    if !(app && h.contains_key(header::CONTENT_SECURITY_POLICY)) {
+        h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CONTENT_POLICY));
+    }
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
@@ -596,40 +872,62 @@ fn session_cookie(headers: &HeaderMap) -> Option<String> {
         .find_map(|part| part.trim().strip_prefix(&format!("{COOKIE}=")).map(str::to_string))
 }
 
-/// Whether a call's path stays inside Shared: the member page asks for nothing else.
-fn in_shared(id: &str) -> bool {
-    id == SHARED_DIR || id.strip_prefix(SHARED_DIR).is_some_and(|rest| rest.starts_with('/'))
+/// The session a door call carries: `Authorization: Bearer` (the app), else the cookie (a
+/// browser). The bool says it came as the cookie.
+fn door_secret(headers: &HeaderMap) -> Option<(String, bool)> {
+    let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(|v| v.trim().to_string());
+    match bearer {
+        Some(b) if !b.is_empty() => Some((b, false)),
+        _ => session_cookie(headers).map(|c| (c, true)),
+    }
 }
 
-#[derive(Deserialize)]
-struct Where {
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default)]
-    parent: Option<String>,
+/// Who a door call is from: a door session still good (never one started at home, never the
+/// box token), and the person behind it, with no admin powers and bound by their grants.
+pub(crate) fn door_caller(st: &crate::AppState, headers: &HeaderMap) -> Option<(Caller, crate::Who, bool)> {
+    let (secret, by_cookie) = door_secret(headers)?;
+    let (session, _, _) = st.sessions.check(&secret)?;
+    let caller = Caller::Session(session);
+    let who = crate::who_of(st, &caller, None, false)?;
+    if !who.door || who.admin || who.master || who.grants.is_none() {
+        return None;
+    }
+    Some((caller, who, by_cookie))
 }
 
-/// The member calls: a session cookie of a member (never an admin), a call the page makes,
-/// inside Shared, and the page's own header on anything that changes something.
+/// Whether a page on `origin` may call the door's API: the Castle app's webviews, or the app
+/// served from a tailnet name (`https://<name>.ts.net[:port]`).
+fn app_origin(origin: &str) -> bool {
+    if APP_ORIGINS.contains(&origin) {
+        return true;
+    }
+    let Some(rest) = origin.strip_prefix("https://") else { return false };
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (rest, None),
+    };
+    let port_ok = port.is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()));
+    let name = host.strip_suffix(".ts.net").unwrap_or("");
+    port_ok
+        && !name.is_empty()
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+}
+
+/// The door's API calls (grants.rs `door_need_of`): a door session, by bearer or by cookie;
+/// a cookie must come with the page's own header on anything that changes something; and
+/// the call must be one the person's grants open.
 async fn member(State(st): State<Shared>, mut req: Request, next: Next) -> Response {
     let path = req.uri().path().trim_start_matches("/api/v1").to_string();
-    if !DOOR_CALLS.contains(&path.as_str()) {
-        return refuse(StatusCode::NOT_FOUND, "not found");
-    }
-    if req.method() != Method::GET && req.headers().get(CSRF_HEADER).is_none() {
+    let Some(need) = grants::door_need_of(&path) else { return refuse(StatusCode::NOT_FOUND, "not found") };
+    let Some((caller, mut who, by_cookie)) = door_caller(&st, req.headers()) else { return refuse(StatusCode::UNAUTHORIZED, crate::SIGNED_OUT) };
+    if by_cookie && req.method() != Method::GET && req.headers().get(CSRF_HEADER).is_none() {
         return refuse(StatusCode::FORBIDDEN, "refused");
     }
-    let Some(secret) = session_cookie(req.headers()) else { return refuse(StatusCode::UNAUTHORIZED, crate::SIGNED_OUT) };
-    let Some((session, _, key)) = st.sessions.check(&secret) else { return refuse(StatusCode::UNAUTHORIZED, crate::SIGNED_OUT) };
-    let caller = Caller::Session(session);
-    let Some(who) = crate::who_of(&st, &caller, key, false) else { return refuse(StatusCode::UNAUTHORIZED, crate::SIGNED_OUT) };
-    if who.admin || who.person == people::OWNER {
-        return refuse(StatusCode::FORBIDDEN, "admins use the Castle app, not the public door");
-    }
-    let wanted: Where = Query::try_from_uri(req.uri()).map(|Query(w)| w).unwrap_or(Where { path: None, parent: None });
-    let id = wanted.path.or(wanted.parent).unwrap_or_default();
-    if !in_shared(&id) {
-        return refuse(StatusCode::FORBIDDEN, "only Shared opens through the public door");
+    if let Err(refused) = crate::needs_met(&mut who, Some(need)) {
+        return refused.into_response();
     }
     if let Some(note) = req.extensions().get::<crate::access::Note>() {
         let device = st.sessions.get(caller.session()).map(|s| s.device).unwrap_or_default();
@@ -644,14 +942,28 @@ async fn member(State(st): State<Shared>, mut req: Request, next: Next) -> Respo
 struct EnterQuery {
     #[serde(default)]
     t: String,
+    #[serde(default)]
+    next: String,
 }
 
-/// `/enter?t=<ticket>`: the hand-off from c.dogs.red. A good ticket starts a session for
-/// this browser and opens the member page.
+/// Where `/enter` may send the browser on: `/` or a path under `/apps/`, with one leading
+/// slash, no `//`, no backslash and no control character. Anything else is `/`.
+fn safe_next(next: &str) -> &str {
+    let shaped = next == "/" || next.starts_with("/apps/");
+    if shaped && !next.contains("//") && !next.contains('\\') && !next.chars().any(char::is_control) { next } else { "/" }
+}
+
+/// A browser's name, cut short, for a door session's device.
+fn browser_device(headers: &HeaderMap) -> String {
+    headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).map(device_name).unwrap_or_else(|| "A browser".into())
+}
+
+/// `/enter?t=<ticket>[&next=/apps/...]`: the hand-off from c.dogs.red. A good browser ticket
+/// starts a door session for this browser and opens the member page, or the app `next` names.
 async fn enter(State(st): State<Shared>, peer: Option<Extension<ConnectInfo<SocketAddr>>>, headers: HeaderMap, Query(q): Query<EnterQuery>) -> Response {
     let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
     let from = visitor(peer.map(|Extension(ConnectInfo(p))| p), &headers);
-    let checked = door.check_ticket(&q.t);
+    let checked = door.check_ticket(&q.t, TicketKind::Browser);
     let (cloud, local) = match checked {
         Ok((cloud, _, local)) => (cloud, local),
         Err(why) => {
@@ -659,18 +971,67 @@ async fn enter(State(st): State<Shared>, peer: Option<Extension<ConnectInfo<Sock
             return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], expired_page(&door)).into_response();
         }
     };
-    let device = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).map(device_name).unwrap_or_else(|| "A browser".into());
-    let Ok(started) = st.sessions.start(&format!("{device} (public door)"), &local, None) else {
+    let device = browser_device(&headers);
+    let Ok(started) = st.sessions.start_door(&device, &local) else {
         return refuse(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
     };
     st.global.note("door.signin", &format!("{local} came in through the public door on {device} from {from} ({})", &cloud[..cloud.len().min(6)]));
     let max_age = crate::sessions::IDLE.as_secs();
     let cookie = format!("{COOKIE}={}; Path=/; Max-Age={max_age}; HttpOnly; Secure; SameSite=Strict", started.secret);
-    let mut res = Response::builder().status(StatusCode::SEE_OTHER).header(header::LOCATION, "/").body(Body::empty()).unwrap_or_default();
+    let next = safe_next(&q.next);
+    let location = HeaderValue::from_str(next).ok().filter(|_| next != "/");
+    let mut res = match location {
+        // A SameSite=Strict cookie is not sent on the rest of a redirect that began on another
+        // site, so an app is opened from a page of the door's own: that navigation carries it.
+        Some(_) => {
+            let shown = page::escape(next);
+            let html = format!(
+                "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex, nofollow\"><meta http-equiv=\"refresh\" content=\"0;url={shown}\"><title>Castle</title><link rel=\"stylesheet\" href=\"/door.css\"></head><body><section class=\"gone\"><h1>Opening…</h1><p><a href=\"{shown}\">Continue</a></p></section></body></html>"
+            );
+            ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
+        }
+        None => Response::builder().status(StatusCode::SEE_OTHER).header(header::LOCATION, "/").body(Body::empty()).unwrap_or_default(),
+    };
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         res.headers_mut().insert(header::SET_COOKIE, value);
     }
     res
+}
+
+#[derive(Deserialize)]
+struct AppEnterBody {
+    #[serde(default)]
+    t: String,
+    /// The app's own name for this device, if it gives one.
+    #[serde(default)]
+    device: String,
+}
+
+/// `POST /api/v1/enter` with `{ t }`: the Castle app's hand-off. A good app ticket starts a
+/// door session and answers it, once: `{ session, person: { id, name }, castle, grants }`.
+async fn enter_app(State(st): State<Shared>, peer: Option<Extension<ConnectInfo<SocketAddr>>>, headers: HeaderMap, Json(b): Json<AppEnterBody>) -> Response {
+    let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
+    let from = visitor(peer.map(|Extension(ConnectInfo(p))| p), &headers);
+    let local = match door.check_ticket(&b.t, TicketKind::App) {
+        Ok((_, _, local)) => local,
+        Err(why) => {
+            st.global.note("door.refused", &format!("an app ticket was refused ({why:?}) from {from}"));
+            return refuse(StatusCode::FORBIDDEN, "that sign-in has expired: sign in to Castle again");
+        }
+    };
+    let device = if b.device.trim().is_empty() { format!("Castle app, {}", browser_device(&headers)) } else { b.device.clone() };
+    let Ok(started) = st.sessions.start_door(&device, &local) else {
+        return refuse(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
+    };
+    st.global.note("door.signin", &format!("{local} came in through the public door in the Castle app on {} from {from}", started.view.device));
+    let name = st.people.get(&local).map(|p| p.name).unwrap_or_default();
+    Json(serde_json::json!({
+        "session": started.secret,
+        "person": { "id": local, "name": name },
+        "castle": door.config.name,
+        "grants": grants_of(&st, &local),
+    }))
+    .into_response()
 }
 
 /// A short name for the browser, from its user agent: "iPhone Safari", "Android Chrome".
@@ -696,52 +1057,89 @@ fn expired_page(door: &Door) -> String {
     PAGE_HTML.replace("<!--door-message-->", &format!("<section class=\"gone\"><h1>That link has expired</h1><p>Links into Castle last a minute. <a href=\"{again}\">Open Castle again</a>.</p></section>"))
 }
 
-/// `POST /signout`: ends this browser's session.
-async fn sign_out(State(st): State<Shared>, headers: HeaderMap) -> Response {
-    if headers.get(CSRF_HEADER).is_none() {
-        return refuse(StatusCode::FORBIDDEN, "refused");
-    }
-    if let Some((session, _, _)) = session_cookie(&headers).and_then(|s| st.sessions.check(&s)) {
-        let _ = st.sessions.end(&session);
-        st.end_links_of(&session);
+/// Ends a door session and what hangs on it, and tells the browser to drop its cookie.
+fn end_door_session(st: &crate::AppState, session: Option<&str>) -> Response {
+    if let Some(session) = session.filter(|s| !s.is_empty()) {
+        let _ = st.sessions.end(session);
+        st.end_links_of(session);
     }
     let mut res = StatusCode::NO_CONTENT.into_response();
     res.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_static("__Host-castle=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict"));
     res
 }
 
-/// `GET /me`: who is signed in on this browser, for the page's header.
+/// `POST /signout`: ends this browser's session (the member page).
+async fn sign_out(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    if headers.get(CSRF_HEADER).is_none() {
+        return refuse(StatusCode::FORBIDDEN, "refused");
+    }
+    match session_cookie(&headers).and_then(|s| st.sessions.check(&s)) {
+        Some((session, _, _)) if st.sessions.get(&session).is_some_and(|s| s.door) => end_door_session(&st, Some(&session)),
+        _ => end_door_session(&st, None),
+    }
+}
+
+/// `POST /api/v1/signout`: ends the session this call carries (bearer or cookie).
+async fn api_sign_out(State(st): State<Shared>, Extension(caller): Extension<Caller>) -> Response {
+    end_door_session(&st, Some(caller.session()))
+}
+
+/// `GET /me`: who is signed in on this browser, for the member page's header.
 async fn me(State(st): State<Shared>, headers: HeaderMap) -> Response {
     let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
-    let person = session_cookie(&headers).and_then(|s| st.sessions.check(&s)).and_then(|(_, person, _)| st.people.get(&person));
-    match person {
-        Some(p) if !p.is_admin() => Json(serde_json::json!({ "name": p.name, "castle": door.config.name, "again": format!("{}/{}", door.config.cloud, door.config.name) })).into_response(),
-        _ => (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": crate::SIGNED_OUT, "again": format!("{}/{}", door.config.cloud, door.config.name) }))).into_response(),
+    let again = format!("{}/{}", door.config.cloud, door.config.name);
+    match door_caller(&st, &headers).and_then(|(_, who, _)| st.people.get(&who.person)) {
+        Some(p) => Json(serde_json::json!({ "name": p.name, "castle": door.config.name, "again": again })).into_response(),
+        None => (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": crate::SIGNED_OUT, "again": again }))).into_response(),
     }
+}
+
+/// `GET /api/v1/me`: as on the private router (main.rs `me_answer`), for a door session.
+async fn api_me(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<crate::Who>) -> Json<serde_json::Value> {
+    Json(crate::me_answer(&st, &who, caller.session()))
 }
 
 fn asset(kind: &'static str, body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
-/// The door's own router: the member page, the hand-off and the member calls, nothing else.
-pub fn router(st: Shared) -> Router {
-    let calls = Router::new()
+/// The door's API calls, each written down for the test that checks grants.rs maps them all.
+fn door_calls() -> crate::Calls {
+    crate::Calls::new()
+        .route("/me", get(api_me))
+        .route("/signout", post(api_sign_out))
         .route("/list", get(crate::list))
         .route("/stat", get(crate::stat))
         .route("/file", get(crate::file))
         .route("/thumb", get(crate::thumb_file))
+        .route("/mkdir", post(crate::mkdir))
         .route("/upload", put(crate::upload).layer(DefaultBodyLimit::disable()))
-        .route_layer(middleware::from_fn_with_state(st.clone(), member));
+        .route("/apps/{app}/approval", get(apps::approval))
+}
+
+/// The door's own router: the member page, the hand-offs, the member calls and the apps,
+/// nothing else.
+pub fn router(st: Shared) -> Router {
+    let calls = door_calls().router.route_layer(middleware::from_fn_with_state(st.clone(), member));
+    let cors = tower_http::cors::CorsLayer::new()
+        .allow_origin(tower_http::cors::AllowOrigin::predicate(|origin, _| origin.to_str().is_ok_and(app_origin)))
+        .allow_methods([Method::GET, Method::POST, Method::PUT])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE])
+        .expose_headers([header::CONTENT_RANGE, header::ACCEPT_RANGES, header::CONTENT_LENGTH]);
+    let api = Router::new().route("/enter", post(enter_app)).merge(calls).layer(cors);
     let access = middleware::from_fn_with_state(st.access.clone(), crate::access::watch);
     Router::new()
         .route("/", get(|| async { asset("text/html; charset=utf-8", PAGE_HTML) }))
         .route("/door.js", get(|| async { asset("text/javascript; charset=utf-8", PAGE_JS) }))
         .route("/door.css", get(|| async { asset("text/css; charset=utf-8", PAGE_CSS) }))
+        .route("/door-wait.js", get(|| async { asset("text/javascript; charset=utf-8", WAIT_JS) }))
         .route("/enter", get(enter))
         .route("/me", get(me))
         .route("/signout", post(sign_out))
-        .nest("/api/v1", calls)
+        .route("/apps/{app}", any(apps::bare))
+        .route("/apps/{app}/", any(apps::proxy))
+        .route("/apps/{app}/{*rest}", any(apps::proxy))
+        .nest("/api/v1", api)
         .fallback(|| async { refuse(StatusCode::NOT_FOUND, "not found") })
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(access)

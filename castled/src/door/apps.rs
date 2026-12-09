@@ -1,0 +1,598 @@
+//! Apps behind the door: `https://<door>/apps/<app>/...` reaches a program on this computer
+//! (Money24, say, on 127.0.0.1:8025) as the person signed in at the door, and nobody else.
+//!
+//! The registry is a file an admin of the box writes by hand, never the cloud: CASTLE_APPS, or
+//! `apps.json` in the state folder.
+//!
+//! ```json
+//! { "money24": { "title": "Money24", "upstream": "http://127.0.0.1:8025", "sensitive": true } }
+//! ```
+//!
+//! An id is `[a-z0-9-]{1,32}`; an upstream is `http://` to a loopback address and a port, and
+//! nothing else (no name, no path), so the door never forwards off this computer. A bad entry
+//! is left out and said in `GET /door/apps`. The file is read again when it changes.
+//!
+//! What the door does with a call under `/apps/<app>/`:
+//! - it needs a door session (cookie or bearer) whose grants hold `app:<id>`: nobody has that
+//!   until an admin gives it;
+//! - a cookie session's call that is not GET or HEAD must carry an `Origin` that is the door's
+//!   own (an app cannot send the door's CSRF header);
+//! - for an app marked `sensitive`, the door session itself (the device) must have been
+//!   approved by an admin signed in at home: until then the visitor sees a page that waits,
+//!   and the admin sees "New device wants to open <app>: <person>, <device>, <address>" in the
+//!   Global log and the alert stream. An approval lasts as long as that session, and an admin
+//!   can end it any time (`POST /door/apps/decide`). So a ticket, all the cloud can make,
+//!   never opens a sensitive app by itself;
+//! - it forwards the call to the upstream with the **path unchanged** (the app is built to
+//!   live under `/apps/<id>/`), streaming the body both ways (server-sent events included),
+//!   after removing Castle's cookie, `Authorization`, the CSRF header, hop-by-hop headers
+//!   and every `X-Forwarded-*`, `Forwarded`, `X-Real-IP` and `X-Castle-*` the visitor sent,
+//!   then adding `X-Castle-Person` (their id on this box), `X-Castle-Person-Name` (their name,
+//!   percent-encoded past plain ASCII), `X-Forwarded-Host`, `X-Forwarded-Proto: https` and
+//!   `X-Forwarded-For` (the visitor);
+//! - a `Set-Cookie` from the app passes only with a `Path` under `/apps/<id>/` (one with none
+//!   is given that), never a `Domain`, and always `Secure` and `HttpOnly`; a cookie named like
+//!   the door's own, or `__Host-`, never passes;
+//! - the door's own security headers stay on the answer; the app's
+//!   `Content-Security-Policy` is kept when it sends one, else the door's applies.
+//!
+//! WebSocket upgrades are not carried: answering one needs hyper's upgrade type by name, and
+//! hyper is not one of castled's own dependencies (only axum's). An upgrade request is
+//! refused with 501 rather than passed on half-done.
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+
+use axum::{
+    Extension, Json,
+    body::Body,
+    extract::{ConnectInfo, Path as UrlPath, Request, State},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+
+use super::{COOKIE, CSRF_HEADER, Door, door_caller, refuse, visitor};
+use crate::{Caller, Shared, Who};
+
+pub const FILE: &str = "apps.json";
+const MAX_ID_CHARS: usize = 32;
+const MAX_TITLE_CHARS: usize = 60;
+/// Most devices waiting at once; the oldest goes first past it.
+const MAX_WAITING: usize = 200;
+/// The largest request body passed to an app.
+const MAX_APP_BODY: usize = 64 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Hop-by-hop headers (RFC 9110 section 7.6.1), never passed either way.
+const HOP_BY_HOP: [&str; 9] = ["connection", "keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"];
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct App {
+    pub id: String,
+    pub title: String,
+    /// `http://<loopback address>:<port>`, nothing after it.
+    pub upstream: String,
+    pub sensitive: bool,
+}
+
+#[derive(Deserialize)]
+struct Entry {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    upstream: String,
+    #[serde(default)]
+    sensitive: bool,
+}
+
+/// `[a-z0-9-]{1,32}`.
+pub fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_ID_CHARS && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// An upstream on this computer: `http://127.0.0.1:8025`, `http://[::1]:8025`. None for
+/// anything else: another address, a name, a path, user info, https.
+pub fn loopback_upstream(raw: &str) -> Option<String> {
+    let rest = raw.trim().strip_prefix("http://")?;
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let addr: SocketAddr = rest.parse().ok()?;
+    (addr.ip().is_loopback() && addr.port() != 0).then(|| format!("http://{addr}"))
+}
+
+/// The registry's apps, and what was wrong with the entries left out.
+pub fn parse(text: &str) -> (Vec<App>, Vec<String>) {
+    let mut problems = Vec::new();
+    let entries: serde_json::Map<String, serde_json::Value> = match serde_json::from_str(text) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => return (Vec::new(), vec!["the apps file is not a JSON object of apps".into()]),
+    };
+    let mut apps = Vec::new();
+    for (id, value) in entries {
+        if !valid_id(&id) {
+            problems.push(format!("{:?} is not an app id (a-z, 0-9 and -, at most 32)", id.chars().take(40).collect::<String>()));
+            continue;
+        }
+        let Ok(entry) = serde_json::from_value::<Entry>(value) else {
+            problems.push(format!("{id}: not an app entry"));
+            continue;
+        };
+        let Some(upstream) = loopback_upstream(&entry.upstream) else {
+            problems.push(format!("{id}: its upstream must be http:// to a loopback address and port, such as http://127.0.0.1:8025"));
+            continue;
+        };
+        let title: String = entry.title.chars().filter(|c| !c.is_control()).take(MAX_TITLE_CHARS).collect();
+        let title = if title.trim().is_empty() { id.clone() } else { title.trim().to_string() };
+        apps.push(App { id, title, upstream, sensitive: entry.sensitive });
+    }
+    (apps, problems)
+}
+
+/// The registry file, read again whenever it changes.
+pub struct Registry {
+    file: Option<PathBuf>,
+    cache: Mutex<Cached>,
+}
+
+#[derive(Default)]
+struct Cached {
+    stamp: Option<(SystemTime, u64)>,
+    apps: Vec<App>,
+    problems: Vec<String>,
+}
+
+impl Registry {
+    pub fn new(file: Option<PathBuf>) -> Self {
+        Self { file, cache: Mutex::new(Cached::default()) }
+    }
+
+    /// The apps, and what was wrong with the file.
+    pub fn read(&self) -> (Vec<App>, Vec<String>) {
+        let Some(file) = &self.file else { return (Vec::new(), Vec::new()) };
+        let stamp = std::fs::metadata(file).ok().map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));
+        let Ok(mut cache) = self.cache.lock() else { return (Vec::new(), Vec::new()) };
+        if cache.stamp != stamp || stamp.is_none() {
+            let (apps, problems) = match std::fs::read_to_string(file) {
+                Ok(text) => parse(&text),
+                Err(_) => (Vec::new(), Vec::new()),
+            };
+            *cache = Cached { stamp, apps, problems };
+        }
+        (cache.apps.clone(), cache.problems.clone())
+    }
+
+    pub fn list(&self) -> Vec<App> {
+        self.read().0
+    }
+
+    pub fn get(&self, id: &str) -> Option<App> {
+        self.list().into_iter().find(|a| a.id == id)
+    }
+}
+
+/// The client that talks to the apps: no proxy from the environment, no redirects followed
+/// (the browser gets them), no overall timeout (an app may stream for hours).
+pub fn client() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(CONNECT_TIMEOUT).build().unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------------------
+// Devices approved for a sensitive app
+// ---------------------------------------------------------------------------------------
+
+/// One door session an admin let open one sensitive app. Kept in door.json until the session
+/// ends.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Approved {
+    pub session: String,
+    pub app: String,
+    pub person: String,
+    pub device: String,
+    pub by: String,
+    pub at: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Waiting {
+    pub session: String,
+    pub app: String,
+    pub person: String,
+    pub name: String,
+    pub device: String,
+    pub address: String,
+    pub since: u64,
+}
+
+/// Devices waiting, and the ones an admin refused (for as long as the box runs).
+#[derive(Default)]
+pub struct Asks {
+    waiting: Vec<Waiting>,
+    refused: HashSet<(String, String)>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Device {
+    Approved,
+    Waiting,
+    Refused,
+}
+
+impl Door {
+    /// Whether the door session `session` may open the sensitive app `app` now.
+    pub fn device(&self, st: &crate::AppState, session: &str, app: &str) -> Device {
+        let approved = self.kept.lock().is_ok_and(|kept| kept.approved.iter().any(|a| a.session == session && a.app == app));
+        if approved && st.sessions.alive_id(session) {
+            return Device::Approved;
+        }
+        let refused = self.asks.lock().is_ok_and(|asks| asks.refused.contains(&(session.to_string(), app.to_string())));
+        if refused { Device::Refused } else { Device::Waiting }
+    }
+
+    /// Approvals of sessions that have ended are dropped.
+    fn prune_approved(&self, st: &crate::AppState) {
+        let Ok(mut kept) = self.kept.lock() else { return };
+        let before = kept.approved.len();
+        kept.approved.retain(|a| st.sessions.alive_id(&a.session));
+        if kept.approved.len() != before {
+            let _ = self.save(&kept);
+        }
+        if let Ok(mut asks) = self.asks.lock() {
+            asks.waiting.retain(|w| st.sessions.alive_id(&w.session));
+            asks.refused.retain(|(s, _)| st.sessions.alive_id(s));
+        }
+    }
+}
+
+/// Puts a device on the waiting list once, and tells the admins (the Global log and the
+/// alert stream, as for a join request).
+fn ask(st: &crate::AppState, door: &Door, session: &str, app: &App, who: &Who, from: &str) {
+    let device = st.sessions.get(session).map(|s| s.device).unwrap_or_default();
+    let name = st.people.get(&who.person).map(|p| p.name).unwrap_or_else(|| who.person.clone());
+    let Ok(mut asks) = door.asks.lock() else { return };
+    if asks.waiting.iter().any(|w| w.session == session && w.app == app.id) {
+        return;
+    }
+    if asks.waiting.len() >= MAX_WAITING {
+        asks.waiting.remove(0);
+    }
+    asks.waiting.push(Waiting {
+        session: session.to_string(),
+        app: app.id.clone(),
+        person: who.person.clone(),
+        name: name.clone(),
+        device: device.clone(),
+        address: from.to_string(),
+        since: super::now_secs(),
+    });
+    drop(asks);
+    st.global.note("door.app-device", &format!("New device wants to open {}: {name}, {device}, {from}", app.title));
+}
+
+/// An admin's answer for one door session and one app.
+pub fn decide(st: &crate::AppState, door: &Door, by: &str, session: &str, app: &str, approve: bool) -> Result<(), (StatusCode, String)> {
+    let found = door.apps.get(app).ok_or((StatusCode::NOT_FOUND, "no such app behind the door".to_string()))?;
+    let view = st.sessions.get(session).filter(|s| s.door).ok_or((StatusCode::NOT_FOUND, "that device is not signed in at the door".to_string()))?;
+    let key = (session.to_string(), app.to_string());
+    if let Ok(mut asks) = door.asks.lock() {
+        asks.waiting.retain(|w| !(w.session == session && w.app == app));
+        if approve {
+            asks.refused.remove(&key);
+        } else {
+            asks.refused.insert(key);
+        }
+    }
+    let mut kept = door.kept.lock().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "the door's list is busy".to_string()))?;
+    kept.approved.retain(|a| !(a.session == session && a.app == app));
+    if approve {
+        kept.approved.push(Approved { session: session.into(), app: app.into(), person: view.person.clone(), device: view.device.clone(), by: by.into(), at: super::now_secs() });
+    }
+    door.save(&kept).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    drop(kept);
+    if approve {
+        st.global.note("door.app-approved", &format!("{} on {} may open {} (approved by {by})", view.person, view.device, found.title));
+    } else {
+        st.global.note("door.app-refused", &format!("{} on {} may not open {} (by {by})", view.person, view.device, found.title));
+    }
+    Ok(())
+}
+
+/// `GET /door/apps`: the registry, who is granted each app, the devices waiting and the
+/// devices approved.
+pub fn status(st: &crate::AppState, door: &Door) -> serde_json::Value {
+    door.prune_approved(st);
+    let (apps, problems) = door.apps.read();
+    let people = st.people.list();
+    let listed: Vec<serde_json::Value> = apps
+        .iter()
+        .map(|app| {
+            let grant = format!("app:{}", app.id);
+            // Nobody has an app by default: only grants an admin set name one.
+            let granted: Vec<&str> = people.iter().filter(|p| st.grants.kept(&p.id).is_some_and(|g| g.has_app(&grant))).map(|p| p.id.as_str()).collect();
+            serde_json::json!({ "id": app.id, "title": app.title, "path": format!("/apps/{}/", app.id), "upstream": app.upstream, "sensitive": app.sensitive, "granted": granted })
+        })
+        .collect();
+    let waiting = door.asks.lock().map(|a| a.waiting.clone()).unwrap_or_default();
+    let approved = door.kept.lock().map(|k| k.approved.clone()).unwrap_or_default();
+    serde_json::json!({ "apps": listed, "waiting": waiting, "approved": approved, "problems": problems })
+}
+
+/// The apps `who` is granted, for `/me`: `[{ id, title, path, sensitive, approved, url }]`.
+/// `approved` is whether this session may open it now (a sensitive app: only a door session
+/// an admin approved). An admin at home sees every app.
+pub fn granted(st: &crate::AppState, who: &Who, session: &str) -> Vec<serde_json::Value> {
+    let Some(door) = &st.door else { return Vec::new() };
+    door.apps
+        .list()
+        .into_iter()
+        .filter(|app| (who.admin && !who.door) || who.grants.as_ref().is_some_and(|g| g.has_app(&format!("app:{}", app.id))))
+        .map(|app| {
+            let approved = !app.sensitive || (who.door && door.device(st, session, &app.id) == Device::Approved);
+            serde_json::json!({
+                "id": app.id,
+                "title": app.title,
+                "path": format!("/apps/{}/", app.id),
+                "sensitive": app.sensitive,
+                "approved": approved,
+                "url": format!("{}/{}/apps/{}/", door.config.cloud, door.config.name, app.id),
+            })
+        })
+        .collect()
+}
+
+/// `GET /api/v1/apps/<app>/approval` (door): whether this device may open the app yet; the
+/// waiting page asks this.
+pub async fn approval(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, UrlPath(app): UrlPath<String>) -> Response {
+    let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
+    let granted = who.grants.as_ref().is_some_and(|g| g.has_app(&format!("app:{app}")));
+    let Some(found) = door.apps.get(&app).filter(|_| granted) else { return refuse(StatusCode::NOT_FOUND, "not found") };
+    let state = if found.sensitive { door.device(&st, caller.session(), &app) } else { Device::Approved };
+    Json(serde_json::json!({ "app": app, "approved": state == Device::Approved, "refused": state == Device::Refused, "waiting": state == Device::Waiting })).into_response()
+}
+
+/// `/apps/<app>` without its slash: the same address with it.
+pub async fn bare(UrlPath(app): UrlPath<String>, req: Request) -> Response {
+    if !valid_id(&app) {
+        return refuse(StatusCode::NOT_FOUND, "not found");
+    }
+    let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+    match HeaderValue::from_str(&format!("/apps/{app}/{query}")) {
+        Ok(to) => (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, to)]).into_response(),
+        Err(_) => refuse(StatusCode::NOT_FOUND, "not found"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Pages the visitor may see instead of the app
+// ---------------------------------------------------------------------------------------
+
+fn page(status: StatusCode, title: &str, body: &str, app: Option<&str>) -> Response {
+    let script = if app.is_some() { "<script src=\"/door-wait.js\" defer></script>" } else { "" };
+    let data = app.map(|a| format!(" data-app=\"{}\"", super::page::escape(a))).unwrap_or_default();
+    let html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex, nofollow\"><meta name=\"referrer\" content=\"no-referrer\"><title>{} · Castle</title><link rel=\"stylesheet\" href=\"/door.css\">{script}</head><body{data}><section class=\"gone\"><h1>{}</h1>{body}</section></body></html>",
+        super::page::escape(title),
+        super::page::escape(title),
+    );
+    (status, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response()
+}
+
+/// Signed out: a link to sign in at c.dogs.red, which comes back to the same address. A link,
+/// not a redirect, so a browser that does not send the cookie can never loop.
+fn signed_out(door: &Door, app: &App, path_and_query: &str) -> Response {
+    let again = format!("{}/{}{}", door.config.cloud, door.config.name, path_and_query);
+    let body = format!("<p>Sign in to Castle to open {}.</p><p><a class=\"btn primary\" href=\"{}\">Sign in</a></p>", super::page::escape(&app.title), super::page::escape(&again));
+    page(StatusCode::UNAUTHORIZED, "Sign in", &body, None)
+}
+
+fn wants_page(method: &Method) -> bool {
+    method == Method::GET || method == Method::HEAD
+}
+
+/// Whether a request asks to switch protocols (a WebSocket).
+fn is_upgrade(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::UPGRADE)
+        || headers.get_all(header::CONNECTION).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+}
+
+/// Every call under `/apps/<app>/`, after the door's guard.
+pub async fn proxy(State(st): State<Shared>, peer: Option<Extension<ConnectInfo<SocketAddr>>>, req: Request) -> Response {
+    let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
+    let id = req.uri().path().strip_prefix("/apps/").and_then(|r| r.split('/').next()).unwrap_or("").to_string();
+    let Some(app) = door.apps.get(&id).filter(|_| valid_id(&id)) else { return refuse(StatusCode::NOT_FOUND, "not found") };
+    let from = visitor(peer.map(|Extension(ConnectInfo(p))| p), req.headers());
+    let get = wants_page(req.method());
+    let Some((caller, who, by_cookie)) = door_caller(&st, req.headers()) else {
+        let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
+        return if get { signed_out(&door, &app, &pq) } else { refuse(StatusCode::UNAUTHORIZED, crate::SIGNED_OUT) };
+    };
+    if !who.grants.as_ref().is_some_and(|g| g.has_app(&format!("app:{}", app.id))) {
+        let body = format!("<p>The Owner has not opened {} for you.</p>", super::page::escape(&app.title));
+        return if get { page(StatusCode::FORBIDDEN, "Not opened for you", &body, None) } else { refuse(StatusCode::FORBIDDEN, crate::NOT_GRANTED) };
+    }
+    if by_cookie && !get {
+        let origin = req.headers().get(header::ORIGIN).and_then(|o| o.to_str().ok());
+        if origin != Some(door.config.origin.as_str()) {
+            return refuse(StatusCode::FORBIDDEN, "refused");
+        }
+    }
+    if is_upgrade(req.headers()) {
+        return refuse(StatusCode::NOT_IMPLEMENTED, "the door does not carry WebSockets");
+    }
+    if app.sensitive {
+        match door.device(&st, caller.session(), &app.id) {
+            Device::Approved => {}
+            Device::Refused => {
+                let body = format!("<p>An admin did not let this device open {}.</p>", super::page::escape(&app.title));
+                return if get { page(StatusCode::FORBIDDEN, "Not approved", &body, None) } else { refuse(StatusCode::FORBIDDEN, "this device was not approved") };
+            }
+            Device::Waiting => {
+                ask(&st, &door, caller.session(), &app, &who, &from);
+                let body = format!(
+                    "<p id=\"wait-text\">This device needs an admin's approval to open {}. An admin of this castle has been asked; this page opens it as soon as they say yes.</p>",
+                    super::page::escape(&app.title)
+                );
+                return if get { page(StatusCode::FORBIDDEN, "Waiting for approval", &body, Some(&app.id)) } else { refuse(StatusCode::FORBIDDEN, "this device is waiting for an admin's approval") };
+            }
+        }
+    }
+    if let Some(note) = req.extensions().get::<crate::access::Note>() {
+        let device = st.sessions.get(caller.session()).map(|s| s.device).unwrap_or_default();
+        note.set("door", caller.session(), &device, &who.person, true);
+    }
+    let name = st.people.get(&who.person).map(|p| p.name).unwrap_or_default();
+    forward(&door, &app, &who.person, &name, &from, req).await
+}
+
+/// Passes the call on to the app with the path unchanged, and its answer back, streamed.
+async fn forward(door: &Door, app: &App, person: &str, name: &str, from: &str, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let pq = parts.uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    let url = format!("{}{pq}", app.upstream);
+    let has_body = parts.headers.contains_key(header::TRANSFER_ENCODING) || parts.headers.get(header::CONTENT_LENGTH).is_some_and(|v| v.as_bytes() != b"0");
+    let mut out = door.upstream.request(parts.method.clone(), url).headers(to_app(&parts.headers, door.config.host(), person, name, from));
+    if has_body {
+        let mut seen = 0usize;
+        let stream = body.into_data_stream().map(move |chunk| {
+            let chunk = chunk.map_err(std::io::Error::other)?;
+            seen += chunk.len();
+            if seen > MAX_APP_BODY { Err(std::io::Error::other("the request is too large for the app")) } else { Ok(chunk) }
+        });
+        out = out.body(reqwest::Body::wrap_stream(stream));
+    }
+    let res = match out.send().await {
+        Ok(res) => res,
+        Err(_) => return refuse(StatusCode::BAD_GATEWAY, &format!("{} is not answering on this box", app.title)),
+    };
+    let status = res.status();
+    let headers = from_app(res.headers(), &app.id);
+    let mut answer = Response::new(Body::from_stream(res.bytes_stream()));
+    *answer.status_mut() = status;
+    *answer.headers_mut() = headers;
+    answer
+}
+
+/// Header names the `Connection` header lists, to be dropped with it.
+fn connection_listed(headers: &HeaderMap) -> Vec<String> {
+    headers.get_all(header::CONNECTION).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect()
+}
+
+/// The request headers the app gets: the visitor's own minus everything of Castle's, the
+/// hop-by-hop ones and every forwarding header they sent; then who they are, from the door.
+pub fn to_app(given: &HeaderMap, door_host: &str, person: &str, name: &str, from: &str) -> HeaderMap {
+    let listed = connection_listed(given);
+    let mut out = HeaderMap::new();
+    for (key, value) in given {
+        let n = key.as_str();
+        let dropped = HOP_BY_HOP.contains(&n)
+            || listed.iter().any(|l| l == n)
+            || n == "host"
+            || n == "authorization"
+            || n == "cookie"
+            || n == CSRF_HEADER
+            || n == "forwarded"
+            || n == "x-real-ip"
+            || n.starts_with("x-forwarded-")
+            || n.starts_with("x-castle-");
+        if !dropped {
+            out.append(key.clone(), value.clone());
+        }
+    }
+    let cookies: Vec<&str> = given
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && c.split('=').next().is_some_and(|n| n.trim() != COOKIE))
+        .collect();
+    if let Ok(v) = HeaderValue::from_str(&cookies.join("; ")) {
+        if !cookies.is_empty() {
+            out.insert(header::COOKIE, v);
+        }
+    }
+    let mut add = |key: &'static str, value: &str| {
+        if let Ok(v) = HeaderValue::from_str(value) {
+            out.insert(HeaderName::from_static(key), v);
+        }
+    };
+    add("x-castle-person", person);
+    add("x-castle-person-name", &header_text(name));
+    add("x-forwarded-host", door_host);
+    add("x-forwarded-proto", "https");
+    if from.parse::<std::net::IpAddr>().is_ok() {
+        add("x-forwarded-for", from);
+    }
+    out
+}
+
+/// Text a header can carry: plain printable ASCII as it is, anything else percent-encoded.
+fn header_text(text: &str) -> String {
+    let mut out = String::new();
+    for b in text.bytes() {
+        if (0x20..0x7f).contains(&b) && b != b'%' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The answer headers the visitor gets: the app's, minus hop-by-hop ones, with its cookies
+/// kept to its own path (`cookie_for`).
+pub fn from_app(given: &HeaderMap, app: &str) -> HeaderMap {
+    let listed = connection_listed(given);
+    let mut out = HeaderMap::new();
+    for (key, value) in given {
+        let n = key.as_str();
+        if HOP_BY_HOP.contains(&n) || listed.iter().any(|l| l == n) {
+            continue;
+        }
+        if key == header::SET_COOKIE {
+            if let Some(v) = value.to_str().ok().and_then(|v| cookie_for(v, app)).and_then(|v| HeaderValue::from_str(&v).ok()) {
+                out.append(key.clone(), v);
+            }
+            continue;
+        }
+        out.append(key.clone(), value.clone());
+    }
+    out
+}
+
+/// An app's `Set-Cookie`, as the door lets it through: a `Path` under `/apps/<app>/` (given
+/// that when it has none), no `Domain`, `Secure` and `HttpOnly` always. None: it does not pass
+/// (a path elsewhere, the door's own cookie name, a `__Host-` name).
+pub fn cookie_for(raw: &str, app: &str) -> Option<String> {
+    let mut parts = raw.split(';');
+    let pair = parts.next()?.trim();
+    let name = pair.split('=').next()?.trim();
+    if name.is_empty() || !pair.contains('=') || name == COOKIE || name.to_ascii_lowercase().starts_with("__host-") {
+        return None;
+    }
+    let base = format!("/apps/{app}");
+    let mut path = None;
+    let mut rest = Vec::new();
+    for attr in parts.map(str::trim).filter(|a| !a.is_empty()) {
+        let key = attr.split('=').next().unwrap_or("").trim().to_ascii_lowercase();
+        match key.as_str() {
+            "path" => path = Some(attr.split_once('=').map(|(_, v)| v.trim().to_string()).unwrap_or_default()),
+            "domain" | "secure" | "httponly" => {}
+            _ => rest.push(attr.to_string()),
+        }
+    }
+    let path = path.filter(|p| !p.is_empty()).unwrap_or_else(|| format!("{base}/"));
+    let under = path == base || path.strip_prefix(&base).is_some_and(|r| r.starts_with('/'));
+    if !under || path.contains("..") || path.chars().any(|c| c.is_control() || c == ';') {
+        return None;
+    }
+    let mut out = format!("{pair}; Path={path}");
+    for attr in rest {
+        out.push_str("; ");
+        out.push_str(&attr);
+    }
+    out.push_str("; Secure; HttpOnly");
+    Some(out)
+}

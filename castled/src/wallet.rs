@@ -1699,8 +1699,8 @@ async fn overview(State(st): State<Shared>, Extension(who): Extension<Who>) -> A
 }
 
 /// The wallet's routes, all behind the token check (main.rs merges them into the protected ones).
-pub fn routes() -> Router<Shared> {
-    Router::new()
+pub fn routes() -> crate::Calls {
+    crate::Calls::new()
         .route("/wallet", get(overview))
         .route("/wallet/items", get(items))
         .route("/wallet/item", get(item))

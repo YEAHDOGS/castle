@@ -36,6 +36,7 @@ mod downloads;
 mod drives;
 mod fscrypt;
 mod global;
+mod grants;
 mod home;
 mod homes;
 mod host;
@@ -250,6 +251,8 @@ struct AppState {
     stop: tokio::sync::Notify,
     /// The public door (door.rs), when the box was started with CASTLE_DOOR_NAME.
     door: Option<Arc<door::Door>>,
+    /// What each person may reach (grants.rs).
+    grants: grants::Store,
 }
 
 type Shared = Arc<AppState>;
@@ -470,7 +473,10 @@ fn stat_node(st: &AppState, id: &str) -> ApiResult<Node> {
 /// Children of one folder. Hidden names (the daemon's own folder included) and symlinks
 /// are skipped, never listed.
 fn list_dir(st: &AppState, who: &Who, id: &str) -> ApiResult<Vec<Node>> {
-    let dir = resolve_for(st, who, id)?;
+    if !may_list(who, id) {
+        return Err(ApiError(StatusCode::FORBIDDEN, not_open_reason(id).into()));
+    }
+    let dir = resolve(&st.root, id)?;
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -505,7 +511,7 @@ fn walk(st: &AppState, who: &Who, id: &str, out: &mut Vec<Node>) -> ApiResult<()
         let is_folder = node.kind == "folder";
         let child = node.id.clone();
         out.push(node);
-        if is_folder && may_open(who, &child) {
+        if is_folder && may_list(who, &child) {
             walk(st, who, &child, out)?;
         }
     }
@@ -694,7 +700,7 @@ async fn find_text(State(st): State<Shared>, Extension(who): Extension<Who>, Que
     if words.is_empty() {
         return Err(ApiError::bad("give a word of two letters or more"));
     }
-    if !may_open(&who, &q.path) {
+    if !may_list(&who, &q.path) {
         return Err(ApiError(StatusCode::FORBIDDEN, not_open_reason(&q.path).into()));
     }
     let answer = tokio::task::spawn_blocking(move || -> ApiResult<inside::Answer> {
@@ -4391,6 +4397,13 @@ struct Who {
     /// Why their private space stays shut for this call, on a box that keeps it under the
     /// kernel's file encryption and could not open that (fscrypt.rs). None everywhere else.
     shut: Option<String>,
+    /// What binds them (grants.rs): None only for an admin at home.
+    grants: Option<grants::Grants>,
+    /// This call came on a door session (door.rs): no admin powers, no Master, and "write"
+    /// in the grants is add only.
+    door: bool,
+    /// What this call does with the vault paths it touches, as grants.rs maps the call.
+    mode: grants::Mode,
 }
 
 const LOCKED: &str = "your private space is locked: sign in on this device with your name and password to open it";
@@ -4428,6 +4441,8 @@ const SHARED_DIR: &str = "Shared";
 /// Shared spaces with chosen members: `Spaces/<id>/` opens for its members alone.
 const SPACES_DIR: &str = "Spaces";
 const NOT_YOURS: &str = "that is someone else's private space";
+/// Said when the box's rules would open something and the person's grants do not.
+const NOT_GRANTED: &str = "the Owner has not opened that for you";
 const ADMINS_ONLY: &str = "only an admin can do that";
 /// Said for anything in the box's administrative storage while Master is off.
 const MASTER_OFF: &str = "Master is off: this is the box's administrative storage. Turn Master on for this device first (the Owner, or someone the Owner allowed).";
@@ -4438,6 +4453,11 @@ const MASTER_OFF: &str = "Master is off: this is the box's administrative storag
 /// (master.rs), for the Owner like anyone else. The vault's top and the People folder itself
 /// may be listed by anyone; what is listed is filtered (`may_see`).
 fn may_open(who: &Who, id: &str) -> bool {
+    rules_open(who, id) && granted(who, id, who.mode)
+}
+
+/// The box's own rules for opening `id`, before any grant (see `may_open`).
+fn rules_open(who: &Who, id: &str) -> bool {
     let mut parts = id.split('/');
     match (parts.next().unwrap_or(""), parts.next()) {
         ("", _) => true,
@@ -4454,11 +4474,31 @@ fn may_open(who: &Who, id: &str) -> bool {
 /// and Spaces show. In People a person sees their own folder; with Master on the others'
 /// folders are listed too (and still refuse to open).
 fn may_see(who: &Who, id: &str) -> bool {
-    match id.split_once('/') {
+    let by_rules = match id.split_once('/') {
         None => who.master || id == PEOPLE_DIR || id == SHARED_DIR || id == SPACES_DIR,
         Some((PEOPLE_DIR, rest)) if !rest.contains('/') => who.master || rest.eq_ignore_ascii_case(&who.person),
-        _ => may_open(who, id),
-    }
+        _ => rules_open(who, id),
+    };
+    by_rules && grant_shows(who, id)
+}
+
+/// Whether the grants (grants.rs) let `who` do `mode` to `id`. No grants: an admin at home.
+fn granted(who: &Who, id: &str, mode: grants::Mode) -> bool {
+    who.grants.as_ref().is_none_or(|g| grants::allows(g, &who.person, id, mode, who.door))
+}
+
+/// Whether the grants show `id` in a listing: it opens, or it is on the way to a folder
+/// that does. Through the door the People and Spaces folders show only on such a way.
+fn grant_shows(who: &Who, id: &str) -> bool {
+    let Some(g) = &who.grants else { return true };
+    let container = id == PEOPLE_DIR || id == SPACES_DIR;
+    grants::on_the_way(g, &who.person, id) || (!(who.door && container) && grants::allows(g, &who.person, id, grants::Mode::Read, who.door))
+}
+
+/// Whether `who` may list the folder `id`: they may open it, or it is on the way to a folder
+/// their grants open (and then the listing shows only that way, through `may_see`).
+fn may_list(who: &Who, id: &str) -> bool {
+    rules_open(who, id) && (granted(who, id, grants::Mode::Read) || who.grants.as_ref().is_some_and(|g| grants::on_the_way(g, &who.person, id)))
 }
 
 /// A vault item's path, if `who` may open it.
@@ -4473,6 +4513,7 @@ fn resolve_for(st: &AppState, who: &Who, id: &str) -> ApiResult<PathBuf> {
 /// storage with Master off.
 fn not_open_reason(id: &str) -> &'static str {
     match id.split('/').next() {
+        Some(SHARED_DIR) => NOT_GRANTED,
         Some(PEOPLE_DIR) | Some(SPACES_DIR) => NOT_YOURS,
         _ => MASTER_OFF,
     }
@@ -4491,31 +4532,11 @@ fn is_master_call(path: &str) -> bool {
     MASTER_CALLS.contains(&path) || path == "/bucket" || path.starts_with("/bucket/")
 }
 
-/// Calls a member may make: their own files, their account, their downloads and copies,
-/// their calendar.
-/// Everything else (this computer's drives, the bucket, Security, settings, the other
-/// sections) is an admin's.
-const MEMBER_CALLS: [&str; 51] = [
-    "/list", "/tree", "/find/text", "/stat", "/stats", "/file", "/thumb", "/play", "/mkdir", "/rename", "/move", "/star", "/rules", "/copy",
-    "/jobs", "/jobs/stop", "/trash", "/restore", "/delete", "/upload", "/download", "/convert", "/link/down", "/link/up",
-    // Their own uploads and downloads, and whether the owner sees them (transfers.rs).
-    "/transfers", "/transfers/private",
-    "/session", "/session/end", "/people", "/people/password", "/people/rename", "/hello",
-    // Turning Master on or off for this device: the box checks that the person may (master.rs).
-    "/master",
-    // Their own home of links (home.rs): what is in it, and the links they pin there.
-    "/home", "/home/pin",
-    "/spaces", "/spaces/add", "/spaces/members", "/spaces/remove", "/share", "/shares", "/share/end",
-    // A member's calendar is their own: the box picks it from who is signed in (calendar_person).
-    "/calendar", "/calendar/events", "/calendar/upcoming", "/calendar/save", "/calendar/delete", "/calendar/skip",
-    "/calendar/import", "/calendar/export",
-    // The MCP door: its tools go through the calls above, checked again one by one (mcp.rs).
-    "/mcp",
-];
-
+/// Calls someone who is not an admin may be granted (grants.rs `need_of`): their own files,
+/// their account, their downloads and copies, their calendar and wallet. Everything else (this
+/// computer's drives, the bucket, Security, settings, the other sections) is an admin's.
 fn member_may_call(path: &str) -> bool {
-    // A member's own wallet is theirs to use (wallet.rs lists its calls).
-    MEMBER_CALLS.contains(&path) || wallet::CALLS.contains(&path)
+    matches!(grants::need_of(path), Some(grants::Need::Anyone | grants::Need::Section(_) | grants::Need::Storage(_)))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -4706,7 +4727,9 @@ async fn share_open(State(st): State<Shared>, UrlPath(token): UrlPath<String>, h
     let person = st.people.get(&maker).ok_or_else(ApiError::not_found)?;
     // A link into administrative storage was made with Master on; it keeps working only
     // while its maker may still have Master, whichever device they are on now.
-    let who = Who { admin: person.is_admin(), sealed: person.sealed, first: false, space: None, spaces: st.spaces.of(&maker).into_iter().map(|s| s.id).collect(), master: person.master, shut: None, person: person.id };
+    // Their grants bind the link as they bind them: one taken back closes it too.
+    let grants = (!person.is_admin()).then(|| st.grants.of(&person.id, door_member(&st, &person.id)));
+    let who = Who { admin: person.is_admin(), sealed: person.sealed, first: false, space: None, spaces: st.spaces.of(&maker).into_iter().map(|s| s.id).collect(), master: person.master, shut: None, person: person.id, grants, door: false, mode: grants::Mode::Read };
     if !may_open(&who, &id) || in_sealed_space(&who, &id) {
         return Err(ApiError::not_found());
     }
@@ -5042,6 +5065,57 @@ async fn session_get(State(st): State<Shared>, Extension(caller): Extension<Call
     }
 }
 
+/// `GET /me`: who is signed in on this device and what they may reach, so the app leaves out
+/// what is not granted. The door answers the same at its own `/api/v1/me` (door.rs).
+async fn me(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>) -> Json<serde_json::Value> {
+    Json(me_answer(&st, &who, caller.session()))
+}
+
+/// `{ person: { id, name }, admin, door, grants, apps, castle }`. `grants` is null for an
+/// admin at home (nothing binds them); `apps` lists the apps behind the door this person is
+/// granted (door/apps.rs).
+fn me_answer(st: &AppState, who: &Who, session: &str) -> serde_json::Value {
+    let name = st.people.get(&who.person).map(|p| p.name).unwrap_or_default();
+    serde_json::json!({
+        "person": { "id": who.person, "name": name },
+        "admin": who.admin,
+        "door": who.door,
+        "grants": who.grants,
+        "apps": door::apps::granted(st, who, session),
+        "castle": st.door.as_ref().map(|d| d.config.name.clone()),
+    })
+}
+
+/// `GET /people/<id>/grants`: what binds a person (the door's default when they came in
+/// through it and nothing was set, else the home default), and whether it was set.
+async fn grants_get(State(st): State<Shared>, Extension(who): Extension<Who>, UrlPath(id): UrlPath<String>) -> ApiResult<Json<serde_json::Value>> {
+    if !who.admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
+    }
+    let person = st.people.get(&id).ok_or_else(ApiError::not_found)?;
+    let door = door_member(&st, &person.id);
+    Ok(Json(serde_json::json!({
+        "person": person.id,
+        "admin": person.is_admin(),
+        "door": door,
+        "set": st.grants.kept(&person.id).is_some(),
+        "grants": st.grants.of(&person.id, door),
+    })))
+}
+
+/// `PUT /people/<id>/grants`: sets what a person may reach. Nothing is signed out: it binds
+/// them from their next call on. For an admin it binds their door sessions only.
+async fn grants_put(State(st): State<Shared>, Extension(who): Extension<Who>, UrlPath(id): UrlPath<String>, Json(b): Json<grants::Grants>) -> ApiResult<Json<serde_json::Value>> {
+    if !who.admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
+    }
+    let person = st.people.get(&id).ok_or_else(ApiError::not_found)?;
+    let grants = b.cleaned().map_err(|e| ApiError::bad(&e))?;
+    st.grants.set(&person.id, grants.clone()).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    st.global.note("people.grants", &format!("what {} may reach was changed by {}", person.id, who.person));
+    Ok(Json(serde_json::json!({ "person": person.id, "set": true, "grants": grants })))
+}
+
 /// Signs the asking device out. Its session opens nothing from now on, and neither do the
 /// play links it asked for. The browser is told to drop what it kept from the box.
 async fn session_end(State(st): State<Shared>, Extension(caller): Extension<Caller>) -> ApiResult<Response> {
@@ -5336,6 +5410,9 @@ fn recorded_for(path: &str, admin: bool, query: Option<&str>, body: &[u8]) -> St
         clones::recorded_input(body)
     } else if path == "/docked/tasks/save" {
         docked::tasks::recorded(body)
+    } else if path == "/door/page" {
+        // The castle's page, cover picture and all, is the Owner's to keep, not the record's.
+        String::new()
     } else if admin {
         recorded_detail(query, body)
     } else {
@@ -5349,9 +5426,9 @@ fn recorded_for(path: &str, admin: bool, query: Option<&str>, body: &[u8]) -> St
 /// is the switch that session turned on. Either way the person must be one who may have it,
 /// read from the people file now, so a grant taken back closes it on the very next call.
 fn who_of(st: &AppState, caller: &Caller, space: Option<space::Key>, asked: bool) -> Option<Who> {
-    let id = match caller {
-        Caller::Owner => people::OWNER.to_string(),
-        Caller::Session(session) => st.sessions.get(session)?.person,
+    let (id, door) = match caller {
+        Caller::Owner => (people::OWNER.to_string(), false),
+        Caller::Session(session) => st.sessions.get(session).map(|s| (s.person, s.door))?,
     };
     let person = st.people.get(&id)?;
     let spaces = st.spaces.of(&person.id).into_iter().map(|s| s.id).collect();
@@ -5366,7 +5443,48 @@ fn who_of(st: &AppState, caller: &Caller, space: Option<space::Key>, asked: bool
         (Caller::Session(session), Some(key)) => st.fscrypt.hold(&person.id, key, || st.sessions.alive_id(session)).err(),
         _ => None,
     };
-    Some(Who { admin: person.is_admin(), sealed: person.sealed, first: person.first_password, space, spaces, master, shut, person: person.id })
+    // A door session never has an admin's powers or Master, whoever it is (door.rs), and is
+    // bound by grants like anyone who is not an admin at home.
+    let admin = person.is_admin() && !door;
+    let master = master && !door;
+    let grants = (!admin).then(|| st.grants.of(&person.id, door || door_member(st, &person.id)));
+    Some(Who { admin, sealed: person.sealed, first: person.first_password, space, spaces, master, shut, person: person.id, grants, door, mode: grants::Mode::Read })
+}
+
+/// Whether the public door let this person in (door.json): their grants then default to the
+/// door's.
+fn door_member(st: &AppState, person: &str) -> bool {
+    st.door.as_ref().is_some_and(|d| d.lets_in(person))
+}
+
+/// Whether `who` may make a call that needs `need` (grants.rs `need_of`), and, for a storage
+/// call, sets the mode its vault paths are checked in. Administrative storage needs Master on
+/// whoever asks; anything else is an admin's, or granted.
+fn needs_met(who: &mut Who, need: Option<grants::Need>) -> ApiResult<()> {
+    use grants::Need;
+    let granted_app = |who: &Who, app: &str| who.admin || who.grants.as_ref().is_some_and(|g| g.has_app(app));
+    let ok = match need {
+        Some(Need::Master) => {
+            if !who.master {
+                return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
+            }
+            granted_app(who, grants::STORAGE)
+        }
+        Some(Need::Anyone) => true,
+        Some(Need::Section(app)) => granted_app(who, app),
+        Some(Need::Storage(mode)) => {
+            who.mode = mode;
+            granted_app(who, grants::STORAGE)
+        }
+        Some(Need::Admin) | None => who.admin,
+    };
+    if ok {
+        Ok(())
+    } else if who.admin || who.grants.is_none() || matches!(need, Some(Need::Admin) | None) {
+        Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()))
+    } else {
+        Err(ApiError(StatusCode::FORBIDDEN, NOT_GRANTED.into()))
+    }
 }
 
 /// What the box says to a device whose session has ended, or that never had one.
@@ -5426,22 +5544,22 @@ async fn checked_call(st: Shared, mut req: Request, next: Next) -> Response {
         return ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()).into_response();
     };
     let asked = req.headers().get(master::HEADER).and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("on"));
-    let Some(who) = who_of(&st, &caller, space_key, asked) else {
+    let Some(mut who) = who_of(&st, &caller, space_key, asked) else {
         // The account behind the session is gone.
         return ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()).into_response();
     };
+    // A session started at the public door opens the door's router alone (door.rs).
+    if who.door {
+        st.security.note_denied(&path);
+        return ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()).into_response();
+    }
     if let Some(note) = req.extensions().get::<access::Note>() {
         let device = st.sessions.get(caller.session()).map(|s| s.device).unwrap_or_default();
         note.set(if matches!(caller, Caller::Owner) { "token" } else { "session" }, caller.session(), &device, &who.person, !who.admin);
     }
-    // Administrative storage: Master on, whoever asks. Everything else: an admin, or a call
-    // a member may make.
-    if is_master_call(&path) {
-        if !who.master {
-            return ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()).into_response();
-        }
-    } else if !who.admin && !member_may_call(&path) {
-        return ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()).into_response();
+    // One map says what each call needs (grants.rs); a call it does not know is an admin's.
+    if let Err(refused) = needs_met(&mut who, grants::need_of(&path)) {
+        return refused.into_response();
     }
     let by = if who.person == people::OWNER { String::new() } else { format!(" by={}", who.person) };
     let admin = who.admin;
@@ -5703,8 +5821,39 @@ fn config(args: impl Iterator<Item = String>) -> Config {
     cfg
 }
 
-fn router(state: Shared, web: Option<PathBuf>) -> Router {
-    let calls = Router::new()
+/// Every call of the private router, with its path written down, so a test can walk them all
+/// and find any that grants.rs does not map.
+pub(crate) struct Calls {
+    router: Router<Shared>,
+    paths: Vec<&'static str>,
+}
+
+impl Calls {
+    pub(crate) fn new() -> Self {
+        Self { router: Router::new(), paths: Vec::new() }
+    }
+
+    pub(crate) fn route(mut self, path: &'static str, method: axum::routing::MethodRouter<Shared>) -> Self {
+        self.paths.push(path);
+        self.router = self.router.route(path, method);
+        self
+    }
+
+    pub(crate) fn merge(mut self, other: Calls) -> Self {
+        self.paths.extend(other.paths);
+        self.router = self.router.merge(other.router);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paths(&self) -> &[&'static str] {
+        &self.paths
+    }
+}
+
+/// The private router's calls (under /api/v1), before the sign-in check.
+fn calls(state: &Shared) -> Calls {
+    Calls::new()
         .route("/list", get(list))
         .route("/tree", get(tree))
         .route("/find/text", get(find_text))
@@ -5901,6 +6050,12 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/door/invites", post(door::invite))
         .route("/door/invites/revoke", post(door::revoke))
         .route("/door/decide", post(door::decide))
+        .route("/door/page", get(door::page_get).put(door::page_put).layer(DefaultBodyLimit::max(door::page::MAX_REQUEST)))
+        .route("/door/link", post(door::link))
+        .route("/door/apps", get(door::apps_status))
+        .route("/door/apps/decide", post(door::apps_decide))
+        .route("/people/{id}/grants", get(grants_get).put(grants_put))
+        .route("/me", get(me))
         .route("/people/password", post(people_password))
         .route("/people/rename", post(people_rename))
         .route("/people/remove", post(people_remove))
@@ -5976,7 +6131,11 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         // for this one route only.
         .route("/upload", put(upload).layer(DefaultBodyLimit::disable()))
         .route("/host/upload", put(host_upload).layer(DefaultBodyLimit::disable()))
-        .route("/bucket/upload", put(bucket_upload).layer(DefaultBodyLimit::disable()));
+        .route("/bucket/upload", put(bucket_upload).layer(DefaultBodyLimit::disable()))
+}
+
+fn router(state: Shared, web: Option<PathBuf>) -> Router {
+    let calls = calls(&state).router;
     // The MCP door (mcp.rs) answers each tool with one of the calls above, through the same
     // sign-in check, so an AI holds exactly the rights of the person who signed it in.
     let tools = calls.clone().route_layer(middleware::from_fn_with_state(state.clone(), require_token)).with_state(state.clone());
@@ -6222,6 +6381,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         missing_place,
         stop: tokio::sync::Notify::new(),
         door: door_config.map(|config| Arc::new(door::Door::open(config, &root.join(META_DIR)))),
+        grants: grants::Store::open(root.join(META_DIR).join("grants.json")),
     });
     state.access.spawn_writer();
 
@@ -6641,8 +6801,8 @@ mod tests {
     #[test]
     fn a_private_space_opens_for_its_person_alone_an_admin_included() {
         // The Owner with Master on: administrative storage opens, people's spaces still do not.
-        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: vec![], master: true, shut: None };
-        let mom = Who { person: "mom".into(), admin: false, sealed: true, space: None, first: false, spaces: vec!["mom-and-me".into()], master: false, shut: None };
+        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: vec![], master: true, shut: None, grants: None, door: false, mode: grants::Mode::Read };
+        let mom = Who { person: "mom".into(), admin: false, sealed: true, space: None, first: false, spaces: vec!["mom-and-me".into()], master: false, shut: None, grants: Some(grants::Grants::home_default()), door: false, mode: grants::Mode::Read };
         // A shared space opens for its members alone; an admin who is not one is refused.
         assert!(may_open(&mom, "Spaces/mom-and-me/beach.jpg"));
         assert!(!may_open(&owner, "Spaces/mom-and-me/beach.jpg"));

@@ -1,0 +1,546 @@
+//! Grants: what each person may reach, kept on the box (`.castle/grants.json`).
+//!
+//! ```json
+//! { "storage": { "shared": "none|read|write", "home": "none|read|write",
+//!                "folders": [ { "path": "Shared/Photos", "mode": "read|write" } ] },
+//!   "apps": [ "storage", "calendar", "app:money24" ] }
+//! ```
+//!
+//! Who they bind: every person who is not an admin, on both routers, and every door session
+//! whoever it is (door.rs), the Owner's included. An admin signed in at home has no grants:
+//! they are the ones who give them.
+//!
+//! Enforcement is central and deny-by-default. `need_of` is the one map from every call to
+//! what it needs; a call it does not know is refused to everyone but an admin at home, and a
+//! test walks both routers and fails when a call has no entry here. The routers ask it in
+//! one place each (main.rs `checked_call`, door.rs `member`); the storage calls then check
+//! every vault path they touch against the grant, through main.rs `may_open` / `may_see`,
+//! with the mode the call was mapped to here.
+//!
+//! Grants only ever narrow. They are checked on top of the box's own rules (a private space
+//! opens for its person alone, administrative storage only with Master on, a shared space for
+//! its members), never instead of them: a folder grant cannot open what those rules keep shut.
+//!
+//! **What "write" allows.** At home (the private router), "write" is everything a person may
+//! do with files: add, rename, move, copy, trash, restore and delete. Through the public door
+//! "write" means **add only**: upload a new file and make a new folder. An upload never
+//! replaces a file (a name already taken gets a free one, main.rs `free_name`). Renaming,
+//! moving, trashing, deleting and making share links are never done through the door,
+//! whatever the grant says: those stay at-home powers.
+//!
+//! Defaults, for a person with nothing kept here:
+//! - through the door (a door session, or a person the door let in): Shared write, home none,
+//!   no folders, apps `["storage"]`, which is what the door gave before grants existed;
+//! - at home (a member an admin added): what a member could do before grants existed: Shared
+//!   and their own space write, and the sections a member has (storage, calendar, wallet,
+//!   transfers, home).
+//!
+//! A change takes effect on the person's next call: nothing is cached, and no session ends.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+
+/// How far a grant opens a place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    #[default]
+    None,
+    Read,
+    Write,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Folder {
+    /// A vault path as Castle shows it: `Shared/Photos`, `People/sam/Recipes`, `Spaces/trip`.
+    pub path: String,
+    pub mode: Level,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub struct StorageGrant {
+    #[serde(default)]
+    pub shared: Level,
+    #[serde(default)]
+    pub home: Level,
+    #[serde(default)]
+    pub folders: Vec<Folder>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub struct Grants {
+    #[serde(default)]
+    pub storage: StorageGrant,
+    /// Section ids as app/src/lib/sections.js names them, and `app:<id>` for an app behind
+    /// the door (door/apps.rs).
+    #[serde(default)]
+    pub apps: Vec<String>,
+}
+
+pub const STORAGE: &str = "storage";
+const MAX_FOLDERS: usize = 50;
+const MAX_APPS: usize = 64;
+const MAX_PATH_CHARS: usize = 512;
+const MAX_APP_CHARS: usize = 40;
+
+impl Grants {
+    /// What someone let in through the public door has unless the Owner says otherwise.
+    pub fn door_default() -> Self {
+        Self { storage: StorageGrant { shared: Level::Write, home: Level::None, folders: Vec::new() }, apps: vec![STORAGE.into()] }
+    }
+
+    /// What a member an admin added at home has unless the Owner says otherwise: what a
+    /// member could do before grants existed.
+    pub fn home_default() -> Self {
+        Self {
+            storage: StorageGrant { shared: Level::Write, home: Level::Write, folders: Vec::new() },
+            apps: ["home", STORAGE, "calendar", "wallet", "transfers"].into_iter().map(String::from).collect(),
+        }
+    }
+
+    pub fn has_app(&self, id: &str) -> bool {
+        self.apps.iter().any(|a| a == id)
+    }
+
+    /// Checks and tidies grants an admin sent: folder paths are plain vault paths, app ids
+    /// are short and plain, nothing is repeated, nothing is too long.
+    pub fn cleaned(mut self) -> Result<Self, String> {
+        if self.storage.folders.len() > MAX_FOLDERS {
+            return Err(format!("at most {MAX_FOLDERS} folders"));
+        }
+        let mut folders: Vec<Folder> = Vec::new();
+        for f in self.storage.folders {
+            let path = clean_path(&f.path).ok_or_else(|| format!("{:?} is not a folder Castle shows", f.path.chars().take(80).collect::<String>()))?;
+            if f.mode == Level::None {
+                continue;
+            }
+            match folders.iter_mut().find(|g| g.path == path) {
+                Some(g) => g.mode = g.mode.max(f.mode),
+                None => folders.push(Folder { path, mode: f.mode }),
+            }
+        }
+        self.storage.folders = folders;
+        if self.apps.len() > MAX_APPS {
+            return Err(format!("at most {MAX_APPS} apps"));
+        }
+        let mut apps: Vec<String> = Vec::new();
+        for a in self.apps {
+            let ok = !a.is_empty() && a.len() <= MAX_APP_CHARS && a.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b':');
+            if !ok {
+                return Err(format!("{:?} is not an app Castle knows", a.chars().take(40).collect::<String>()));
+            }
+            if !apps.contains(&a) {
+                apps.push(a);
+            }
+        }
+        self.apps = apps;
+        Ok(self)
+    }
+}
+
+/// A vault path as Castle shows it, tidied: no leading or trailing slash, no empty, `.` or
+/// `..` part, no backslash or control character. None when it is not one.
+fn clean_path(raw: &str) -> Option<String> {
+    let path = raw.trim().trim_matches('/');
+    if path.is_empty() || path.len() > MAX_PATH_CHARS || path.contains('\\') || path.chars().any(char::is_control) {
+        return None;
+    }
+    if path.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+        return None;
+    }
+    Some(path.to_string())
+}
+
+// ---------------------------------------------------------------------------------------
+// What each call needs
+// ---------------------------------------------------------------------------------------
+
+/// What a storage call does with the vault paths it is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// Look, list, download.
+    #[default]
+    Read,
+    /// Add something new: upload, new folder, a copy. Never replaces anything.
+    Add,
+    /// Change or remove what is there: rename, move, trash, delete, share links. At home only.
+    Change,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need {
+    /// Anyone signed in: their own account, their own session.
+    Anyone,
+    /// An admin, at home. Nobody else, ever.
+    Admin,
+    /// Administrative storage (main.rs `is_master_call`): Master on, and for a non-admin
+    /// also the storage section.
+    Master,
+    /// A section of the app: its id in `grants.apps`.
+    Section(&'static str),
+    /// Storage: `grants.apps` has "storage", and every vault path passes `allows` in this mode.
+    Storage(Mode),
+}
+
+use Mode::{Add, Change, Read};
+use Need::{Admin, Anyone, Section, Storage};
+
+/// Calls on the private router (paths without /api/v1) that anyone but an admin may need,
+/// and the admin calls that would otherwise share a family with them. `{x}` matches one part.
+const CALLS: &[(&str, Need)] = &[
+    // Their own account and session.
+    ("/hello", Anyone),
+    ("/me", Anyone),
+    ("/session", Anyone),
+    ("/session/end", Anyone),
+    ("/people", Anyone),
+    ("/people/password", Anyone),
+    ("/people/rename", Anyone),
+    // Turning Master on for this device: the box checks the person may (master.rs).
+    ("/master", Anyone),
+    // A connection test: filler both ways, no files.
+    ("/link/down", Anyone),
+    ("/link/up", Anyone),
+    // The MCP door: each tool goes through the calls here again, one by one (mcp.rs).
+    ("/mcp", Anyone),
+    // Storage.
+    ("/list", Storage(Read)),
+    ("/tree", Storage(Read)),
+    ("/find/text", Storage(Read)),
+    ("/stat", Storage(Read)),
+    ("/stats", Storage(Read)),
+    ("/file", Storage(Read)),
+    ("/thumb", Storage(Read)),
+    ("/play", Storage(Read)),
+    ("/rules", Storage(Read)),
+    ("/jobs", Storage(Read)),
+    ("/jobs/stop", Storage(Add)),
+    ("/download", Storage(Read)),
+    ("/spaces", Storage(Read)),
+    ("/shares", Storage(Read)),
+    ("/mkdir", Storage(Add)),
+    ("/upload", Storage(Add)),
+    ("/copy", Storage(Add)),
+    ("/convert", Storage(Add)),
+    ("/rename", Storage(Change)),
+    ("/move", Storage(Change)),
+    ("/star", Storage(Change)),
+    ("/trash", Storage(Change)),
+    ("/restore", Storage(Change)),
+    ("/delete", Storage(Change)),
+    ("/spaces/add", Storage(Change)),
+    ("/spaces/members", Storage(Change)),
+    ("/spaces/remove", Storage(Change)),
+    ("/share", Storage(Change)),
+    ("/share/end", Storage(Change)),
+    // Their home of links (home.rs), which Storage opens.
+    ("/home", Section(STORAGE)),
+    ("/home/pin", Section(STORAGE)),
+    // Their own uploads and downloads (transfers.rs); checking the whole record is an admin's.
+    ("/transfers", Section("transfers")),
+    ("/transfers/private", Section("transfers")),
+    ("/transfers/verify", Admin),
+    // Their own calendar (the box picks it from who is signed in).
+    ("/calendar", Section("calendar")),
+    ("/calendar/events", Section("calendar")),
+    ("/calendar/upcoming", Section("calendar")),
+    ("/calendar/save", Section("calendar")),
+    ("/calendar/delete", Section("calendar")),
+    ("/calendar/skip", Section("calendar")),
+    ("/calendar/export", Section("calendar")),
+    ("/calendar/import", Section("calendar")),
+    // People admin, sessions, the door: admins.
+    ("/people/add", Admin),
+    ("/people/remove", Admin),
+    ("/people/master", Admin),
+    ("/people/{id}/grants", Admin),
+    ("/session/start", Admin),
+];
+
+/// Whole families of admin calls: the path itself and everything under it.
+const ADMIN_FAMILIES: &[&str] = &[
+    "/theater", "/contacts", "/comms", "/links", "/steam", "/ai", "/phoenix", "/docked", "/deployments", "/clones", "/arcade", "/network",
+    "/settings", "/box", "/system", "/specs", "/security", "/alerts", "/downloads", "/mullvad", "/torrents", "/addons", "/later", "/presence",
+    "/watch", "/sites", "/changes", "/host", "/sessions", "/door",
+];
+
+/// What a call on the private router needs. None: the call is not known here, and only an
+/// admin at home may make it.
+pub fn need_of(path: &str) -> Option<Need> {
+    if let Some((_, need)) = CALLS.iter().find(|(pattern, _)| matches(pattern, path)) {
+        return Some(*need);
+    }
+    if crate::is_master_call(path) {
+        return Some(Need::Master);
+    }
+    if crate::wallet::CALLS.contains(&path) {
+        return Some(Section("wallet"));
+    }
+    ADMIN_FAMILIES.iter().any(|f| path == *f || path.strip_prefix(f).is_some_and(|rest| rest.starts_with('/'))).then_some(Admin)
+}
+
+/// The calls the public door offers (door.rs): the member page's and the app's, inside the
+/// door's own router. The door's other paths (the page, /enter, /apps/...) check for
+/// themselves.
+const DOOR_CALLS: &[(&str, Need)] = &[
+    ("/me", Anyone),
+    ("/signout", Anyone),
+    ("/list", Storage(Read)),
+    ("/stat", Storage(Read)),
+    ("/file", Storage(Read)),
+    ("/thumb", Storage(Read)),
+    ("/upload", Storage(Add)),
+    ("/mkdir", Storage(Add)),
+    ("/apps/{app}/approval", Anyone),
+];
+
+/// What a call on the public door needs. None: the door does not offer it.
+pub fn door_need_of(path: &str) -> Option<Need> {
+    DOOR_CALLS.iter().find(|(pattern, _)| matches(pattern, path)).map(|(_, need)| *need)
+}
+
+/// `/people/{id}/grants` matches `/people/sam/grants`: a `{..}` part matches any one part.
+fn matches(pattern: &str, path: &str) -> bool {
+    let (mut p, mut q) = (pattern.split('/'), path.split('/'));
+    loop {
+        match (p.next(), q.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if a.starts_with('{') && a.ends_with('}') && !b.is_empty() => {}
+            (Some(a), Some(b)) if a == b => {}
+            _ => return false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Storage
+// ---------------------------------------------------------------------------------------
+
+fn needed(mode: Mode) -> Level {
+    match mode {
+        Mode::Read => Level::Read,
+        Mode::Add | Mode::Change => Level::Write,
+    }
+}
+
+fn covers(folder: &str, id: &str) -> bool {
+    id == folder || id.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether grants `g` let `person` do `mode` to vault item `id`. `door`: the call came
+/// through the public door, where "write" is add only and nothing outside Shared, their own
+/// space and their folder grants is reached.
+///
+/// At home, a shared space (`Spaces/<id>`) and administrative storage are left to the box's
+/// own rules (space membership, Master), which are themselves an admin's grant.
+pub fn allows(g: &Grants, person: &str, id: &str, mode: Mode, door: bool) -> bool {
+    if door && mode == Mode::Change {
+        return false;
+    }
+    let id = id.trim_matches('/');
+    let mut parts = id.split('/');
+    let top = parts.next().unwrap_or("");
+    let second = parts.next();
+    // The vault's top and the People and Spaces folders themselves: listed, never written.
+    if id.is_empty() || (second.is_none() && (top == crate::PEOPLE_DIR || top == crate::SPACES_DIR)) {
+        return mode == Mode::Read;
+    }
+    let mut level = g.storage.folders.iter().filter(|f| covers(&f.path, id)).map(|f| f.mode).max().unwrap_or(Level::None);
+    if top == crate::SHARED_DIR {
+        level = level.max(g.storage.shared);
+    } else if top == crate::PEOPLE_DIR && second.is_some_and(|p| p.eq_ignore_ascii_case(person)) {
+        level = level.max(g.storage.home);
+    } else if !door && top != crate::PEOPLE_DIR {
+        return true;
+    }
+    level >= needed(mode)
+}
+
+/// Whether `id` is a folder on the way to one the grants open (`Shared` when only
+/// `Shared/Photos` is granted): it may be listed, showing only that way, and nothing more.
+pub fn on_the_way(g: &Grants, person: &str, id: &str) -> bool {
+    let id = id.trim_matches('/');
+    let home = format!("{}/{person}", crate::PEOPLE_DIR);
+    let mut opened: Vec<&str> = g.storage.folders.iter().filter(|f| f.mode >= Level::Read).map(|f| f.path.as_str()).collect();
+    if g.storage.shared >= Level::Read {
+        opened.push(crate::SHARED_DIR);
+    }
+    if g.storage.home >= Level::Read {
+        opened.push(&home);
+    }
+    opened.iter().any(|open| id.is_empty() || open.strip_prefix(id).is_some_and(|rest| rest.starts_with('/')))
+}
+
+// ---------------------------------------------------------------------------------------
+// The store
+// ---------------------------------------------------------------------------------------
+
+/// Each person's grants, by their id on the box. A person with none kept has a default.
+pub struct Store {
+    file: PathBuf,
+    kept: Mutex<BTreeMap<String, Grants>>,
+}
+
+impl Store {
+    pub fn open(file: PathBuf) -> Self {
+        let kept = std::fs::read(&file).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+        Self { file, kept: Mutex::new(kept) }
+    }
+
+    /// The grants kept for `person`, if any were set.
+    pub fn kept(&self, person: &str) -> Option<Grants> {
+        self.kept.lock().ok()?.get(person).cloned()
+    }
+
+    /// The grants that bind `person` now. `door`: they came in through the public door, or
+    /// this call did; with nothing kept, the door's default applies, else the home default.
+    pub fn of(&self, person: &str, door: bool) -> Grants {
+        self.kept(person).unwrap_or_else(|| if door { Grants::door_default() } else { Grants::home_default() })
+    }
+
+    pub fn set(&self, person: &str, grants: Grants) -> Result<(), String> {
+        let mut kept = self.kept.lock().map_err(|_| "grants are busy".to_string())?;
+        kept.insert(person.to_string(), grants);
+        self.save(&kept)
+    }
+
+    pub fn remove(&self, person: &str) -> Result<(), String> {
+        let mut kept = self.kept.lock().map_err(|_| "grants are busy".to_string())?;
+        if kept.remove(person).is_some() {
+            self.save(&kept)?;
+        }
+        Ok(())
+    }
+
+    fn save(&self, kept: &BTreeMap<String, Grants>) -> Result<(), String> {
+        let raw = serde_json::to_vec_pretty(kept).map_err(|_| "grants could not be saved".to_string())?;
+        if let Some(dir) = self.file.parent() {
+            std::fs::create_dir_all(dir).map_err(|_| "grants could not be saved".to_string())?;
+        }
+        let tmp = self.file.with_extension("json.tmp");
+        std::fs::write(&tmp, raw).and_then(|_| std::fs::rename(&tmp, &self.file)).map_err(|_| "grants could not be saved".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn g(shared: Level, home: Level, folders: &[(&str, Level)]) -> Grants {
+        Grants {
+            storage: StorageGrant { shared, home, folders: folders.iter().map(|(p, m)| Folder { path: p.to_string(), mode: *m }).collect() },
+            apps: vec![STORAGE.into()],
+        }
+    }
+
+    #[test]
+    fn the_wire_shape_is_the_contracts() {
+        let text = serde_json::to_value(Grants::door_default()).unwrap();
+        assert_eq!(text, serde_json::json!({ "storage": { "shared": "write", "home": "none", "folders": [] }, "apps": ["storage"] }));
+        let read: Grants = serde_json::from_value(serde_json::json!({ "storage": { "shared": "read", "folders": [{ "path": "Shared/Photos", "mode": "write" }] }, "apps": ["app:money24"] })).unwrap();
+        assert_eq!(read.storage.home, Level::None);
+        assert_eq!(read.storage.folders[0].mode, Level::Write);
+        assert!(serde_json::from_value::<Grants>(serde_json::json!({ "storage": { "shared": "all" } })).is_err());
+    }
+
+    #[test]
+    fn shared_and_home_open_as_far_as_granted() {
+        let read_only = g(Level::Read, Level::None, &[]);
+        assert!(allows(&read_only, "sam", "Shared/a.jpg", Mode::Read, false));
+        assert!(!allows(&read_only, "sam", "Shared", Mode::Add, false));
+        assert!(!allows(&read_only, "sam", "People/sam/a.txt", Mode::Read, false));
+        let full = g(Level::Write, Level::Write, &[]);
+        assert!(allows(&full, "sam", "Shared/x", Mode::Change, false));
+        assert!(allows(&full, "sam", "People/sam/x", Mode::Change, false));
+        assert!(allows(&full, "Sam", "People/sam/x", Mode::Add, false));
+        // Someone else's space is never theirs, whatever the grant (may_open says so too).
+        assert!(!allows(&full, "sam", "People/alex/x", Mode::Read, false));
+        let none = g(Level::None, Level::None, &[]);
+        assert!(!allows(&none, "sam", "Shared/a.jpg", Mode::Read, false));
+        // The top and the People and Spaces folders are listed, never written.
+        assert!(allows(&none, "sam", "", Mode::Read, true) && !allows(&none, "sam", "", Mode::Add, false));
+        assert!(allows(&none, "sam", "People", Mode::Read, false) && !allows(&full, "sam", "People", Mode::Add, false));
+    }
+
+    #[test]
+    fn write_through_the_door_is_add_only() {
+        let full = g(Level::Write, Level::Write, &[("Shared/Trip", Level::Write)]);
+        for id in ["Shared/x", "People/sam/x", "Shared/Trip/a.jpg"] {
+            assert!(allows(&full, "sam", id, Mode::Add, true), "{id}");
+            assert!(!allows(&full, "sam", id, Mode::Change, true), "{id}");
+        }
+    }
+
+    #[test]
+    fn folder_grants_open_their_folder_and_only_show_the_way_to_it() {
+        let photos = g(Level::None, Level::None, &[("Shared/Photos", Level::Read), ("Spaces/trip", Level::Write)]);
+        assert!(allows(&photos, "sam", "Shared/Photos", Mode::Read, true));
+        assert!(allows(&photos, "sam", "Shared/Photos/2024/a.jpg", Mode::Read, true));
+        assert!(!allows(&photos, "sam", "Shared/Photos/a.jpg", Mode::Add, true));
+        assert!(!allows(&photos, "sam", "Shared/PhotosX/a.jpg", Mode::Read, true));
+        assert!(!allows(&photos, "sam", "Shared", Mode::Read, true));
+        assert!(!allows(&photos, "sam", "Shared/list.txt", Mode::Read, true));
+        assert!(allows(&photos, "sam", "Spaces/trip/a", Mode::Add, true));
+        assert!(on_the_way(&photos, "sam", "Shared") && on_the_way(&photos, "sam", "") && on_the_way(&photos, "sam", "Spaces"));
+        assert!(!on_the_way(&photos, "sam", "Shared/Photos") && !on_the_way(&photos, "sam", "Shared/Other") && !on_the_way(&photos, "sam", "People"));
+        // Through the door nothing else is reached: a shared space or administrative storage
+        // needs a folder grant there; at home those are left to the box's own rules.
+        let shared = g(Level::Write, Level::None, &[]);
+        assert!(!allows(&shared, "sam", "Spaces/trip/a", Mode::Read, true));
+        assert!(!allows(&shared, "sam", "Projects/plan.txt", Mode::Read, true));
+        assert!(allows(&shared, "sam", "Spaces/trip/a", Mode::Read, false));
+    }
+
+    #[test]
+    fn grants_an_admin_sends_are_checked_and_tidied() {
+        let raw = g(Level::Read, Level::None, &[("/Shared/Photos/", Level::Read), ("Shared/Photos", Level::Write), ("Shared/Old", Level::None)]);
+        let clean = raw.cleaned().unwrap();
+        assert_eq!(clean.storage.folders, vec![Folder { path: "Shared/Photos".into(), mode: Level::Write }]);
+        for bad in ["", "/", "Shared/../People/alex", "Shared//x", "Shared\\x", "Shared/./x", "Shared/\u{7}"] {
+            assert!(g(Level::None, Level::None, &[(bad, Level::Read)]).cleaned().is_err(), "{bad:?}");
+        }
+        let mut apps = Grants::door_default();
+        apps.apps = vec!["storage".into(), "app:money24".into(), "storage".into()];
+        assert_eq!(apps.cleaned().unwrap().apps, ["storage", "app:money24"]);
+        let mut bad = Grants::door_default();
+        bad.apps = vec!["Storage".into()];
+        assert!(bad.cleaned().is_err());
+    }
+
+    #[test]
+    fn each_call_maps_to_one_need() {
+        assert_eq!(need_of("/list"), Some(Storage(Read)));
+        assert_eq!(need_of("/upload"), Some(Storage(Add)));
+        assert_eq!(need_of("/delete"), Some(Storage(Change)));
+        assert_eq!(need_of("/people/sam/grants"), Some(Admin));
+        assert_eq!(need_of("/people//grants"), None);
+        assert_eq!(need_of("/host/list"), Some(Need::Master));
+        assert_eq!(need_of("/host/console"), Some(Admin));
+        assert_eq!(need_of("/wallet/items"), Some(Section("wallet")));
+        assert_eq!(need_of("/transfers"), Some(Section("transfers")));
+        assert_eq!(need_of("/transfers/verify"), Some(Admin));
+        assert_eq!(need_of("/door/apps/decide"), Some(Admin));
+        assert_eq!(need_of("/doorway"), None);
+        assert_eq!(need_of("/nothing"), None);
+        assert_eq!(door_need_of("/upload"), Some(Storage(Add)));
+        assert_eq!(door_need_of("/apps/money24/approval"), Some(Anyone));
+        assert_eq!(door_need_of("/delete"), None);
+    }
+
+    #[test]
+    fn the_store_keeps_grants_and_falls_back_to_the_right_default() {
+        let file = std::env::temp_dir().join(format!("castled-grants-{}", crate::random_hex(6))).join("grants.json");
+        let store = Store::open(file.clone());
+        assert_eq!(store.of("sam", true), Grants::door_default());
+        assert_eq!(store.of("sam", false), Grants::home_default());
+        let mine = g(Level::Read, Level::Read, &[]);
+        store.set("sam", mine.clone()).unwrap();
+        assert_eq!(Store::open(file.clone()).of("sam", true), mine);
+        store.remove("sam").unwrap();
+        assert_eq!(Store::open(file.clone()).kept("sam"), None);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+}

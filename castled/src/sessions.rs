@@ -17,6 +17,11 @@
 //!
 //! A session ends when it is signed out, after IDLE without use, and after LONGEST however
 //! much it is used, whichever comes first.
+//!
+//! A session started through the public door (door.rs) is marked a door session when it is
+//! made, and stays one: it opens the door's router only, never the private one, and the
+//! private router's sessions never open the door. The mark is the box's own, kept with the
+//! session; nothing a device sends can set or clear it.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -55,7 +60,14 @@ struct Stored {
     device: String,
     created: u64,
     last_seen: u64,
+    /// Started through the public door: valid on the door's router alone (door.rs).
+    #[serde(default)]
+    door: bool,
 }
+
+/// What the door named its sessions before they carried the mark. Read once, when the file
+/// is loaded, so sessions the door started before the mark existed stay door-scoped.
+const DOOR_DEVICE_SUFFIX: &str = " (public door)";
 
 /// A session as Security shows it. The session itself is never in it.
 #[derive(Clone, Serialize, PartialEq, Debug)]
@@ -70,6 +82,8 @@ pub struct SessionView {
     pub ends: u64,
     /// The session the asking device is using.
     pub current: bool,
+    /// Started through the public door: it opens the door's router only.
+    pub door: bool,
 }
 
 /// A new session: the secret goes to the device once, here, and is not kept.
@@ -138,6 +152,7 @@ fn view(s: &Stored, current: Option<&str>) -> SessionView {
         last_seen: s.last_seen,
         ends: ends_at(s),
         current: current == Some(s.id.as_str()),
+        door: s.door,
     }
 }
 
@@ -147,17 +162,37 @@ impl Sessions {
     pub fn open(file: PathBuf) -> Self {
         let now = now_ms();
         let list: Vec<Stored> = std::fs::read(&file).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
-        let by_hash = list.into_iter().filter(|s| alive(s, now)).map(|s| (s.hash.clone(), s)).collect();
+        let by_hash = list
+            .into_iter()
+            .filter(|s| alive(s, now))
+            .map(|mut s| {
+                s.door |= s.device.ends_with(DOOR_DEVICE_SUFFIX);
+                (s.hash.clone(), s)
+            })
+            .collect();
         Self { file, inner: Mutex::new(Inner { by_hash, written: now }) }
     }
 
     /// Signs a device in as `person`: with the box token (the owner) or a person's own
     /// password (see main.rs).
     pub fn start(&self, device: &str, person: &str, space_key: Option<&crate::space::Key>) -> Result<Started, String> {
+        self.begin(device, person, space_key, false)
+    }
+
+    /// Starts a door session (door.rs): valid on the public door's router only, never on the
+    /// private one. It never carries a space key: a private space opens only on a device
+    /// signed in with the person's password, at home.
+    pub fn start_door(&self, device: &str, person: &str) -> Result<Started, String> {
+        let name: String = clean_device(device).chars().take(MAX_DEVICE_CHARS - DOOR_DEVICE_SUFFIX.len()).collect();
+        let device = format!("{}{DOOR_DEVICE_SUFFIX}", name.trim_end());
+        self.begin(&device, person, None, true)
+    }
+
+    fn begin(&self, device: &str, person: &str, space_key: Option<&crate::space::Key>, door: bool) -> Result<Started, String> {
         let now = now_ms();
         let secret = random_hex(SECRET_BYTES);
         let space = space_key.map(|key| crate::space::seal(&crate::space::key_from_session(&secret), key).iter().map(|b| format!("{b:02x}")).collect()).unwrap_or_default();
-        let stored = Stored { id: random_hex(8), hash: sha256_hex(&secret), person: person.to_string(), space, device: clean_device(device), created: now, last_seen: now };
+        let stored = Stored { id: random_hex(8), hash: sha256_hex(&secret), person: person.to_string(), space, device: clean_device(device), created: now, last_seen: now, door };
         let shown = view(&stored, Some(&stored.id));
         let mut inner = self.lock()?;
         inner.by_hash.retain(|_, s| alive(s, now));
@@ -244,6 +279,16 @@ impl Sessions {
         let mut inner = self.lock()?;
         let gone: Vec<String> = inner.by_hash.values().filter(|s| s.person == person).map(|s| s.id.clone()).collect();
         inner.by_hash.retain(|_, s| s.person != person);
+        self.write(&mut inner, now_ms())?;
+        Ok(gone)
+    }
+
+    /// Signs out every door session of one person (their way in through the door was taken
+    /// back). Their sessions at home stay. Returns the ids.
+    pub fn end_person_door(&self, person: &str) -> Result<Vec<String>, String> {
+        let mut inner = self.lock()?;
+        let gone: Vec<String> = inner.by_hash.values().filter(|s| s.person == person && s.door).map(|s| s.id.clone()).collect();
+        inner.by_hash.retain(|_, s| !(s.person == person && s.door));
         self.write(&mut inner, now_ms())?;
         Ok(gone)
     }
@@ -352,7 +397,7 @@ mod tests {
     #[test]
     fn an_idle_or_old_session_has_ended() {
         let now = now_ms();
-        let fresh = Stored { id: "a".into(), hash: "h".into(), person: "owner".into(), space: String::new(), device: "d".into(), created: now, last_seen: now };
+        let fresh = Stored { id: "a".into(), hash: "h".into(), person: "owner".into(), space: String::new(), device: "d".into(), created: now, last_seen: now, door: false };
         assert!(alive(&fresh, now));
         let idle = Stored { last_seen: now - ms(IDLE) - 1, created: now - ms(IDLE) - 1, ..fresh.clone() };
         assert!(!alive(&idle, now));
@@ -375,6 +420,36 @@ mod tests {
         assert_eq!(sessions.check(&started.secret).unwrap().2, Some(key));
         let raw = std::fs::read(&file).unwrap();
         assert!(!raw.windows(32).any(|w| w == key), "the space key is never written down as it is");
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_door_session_is_marked_and_stays_marked() {
+        let file = scratch();
+        let sessions = Sessions::open(file.clone());
+        let door = sessions.start_door("iPhone Safari", "sam").unwrap();
+        let home = sessions.start("Laptop", "sam", None).unwrap();
+        assert!(door.view.door && !home.view.door);
+        assert_eq!(door.view.device, "iPhone Safari (public door)");
+        // Still a door session after the box restarts; one the door made before the mark
+        // existed (only its name says so) is read back as a door session too.
+        let reopened = Sessions::open(file.clone());
+        let (id, _, _) = reopened.check(&door.secret).unwrap();
+        assert!(reopened.get(&id).unwrap().door);
+        let (id, _, _) = reopened.check(&home.secret).unwrap();
+        assert!(!reopened.get(&id).unwrap().door);
+        let now = now_ms();
+        let old = Stored { id: "old".into(), hash: sha256_hex(&"1".repeat(64)), person: "sam".into(), space: String::new(), device: "Android Chrome (public door)".into(), created: now, last_seen: now, door: false };
+        std::fs::write(&file, serde_json::to_vec(&vec![old]).unwrap()).unwrap();
+        let reopened = Sessions::open(file.clone());
+        assert!(reopened.check(&"1".repeat(64)).is_some() && reopened.get("old").unwrap().door);
+        // Taking back the door ends the door sessions only.
+        let sessions = Sessions::open(file.clone());
+        let door = sessions.start_door("Phone", "sam").unwrap();
+        let home = sessions.start("Laptop", "sam", None).unwrap();
+        let gone = sessions.end_person_door("sam").unwrap();
+        assert!(gone.contains(&door.view.id) && !gone.contains(&home.view.id));
+        assert!(sessions.check(&door.secret).is_none() && sessions.check(&home.secret).is_some());
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 
