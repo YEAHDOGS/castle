@@ -64,7 +64,8 @@ pub fn open(key: &Key, sealed: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let (nonce, body) = sealed.split_at(24);
-    cipher(key).decrypt(XNonce::from_slice(nonce), body).ok()
+    let nonce = XNonce::try_from(nonce).ok()?;
+    cipher(key).decrypt(&nonce, body).ok()
 }
 
 /// A key from a password: Argon2id over the password and a salt kept beside it.
@@ -298,5 +299,28 @@ mod tests {
         let by_session = seal(&key_from_session("abc"), &space);
         assert_eq!(open(&key_from_session("abc"), &by_session).unwrap(), space);
         assert!(open(&key_from_session("abd"), &by_session).is_none());
+    }
+
+    /// What Castle 0.1.0 wrote (argon2 0.5, chacha20poly1305 0.10) must open for good: a
+    /// newer release of either crate that made another key or read a chunk differently would
+    /// shut everyone out of their own files. The values below came from those versions.
+    #[test]
+    fn what_an_older_castle_sealed_still_opens() {
+        let unhex = |text: &str| -> Vec<u8> { (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect() };
+        let salt: Vec<u8> = (1u8..=16).collect();
+        let from_password = key_from_password("correct horse battery", &salt).unwrap();
+        assert_eq!(from_password.to_vec(), unhex("a903209fd0415c69b5146e616e054b4c1fdce3da6ca3860429031baba8361793"));
+
+        let key: Key = std::array::from_fn(|i| (i as u8) * 3 + 1);
+        let kept = unhex("c8c7c6c5c4c3c2c1c0bfbebdbcbbbab9b8b7b6b5b4b3b2b12aaf8e011ddbedcc3357f0ce9209191aa1250e6c6ae6f882e56c37a523768aa237");
+        assert_eq!(open(&key, &kept).unwrap(), b"a key kept sealed");
+
+        // A whole file of one chunk: the header, then the chunk marked last.
+        let mut file = MAGIC.to_vec();
+        file.extend((0..FILE_NONCE).map(|i| 100 + i as u8));
+        file.extend(unhex("9497434038ddc0897f96a2df8b47cce3b1d1226b20c8dfc7bd9f0be2ee8cde8cc4fd45cecf0df316"));
+        let mut back = Vec::new();
+        Opener::new(io::Cursor::new(&file), &key).unwrap().read_to_end(&mut back).unwrap();
+        assert_eq!(back, b"the last chunk of a file");
     }
 }

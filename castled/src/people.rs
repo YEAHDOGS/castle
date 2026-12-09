@@ -191,16 +191,15 @@ pub fn slug(name: &str) -> String {
 }
 
 fn hash(password: &str) -> Result<String, String> {
-    use argon2::password_hash::{PasswordHasher, SaltString};
+    use argon2::PasswordHasher;
     let mut salt = [0u8; 16];
     getrandom::fill(&mut salt).map_err(|_| "the password could not be kept".to_string())?;
-    let salt = SaltString::encode_b64(&salt).map_err(|_| "the password could not be kept".to_string())?;
-    argon2::Argon2::default().hash_password(password.as_bytes(), &salt).map(|h| h.to_string()).map_err(|_| "the password could not be kept".to_string())
+    argon2::Argon2::default().hash_password_with_salt(password.as_bytes(), &salt).map(|h| h.to_string()).map_err(|_| "the password could not be kept".to_string())
 }
 
 fn matches(password: &str, stored: &str) -> bool {
-    use argon2::password_hash::{PasswordHash, PasswordVerifier};
-    PasswordHash::new(stored).is_ok_and(|parsed| argon2::Argon2::default().verify_password(password.as_bytes(), &parsed).is_ok())
+    use argon2::PasswordVerifier;
+    argon2::Argon2::default().verify_password(password.as_bytes(), stored).is_ok()
 }
 
 fn check_password(password: &str) -> Result<(), String> {
@@ -570,6 +569,20 @@ mod tests {
         assert!(!raw.contains("correct horse") && raw.contains("$argon2"));
         assert_eq!(People::open(file.clone()).sign_in("mom", "correct horse").unwrap().0.id, "mom");
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    /// A password kept by Castle 0.1.0 (argon2 0.5) must still sign its person in: the
+    /// people file outlives every release. The hash below came from that version.
+    #[test]
+    fn a_password_kept_by_an_older_castle_still_matches() {
+        let kept = "$argon2id$v=19$m=19456,t=2,p=1$AQIDBAUGBwgJCgsMDQ4PEA$qQMgn9BBXGm1FG5hbgVLTB/c49pso4YEKQMbq6g2F5M";
+        assert!(matches("correct horse battery", kept));
+        assert!(!matches("correct horse batterz", kept));
+        // And what is kept now is written the same way: same kind, same cost, same lengths.
+        let now = hash("correct horse battery").unwrap();
+        assert!(now.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"), "{now}");
+        assert_eq!(now.len(), kept.len());
+        assert!(matches("correct horse battery", &now));
     }
 
     #[test]
