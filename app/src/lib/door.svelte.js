@@ -1,6 +1,8 @@
 // The public door, as the Owner's app sees it (castled/src/door.rs): join requests waiting
 // for Approve or Deny, and the invite links. The box keeps nothing of this itself but who it
-// let in; requests and invites live at c.dogs.red, and the box asks for them.
+// let in and what each may open; requests and invites live at c.dogs.red, and the box asks
+// for them. Also here: the apps on the box (its registry) and the devices waiting to open a
+// sensitive one, which an admin at home approves the same way.
 
 import { store } from './store.svelte.js';
 
@@ -15,7 +17,12 @@ export const INVITE_EXPIRY = [
 ];
 /** Use caps for a new invite (null: no cap). */
 export const INVITE_USES = [1, 5, 10, 50, null];
+/** How long "who it is for" may be; only the Owner ever sees it. */
+export const INVITE_LABEL_MAX = 60;
 const LOOK_EVERY_MS = 60_000;
+
+/** One waiting device for one app, as a key. */
+export const deviceKey = (d) => `device:${d.session}:${d.app}`;
 
 class Door {
   /** What GET /door answered, or null before the first answer. */
@@ -24,6 +31,12 @@ class Door {
   busy = $state('');
   /** Request ids the Owner put aside for now (the prompt hides them until the next one). */
   dismissed = $state([]);
+  /**
+   * The apps on this box and the devices waiting to open a sensitive one: { apps: [{ id,
+   * title, sensitive, granted }], pending: [{ session, app, person, name, device, address,
+   * asked }] }. null on a box without apps.
+   */
+  apps = $state(null);
   #timer = null;
 
   get on() {
@@ -38,6 +51,24 @@ class Door {
     return this.pending.filter((r) => !this.dismissed.includes(r.person));
   }
 
+  /** The box's apps, by id. */
+  get registry() {
+    return Array.isArray(this.apps?.apps) ? this.apps.apps : [];
+  }
+
+  /** Devices waiting for an admin to let them open a sensitive app. */
+  get devicesWaiting() {
+    return Array.isArray(this.apps?.pending) ? this.apps.pending.filter((d) => d?.session && d?.app) : [];
+  }
+
+  get devicePrompts() {
+    return this.devicesWaiting.filter((d) => !this.dismissed.includes(deviceKey(d)));
+  }
+
+  appTitle(id) {
+    return this.registry.find((a) => a.id === id)?.title || id;
+  }
+
   /** Whether this window can ask: a box adapter that knows the door's calls. */
   get able() {
     return !store.isDemo && typeof store.adapter?.doorStatus === 'function' && !!store.boxUrl;
@@ -45,12 +76,17 @@ class Door {
 
   async load() {
     if (!this.able) return;
+    const adapter = store.adapter;
+    // The apps are asked for alongside: a box from before them says 404, which is "none".
+    const apps = typeof adapter.doorApps === 'function' ? adapter.doorApps().catch(() => null) : null;
     try {
-      this.status = await store.adapter.doorStatus();
+      this.status = await adapter.doorStatus();
       this.error = '';
     } catch (err) {
       this.error = err?.message || 'The public door could not be reached';
     }
+    const answered = await apps;
+    if (adapter === store.adapter) this.apps = answered && typeof answered === 'object' ? answered : null;
   }
 
   /** Looks now and then every minute while an admin is signed in; stops otherwise. */
@@ -59,6 +95,7 @@ class Door {
     this.#timer = null;
     if (!admin || !this.able) {
       this.status = null;
+      this.apps = null;
       return;
     }
     this.load();
@@ -82,13 +119,35 @@ class Door {
     this.dismissed = [...this.dismissed, request.person];
   }
 
-  /** Makes an invite and answers its link (shown once: only its hash is kept). */
-  async invite(expiresIn, maxUses) {
+  /** Lets one device open a sensitive app, or refuses it. */
+  async decideDevice(device, approve) {
+    this.busy = deviceKey(device);
+    try {
+      await store.adapter.doorAppDecide(device.session, device.app, approve);
+      const who = device.name || 'That device';
+      store.toast(approve ? `${who} can open ${this.appTitle(device.app)} on that device now` : `${this.appTitle(device.app)} stays closed to that device`);
+      await this.load();
+    } catch (err) {
+      store.toast(err?.message || 'That did not work');
+    } finally {
+      this.busy = '';
+    }
+  }
+
+  dismissDevice(device) {
+    this.dismissed = [...this.dismissed, deviceKey(device)];
+  }
+
+  /**
+   * Makes an invite and answers { url, invite }. The link is shown once: only its hash is
+   * kept. `label` says who it is for; `grants` is what they may open once approved.
+   */
+  async invite(expiresIn, maxUses, label = '', grants = null) {
     this.busy = 'invite';
     try {
-      const made = await store.adapter.doorInvite(expiresIn, maxUses);
+      const made = await store.adapter.doorInvite(expiresIn, maxUses, label.trim().slice(0, INVITE_LABEL_MAX), grants);
       await this.load();
-      return made.url;
+      return made;
     } finally {
       this.busy = '';
     }

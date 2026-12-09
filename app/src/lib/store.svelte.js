@@ -4,7 +4,9 @@
 
 import { alerts } from './alerts.svelte.js';
 import { torrentNotices } from './torrents.svelte.js';
-import { startingAdapter, fixedDemoAdapter, connectBox, signInPerson, takeConnectLink, isDesktopApp, localBox, onTunnel, whenSignedOut, dropSession, upgradeKnownBoxes } from './box.js';
+import { startingAdapter, fixedDemoAdapter, connectBox, signInPerson, takeConnectLink, isDesktopApp, localBox, onTunnel, whenSignedOut, dropSession, upgradeKnownBoxes, doorAdapter } from './box.js';
+import { endAccount } from './account-store.js';
+import { ruleInPlace } from './grants.js';
 import { SvelteSet } from 'svelte/reactivity';
 import { uid } from './format.js';
 import { ask } from './ask.svelte.js';
@@ -51,7 +53,7 @@ const GUARDED_ACTIONS = [
 // file picker appears, nothing is half done. The adapter refuses the same calls as well.
 const SHOWCASE_REFUSED = [
   'newFolder', 'startRename', 'trashSelection', 'restoreSelection', 'deleteForeverSelection',
-  'toggleStar', 'moveSelection', 'uploadFiles', 'uploadItems', 'speedTest', 'connect', 'signOut',
+  'toggleStar', 'moveSelection', 'uploadFiles', 'uploadItems', 'speedTest', 'connect', 'signOut', 'enterCastle', 'leaveCastle',
   'copySelection', 'starSelection', 'openPicker',
 ];
 // Said after the page starts again clean, when it was signed out (see wipe).
@@ -63,6 +65,10 @@ const RECHECK_MS = 30_000;
 // The desktop app signs in to the box on its own computer by itself. After Sign out it does
 // not, until someone connects again: this names the box it stays out of.
 const STAY_OUT_KEY = 'castle-stay-signed-out';
+// Set when someone signs out of, or leaves, a castle they entered with a Castle account: the
+// app then stays on the Welcome screen instead of going back into the box on this computer.
+const WELCOME_KEY = 'castle-stay-at-welcome';
+const LEFT_CASTLE = 'You left the castle. Pick one to open.';
 
 function readPrefs() {
   try {
@@ -83,6 +89,17 @@ class DriveStore {
   adapter = startingAdapter();
   /** Set while the page drops everything and starts again (see wipe). */
   wiping = false;
+  /**
+   * The app has finished starting: it has tried the box it remembers and the one on this
+   * computer. Until then "not connected" is not known, and the Welcome screen waits.
+   */
+  booted = $state(false);
+  /**
+   * What this person may open in Storage, when they are held to a list (a member with
+   * permissions, or anyone who came through the public door): [{ id, name, mode }], set by
+   * shell.loadPeople from the box's answer (lib/grants.js). null: no such list, as before.
+   */
+  places = $state(null);
   /** When the box last said this device is still signed in. */
   verifiedAt = 0;
   /** Signed in as a member, not an admin: the computer's drives and the bucket are not theirs (shell.loadPeople). */
@@ -168,6 +185,8 @@ class DriveStore {
 
   /** My Drive's trail down to the person's own folder: where Storage starts. */
   homeTrail() {
+    // Held to a list of places: the first of them is the top, and there is nothing above it.
+    if (this.places) return [this.places[0] ? { id: this.places[0].id, name: this.places[0].name } : { id: 'root', name: 'My Drive' }];
     const top = { id: 'root', name: 'My Drive' };
     return this.adapter.isBox && this.myFolder ? [top, this.myFolder] : [top];
   }
@@ -216,6 +235,14 @@ class DriveStore {
 
   /** Boot: restore session prefs, then load the current view. */
   async init() {
+    try {
+      await this.start();
+    } finally {
+      this.booted = true;
+    }
+  }
+
+  async start() {
     whenSignedOut((message) => this.lostSession(message));
     this.sayNotice();
     if (!this.isDemo) upgradeKnownBoxes();
@@ -246,6 +273,9 @@ class DriveStore {
     }
     this.loadComputer();
     this.loadBucket();
+    // In a castle through its public door, what may be listed is not known until the box has
+    // said what this person may open (shell.loadPeople reads the first folder then).
+    if (this.adapter.door) return;
     try {
       await this.refresh();
     } catch (err) {
@@ -279,7 +309,7 @@ class DriveStore {
     try {
       box = await localBox();
       if (this.boxUrl && this.boxUrl !== box.url) return false;
-      if (localStorage.getItem(STAY_OUT_KEY) === box.url) return false;
+      if (localStorage.getItem(STAY_OUT_KEY) === box.url || localStorage.getItem(WELCOME_KEY)) return false;
       await this.connect(box.url, box.token, { quiet: true });
       return true;
     } catch (err) {
@@ -336,6 +366,7 @@ class DriveStore {
     const adapter = await connectBox(url, token);
     try {
       localStorage.removeItem(STAY_OUT_KEY); // connecting is the way back in after Sign out
+      localStorage.removeItem(WELCOME_KEY);
     } catch {
       /* storage blocked */
     }
@@ -346,6 +377,49 @@ class DriveStore {
     this.connectOpen = false;
     await this.refresh();
     if (!quiet) this.toast('Connected');
+  }
+
+  /**
+   * Into a castle with a Castle account: lib/signin.js has been through c.dogs.red and the
+   * castle's public door, and hands over a session of this device's own there. What the
+   * person may open comes from the box next (shell.loadPeople), and Storage opens then.
+   * @param {{ url: string, session: string, castle: string, title?: string }} inside
+   */
+  async enterCastle(inside) {
+    this.adapter.guarded = false; // replaced on purpose, as in signInAs
+    const adapter = doorAdapter(inside);
+    try {
+      localStorage.removeItem(WELCOME_KEY);
+    } catch {
+      /* storage blocked */
+    }
+    if (this.isDemo) history.replaceState(null, '', '/');
+    this.useAdapter(adapter);
+    this.boxUrl = adapter.url;
+    this.connectOpen = false;
+    this.toast(`Welcome to ${inside.title || inside.castle || 'the castle'}`);
+  }
+
+  /**
+   * Leaves a castle entered with a Castle account, staying signed in to the account: the
+   * castle's box ends this device's session, and the Welcome screen shows the castles again.
+   */
+  async leaveCastle() {
+    if (!this.adapter.door) return;
+    await this.adapter.signOut();
+    this.stayAtWelcome();
+    this.wipe(LEFT_CASTLE);
+  }
+
+  /** The app stays on the Welcome screen at its next start (see WELCOME_KEY). */
+  stayAtWelcome() {
+    try {
+      localStorage.setItem(WELCOME_KEY, '1');
+      // The list of castles, not straight back into the one just left (lib/account.svelte.js).
+      sessionStorage.setItem('castle-auto-enter', String(Date.now()));
+    } catch {
+      /* storage blocked: the desktop app goes back to its own box instead */
+    }
   }
 
   /**
@@ -381,8 +455,16 @@ class DriveStore {
   async signOut() {
     if (!this.adapter.isBox) return;
     const url = this.adapter.url;
+    const throughDoor = !!this.adapter.door;
     const heard = await this.adapter.signOut();
-    this.stayOut(url);
+    if (throughDoor) {
+      // Came in with a Castle account: the account is signed out on this device too, so the
+      // token c.dogs.red gave it is ended, and the app is back at Welcome.
+      await endAccount();
+      this.stayAtWelcome();
+    } else {
+      this.stayOut(url);
+    }
     this.wipe(heard ? SIGNED_OUT_HERE : SIGNED_OUT_UNHEARD);
   }
 
@@ -403,7 +485,8 @@ class DriveStore {
     if (this.wiping) return;
     if (this.adapter.isBox) {
       dropSession(this.adapter.url);
-      this.stayOut(this.adapter.url); // signed out from elsewhere stays signed out
+      if (this.adapter.door) this.stayAtWelcome();
+      else this.stayOut(this.adapter.url); // signed out from elsewhere stays signed out
     }
     this.wipe(message);
   }
@@ -480,6 +563,7 @@ class DriveStore {
     this.computer = null;
     this.computerOff = '';
     this.bucket = null;
+    this.places = null;
     // Another box, another person or nobody: Master starts off until that box says otherwise.
     this.takeMaster(adapter.isBox ? { may: false, on: false, until: null, needsPassword: true } : null);
     this.clearSelection();
@@ -679,12 +763,22 @@ class DriveStore {
 
   /** The open folder's type. A view that is not one folder (Recent, a search) leaves it to the box. */
   async readRule() {
-    if (!this.browsing || this.query.trim() || typeof this.adapter.folderRule !== 'function') return OPEN_RULE;
+    if (!this.browsing || this.query.trim() || typeof this.adapter.folderRule !== 'function') return this.heldTo(OPEN_RULE);
     try {
-      return await this.adapter.folderRule(this.cwd.id);
+      return this.heldTo(await this.adapter.folderRule(this.cwd.id));
     } catch {
-      return OPEN_RULE; // an older box knows no types: it allows what it always did
+      return this.heldTo(OPEN_RULE); // an older box knows no types: it allows what it always did
     }
+  }
+
+  /**
+   * The folder's own rule, narrowed to what this person was given there: looking only in a
+   * place shared to read, adding but not changing through the public door (lib/grants.js).
+   * The box refuses the rest whatever the app offers; this keeps the buttons honest.
+   */
+  heldTo(rule) {
+    if (!this.places || this.view !== 'drive') return rule;
+    return ruleInPlace(rule, this.places, this.path[0]?.id, !!this.adapter.door);
   }
 
   /** New things may be put in the open folder. */

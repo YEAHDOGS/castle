@@ -1,0 +1,160 @@
+// Castle accounts: the calls the app makes to c.dogs.red, and the one it makes to a castle's
+// public door. c.dogs.red only says who someone is and which castles they are in; the
+// castle's own box decides whether they come in (accounts/README.md).
+//
+// Every call here has the wire shape of the accounts contract, and nothing else in the app
+// talks to c.dogs.red. The app never sees an email address, a phone number or a password:
+// signing in happens in the browser, at c.dogs.red, and the app is handed a token of its own
+// (the device flow, lib/signin.js).
+//
+//   POST /api/door/device/start { name }         -> { device_code, user_code, url, interval, expires_in }
+//   POST /api/door/device/poll  { device_code }  -> { status: 'pending' | 'expired' } | { status: 'approved', token, person }
+//   GET  /api/door/me                            -> { person: { id, name }, castles: [{ name, title, status, role }] }
+//   POST /api/door/enter        { castle }       -> { door, ticket }
+//   POST /api/door/signout                       -> { ok }
+//   POST <door>/api/v1/enter    { t }            -> { session, person, castle, grants }
+
+export const CLOUD_URL = 'https://c.dogs.red';
+export const DEMO_URL = 'https://castle.dogs.red/demo/';
+const API = '/api/door';
+const CALL_MS = 15_000;
+
+/** The ways to sign in the Welcome screen offers, in order. `email` is Clerk's own email or phone form, in the browser. */
+export const PROVIDERS = [
+  { id: 'google', label: 'Google' },
+  { id: 'apple', label: 'Apple' },
+  { id: 'facebook', label: 'Facebook' },
+];
+
+/** How someone signed in, in words. Never an address or a number: only which kind. */
+const PROVIDER_WORDS = { google: 'Google', apple: 'Apple', facebook: 'Facebook', email: 'Email', phone: 'Phone' };
+
+/**
+ * "google,email" or ['google', 'email'] -> ['Google', 'Email']. Anything unknown is left out,
+ * so an address or a number that ever arrived here by mistake is never shown.
+ */
+export function providerWords(providers) {
+  const list = Array.isArray(providers) ? providers : String(providers || '').split(',');
+  const words = [];
+  for (const raw of list) {
+    const key = String(raw || '').trim().toLowerCase().replace(/^oauth_/, '').replace(/_(address|number|code)$/, '');
+    const word = PROVIDER_WORDS[key];
+    if (word && !words.includes(word)) words.push(word);
+  }
+  return words;
+}
+
+/**
+ * A call that did not work, with words fit to show.
+ * kind: 'offline' (no answer), 'signed-out' (the token is no longer good), 'refused' (not
+ * allowed), 'missing' (no such castle or code), 'busy' (too many tries), 'failed' (anything else).
+ */
+export class CloudError extends Error {
+  constructor(message, kind, status = 0) {
+    super(message);
+    this.name = 'CloudError';
+    this.kind = kind;
+    this.status = status;
+  }
+}
+
+export const WORDS = {
+  offline: "Can't reach c.dogs.red. Check this device's connection and try again.",
+  busy: 'Too many tries. Wait a minute and try again.',
+  signedOut: 'You were signed out. Sign in again.',
+  failed: 'Castle accounts are not answering properly right now. Try again in a minute.',
+};
+
+const KIND_BY_STATUS = { 401: 'signed-out', 403: 'refused', 404: 'missing', 410: 'missing', 429: 'busy' };
+
+/** One request; resolves to the JSON answer or throws a CloudError. */
+async function ask(fetcher, url, { method = 'GET', token = '', body } = {}) {
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), CALL_MS);
+  let res;
+  try {
+    res = await fetcher(url, {
+      method,
+      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: 'no-store',
+      credentials: 'omit', // the app is never signed in by a cookie
+      signal: stop.signal,
+    });
+  } catch {
+    throw new CloudError(WORDS.offline, 'offline');
+  } finally {
+    clearTimeout(timer);
+  }
+  let answer = null;
+  try {
+    answer = await res.json();
+  } catch {
+    /* no JSON body */
+  }
+  if (res.ok && answer && typeof answer === 'object') return answer;
+  const kind = KIND_BY_STATUS[res.status] || 'failed';
+  const said = typeof answer?.error === 'string' ? answer.error : '';
+  const words = kind === 'busy' ? WORDS.busy : kind === 'signed-out' ? WORDS.signedOut : said || WORDS.failed;
+  throw new CloudError(words, kind, res.status);
+}
+
+/**
+ * The app's side of c.dogs.red.
+ * @param {{ base?: string, fetch?: typeof fetch }} [options] `fetch` is replaced in tests
+ */
+export function createCloud({ base = CLOUD_URL, fetch: fetcher = (...a) => globalThis.fetch(...a) } = {}) {
+  const at = (path) => base + API + path;
+  return {
+    base,
+    /** Starts a sign-in for this device: a code for the browser page and one to ask with. */
+    deviceStart: (name) => ask(fetcher, at('/device/start'), { method: 'POST', body: { name } }),
+    /** Asks whether the person has finished in the browser. */
+    devicePoll: (deviceCode) => ask(fetcher, at('/device/poll'), { method: 'POST', body: { device_code: deviceCode } }),
+    /** Who this token is, and the castles they are in. */
+    me: (token) => ask(fetcher, at('/me'), { token }),
+    /** A one-minute ticket for one castle's door. */
+    enter: (token, castle) => ask(fetcher, at('/enter'), { method: 'POST', token, body: { castle } }),
+    /** Ends this token at c.dogs.red. */
+    signOut: (token) => ask(fetcher, at('/signout'), { method: 'POST', token, body: {} }),
+  };
+}
+
+/** The address the browser opens for a device sign-in: straight to one provider, or to the whole sign-in page. */
+export function linkAddress(url, provider = '') {
+  if (!provider) return url;
+  return `${url}${url.includes('?') ? '&' : '?'}provider=${encodeURIComponent(provider)}`;
+}
+
+/**
+ * A door address from c.dogs.red, checked before the app follows it: https only, and
+ * nothing but the origin is kept. Throws on anything else.
+ */
+export function cleanDoor(raw) {
+  let parsed;
+  try {
+    parsed = new URL(String(raw || ''));
+  } catch {
+    throw new CloudError('That castle has no door to come in by yet.', 'failed');
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) throw new CloudError('That castle has no door to come in by yet.', 'failed');
+  return parsed.origin;
+}
+
+/**
+ * Hands a ticket to a castle's door for a session of this device's own.
+ * @returns {Promise<{ url: string, session: string, person: { id: string, name: string } | null, castle: string, grants: object | null }>}
+ */
+export async function enterDoor(door, ticket, { fetch: fetcher = (...a) => globalThis.fetch(...a), title = 'That castle' } = {}) {
+  const url = cleanDoor(door);
+  let answer;
+  try {
+    answer = await ask(fetcher, `${url}/api/v1/enter`, { method: 'POST', body: { t: ticket } });
+  } catch (err) {
+    if (err.kind === 'offline') throw new CloudError(`${title}'s box is not answering. It may be off, or not online right now.`, 'offline');
+    if (err.kind === 'busy') throw err;
+    throw new CloudError(`${title} did not let this device in. Try again, or ask its owner to check your access.`, 'refused', err.status);
+  }
+  if (!answer.session || typeof answer.session !== 'string') throw new CloudError(`${title} did not let this device in. Try again.`, 'refused');
+  return { url, session: answer.session, person: answer.person || null, castle: answer.castle || '', grants: answer.grants || null };
+}
