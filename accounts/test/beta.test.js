@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BETA_COOKIE, betaCookie, checkBetaPassword, hasBetaPass } from '../lib/beta.js';
-import { api } from '../lib/api.js';
+import { doorApi } from '../lib/api.js';
 import { account, castleInvite } from '../lib/routes.js';
 import { createInvite } from '../lib/door.js';
 import { startSession } from '../lib/sessions.js';
@@ -19,7 +19,7 @@ test('server-side beta password gate blocks /account until valid password is ver
   assert.ok(!gatedHtml.includes('clerk.browser.js'));
 
   // Wrong password returns 401 and sets no beta cookie.
-  const wrongRes = await api({
+  const wrongRes = await doorApi({
     request: req('https://castle.dogs.red/api/door/beta', {
       method: 'POST',
       headers: { Origin: 'https://castle.dogs.red', 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -32,7 +32,7 @@ test('server-side beta password gate blocks /account until valid password is ver
   assert.equal(wrongRes.headers.get('Set-Cookie'), null);
 
   // Right password sets HttpOnly Secure SameSite=Lax __Host-castle_beta cookie and 303s to /account.
-  const okRes = await api({
+  const okRes = await doorApi({
     request: req('https://castle.dogs.red/api/door/beta', {
       method: 'POST',
       headers: { Origin: 'https://castle.dogs.red', 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -68,7 +68,7 @@ test('castle join requires server-verified beta password even for already-signed
   const env = makeEnv(db, { CASTLE_BETA_PASSWORD: 'test-beta-secret-2026' });
   await addCastle(db, 'dogs', 'DOGS');
   const person = await addPerson(db, { id: 'p_member', name: 'Guest', handle: 'guest' });
-  const inv = await createInvite(db, 'dogs', { label: 'Beta invite' });
+  const inv = await createInvite(db, 'dogs', { expiresIn: 3600, maxUses: 1, label: 'Beta invite' });
   const started = await startSession(env, person.id, req('https://castle.dogs.red/account'));
   const sessionCookie = started.cookie.split(';')[0];
 
@@ -85,7 +85,7 @@ test('castle join requires server-verified beta password even for already-signed
   assert.ok((await pageRes.text()).includes('name="beta"'));
 
   // POST /api/door/join with wrong beta password refuses and creates no membership.
-  const badJoin = await api({
+  const badJoin = await doorApi({
     request: req('https://castle.dogs.red/api/door/join', {
       method: 'POST',
       headers: {
@@ -104,7 +104,7 @@ test('castle join requires server-verified beta password even for already-signed
   assert.equal(noneYet, null);
 
   // POST /api/door/join with valid beta password succeeds, creates pending membership, and sets beta cookie.
-  const goodJoin = await api({
+  const goodJoin = await doorApi({
     request: req('https://castle.dogs.red/api/door/join', {
       method: 'POST',
       headers: {
