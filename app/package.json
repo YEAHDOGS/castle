@@ -1,7 +1,7 @@
 {
   "name": "castle",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -14,16 +14,16 @@
     "desktop": "node scripts/daemon.js && node scripts/tunnel.js && tauri build --bundles nsis"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^7.3.0",
-    "@tailwindcss/vite": "^4.3.3",
-    "@tauri-apps/cli": "^2.12.4",
-    "svelte": "^5.57.0",
-    "tailwindcss": "^4.3.3",
-    "vite": "^8.3.0"
+    "@sveltejs/vite-plugin-svelte": "^7.3.3",
+    "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/cli": "^2.13.0",
+    "svelte": "^5.60.2",
+    "tailwindcss": "^4.3.5",
+    "vite": "^8.4.2"
   },
   "dependencies": {
-    "@lucide/svelte": "^1.44.0",
-    "@tauri-apps/api": "^2.12.4",
-    "@tauri-apps/plugin-fs": "^2.5.2"
+    "@lucide/svelte": "^1.89.0",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-fs": "^2.8.0"
   }
 }

@@ -1,0 +1,54 @@
+name: Box build
+
+# Builds what the box installs: castled for Linux x86-64, the web app as web.tgz, and SHA256SUMS
+# over both, the three files os/tools/castle/box/castle-update takes from
+# /var/lib/castle-update/incoming. Run by hand only (nothing is published, and no box fetches
+# anything from here): the owner downloads the artifact, checks it and puts it on the box.
+# ubuntu-24.04 keeps castled on glibc 2.39, which every box this far runs.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "24"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: castled
+        working-directory: castled
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo build --release --locked
+
+      - name: Web app
+        working-directory: app
+        run: |
+          npm ci
+          npm run build
+
+      - name: Bundle
+        run: |
+          mkdir -p out
+          cp castled/target/release/castled out/castled
+          tar -czf out/web.tgz -C app/dist .
+          (cd out && sha256sum castled web.tgz > SHA256SUMS && cat SHA256SUMS)
+          ldd --version | head -n 1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: castle-box-${{ github.sha }}
+          path: out/
+          retention-days: 7
