@@ -399,7 +399,9 @@ export async function castleDoorProxy({ request, env, params, next }) {
   if (!castle) return next();
   if (!onSite(request, env)) return toCanonical(request, env);
 
-  const parts = Array.isArray(params?.path) ? params.path : [params?.path].filter(Boolean);
+  const parts = params?.segment !== undefined
+    ? [String(params.segment), ...(Array.isArray(params?.rest) ? params.rest : [params?.rest].filter(Boolean))]
+    : (Array.isArray(params?.path) ? params.path : [params?.path].filter(Boolean));
   if (parts.length === 0) return castleHome({ request, env, params, next });
   if (parts.length === 1 && parts[0] === 'invite' && request.method === 'GET') {
     return castleInvite({ request, env, params, next });

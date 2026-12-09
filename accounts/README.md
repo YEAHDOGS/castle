@@ -21,7 +21,7 @@ and a Workers VPC reverse proxy under `https://castle.dogs.red/<castle>/`.
 
 | Piece | Where |
 | --- | --- |
-| Pages Functions | `functions/_middleware.js`, `functions/account.js`, `functions/u/[handle].js`, `functions/u/[handle]/[[section]].js`, `functions/[name].js`, `functions/[name]/invite.js`, `functions/[name]/apps/[[path]].js`, `functions/[name]/[[path]].js`, `functions/api/door/[[path]].js`, `functions/sso-callback.js`, `functions/link.js`, `functions/claim.js` |
+| Pages Functions | `functions/_middleware.js`, `functions/account.js`, `functions/u/[handle].js`, `functions/u/[handle]/[[section]].js`, `functions/[name].js`, `functions/[name]/invite.js`, `functions/[name]/apps/[[path]].js`, `functions/[name]/[segment]/[[rest]].js`, `functions/api/door/[[path]].js`, `functions/sso-callback.js`, `functions/link.js`, `functions/claim.js` |
 | Cloud libraries | `accounts/lib/` (`util.js`, `clerk.js`, `sessions.js`, `door.js`, `box.js`, `basepage.js`, `markdown.js`, `apppath.js`, `pages.js`, `routes.js`, `api.js`, `limits.js`) |
 | Dedicated Edge Worker | `accounts/edge/wrangler.jsonc` + `accounts/edge/worker.js` (`castle-edge`: Workers VPC `DOOR` binding + SQLite-backed `SessionStore` Durable Object) |
 | D1 Schema | `accounts/migrations/` (`0001_accounts.sql`, `0002_clerk_accounts.sql`, `0003_handles_invites_edge.sql`) |

@@ -180,9 +180,36 @@ test('unknown castle path never proxies to VPC and falls through to static site'
   const res = await castleDoorProxy({
     request: req('https://castle.dogs.red/nonexistent/enter'),
     env,
-    params: { name: 'nonexistent', path: ['enter'] },
+    params: { name: 'nonexistent', segment: 'enter', rest: [] },
     next: nextFn,
   });
   assert.equal(res.headers.get('X-Static'), '1');
   assert.equal(env.EDGE.received.length, 0);
+});
+
+test('castleDoorProxy accepts [segment]/[[rest]] params for invite and deep paths', async () => {
+  const db = makeD1();
+  const env = makeEnv(db);
+  await addCastle(db, 'home', 'Home');
+
+  // /home/invite?k=bogus resolves to the cloud invite handler (410), not the box proxy.
+  const invRes = await castleDoorProxy({
+    request: req('https://castle.dogs.red/home/invite?k=bogus'),
+    env,
+    params: { name: 'home', segment: 'invite', rest: [] },
+    next: nextFn,
+  });
+  assert.equal(invRes.status, 410);
+  assert.equal(env.EDGE.received.length, 0);
+
+  // /home/api/v1/hello proxies straight through env.EDGE.
+  const apiRes = await castleDoorProxy({
+    request: req('https://castle.dogs.red/home/api/v1/hello'),
+    env,
+    params: { name: 'home', segment: 'api', rest: ['v1', 'hello'] },
+    next: nextFn,
+  });
+  assert.equal(apiRes.status, 200);
+  assert.equal(env.EDGE.received.length, 1);
+  assert.equal(env.EDGE.received[0].url, 'http://127.0.0.1:8788/home/api/v1/hello');
 });
