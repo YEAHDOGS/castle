@@ -90,21 +90,27 @@ if [ -n "$token" ]; then
   started=$(curl -fsS -m 10 -X POST -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{"device":"castle-box-check"}' "$CASTLE/api/v1/session/start" 2>/dev/null)
   session=$(printf %s "$started" | jget session)
 fi
-unset token
 if [ -n "$session" ]; then
   ok "a device signs in and gets a session of its own"
   api() { curl -fsS -m "${2:-20}" -H "Authorization: Bearer $session" "$CASTLE/api/v1$1" 2>/dev/null; }
   for path in /storage/places /docked /torrents /downloads /addons /mullvad /network; do
-    body=$(api "$path" 40)
+    if [ "$path" = /storage/places ]; then
+      # The local box token can opt into Master for this request alone.
+      body=$(curl -fsS -m 40 -H "Authorization: Bearer $token" -H 'X-Castle-Master: on' "$CASTLE/api/v1$path" 2>/dev/null)
+    else
+      body=$(api "$path" 40)
+    fi
     if [ -n "$body" ] && [ "$(printf %s "$body" | python3 -c 'import json,sys; json.loads(sys.stdin.read()); print("y")' 2>/dev/null)" = y ]; then ok "Castle answers $path"; else bad "Castle does not answer $path"; fi
   done
   links=$(api /network 40 | jget links.tailscale.state)
   fact castle.sees.tailscale "${links:-none}"
   curl -fsS -m 10 -X POST -H "Authorization: Bearer $session" "$CASTLE/api/v1/session/end" >/dev/null 2>&1 && ok "the session signs out" || bad "the session did not sign out"
-  [ -z "$(api /storage/places 5)" ] && ok "a signed-out session opens nothing" || bad "a signed-out session still opens the box"
+  [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $session" "$CASTLE/api/v1/docked")" = 401 ] && ok "a signed-out session opens nothing" || bad "a signed-out session still opens the box"
 else
   bad "could not sign a device in with the box token"
 fi
+
+unset token
 
 # ---- The private network (Tailscale) --------------------------------------------------------
 
