@@ -1,7 +1,7 @@
 // The Welcome screen's state: lib/signin.js (the steps) wired to the real castle.dogs.red, the
 // person's browser, this device's storage and the app's store.
 
-import { createCloud, enterDoor, CLOUD_URL } from './cloud.js';
+import { createCloud, enterDoor, ACCOUNT_URL, personPage } from './cloud.js';
 import { SignIn } from './signin.js';
 import { tokens } from './account-store.js';
 import { openOutside } from './outside.js';
@@ -33,13 +33,13 @@ export function holdAuto() {
 
 class Account {
   /** What lib/signin.js says: { phase, provider, url, code, person, castles, castle, error, note }. */
-  state = $state({ phase: 'welcome', provider: '', url: '', code: '', person: null, castles: [], castle: '', error: '', note: '' });
+  state = $state({ phase: 'welcome', provider: '', url: '', code: '', person: tokens.read()?.person || null, castles: [], castle: '', error: '', note: '' });
   /**
    * Inside the installed app the buttons sign this device in. A page in a browser has
    * castle.dogs.red for that, and the buttons are links to it.
    */
   inApp = isDesktopApp();
-  site = CLOUD_URL + '/';
+  site = ACCOUNT_URL;
 
   #signIn = new SignIn({
     cloud: createCloud(),
@@ -55,6 +55,21 @@ class Account {
 
   get signedIn() {
     return this.#signIn.signedIn;
+  }
+
+  /** Who this device is signed in as at castle.dogs.red ({ id, name, handle }), if known. */
+  get person() {
+    return this.state.person || tokens.read()?.person || null;
+  }
+
+  /** The person's chosen handle for castle.dogs.red/u/<handle>, or ''. */
+  get handle() {
+    return this.person?.handle ? String(this.person.handle) : '';
+  }
+
+  /** Opens castle.dogs.red/u/<handle> (or a section of it) in the system browser. */
+  openPage(part = '', handle = this.handle) {
+    return openOutside(personPage(handle, part));
   }
 
   /** When the Welcome screen appears: a device already signed in goes to its castles. */

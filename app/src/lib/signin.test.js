@@ -4,7 +4,7 @@
 // through a mocked fetch, so the wire shapes of the accounts contract are what is tested.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createCloud, enterDoor, linkAddress, cleanDoor, providerWords, personPage, ACCOUNT_URL, WORDS } from './cloud.js';
+import { createCloud, enterDoor, linkAddress, cleanDoor, providerWords, personPage, formatCastleName, castleNameProblem, isValidCastleName, ACCOUNT_URL, WORDS } from './cloud.js';
 import { SignIn, SIGNIN_WORDS, castleNote } from './signin.js';
 
 // A castle's door lives under its own path on castle.dogs.red (the edge forwards it to the box).
@@ -321,5 +321,29 @@ test("the account pages: castle.dogs.red/account, and a person's own page by han
   assert.equal(ACCOUNT_URL, 'https://castle.dogs.red/account');
   assert.equal(personPage('ada'), 'https://castle.dogs.red/u/ada');
   assert.equal(personPage('Ada_1', 'devices'), 'https://castle.dogs.red/u/ada_1/devices');
+  assert.equal(personPage('ada', '../escape'), 'https://castle.dogs.red/u/ada');
   for (const bad of ['', null, '../x', 'a/b', 'ada?x=1', 'a b']) assert.equal(personPage(bad), ACCOUNT_URL, String(bad));
+});
+
+test('castle names: 4..=30 chars, lowercase, spaces to hyphens, no outer or double hyphens, not reserved', () => {
+  assert.equal(formatCastleName('  My   Family Castle! '), 'my-family-castle');
+  assert.equal(formatCastleName('---North--Tower---'), 'north-tower');
+  assert.equal(formatCastleName('A'.repeat(40)), 'a'.repeat(30));
+  assert.equal(formatCastleName(`${'a'.repeat(29)}-b`), 'a'.repeat(29));
+
+  assert.equal(isValidCastleName('home'), true);
+  assert.equal(isValidCastleName('my-family-castle-01'), true);
+  assert.equal(isValidCastleName('a'.repeat(30)), true);
+
+  assert.match(castleNameProblem('abc'), /at least 4/);
+  assert.match(castleNameProblem('a'.repeat(31)), /at most 30/);
+  assert.match(castleNameProblem('My-Castle'), /lowercase/);
+  assert.match(castleNameProblem('my castle'), /lowercase/);
+  assert.match(castleNameProblem('-home'), /hyphen/);
+  assert.match(castleNameProblem('home-'), /hyphen/);
+  assert.match(castleNameProblem('my--home'), /two hyphens/);
+  for (const reserved of ['account', 'demo', 'invite', 'apps', 'static', 'sso-callback', 'link', 'claim', 'assets']) {
+    assert.match(castleNameProblem(reserved), /reserved/, reserved);
+    assert.equal(isValidCastleName(reserved), false, reserved);
+  }
 });

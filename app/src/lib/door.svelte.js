@@ -5,20 +5,24 @@
 // sensitive one, which an admin at home approves the same way.
 
 import { store } from './store.svelte.js';
+import { cleanGrants, sameGrants } from './grants.js';
+import {
+  INVITE_EXPIRY_PRESETS,
+  INVITE_LABEL_MAX,
+  INVITE_NOTE_MAX,
+  INVITE_USES_MIN,
+  INVITE_USES_MAX,
+  INVITE_MAX_DAYS,
+  buildInvitePayload,
+  buildInviteEditPayload,
+  cleanInviteUrl,
+} from './invites.js';
 
-/** Expiry choices for a new invite, in seconds (null: never). */
-export const INVITE_EXPIRY = [
-  { label: '15 minutes', seconds: 15 * 60 },
-  { label: '1 hour', seconds: 60 * 60 },
-  { label: '1 day', seconds: 24 * 60 * 60 },
-  { label: '1 week', seconds: 7 * 24 * 60 * 60 },
-  { label: '1 month', seconds: 30 * 24 * 60 * 60 },
-  { label: 'Never', seconds: null },
-];
-/** Use caps for a new invite (null: no cap). */
-export const INVITE_USES = [1, 5, 10, 50, null];
-/** How long "who it is for" may be; only the Owner ever sees it. */
-export const INVITE_LABEL_MAX = 60;
+export { INVITE_EXPIRY_PRESETS, INVITE_LABEL_MAX, INVITE_NOTE_MAX, INVITE_USES_MIN, INVITE_USES_MAX, INVITE_MAX_DAYS };
+/** Expiry choices for a new invite, in seconds (max 90 days). */
+export const INVITE_EXPIRY = INVITE_EXPIRY_PRESETS;
+/** Common use-cap shortcuts for a new invite (1 to 50). */
+export const INVITE_USES = [1, 5, 10, 25, 50];
 const LOOK_EVERY_MS = 60_000;
 
 /** One waiting device for one app, as a key. */
@@ -37,6 +41,8 @@ class Door {
    * asked }] }. null on a box without apps.
    */
   apps = $state(null);
+  /** Invite URLs created during this session (`id -> url`), so the Owner can copy or scan again while open. */
+  madeLinks = $state({});
   #timer = null;
 
   get on() {
@@ -102,14 +108,24 @@ class Door {
     this.#timer = setInterval(() => this.load(), LOOK_EVERY_MS);
   }
 
-  async decide(request, approve) {
+  async decide(request, approve, grants = null) {
     this.busy = request.person;
     try {
-      await store.adapter.doorDecide(request.person, approve);
+      const cleaned = approve && grants ? cleanGrants(grants) : null;
+      const answered = await store.adapter.doorDecide(request.person, approve, cleaned);
+      await this.load();
+      // If the Owner edited the preset before approving and the box did not apply it in decide, save it right away.
+      if (cleaned && request.role !== 'owner') {
+        const updated = (this.status?.requests || []).find((r) => r.person === request.person);
+        const localId = answered?.local || updated?.local || request.local;
+        if (localId && (!updated?.grants || !sameGrants(updated.grants, cleaned))) {
+          await store.adapter.setPersonGrants(localId, cleaned);
+          await this.load();
+        }
+      }
       const owner = request.role === 'owner';
       if (owner) store.toast(approve ? `${request.name || 'That Castle account'} is linked as this castle's Owner` : 'The owner link was refused');
       else store.toast(approve ? `${request.name || 'They'} can come in now` : request.status === 'approved' ? `${request.name || 'They'} can no longer come in` : `Request from ${request.name || 'them'} refused`);
-      await this.load();
     } catch (err) {
       store.toast(err?.message || 'That did not work');
     } finally {
@@ -141,15 +157,39 @@ class Door {
   }
 
   /**
-   * Makes an invite and answers { url, invite }. The link is shown once: only its hash is
-   * kept. `label` says who it is for; `grants` is what they may open once approved.
+   * Makes an invite and answers `{ url, invite }`. The link carries only `?k=<key>` and is
+   * kept in memory for this session only (the server keeps only its hash).
    */
-  async invite(expiresIn, maxUses, label = '', grants = null) {
+  async invite(draftOrExpiresIn, maxUses, label = '', grants = null) {
+    const draft =
+      draftOrExpiresIn && typeof draftOrExpiresIn === 'object'
+        ? draftOrExpiresIn
+        : { expiresIn: draftOrExpiresIn, maxUses: maxUses ?? 1, label, grants, onePerson: true };
+    const { payload, error } = buildInvitePayload(draft);
+    if (error) throw new Error(error);
     this.busy = 'invite';
     try {
-      const made = await store.adapter.doorInvite(expiresIn, maxUses, label.trim().slice(0, INVITE_LABEL_MAX), grants);
+      const made = await store.adapter.doorInvite(payload);
+      const url = cleanInviteUrl(made?.url) || made?.url || '';
+      if (made?.invite?.id && url) {
+        this.madeLinks = { ...this.madeLinks, [made.invite.id]: url };
+      }
       await this.load();
-      return made;
+      return { ...made, url };
+    } finally {
+      this.busy = '';
+    }
+  }
+
+  /** Edits an invite's label, expiry, maxUses, onePerson, note or grant preset. */
+  async editInvite(id, patch) {
+    const { payload, error } = buildInviteEditPayload(id, patch);
+    if (error) throw new Error(error);
+    this.busy = `edit:${id}`;
+    try {
+      const updated = await store.adapter.doorInviteEdit(payload);
+      await this.load();
+      return updated;
     } finally {
       this.busy = '';
     }

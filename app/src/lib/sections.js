@@ -3,7 +3,7 @@
 // is a letter of the section's name, and no two share one. The digits 1 to 9 also work, in
 // wheel order.
 
-import { House, HardDrive, BrainCircuit, Gamepad2, Clapperboard, MessagesSquare, BookUser, Bookmark, Boxes, Flame, Globe, ShieldCheck, Settings, Wallet, ArrowUpDown, CalendarDays } from '@lucide/svelte';
+import { House, HardDrive, BrainCircuit, Gamepad2, Clapperboard, MessagesSquare, BookUser, Bookmark, Boxes, Flame, Globe, ShieldCheck, Settings, Wallet, ArrowUpDown, CalendarDays, UserPlus } from '@lucide/svelte';
 
 export const SECTIONS = [
   { id: 'home', key: 'h', label: 'Home', tagline: 'The box at a glance', icon: House },
@@ -22,6 +22,7 @@ export const SECTIONS = [
   // After the first nine, so the digit keys 1 to 9 still open what they always did.
   { id: 'transfers', key: 'f', label: 'Transfers', tagline: 'Uploads, downloads, copies and the disks right now', icon: ArrowUpDown },
   { id: 'calendar', key: 'e', label: 'Calendar', tagline: 'Your events and what is on next', icon: CalendarDays },
+  { id: 'invites', key: 'v', label: 'Invites', tagline: 'Invite links, permissions and join requests', icon: UserPlus, adminOnly: true },
   { id: 'security', key: 'r', label: 'Security', tagline: 'Checks, the activity record and audits', icon: ShieldCheck },
   { id: 'settings', key: 'g', label: 'Settings', tagline: 'Connections and everything configurable', icon: Settings },
 ];

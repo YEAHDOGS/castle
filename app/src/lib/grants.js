@@ -125,7 +125,9 @@ export const isHeld = (access) => !!access && (!access.admin || !!access.door);
 export function visibleSections(sections, access) {
   if (!isHeld(access)) return sections;
   const granted = grantedSections(access.grants);
-  return sections.filter((s) => granted.includes(s.id)).map((s) => (access.door && isHomeOnly(s.id) ? { ...s, homeOnly: true } : s));
+  return sections
+    .filter((s) => !s.adminOnly && granted.includes(s.id))
+    .map((s) => (access.door && isHomeOnly(s.id) ? { ...s, homeOnly: true } : s));
 }
 
 /** Whether a section may be opened by this session, right now. */

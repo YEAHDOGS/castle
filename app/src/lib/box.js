@@ -1577,12 +1577,20 @@ export class HttpAdapter extends StorageAdapter {
   }
 
   /**
-   * A new invite link. `expiresIn` in seconds or null for never; `maxUses` or null for no cap;
-   * `label` says who it is for (the Owner alone sees it); `grants` is what whoever uses it may
-   * open once approved (lib/grants.js). Answers { invite, url }.
+   * A new invite link. Accepts `{ label?, expires?, expiresIn?, maxUses?, onePerson?, grants?,
+   * note? }` (or legacy positional args). Answers `{ invite, url }`.
    */
-  async doorInvite(expiresIn, maxUses, label = '', grants = null) {
-    return (await this.post('/door/invites', { expiresIn, maxUses, ...(label ? { label } : {}), ...(grants ? { grants } : {}) })).json();
+  async doorInvite(options, maxUses, label = '', grants = null) {
+    const body =
+      options && typeof options === 'object'
+        ? options
+        : { expiresIn: options, maxUses, ...(label ? { label } : {}), ...(grants ? { grants } : {}) };
+    return (await this.post('/door/invites', body)).json();
+  }
+
+  /** Edits an invite's label, expiry, maxUses, onePerson, note or grant preset. Admins only. */
+  async doorInviteEdit(patch) {
+    return (await this.post('/door/invites/edit', patch)).json();
   }
 
   /** What one person may open: { storage: { shared, home, folders }, apps }. Admins only. */
@@ -1641,9 +1649,9 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.post('/door/invites/revoke', { id })).json();
   }
 
-  /** Approve or deny a join request (or end an approved member's way in). */
-  async doorDecide(person, approve) {
-    return (await this.post('/door/decide', { person, approve })).json();
+  /** Approve or deny a join request (or end an approved member's way in). Optionally applies edited grants on approval. */
+  async doorDecide(person, approve, grants = null) {
+    return (await this.post('/door/decide', { person, approve, ...(approve && grants ? { grants } : {}) })).json();
   }
 
   // ---- Shared spaces and share links (castled/src/spaces.rs) ----

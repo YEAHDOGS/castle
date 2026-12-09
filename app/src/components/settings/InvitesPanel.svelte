@@ -4,9 +4,10 @@
      and linking this castle to the Owner's own Castle account. lib/door.svelte.js talks to
      the box; the box to castle.dogs.red (castled/src/door.rs). Every approval happens here. -->
 <script>
-  import { LoaderCircle, Crown, Link2, SlidersHorizontal } from '@lucide/svelte';
+  import { LoaderCircle, Crown, Link2, SlidersHorizontal, ArrowRight } from '@lucide/svelte';
   import { door, INVITE_EXPIRY, INVITE_USES, INVITE_LABEL_MAX } from '../../lib/door.svelte.js';
   import { store } from '../../lib/store.svelte.js';
+  import { shell } from '../../lib/shell.svelte.js';
   import { PRESETS, DEFAULT_PRESET, presetGrants, grantsLine } from '../../lib/grants.js';
   import { providerWords } from '../../lib/cloud.js';
   import { SECTIONS } from '../../lib/sections.js';
@@ -18,7 +19,7 @@
   const LINK_CAPTION = 'Open where you are signed in to Castle';
 
   let label = $state('');
-  let expiry = $state(INVITE_EXPIRY[3].seconds);
+  let expiry = $state(INVITE_EXPIRY[2].seconds);
   let uses = $state(INVITE_USES[0]);
   let preset = $state(DEFAULT_PRESET);
   let custom = $state(null); // grants chosen by hand, when the preset is "Choose…"
@@ -59,7 +60,12 @@
 </script>
 
 <section class="glass mb-4 p-5" aria-label="Invites and join requests">
-  <h2 class="text-[15px] font-bold text-white">Invite people</h2>
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <h2 class="text-[15px] font-bold text-white">Invite people</h2>
+    <button type="button" class="micro expo t-hover flex h-8 items-center gap-1.5 border border-chiral/60 px-3 text-chiral hover:bg-chiral hover:text-black" onclick={() => shell.setSection('invites')}>
+      OPEN INVITES PAGE <ArrowRight size={12} />
+    </button>
+  </div>
   {#if !door.status && !door.error}
     <p class="mt-2 flex items-center gap-2 text-[13px] text-text-dim"><LoaderCircle size={14} class="animate-spin" /> Asking castle.dogs.red…</p>
   {:else if door.error}
@@ -69,8 +75,8 @@
   {:else}
     <p class="mt-1 text-[13px] leading-relaxed text-text-dim">
       Send a link or show the code. They open it on any phone or computer, make a Castle account (Google, Apple, Facebook, or an email
-      and password), and wait for you to approve them here. They reach this castle at <span class="text-white">castle.dogs.red/{door.status.name || 'your castle'}</span>,
-      and only what you give them.
+      or username and password), and wait for you to approve them here. They reach this castle at <span class="text-white">castle.dogs.red/{door.status.name || 'your castle'}</span>,
+      and only what you give them. For custom expiry dates, notes to invitees, one-person locks and editing invites, open the Invites page.
     </p>
 
     <form class="mt-4 grid gap-2" onsubmit={create}>

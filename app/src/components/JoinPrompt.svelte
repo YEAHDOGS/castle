@@ -34,7 +34,7 @@
         <div class="mt-3 grid grid-cols-[1fr_1fr_auto] gap-2">
           <button class="micro expo t-hover h-10 bg-chiral font-bold text-black disabled:opacity-40" disabled={door.busy === request.person} onclick={() => door.decide(request, true)}>{owner ? 'CONFIRM' : 'APPROVE'}</button>
           <button class="micro expo t-hover h-10 border border-hairline text-text-dim hover:border-red-400/60 hover:text-red-400 disabled:opacity-40" disabled={door.busy === request.person} onclick={() => door.decide(request, false)}>DENY</button>
-          <button class="micro expo t-hover h-10 px-3 text-text-faint hover:text-white" onclick={() => door.dismiss(request)} title="Decide later in Settings > People">LATER</button>
+          <button class="micro expo t-hover h-10 px-3 text-text-faint hover:text-white" onclick={() => door.dismiss(request)} title="Decide later in Invites">LATER</button>
         </div>
       </div>
     {/each}

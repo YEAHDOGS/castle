@@ -141,7 +141,7 @@
                 >
                   <span class="min-w-0 flex-1">
                     <span class="flex items-center gap-2 truncate text-[15px] font-semibold text-white">{castle.title || castle.name}{#if castle.role === 'owner'}<Crown size={13} class="shrink-0 text-chiral" aria-label="You own it" />{/if}</span>
-                    <span class="micro block truncate {note ? 'text-text-faint' : 'text-text-dim'}">{note ? note.toUpperCase() : `C.DOGS.RED/${castle.name.toUpperCase()}`}</span>
+                    <span class="micro block truncate {note ? 'text-text-faint' : 'text-text-dim'}">{note ? note.toUpperCase() : `CASTLE.DOGS.RED/${castle.name.toUpperCase()}`}</span>
                   </span>
                   {#if !note}<ChevronRight size={18} class="shrink-0 text-chiral" />{/if}
                 </button>

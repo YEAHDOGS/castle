@@ -10,6 +10,8 @@
 // *italic*, lists, and [links](https://…) to https addresses only. Raw HTML shows as text.
 // No images but the cover, no scripts, nothing fetched from elsewhere.
 
+export { CASTLE_NAME_MIN, CASTLE_NAME_MAX, RESERVED_CASTLE_NAMES, formatCastleName, castleNameProblem, isValidCastleName } from './cloud.js';
+
 export const PAGE_LIMITS = Object.freeze({ title: 80, tagline: 160, body: 8000, cover: 300 * 1024 });
 export const PAGE_THEMES = ['auto', 'light', 'dark'];
 export const DEFAULT_ACCENT = '#ff6a00';

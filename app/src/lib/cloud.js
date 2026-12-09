@@ -9,8 +9,8 @@
 //
 //   POST /api/door/device/start { name }         -> { device_code, user_code, url, interval, expires_in }
 //   POST /api/door/device/poll  { device_code }  -> { status: 'pending' | 'expired' } | { status: 'approved', token, person }
-//   GET  /api/door/me                            -> { person: { id, name }, castles: [{ name, title, status, role }] }
-//   POST /api/door/enter        { castle }       -> { door, ticket }
+//   GET  /api/door/me                            -> { person: { id, name, handle }, castles: [{ name, title, status, role }] }
+//   POST /api/door/enter        { castle }       -> { door, ticket, token? }
 //   POST /api/door/signout                       -> { ok }
 //   POST <door>/api/v1/enter    { t }            -> { session, person, castle, grants }
 
@@ -18,12 +18,63 @@ export const CLOUD_URL = 'https://castle.dogs.red';
 /** Welcome to Castle when signed out; the person's own page (/u/<username>) when signed in. */
 export const ACCOUNT_URL = `${CLOUD_URL}/account`;
 const HANDLE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const PAGE_PART = /^[a-z0-9-]{1,32}$/;
+
+/** Castle address names: castle.dogs.red/<castle> (4 to 30 chars, lowercase, spaces -> hyphens). */
+export const CASTLE_NAME_MIN = 4;
+export const CASTLE_NAME_MAX = 30;
+export const RESERVED_CASTLE_NAMES = Object.freeze([
+  'u',
+  'account',
+  'link',
+  'claim',
+  'sso-callback',
+  'demo',
+  'api',
+  'assets',
+  'invite',
+  'apps',
+  'static',
+  '_',
+]);
+const CASTLE_CHARS = /^[a-z0-9-]+$/;
+
+/** Formats user input into a valid castle name slug: lowercase, spaces to hyphens, no outer/double hyphens, 30 chars max. */
+export function formatCastleName(raw) {
+  const folded = String(raw || '')
+    .toLowerCase()
+    .replace(/[ \t\r\n]+/g, '-')
+    .replace(/[^a-z0-9-]+/g, '')
+    .replace(/-{2,}/g, '-');
+  let start = 0;
+  let end = folded.length;
+  while (start < end && folded[start] === '-') start++;
+  while (end > start && folded[end - 1] === '-') end--;
+  const sliced = folded.slice(start, end).slice(0, CASTLE_NAME_MAX);
+  let trimEnd = sliced.length;
+  while (trimEnd > 0 && sliced[trimEnd - 1] === '-') trimEnd--;
+  return sliced.slice(0, trimEnd);
+}
+
+/** What is wrong with a castle name, or '' when it fits the rules (4..=30 chars, [a-z0-9-], no leading/trailing/double hyphens, not reserved). */
+export function castleNameProblem(raw) {
+  const name = String(raw || '');
+  if (name.length < CASTLE_NAME_MIN) return `Use at least ${CASTLE_NAME_MIN} characters.`;
+  if (name.length > CASTLE_NAME_MAX) return `Use at most ${CASTLE_NAME_MAX} characters.`;
+  if (!CASTLE_CHARS.test(name)) return 'Use only lowercase letters, numbers and hyphens.';
+  if (name.startsWith('-') || name.endsWith('-')) return 'Do not start or end with a hyphen.';
+  if (name.includes('--')) return 'Do not use two hyphens in a row.';
+  if (RESERVED_CASTLE_NAMES.includes(name)) return 'That name is reserved by Castle.';
+  return '';
+}
+
+export const isValidCastleName = (raw) => !castleNameProblem(raw);
 
 /** A person's own page at castle.dogs.red/u/<username>, private to them; the account page when the handle is not known. */
 export function personPage(handle, part = '') {
   const h = String(handle || '').toLowerCase();
   if (!HANDLE.test(h)) return ACCOUNT_URL;
-  return `${CLOUD_URL}/u/${h}${part ? `/${part}` : ''}`;
+  return `${CLOUD_URL}/u/${h}${PAGE_PART.test(part) ? `/${part}` : ''}`;
 }
 export const DEMO_URL = 'https://castle.dogs.red/demo/';
 const API = '/api/door';

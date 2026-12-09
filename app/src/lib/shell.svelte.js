@@ -209,7 +209,7 @@ class Shell {
     this.people = listed?.people || [];
     this.me = listed?.me || null;
     if (access && typeof access === 'object') {
-      const person = access.person || (access.id ? { id: access.id, name: access.name } : null);
+      const person = access.person || (access.id ? { id: access.id, name: access.name, ...(access.handle ? { handle: access.handle } : {}) } : null);
       this.access = { admin: !!access.admin, door: !!access.door || !!adapter.door, grants: cleanGrants(access.grants), apps: Array.isArray(access.apps) ? access.apps : [], castle: typeof access.castle === 'string' ? access.castle : '', person };
       if (!this.me && person?.id) this.me = { id: person.id, name: person.name || '', role: access.admin ? 'admin' : 'member' };
     } else if (adapter.door) {

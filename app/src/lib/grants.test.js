@@ -7,7 +7,10 @@ import assert from 'node:assert/strict';
 import { cleanGrants, sameGrants, presetOf, presetGrants, PRESETS, DEFAULT_GRANTS, isHeld, visibleSections, mayOpen, storagePlaces, ruleInPlace, withApp, grantedApps, grantedSections, grantsLine, isHomeOnly, appKey } from './grants.js';
 
 // The ids as lib/sections.js names them (that file pulls in icons, so the list is copied here).
-const SECTIONS = ['home', 'storage', 'ai', 'arcade', 'theater', 'comms', 'contacts', 'wallet', 'links', 'clones', 'phoenix', 'network', 'transfers', 'calendar', 'security', 'settings'].map((id) => ({ id, label: id[0].toUpperCase() + id.slice(1) }));
+const SECTIONS = [
+  ...['home', 'storage', 'ai', 'arcade', 'theater', 'comms', 'contacts', 'wallet', 'links', 'clones', 'phoenix', 'network', 'transfers', 'calendar', 'security', 'settings'].map((id) => ({ id, label: id[0].toUpperCase() + id.slice(1) })),
+  { id: 'invites', label: 'Invites', adminOnly: true },
+];
 const ids = (list) => list.map((s) => s.id);
 
 test('grants are made whole, and anything not understood gives less', () => {
@@ -42,10 +45,10 @@ test('who is held: members, and every door session, the Owner included', () => {
 
 test('sections: only those granted, and away from home the home-only ones say so', () => {
   assert.deepEqual(ids(visibleSections(SECTIONS, { admin: true, door: false })), ids(SECTIONS));
-  const member = { admin: false, door: false, grants: { apps: ['storage', 'theater', 'settings', 'security', 'app:money24'] } };
+  const member = { admin: false, door: false, grants: { apps: ['storage', 'theater', 'settings', 'security', 'invites', 'app:money24'] } };
   assert.deepEqual(ids(visibleSections(SECTIONS, member)), ['storage', 'theater', 'security', 'settings']);
   assert.ok(visibleSections(SECTIONS, member).every((s) => !s.homeOnly));
-  const away = { admin: true, door: true, grants: { apps: ['storage', 'network', 'calendar'] } };
+  const away = { admin: true, door: true, grants: { apps: ['storage', 'network', 'calendar', 'invites'] } };
   const shown = visibleSections(SECTIONS, away);
   assert.deepEqual(ids(shown), ['storage', 'network', 'calendar']);
   assert.deepEqual(shown.filter((s) => s.homeOnly).map((s) => s.id), ['network']);

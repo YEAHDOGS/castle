@@ -33,7 +33,7 @@
   const preset = $derived(presetOf(g));
   const apps = $derived(door.registry);
   // Sections as the wheel names them; the Owner's own tools are no one else's.
-  const offered = SECTIONS.filter((s) => s.id !== 'home');
+  const offered = SECTIONS.filter((s) => s.id !== 'home' && !s.adminOnly);
 
   onMount(async () => {
     if (!loading) return;
@@ -53,8 +53,7 @@
   const setMode = (part, mode) => changed({ ...g, storage: { ...g.storage, [part]: mode } });
   const toggle = (key) => changed(withApp(g, key, !g.apps.includes(key)));
 
-  function addFolder(event) {
-    event.preventDefault();
+  function addFolder() {
     const path = newFolder.trim();
     if (!path) return;
     changed({ ...g, storage: { ...g.storage, folders: [...g.storage.folders.filter((f) => f.path !== path), { path, mode: newMode }] } });
@@ -84,7 +83,7 @@
   {:else}
     <div class="flex flex-wrap gap-2" role="group" aria-label="Ready-made">
       {#each PRESETS as p (p.id)}
-        <button class="micro expo t-hover h-8 border px-3 {preset === p.id ? 'border-chiral/70 text-chiral' : 'border-hairline text-text-dim hover:text-white'}" aria-pressed={preset === p.id} title={p.about} onclick={() => changed(presetGrants(p.id))}>{p.label.toUpperCase()}</button>
+        <button type="button" class="micro expo t-hover h-8 border px-3 {preset === p.id ? 'border-chiral/70 text-chiral' : 'border-hairline text-text-dim hover:text-white'}" aria-pressed={preset === p.id} title={p.about} onclick={() => changed(presetGrants(p.id))}>{p.label.toUpperCase()}</button>
       {/each}
       {#if preset === 'custom'}<span class="micro self-center text-text-faint">CUSTOM</span>{/if}
     </div>
@@ -110,19 +109,31 @@
           <li class="flex items-center gap-2 border-b border-hairline-faint px-2 py-1.5 last:border-0">
             <span class="min-w-0 flex-1 truncate text-[13px] text-white">{folder.path}</span>
             <span class="micro text-text-faint">{MODE_WORDS[folder.mode].toUpperCase()}</span>
-            <button class="expo t-hover p-1 text-text-faint hover:text-red-400" onclick={() => dropFolder(folder.path)} aria-label="Take back {folder.path}"><X size={14} /></button>
+            <button type="button" class="expo t-hover p-1 text-text-faint hover:text-red-400" onclick={() => dropFolder(folder.path)} aria-label="Take back {folder.path}"><X size={14} /></button>
           </li>
         {/each}
       </ul>
     {/if}
-    <form class="mt-2 grid grid-cols-[1fr_auto_auto] gap-2" onsubmit={addFolder}>
-      <input bind:value={newFolder} maxlength="512" placeholder="Another folder, e.g. Media/Films" aria-label="Another folder" class="h-9 min-w-0 border border-hairline bg-white/[0.03] px-2 text-[13px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
+    <div class="mt-2 grid grid-cols-[1fr_auto_auto] gap-2">
+      <input
+        bind:value={newFolder}
+        maxlength="512"
+        placeholder="Another folder, e.g. Media/Films"
+        aria-label="Another folder"
+        class="h-9 min-w-0 border border-hairline bg-white/[0.03] px-2 text-[13px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none"
+        onkeydown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            addFolder();
+          }
+        }}
+      />
       <select bind:value={newMode} class="h-9 border border-hairline bg-panel-solid px-2 text-[13px] text-white" aria-label="What they may do there">
         <option value="read">{MODE_WORDS.read}</option>
         <option value="write">{MODE_WORDS.write}</option>
       </select>
-      <button type="submit" disabled={!newFolder.trim()} class="micro expo t-hover flex h-9 items-center gap-1 border border-hairline px-3 text-text-dim hover:text-white disabled:opacity-40"><Plus size={13} /> ADD</button>
-    </form>
+      <button type="button" disabled={!newFolder.trim()} onclick={addFolder} class="micro expo t-hover flex h-9 items-center gap-1 border border-hairline px-3 text-text-dim hover:text-white disabled:opacity-40"><Plus size={13} /> ADD</button>
+    </div>
     <p class="mt-1.5 text-[12px] leading-relaxed text-text-dim">Away from home, “look and add” means adding only: renaming, moving and removing are done at home.</p>
 
     <h4 class="micro mt-4 text-text-faint">PARTS OF CASTLE</h4>
@@ -152,8 +163,8 @@
     {#if error}<p class="mt-3 text-[13px] text-red-400" role="alert">{error}</p>{/if}
     {#if !onchange}
       <div class="mt-4 flex justify-end gap-2">
-        <button class="micro expo t-hover h-9 px-3 text-text-faint hover:text-white" onclick={onclose}>CANCEL</button>
-        <button class="micro expo t-hover h-9 bg-chiral px-4 font-bold text-black disabled:opacity-40" disabled={saving} onclick={save}>{saving ? 'SAVING' : 'SAVE'}</button>
+        <button type="button" class="micro expo t-hover h-9 px-3 text-text-faint hover:text-white" onclick={onclose}>CANCEL</button>
+        <button type="button" class="micro expo t-hover h-9 bg-chiral px-4 font-bold text-black disabled:opacity-40" disabled={saving} onclick={save}>{saving ? 'SAVING' : 'SAVE'}</button>
       </div>
     {/if}
   {/if}
