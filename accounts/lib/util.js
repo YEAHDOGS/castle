@@ -1,10 +1,22 @@
-// Small helpers for c.dogs.red's Pages Functions: encoding, hashing, signing, cookies.
+// Small helpers for c.dogs.red's Pages Functions: encoding, hashing, signing, cookies, origins.
 // Web Crypto only; no packages.
 
 export const DAY_SECONDS = 86400;
 export const SITE = 'https://c.dogs.red';
 
 const encoder = new TextEncoder();
+
+/**
+ * The one origin sign-in happens on. Always https://c.dogs.red, unless DOOR_SITE names another
+ * (a local run: DOOR_SITE=http://localhost:8799 in .dev.vars; never set in production).
+ */
+export function siteOf(env) {
+  const given = String(env?.DOOR_SITE || '').trim().replace(/\/+$/, '');
+  return /^https?:\/\/[a-z0-9.-]+(:\d{1,5})?$/.test(given) ? given : SITE;
+}
+
+/** Whether this request came to the sign-in origin itself (not castle.dogs.red or a preview). */
+export const onSite = (request, env) => new URL(request.url).origin === siteOf(env);
 
 export const now = () => Math.floor(Date.now() / 1000);
 
@@ -43,10 +55,6 @@ export async function sha256(text) {
   return hex(await crypto.subtle.digest('SHA-256', typeof text === 'string' ? encoder.encode(text) : text));
 }
 
-export async function sha256Bytes(text) {
-  return new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(text)));
-}
-
 async function hmacKey(keyBytes) {
   return crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
 }
@@ -66,7 +74,12 @@ export function sameBytes(a, b) {
 
 export function cookie(request, name) {
   const found = (request.headers.get('Cookie') || '').split(';').map((part) => part.trim()).find((part) => part.startsWith(`${name}=`));
-  return found ? decodeURIComponent(found.slice(name.length + 1)) : '';
+  if (!found) return '';
+  try {
+    return decodeURIComponent(found.slice(name.length + 1));
+  } catch {
+    return '';
+  }
 }
 
 /** A Set-Cookie value. `__Host-` names are always Secure, Path=/ and have no Domain. */
@@ -76,15 +89,31 @@ export function setCookie(name, value, { maxAge, sameSite = 'Lax' }) {
 
 export const escapeHtml = (text) => String(text ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
+/** A value as a JavaScript literal that is safe inside an inline <script>. */
+export const scriptValue = (value) =>
+  JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/[\u2027-\u202e]/g, (c) => `\\u${c.charCodeAt(0).toString(16)}`);
+
+/** Characters that never belong in shown text: control, zero-width, line/paragraph separators, bidi. */
+export const INVISIBLE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2027-\u202e\u2060-\u2069\ufeff]/g;
+
+/** One line of plain text: control characters out, spaces tidied, cut to `max` characters. */
+export function cleanText(text, max) {
+  return [...String(text ?? '').replace(INVISIBLE, ' ').replace(/\s+/g, ' ').trim()].slice(0, max).join('').trim();
+}
+
 /** The caller's address, as Cloudflare saw it. */
 export const clientIp = (request) => request.headers.get('CF-Connecting-IP') || 'unknown';
 
 export function json(body, status = 200, headers = {}) {
-  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...headers } });
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers } });
 }
 
 export function redirect(location, headers = {}, status = 302) {
-  return new Response(null, { status, headers: { Location: location, 'Cache-Control': 'no-store', ...headers } });
+  return new Response(null, { status, headers: { Location: location, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', ...headers } });
 }
 
 /** Adds several Set-Cookie headers to a response (Headers.append keeps each one). */
@@ -96,6 +125,12 @@ export function withCookies(response, cookies) {
 /** A castle or person name: lower-case letters, digits and dashes, 2 to 40 long. */
 export const validName = (name) => typeof name === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/.test(name) && name.length >= 2;
 
+/** The bearer secret a call carries, or ''. */
+export function bearer(request) {
+  const given = request.headers.get('Authorization') || '';
+  return /^Bearer [A-Za-z0-9._~+/=-]{1,8192}$/.test(given) ? given.slice(7) : '';
+}
+
 /** Reads a small request body as form fields or JSON, refusing anything over `limit` bytes. */
 export async function readBody(request, limit = 8192) {
   const length = Number(request.headers.get('Content-Length') || 0);
@@ -105,10 +140,64 @@ export async function readBody(request, limit = 8192) {
   const type = request.headers.get('Content-Type') || '';
   if (type.includes('application/json')) {
     try {
-      return { text, fields: JSON.parse(text || '{}') };
+      const fields = JSON.parse(text || '{}');
+      return fields && typeof fields === 'object' && !Array.isArray(fields) ? { text, fields, json: true } : null;
     } catch {
       return null;
     }
   }
-  return { text, fields: Object.fromEntries(new URLSearchParams(text)) };
+  return { text, fields: Object.fromEntries(new URLSearchParams(text)), json: false };
+}
+
+// ---- Origins: the site itself, and the Castle apps ----
+
+/** The Castle apps' own origins (Tauri on each system) and any box on a tailnet. */
+const APP_ORIGINS = ['tauri://localhost', 'http://tauri.localhost', 'https://tauri.localhost'];
+const TAILNET_ORIGIN = /^https:\/\/(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2,}ts\.net(?::\d{1,5})?$/;
+
+/** Whether an Origin is one of the Castle apps' (they call with a bearer token, never a cookie). */
+export const isAppOrigin = (origin) => typeof origin === 'string' && (APP_ORIGINS.includes(origin) || TAILNET_ORIGIN.test(origin));
+
+/** CORS headers for an app's origin: that origin alone, bearer only, never credentials. */
+export function corsHeaders(origin) {
+  if (!isAppOrigin(origin)) return {};
+  return {
+    'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Methods': 'GET, POST',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    'Access-Control-Max-Age': '600',
+    Vary: 'Origin',
+  };
+}
+
+/**
+ * Whether a cookie call is the site's own page calling itself. A POST must say where it
+ * comes from (every browser sends Origin on one); a GET may leave it out but must not come
+ * from another site.
+ */
+export function sameOrigin(request, env) {
+  const origin = request.headers.get('Origin');
+  const site = siteOf(env);
+  if (origin) return origin === site;
+  if (request.method !== 'GET' && request.method !== 'HEAD') return false;
+  const fetchSite = request.headers.get('Sec-Fetch-Site');
+  return !fetchSite || fetchSite === 'same-origin' || fetchSite === 'none';
+}
+
+/**
+ * A path on this site to go on to after signing in: one leading slash, nothing that could
+ * leave the site or the path (no `//`, backslash, control character or scheme), bounded.
+ * Answers the path, or '' when it is not one.
+ */
+export function localPath(given, max = 2200) {
+  if (typeof given !== 'string' || !given.startsWith('/') || given.length > max) return '';
+  if (given.startsWith('//') || given.includes('\\') || /[\u0000-\u001f\u007f-\u009f\s]/.test(given)) return '';
+  let decoded;
+  try {
+    decoded = decodeURIComponent(given);
+  } catch {
+    return '';
+  }
+  if (decoded.startsWith('//') || decoded.includes('\\') || /[\u0000-\u001f\u007f-\u009f]/.test(decoded) || /^\/[a-z][a-z0-9+.-]*:/i.test(decoded)) return '';
+  return given;
 }
