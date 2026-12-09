@@ -15,6 +15,7 @@
 import { allow } from './limits.js';
 import { appTarget } from './apppath.js';
 import { readPage } from './basepage.js';
+import { hasBetaPass } from './beta.js';
 import { clerkConfig } from './clerk.js';
 import {
   castleByName,
@@ -34,6 +35,7 @@ import {
 } from './sessions.js';
 import {
   approvePage,
+  betaGatePage,
   castlePage,
   claimPage,
   finishPage,
@@ -128,11 +130,15 @@ export async function account({ request, env }) {
   const person = session?.person || null;
 
   if (!person || q.has('again')) {
+    const here = person ? '/account?again' : '/account';
+    if (!(await hasBetaPass(env, request))) {
+      return withSessionCookie(betaGatePage({ then: here }), session);
+    }
     return withSessionCookie(
       welcomePage({
         clerk,
         ctx: person ? { account: true } : {},
-        here: person ? '/account?again' : '/account',
+        here,
         provider: q.get('provider') || '',
       }),
       session,
@@ -254,10 +260,14 @@ export async function link({ request, env }) {
   if (device.approved) return messagePage('Already signed in', `Castle on ${device.name} is signed in. You can close this page.`, 200);
   const session = await sessionState(env, db, request);
   if (session?.person) return withSessionCookie(approvePage({ person: session.person, device }), session);
+  const here = `/link?code=${device.code}`;
+  if (!(await hasBetaPass(env, request))) {
+    return betaGatePage({ then: here, subtitle: `Enter the beta password to sign in on ${device.name}.` });
+  }
   return welcomePage({
     clerk: clerkConfig(env),
     ctx: { device: device.code },
-    here: `/link?code=${device.code}`,
+    here,
     provider: q.get('provider') || '',
     subtitle: `to sign in on ${device.name}`,
   });
@@ -275,10 +285,14 @@ export async function claim({ request, env }) {
   if (!castle) return messagePage('This link has ended', 'It was used, or waited more than ten minutes. Make a new one in the Castle app at home.', 410);
   const session = await sessionState(env, db, request);
   if (session?.person) return withSessionCookie(claimPage({ person: session.person, castle, code }), session);
+  const here = `/claim?code=${encodeURIComponent(code)}`;
+  if (!(await hasBetaPass(env, request))) {
+    return betaGatePage({ then: here, subtitle: `Enter the beta password to link ${castle.title || castle.name}.` });
+  }
   return welcomePage({
     clerk: clerkConfig(env),
     ctx: { claim: code },
-    here: `/claim?code=${encodeURIComponent(code)}`,
+    here,
     subtitle: `to link ${castle.title || castle.name} to your account`,
   });
 }
@@ -304,7 +318,11 @@ export async function castleHome({ request, env, params, next }) {
   const db = env.DB;
   if (!(await allow(db, 'page', clientIp(request)))) return slowDown();
   const { session, person, member, doc, clerk } = await castleContext(env, request, castle);
+  const betaOk = await hasBetaPass(env, request);
   if (!person) {
+    if (!betaOk) {
+      return betaGatePage({ then: `/${castle.name}`, subtitle: `Enter the beta password to open ${castle.title || castle.name}.` });
+    }
     const signIn = signInBlock({
       clerk,
       ctx: { castle: castle.name },
@@ -319,7 +337,18 @@ export async function castleHome({ request, env, params, next }) {
     const entered = await enterCastle(env, castle, person);
     return withSessionCookie(entered || notReady(), session);
   }
-  return withSessionCookie(castlePage({ castle, page: doc, state: stateFor(member), person, role: member?.role }), session);
+  return withSessionCookie(
+    castlePage({
+      castle,
+      page: doc,
+      state: stateFor(member),
+      person,
+      role: member?.role,
+      needBeta: !betaOk,
+      betaWrong: url.searchParams.get('beta') === 'wrong',
+    }),
+    session,
+  );
 }
 
 // ---- /<castle>/invite?k= ----
@@ -337,6 +366,8 @@ export async function castleInvite({ request, env, params, next }) {
   // Only ?k=<key> is ever read; all other query parameters are ignored.
   const key = new URL(request.url).searchParams.get('k') || '';
   const { session, person, member, doc, clerk } = await castleContext(env, request, castle);
+  const betaOk = await hasBetaPass(env, request);
+  const betaWrong = new URL(request.url).searchParams.get('beta') === 'wrong';
   const invite = await inviteByKey(db, castle.name, key, person?.id || null);
   const inviteInfo = invite ? { note: invite.note, summary: invite.summary } : null;
 
@@ -350,7 +381,10 @@ export async function castleInvite({ request, env, params, next }) {
     }
     const again = member?.status === 'denied' && invite && invite.created > (member.decided || 0);
     if (invite?.live && (!member || again)) {
-      return withSessionCookie(castlePage({ castle, page: doc, state: 'join', person, invite: key, inviteInfo }), session);
+      return withSessionCookie(
+        castlePage({ castle, page: doc, state: 'join', person, invite: key, inviteInfo, needBeta: !betaOk, betaWrong }),
+        session,
+      );
     }
     if (member?.status === 'denied') {
       return withSessionCookie(castlePage({ castle, page: doc, state: 'denied', person }), session);
@@ -359,10 +393,14 @@ export async function castleInvite({ request, env, params, next }) {
   }
 
   if (!invite?.live) return castlePage({ castle, page: doc, state: 'ended' });
+  const here = `/${castle.name}/invite?k=${encodeURIComponent(key)}`;
+  if (!betaOk) {
+    return betaGatePage({ then: here, subtitle: `Enter the beta password to join ${castle.title || castle.name}.` });
+  }
   const signIn = signInBlock({
     clerk,
     ctx: { castle: castle.name, invite: key },
-    here: `/${castle.name}/invite?k=${encodeURIComponent(key)}`,
+    here,
     title: 'Welcome to Castle',
     subtitle: 'Create your account or sign in to join',
     accent: accentOf(doc),
@@ -394,6 +432,9 @@ export async function castleApp({ request, env, params, next }) {
   const { session, person, member, doc, clerk } = await castleContext(env, request, castle);
   if (!person) {
     const here = `${url.pathname}${url.search}`;
+    if (!(await hasBetaPass(env, request))) {
+      return betaGatePage({ then: here, subtitle: `Enter the beta password to open ${castle.title || castle.name}.` });
+    }
     const signIn = signInBlock({
       clerk,
       ctx: { castle: castle.name, to: here },
