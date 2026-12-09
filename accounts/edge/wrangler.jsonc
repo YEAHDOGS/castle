@@ -1,0 +1,28 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "castle-edge",
+  "main": "worker.js",
+  "compatibility_date": "2026-04-01",
+  "workers_dev": false,
+  "vpc_services": [
+    {
+      "binding": "DOOR",
+      "service_id": "01a25cc7-d9cd-71d1-8d63-ff7255acc6f1",
+      "remote": true
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SESSIONS",
+        "class_name": "SessionStore"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SessionStore"]
+    }
+  ]
+}

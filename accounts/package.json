@@ -1,0 +1,9 @@
+{
+  "name": "castle-accounts",
+  "private": true,
+  "type": "module",
+  "description": "c.dogs.red: Castle accounts and the public door (Cloudflare Pages Functions). No dependencies.",
+  "scripts": {
+    "test": "node --test"
+  }
+}

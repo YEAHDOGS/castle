@@ -9,6 +9,11 @@ export const LIMITS = {
   auth: { max: 20, window: 600 },
   status: { max: 400, window: 600 },
   box: { max: 900, window: 600 },
+  // An app or TV asking to sign in, and its wait for the answer (one call every 3 seconds).
+  device: { max: 20, window: 600 },
+  poll: { max: 500, window: 600 },
+  // An app's own calls with its token: who am I, open this castle.
+  app: { max: 300, window: 600 },
 };
 const SWEEP_CHANCE = 0.02;
 

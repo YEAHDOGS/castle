@@ -2,9 +2,10 @@
 // Pages secret DOOR_BOX_KEYS on this side ({"<castle>": ["<hex>", ...]}, newest first, so a
 // secret can rotate) and in the box's state folder on the other (castled/src/door.rs).
 //
-// - Tickets: c.dogs.red sends an approved member's browser to the box with a ticket (person,
-//   castle, nonce, 60 s), signed HMAC-SHA256. The box checks it, refuses a used nonce, and
-//   checks the person is one it approved itself.
+// - Tickets: c.dogs.red sends an approved member to the box with a ticket (person, castle,
+//   nonce, 60 s), signed HMAC-SHA256. The box checks it, refuses a used nonce, and checks the
+//   person is one it approved itself. A browser's ticket has no kind and works only at the
+//   door's GET /enter; an app's ticket says a: 'app' and works only at POST /api/v1/enter.
 // - Box calls: the box asks for join requests and manages invites with calls signed by the
 //   same secret over its name, the time, the method, the path and the body's SHA-256.
 // The two signatures start with different labels, so one can never pass as the other.
@@ -28,11 +29,16 @@ export function boxKeys(env, castle) {
   }
 }
 
-/** A ticket for an approved member, signed with the castle's newest secret. */
-export async function mintTicket(env, { castle, person, name }) {
+/**
+ * A ticket for an approved member, signed with the castle's newest secret. `app` makes it an
+ * app's ticket, which the door refuses in a browser's address bar (and the other way round).
+ */
+export async function mintTicket(env, { castle, person, name, app = false }) {
   const [key] = boxKeys(env, castle);
   if (!key) return null;
-  const payload = b64url(encoder.encode(JSON.stringify({ v: 1, c: castle, p: person, n: name, nonce: randomKey(16), exp: now() + TICKET_SECONDS })));
+  const claims = { v: 1, c: castle, p: person, n: name, nonce: randomKey(16), exp: now() + TICKET_SECONDS };
+  if (app) claims.a = 'app';
+  const payload = b64url(encoder.encode(JSON.stringify(claims)));
   return `${payload}.${b64url(await hmac(key, TICKET_LABEL + payload))}`;
 }
 
