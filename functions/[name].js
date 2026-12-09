@@ -1,6 +1,6 @@
-// c.dogs.red/<castle> (castle.dogs.red/<castle> moves there): straight in for an approved
-// member, otherwise the castle's own base page. A name that is not a castle falls through to
-// the static site. See accounts/lib/routes.js.
+// castle.dogs.red/<castle>: approved members receive a ticket redirect to /<castle>/enter,
+// browsers on /<castle>/ with __Secure-castle proxy to the box via env.EDGE, and everyone else
+// sees the castle's base page. Unknown names fall through to the static site.
 
 import { castleHome } from '../accounts/lib/routes.js';
 

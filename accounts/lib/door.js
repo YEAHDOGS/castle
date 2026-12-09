@@ -1,35 +1,43 @@
-// c.dogs.red's accounts: people, browser sessions, app tokens, the device flow, invites,
-// membership, the owner's link and the hand-off to a castle's box. D1 is the binding DB on
-// the Pages project (accounts/README.md). Every query is bound and bounded.
+// castle.dogs.red's accounts data layer (D1): people, handles & 30-day handle redirects,
+// castles, rich invites (expiry, maxUses, atomic onePerson, note, grant summary),
+// memberships, owner claims, and browser/app ticket hand-off.
+//
+// Live sessions, app tokens, device codes and claim codes live in SessionStore (sessions.js).
 
-import { DAY_SECONDS, bearer, cleanText, cookie, now, randomKey, redirect, setCookie, sha256, validName } from './util.js';
+import {
+  DAY_SECONDS,
+  RESERVED_CASTLE_NAMES,
+  cleanText,
+  isAllowedCastleName,
+  normalizeHandle,
+  now,
+  randomKey,
+  redirect,
+  sha256,
+  siteOf,
+  validHandle,
+} from './util.js';
 import { mintTicket } from './box.js';
+import { consumeClaim, lookupClaim } from './sessions.js';
 
-export const SESSION_COOKIE = '__Host-door';
-export const SESSION_DAYS = 60;
-export const TOKEN_DAYS = 180;
-export const DEVICE_SECONDS = 600;
-export const DEVICE_INTERVAL = 3;
-export const LINK_SECONDS = 600;
-export const MAX_INVITE_SECONDS = 31 * DAY_SECONDS;
-export const MAX_INVITE_USES = 1000;
+export const HANDLE_REDIRECT_DAYS = 30;
+export const MAX_INVITE_SECONDS = 90 * DAY_SECONDS;
+export const MIN_INVITE_SECONDS = 60;
+export const MAX_INVITE_USES = 50;
+export const DEFAULT_INVITE_USES = 1;
 export const MAX_NAME = 60;
 export const MAX_LABEL = 60;
+export const MAX_NOTE = 280;
+export const MAX_SUMMARY_ITEMS = 20;
+export const MAX_SUMMARY_CHARS = 120;
 export const MAX_TITLE = 80;
 const MAX_KEY_CHARS = 128;
-const MAX_TOKENS_EACH = 50;
 const ID_BYTES = 12;
-const USED_EVERY = DAY_SECONDS;
-const SWEEP_CHANCE = 0.05;
-/** Letters and digits nobody mixes up when reading a code aloud: no I, L, O, U, 0 or 1. */
-export const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTVWXYZ23456789';
-export const USER_CODE_CHARS = 8;
-/** Names the site itself answers at, which no castle may take. */
-/** Names the site answers at itself (its routes, and the landing's pages and folders). */
-export const ROUTE_NAMES = ['api', 'apps', 'assets', 'claim', 'd', 'demo', 'derp', 'docs', 'index', 'invite', 'link', 'privacy', 'shots', 'sso-callback', 'thanks'];
-const DOOR_ADDRESS = /^https:\/\/[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::\d{1,5})?$/;
 
-const sweep = () => Math.random() < SWEEP_CHANCE;
+/** Reserved first path segments exported as an array for existing callers. */
+export const ROUTE_NAMES = [...RESERVED_CASTLE_NAMES];
+
+const DOOR_ADDRESS = /^https:\/\/[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::\d{1,5})?(?:\/[a-z0-9-]{4,30})?$/;
 
 export async function note(db, castle, person, what, detail = '') {
   await db.prepare('INSERT INTO events (at, castle, person, what, detail) VALUES (?, ?, ?, ?, ?)').bind(now(), castle, person, what, detail).run();
@@ -37,219 +45,189 @@ export async function note(db, castle, person, what, detail = '') {
 
 /** The castle by its address name, or null. */
 export async function castleByName(db, name) {
-  if (!validName(name)) return null;
+  if (!isAllowedCastleName(name)) return null;
   return db.prepare('SELECT name, title, door FROM castles WHERE name = ?').bind(name).first();
 }
 
-// ---- People and browser sessions ----
+// ---- People, handles, and 30-day handle redirects ----
 
-/** The signed-in person for this browser, or null. */
-export async function sessionPerson(db, request) {
-  const secret = cookie(request, SESSION_COOKIE);
-  if (!secret || secret.length > MAX_KEY_CHARS) return null;
-  return db
-    .prepare('SELECT p.id, p.name, p.providers FROM sessions s JOIN people p ON p.id = s.person WHERE s.hash = ? AND s.expires > ?')
-    .bind(await sha256(secret), now())
+export async function personById(db, id) {
+  if (typeof id !== 'string' || !id || id.length > MAX_KEY_CHARS) return null;
+  return db.prepare('SELECT id, name, handle, providers FROM people WHERE id = ?').bind(id).first();
+}
+
+export async function personByHandle(db, handle) {
+  if (!validHandle(handle)) return null;
+  return db.prepare('SELECT id, name, handle, providers FROM people WHERE handle = ?').bind(handle).first();
+}
+
+/**
+ * Checks whether `oldHandle` has an active 30-day redirect owned by `personId`.
+ * Only ever returns true for the signed-in owner (prevents handle enumeration).
+ */
+export async function ownerHandleRedirect(db, oldHandle, personId, at = now()) {
+  if (!validHandle(oldHandle) || !personId) return false;
+  const row = await db
+    .prepare('SELECT old_handle FROM handle_redirects WHERE old_handle = ? AND person = ? AND expires > ?')
+    .bind(oldHandle, personId, at)
     .first();
+  return !!row;
 }
 
-/** Starts a session for a person; answers the Set-Cookie value. */
-export async function startSession(db, person) {
-  const secret = randomKey(32);
-  const at = now();
-  await db.prepare('INSERT INTO sessions (hash, person, created, expires) VALUES (?, ?, ?, ?)').bind(await sha256(secret), person, at, at + SESSION_DAYS * DAY_SECONDS).run();
-  if (sweep()) await db.prepare('DELETE FROM sessions WHERE expires < ?').bind(at).run();
-  return setCookie(SESSION_COOKIE, secret, { maxAge: SESSION_DAYS * DAY_SECONDS });
-}
+/**
+ * Updates a person's handle from Clerk's username. When an existing handle changes, records
+ * a 30-day redirect from the old handle to this person so their bookmarks keep working.
+ */
+export async function syncHandle(db, personId, currentHandle, givenHandle, at = now()) {
+  const next = normalizeHandle(givenHandle);
+  if (!next || next === currentHandle) return currentHandle || null;
 
-export async function endSession(db, request) {
-  const secret = cookie(request, SESSION_COOKIE);
-  if (secret && secret.length <= MAX_KEY_CHARS) await db.prepare('DELETE FROM sessions WHERE hash = ?').bind(await sha256(secret)).run();
-  return setCookie(SESSION_COOKIE, '', { maxAge: 0 });
+  // Sweep expired redirects so freed handles can be claimed again.
+  await db.prepare('DELETE FROM handle_redirects WHERE expires <= ?').bind(at).run();
+
+  // Check if another person owns `next` or holds an active redirect for it.
+  const takenBy = await db.prepare('SELECT id FROM people WHERE handle = ? AND id != ?').bind(next, personId).first();
+  if (takenBy) return currentHandle || null;
+  const heldBy = await db.prepare('SELECT person FROM handle_redirects WHERE old_handle = ? AND person != ? AND expires > ?').bind(next, personId, at).first();
+  if (heldBy) return currentHandle || null;
+
+  const stmts = [
+    db.prepare('DELETE FROM handle_redirects WHERE old_handle = ? AND person = ?').bind(next, personId),
+    db.prepare('UPDATE people SET handle = ? WHERE id = ?').bind(next, personId),
+  ];
+  if (currentHandle && currentHandle !== next) {
+    stmts.push(
+      db
+        .prepare('INSERT OR REPLACE INTO handle_redirects (old_handle, person, expires) VALUES (?, ?, ?)')
+        .bind(currentHandle, personId, at + HANDLE_REDIRECT_DAYS * DAY_SECONDS),
+    );
+  }
+  await db.batch(stmts);
+  if (currentHandle && currentHandle !== next) {
+    await note(db, null, personId, 'handle.changed');
+  }
+  return next;
 }
 
 /**
  * The person behind a Clerk user, made the first time they sign in. Clerk's name fills in a
- * missing one and is never copied over a name the person has; `providers` (kinds only) is
- * kept current. `seen` null: Clerk could not be asked, so nothing is changed.
- * @param {{name: string, providers: string} | null} seen
- * @returns {Promise<{id: string, name: string, fresh: boolean} | null>} null: a new person Clerk could not describe
+ * missing one and is never copied over a name the person has; `providers` and `handle` are
+ * kept current on sign-in.
+ * @param {{name: string, handle?: string, providers: string, earlier?: Array} | null} seen
+ * @returns {Promise<{id: string, name: string, handle: string | null, fresh: boolean} | null>}
  */
 export async function personFor(db, subject, seen) {
-  const found = await db.prepare("SELECT p.id, p.name, p.providers FROM identities i JOIN people p ON p.id = i.person WHERE i.provider = 'clerk' AND i.subject = ?").bind(subject).first();
+  const found = await db
+    .prepare("SELECT p.id, p.name, p.handle, p.providers FROM identities i JOIN people p ON p.id = i.person WHERE i.provider = 'clerk' AND i.subject = ?")
+    .bind(subject)
+    .first();
   if (found) {
     const name = found.name || seen?.name || '';
     if (seen && (name !== found.name || seen.providers !== found.providers)) {
       await db.prepare('UPDATE people SET name = ?, providers = ? WHERE id = ?').bind(name, seen.providers, found.id).run();
     }
-    return { id: found.id, name, fresh: false };
+    const handle = seen?.handle ? await syncHandle(db, found.id, found.handle, seen.handle) : found.handle || null;
+    return { id: found.id, name, handle, fresh: false };
   }
   if (!seen) return null;
   const at = now();
-  // Someone who signed in before Clerk, with the same Google or Apple account: the same person.
   for (const { provider, subject: was } of (seen.earlier || []).slice(0, 4)) {
-    const old = await db.prepare('SELECT p.id, p.name FROM identities i JOIN people p ON p.id = i.person WHERE i.provider = ? AND i.subject = ?').bind(provider, was).first();
+    const old = await db.prepare('SELECT p.id, p.name, p.handle FROM identities i JOIN people p ON p.id = i.person WHERE i.provider = ? AND i.subject = ?').bind(provider, was).first();
     if (!old) continue;
     const name = old.name || seen.name || '';
     await db.batch([
       db.prepare("INSERT OR IGNORE INTO identities (provider, subject, person, created) VALUES ('clerk', ?, ?, ?)").bind(subject, old.id, at),
       db.prepare('UPDATE people SET name = ?, providers = ? WHERE id = ?').bind(name, seen.providers, old.id),
     ]);
+    const handle = seen.handle ? await syncHandle(db, old.id, old.handle, seen.handle, at) : old.handle || null;
     await note(db, null, old.id, 'person.carried', provider);
-    return { id: old.id, name, fresh: false };
+    return { id: old.id, name, handle, fresh: false };
   }
   const id = randomKey(ID_BYTES);
   await db.batch([
     db.prepare('INSERT INTO people (id, name, providers, created) VALUES (?, ?, ?, ?)').bind(id, seen.name, seen.providers, at),
     db.prepare("INSERT INTO identities (provider, subject, person, created) VALUES ('clerk', ?, ?, ?)").bind(subject, id, at),
   ]);
-  return { id, name: seen.name, fresh: true };
+  const handle = seen.handle ? await syncHandle(db, id, null, seen.handle, at) : null;
+  return { id, name: seen.name, handle, fresh: true };
 }
 
 /** The name a person chose for themselves ("What should we call you?"). '' when it is not a name. */
 export async function setName(db, person, given) {
   const name = cleanText(given, MAX_NAME);
-  // A name, not a way to reach someone: no email address, nothing that is only a long number.
+  // A display name, never an email address or a bare long number.
   if (!name || /[@<>]/.test(name) || /^\d{7,}$/.test(name.replace(/[\s().+-]/g, ''))) return '';
   await db.prepare('UPDATE people SET name = ? WHERE id = ?').bind(name, person).run();
   return name;
 }
 
-// ---- Apps: tokens ----
+// ---- Invites and membership ----
 
-/** A new app token for a person. The token is answered once; only its hash is kept. */
-export async function makeToken(db, person, name) {
-  const token = randomKey(32);
-  const id = randomKey(ID_BYTES);
-  const at = now();
-  await db
-    .prepare('INSERT INTO tokens (id, hash, person, name, created, used, expires) VALUES (?, ?, ?, ?, ?, ?, ?)')
-    .bind(id, await sha256(token), person, cleanText(name, MAX_NAME) || 'Castle app', at, at, at + TOKEN_DAYS * DAY_SECONDS)
-    .run();
-  // Nobody needs more than a handful; the oldest go when there are too many.
-  await db.prepare('DELETE FROM tokens WHERE person = ? AND id NOT IN (SELECT id FROM tokens WHERE person = ? ORDER BY created DESC, id LIMIT ?)').bind(person, person, MAX_TOKENS_EACH).run();
-  if (sweep()) await db.prepare('DELETE FROM tokens WHERE expires < ?').bind(at).run();
-  await note(db, null, person, 'token.made', id);
-  return { id, token };
-}
-
-/** The person an app's token stands for, or null. Notes the day it was last used. */
-export async function tokenPerson(db, request) {
-  const token = bearer(request);
-  if (!token || token.length > MAX_KEY_CHARS) return null;
-  const at = now();
-  const found = await db
-    .prepare('SELECT p.id, p.name, p.providers, t.id AS token, t.used FROM tokens t JOIN people p ON p.id = t.person WHERE t.hash = ? AND t.expires > ?')
-    .bind(await sha256(token), at)
-    .first();
-  if (!found) return null;
-  if (at - found.used > USED_EVERY) await db.prepare('UPDATE tokens SET used = ? WHERE id = ?').bind(at, found.token).run();
-  return { id: found.id, name: found.name, providers: found.providers, token: found.token };
-}
-
-export async function listTokens(db, person) {
-  const { results } = await db.prepare('SELECT id, name, created, used, expires FROM tokens WHERE person = ? AND expires > ? ORDER BY created DESC LIMIT ?').bind(person, now(), MAX_TOKENS_EACH).all();
-  return results;
-}
-
-/** Takes one app's token back. Only the person it belongs to can. */
-export async function revokeToken(db, person, id) {
-  if (typeof id !== 'string' || !id || id.length > MAX_KEY_CHARS) return false;
-  const done = await db.prepare('DELETE FROM tokens WHERE id = ? AND person = ? RETURNING id').bind(id, person).first();
-  if (done) await note(db, null, person, 'token.revoked', id);
-  return !!done;
-}
-
-// ---- Apps: the device flow ----
-
-function userCode() {
-  let code = '';
-  while (code.length < USER_CODE_CHARS) {
-    // Bytes past the last whole run of the alphabet are thrown away, so every letter is as likely.
-    for (const byte of crypto.getRandomValues(new Uint8Array(USER_CODE_CHARS * 2))) {
-      if (byte < 240 && code.length < USER_CODE_CHARS) code += CODE_ALPHABET[byte % CODE_ALPHABET.length];
-    }
+function parseSummary(raw) {
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((item) => typeof item === 'string' && item.trim()) : [];
+  } catch {
+    return [];
   }
-  return code;
 }
 
-/** A typed or linked user code, tidied (case, dashes, spaces); '' when it cannot be one. */
-export function tidyUserCode(given) {
-  const code = String(given ?? '').toUpperCase().replace(/[\s-]/g, '');
-  return code.length === USER_CODE_CHARS && [...code].every((c) => CODE_ALPHABET.includes(c)) ? code : '';
+function validateSummary(input) {
+  if (input === undefined || input === null) return { ok: true, value: null, list: [] };
+  if (!Array.isArray(input) || input.length > MAX_SUMMARY_ITEMS) return { ok: false };
+  const list = [];
+  for (const item of input) {
+    if (typeof item !== 'string') return { ok: false };
+    const cleaned = cleanText(item, MAX_SUMMARY_CHARS);
+    if (cleaned) list.push(cleaned);
+  }
+  return { ok: true, value: list.length ? JSON.stringify(list) : null, list };
 }
 
-/** An app or TV asks to sign in: a long code it keeps and a short one for the link. */
-export async function startDevice(db, name) {
-  const at = now();
-  const deviceCode = randomKey(32);
-  const shown = cleanText(name, MAX_NAME) || 'Castle app';
-  for (let tries = 0; tries < 4; tries++) {
-    const code = userCode();
-    const made = await db
-      .prepare('INSERT INTO devices (hash, user_hash, name, created, expires) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING hash')
-      .bind(await sha256(deviceCode), await sha256(`user:${code}`), shown, at, at + DEVICE_SECONDS)
-      .first();
-    if (made) {
-      if (sweep()) await db.prepare('DELETE FROM devices WHERE expires < ?').bind(at).run();
-      return { deviceCode, userCode: code, name: shown };
+function parseInviteExpiry({ expires, expiresIn }, at) {
+  if (expires !== undefined && expires !== null) {
+    let ts;
+    if (typeof expires === 'number') {
+      ts = expires;
+    } else if (typeof expires === 'string' && expires.trim()) {
+      const asNum = Number(expires);
+      if (Number.isInteger(asNum) && /^\d+$/.test(expires.trim())) ts = asNum;
+      else {
+        const parsed = Date.parse(expires);
+        if (Number.isNaN(parsed)) return null;
+        ts = Math.floor(parsed / 1000);
+      }
+    } else {
+      return null;
     }
+    if (!Number.isInteger(ts)) return null;
+    const delta = ts - at;
+    if (delta < MIN_INVITE_SECONDS || delta > MAX_INVITE_SECONDS) return null;
+    return ts;
+  }
+  if (expiresIn !== undefined && expiresIn !== null) {
+    const seconds = Number(expiresIn);
+    if (!Number.isInteger(seconds) || seconds < MIN_INVITE_SECONDS || seconds > MAX_INVITE_SECONDS) return null;
+    return at + seconds;
   }
   return null;
 }
 
-/** The waiting device behind a user code: { name, approved } or null when it has ended. */
-export async function deviceByCode(db, given) {
-  const code = tidyUserCode(given);
-  if (!code) return null;
-  const found = await db.prepare('SELECT name, person FROM devices WHERE user_hash = ? AND expires > ?').bind(await sha256(`user:${code}`), now()).first();
-  return found ? { code, name: found.name, approved: !!found.person } : null;
-}
-
-/** A signed-in person says yes to a waiting device. Once: a code somebody already answered is dead. */
-export async function approveDevice(db, given, person) {
-  const code = tidyUserCode(given);
-  if (!code) return null;
-  const done = await db.prepare('UPDATE devices SET person = ? WHERE user_hash = ? AND expires > ? AND person IS NULL RETURNING name').bind(person, await sha256(`user:${code}`), now()).first();
-  if (done) await note(db, null, person, 'device.approved', done.name);
-  return done || null;
-}
-
-/** A signed-in person says no: the device's wait ends at once. */
-export async function cancelDevice(db, given) {
-  const code = tidyUserCode(given);
-  if (!code) return false;
-  return !!(await db.prepare('DELETE FROM devices WHERE user_hash = ? AND person IS NULL RETURNING hash').bind(await sha256(`user:${code}`)).first());
-}
-
-/**
- * The device asks how its sign-in went. Approved is answered once: the row is traded for an
- * app token in one DELETE, so a second ask (or a stolen code used later) gets "expired".
- */
-export async function pollDevice(db, deviceCode) {
-  if (typeof deviceCode !== 'string' || !deviceCode || deviceCode.length > MAX_KEY_CHARS) return { status: 'expired' };
-  const hash = await sha256(deviceCode);
-  const at = now();
-  const waiting = await db.prepare('SELECT person FROM devices WHERE hash = ? AND expires > ?').bind(hash, at).first();
-  if (!waiting) return { status: 'expired' };
-  if (!waiting.person) return { status: 'pending' };
-  const taken = await db.prepare('DELETE FROM devices WHERE hash = ? AND expires > ? AND person IS NOT NULL RETURNING person, name').bind(hash, at).first();
-  if (!taken) return { status: 'expired' };
-  const person = await db.prepare('SELECT id, name FROM people WHERE id = ?').bind(taken.person).first();
-  if (!person) return { status: 'expired' };
-  const { token } = await makeToken(db, person.id, taken.name);
-  return { status: 'approved', token, person: { id: person.id, name: person.name } };
-}
-
-// ---- Invites and membership ----
-
-/** An invite that can still be used, by its key: { id, castle, created } or null. */
-export async function liveInvite(db, castle, key) {
-  if (!key || typeof key !== 'string' || key.length > MAX_KEY_CHARS) return null;
-  return db
-    .prepare('SELECT id, castle, created FROM invites WHERE key_hash = ? AND castle = ? AND revoked = 0 AND (expires IS NULL OR expires > ?) AND (max_uses IS NULL OR uses < max_uses)')
-    .bind(await sha256(key), castle, now())
-    .first();
+function formatInviteRow(row) {
+  return {
+    id: row.id,
+    created: row.created,
+    expires: row.expires,
+    maxUses: row.max_uses,
+    uses: row.uses,
+    revoked: row.revoked,
+    onePerson: row.one_person !== 0,
+    boundPerson: row.bound_person || null,
+    label: row.label || null,
+    note: row.note || null,
+    summary: parseSummary(row.summary),
+  };
 }
 
 export async function membership(db, castle, person) {
@@ -259,34 +237,86 @@ export async function membership(db, castle, person) {
 /** Every castle a person belongs to or has asked to join, the ones they can open first. */
 export async function castlesOf(db, person) {
   const { results } = await db
-    .prepare("SELECT c.name, c.title, m.status, m.role FROM members m JOIN castles c ON c.name = m.castle WHERE m.person = ? ORDER BY CASE m.status WHEN 'approved' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, c.title COLLATE NOCASE LIMIT 200")
+    .prepare("SELECT c.name, c.title, m.status, m.role, m.asked FROM members m JOIN castles c ON c.name = m.castle WHERE m.person = ? ORDER BY CASE m.status WHEN 'approved' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END, c.title COLLATE NOCASE LIMIT 200")
     .bind(person)
     .all();
-  return results.map((row) => ({ name: row.name, title: row.title || row.name, status: row.status, role: row.role }));
+  return results.map((row) => ({ name: row.name, title: row.title || row.name, status: row.status, role: row.role, asked: row.asked }));
 }
 
 /**
- * Uses an invite for a person: one use counted atomically, and a pending request made.
- * Someone who already asked (or belongs) keeps what they have and uses nothing. Someone the
- * owner refused may ask again only with an invite made after that refusal: the owner has to
- * mean it.
- * @param {{id: string, created: number}} invite from liveInvite
- * @returns {Promise<string>} the membership status, or '' when the invite is dead
+ * An invite by its key whatever its state (ended ones too). Checks expiry, maxUses, revocation,
+ * and onePerson binding (for `personId`, if signed in). Never exposes the owner-only `label`.
  */
-export async function useInvite(db, invite, castle, person) {
+export async function inviteByKey(db, castle, key, personId = null, at = now()) {
+  if (!key || typeof key !== 'string' || key.length > MAX_KEY_CHARS) return null;
+  const row = await db
+    .prepare('SELECT id, castle, created, expires, max_uses, uses, revoked, one_person, bound_person, note, summary FROM invites WHERE key_hash = ? AND castle = ?')
+    .bind(await sha256(key), castle)
+    .first();
+  if (!row) return null;
+  const onePerson = row.one_person !== 0;
+  const boundOther = onePerson && !!row.bound_person && row.bound_person !== personId;
+  const live = !row.revoked && (row.expires === null || row.expires > at) && (row.max_uses === null || row.uses < row.max_uses) && !boundOther;
+  return {
+    id: row.id,
+    castle: row.castle,
+    created: row.created,
+    expires: row.expires,
+    maxUses: row.max_uses,
+    uses: row.uses,
+    onePerson,
+    boundPerson: row.bound_person || null,
+    note: row.note || '',
+    summary: parseSummary(row.summary),
+    live,
+  };
+}
+
+/** An invite that can still be used by `personId`, or null. */
+export async function liveInvite(db, castle, key, personId = null, at = now()) {
+  const found = await inviteByKey(db, castle, key, personId, at);
+  return found?.live ? found : null;
+}
+
+/**
+ * Uses an invite for a person: counts one use and binds `one_person` atomically in a single
+ * conditional SQLite UPDATE so concurrent requests can never exceed `max_uses` or let a second
+ * person claim a one-person invite.
+ * @returns {Promise<string>} the membership status, or '' when the invite cannot be used
+ */
+export async function useInvite(db, invite, castle, person, at = now()) {
   const had = await membership(db, castle, person);
   const again = had?.status === 'denied' && invite.created > (had.decided || 0);
   if (had && !again) return had.status;
-  // The one statement that decides: counted only while the invite is alive and under its cap.
+
+  // One atomic UPDATE decides expiry, max_uses, revocation, and one_person binding.
   const used = await db
-    .prepare('UPDATE invites SET uses = uses + 1 WHERE id = ? AND castle = ? AND revoked = 0 AND (expires IS NULL OR expires > ?) AND (max_uses IS NULL OR uses < max_uses) RETURNING id')
-    .bind(invite.id, castle, now())
+    .prepare(
+      `UPDATE invites
+       SET uses = uses + 1,
+           bound_person = CASE WHEN one_person = 1 AND bound_person IS NULL THEN ? ELSE bound_person END
+       WHERE id = ?
+         AND castle = ?
+         AND revoked = 0
+         AND (expires IS NULL OR expires > ?)
+         AND (max_uses IS NULL OR uses < max_uses)
+         AND (one_person = 0 OR bound_person IS NULL OR bound_person = ?)
+       RETURNING id`,
+    )
+    .bind(person, invite.id, castle, at, person)
     .first();
   if (!used) return '';
+
   if (again) {
-    await db.prepare("UPDATE members SET status = 'pending', role = 'member', invite = ?, asked = ?, decided = NULL WHERE castle = ? AND person = ? AND status = 'denied'").bind(invite.id, now(), castle, person).run();
+    await db
+      .prepare("UPDATE members SET status = 'pending', role = 'member', invite = ?, asked = ?, decided = NULL WHERE castle = ? AND person = ? AND status = 'denied'")
+      .bind(invite.id, at, castle, person)
+      .run();
   } else {
-    await db.prepare("INSERT OR IGNORE INTO members (castle, person, status, role, invite, asked) VALUES (?, ?, 'pending', 'member', ?, ?)").bind(castle, person, invite.id, now()).run();
+    await db
+      .prepare("INSERT OR IGNORE INTO members (castle, person, status, role, invite, asked) VALUES (?, ?, 'pending', 'member', ?, ?)")
+      .bind(castle, person, invite.id, at)
+      .run();
   }
   await note(db, castle, person, 'invite.used', invite.id);
   return (await membership(db, castle, person))?.status || 'pending';
@@ -300,16 +330,22 @@ export async function askToJoin(db, castle, person) {
 }
 
 /**
- * Where an approved member's browser goes: their castle's box, with a fresh browser ticket.
- * `next` is a path on the door to open once in (from appTarget, so already checked); only an
- * /apps/ path is ever passed on. Null when the castle has no door or no secret yet.
+ * Canonical door base URL for a castle: always https://castle.dogs.red/<castle> (never a
+ * Tailscale Funnel address).
+ */
+export const castleDoorUrl = (env, castleName) => `${siteOf(env)}/${castleName}`;
+
+/**
+ * Where an approved member's browser goes: https://castle.dogs.red/<castle>/enter?t=<ticket>[&next=...]
+ * `next` is passed through only when it starts with `/<castle>/apps/` (already checked by appTarget).
+ * Null when the castle has no door secret yet.
  */
 export async function enterUrl(env, castle, person, next = '') {
-  if (!castle.door) return null;
   const ticket = await mintTicket(env, { castle: castle.name, person: person.id, name: person.name || '' });
   if (!ticket) return null;
-  const onward = next.startsWith('/apps/') ? `&next=${encodeURIComponent(next)}` : '';
-  return `${castle.door}/enter?t=${encodeURIComponent(ticket)}${onward}`;
+  const prefix = `/${castle.name}/apps/`;
+  const onward = typeof next === 'string' && next.startsWith(prefix) ? `&next=${encodeURIComponent(next)}` : '';
+  return `${castleDoorUrl(env, castle.name)}/enter?t=${encodeURIComponent(ticket)}${onward}`;
 }
 
 export async function enterCastle(env, castle, person, next = '') {
@@ -317,34 +353,13 @@ export async function enterCastle(env, castle, person, next = '') {
   return url ? redirect(url) : null;
 }
 
-/** An invite by its key whatever its state (ended ones too): { id, castle, created, live } or null. */
-export async function inviteByKey(db, castle, key) {
-  if (!key || typeof key !== 'string' || key.length > MAX_KEY_CHARS) return null;
-  const row = await db
-    .prepare('SELECT id, castle, created, (revoked = 0 AND (expires IS NULL OR expires > ?) AND (max_uses IS NULL OR uses < max_uses)) AS live FROM invites WHERE key_hash = ? AND castle = ?')
-    .bind(now(), await sha256(key), castle)
-    .first();
-  return row ? { id: row.id, castle: row.castle, created: row.created, live: !!row.live } : null;
-}
+// ---- The owner's link (castle.dogs.red/claim) ----
 
-// ---- The owner's link (c.dogs.red/claim) ----
-
-/** A one-use code for the castle's owner, from the box. Any earlier unused code stops working. */
-export async function makeLink(db, castle) {
-  const code = randomKey(24);
-  const at = now();
-  await db.batch([
-    db.prepare('DELETE FROM links WHERE castle = ? OR expires < ?').bind(castle, at),
-    db.prepare('INSERT INTO links (hash, castle, created, expires) VALUES (?, ?, ?, ?)').bind(await sha256(code), castle, at, at + LINK_SECONDS),
-  ]);
-  await note(db, castle, null, 'link.made');
-  return code;
-}
-
-/** The castle a live link code is for, without using it. */
-export async function linkedCastle(db, code) {
-  if (typeof code !== 'string' || !code || code.length > MAX_KEY_CHARS) return null;
-  return db.prepare('SELECT c.name, c.title, c.door FROM links l JOIN castles c ON c.name = l.castle WHERE l.hash = ? AND l.expires > ?').bind(await sha256(code), now()).first();
+/** The castle a live claim code is for, without consuming it. */
+export async function linkedCastle(env, db, code) {
+  const castleName = await lookupClaim(env, code);
+  if (!castleName) return null;
+  return castleByName(db, castleName);
 }
 
 /**
@@ -352,16 +367,15 @@ export async function linkedCastle(db, code) {
  * pending until an admin on the box confirms it. The cloud never makes anyone an owner alone.
  * @returns {Promise<{castle: string} | {error: 'ended' | 'taken'}>}
  */
-export async function claimCastle(db, code, person) {
-  const castle = await linkedCastle(db, code);
+export async function claimCastle(env, db, code, person) {
+  const castle = await linkedCastle(env, db, code);
   if (!castle) return { error: 'ended' };
   const owner = await db.prepare("SELECT person FROM members WHERE castle = ? AND role = 'owner' AND status IN ('pending', 'approved')").bind(castle.name).first();
   if (owner && owner.person !== person) return { error: 'taken' };
-  const used = await db.prepare('DELETE FROM links WHERE hash = ? AND expires > ? RETURNING castle').bind(await sha256(code), now()).first();
-  if (!used) return { error: 'ended' };
+  const consumed = await consumeClaim(env, code);
+  if (!consumed || consumed !== castle.name) return { error: 'ended' };
   if (owner) return { castle: castle.name };
   try {
-    // The index members_one_owner refuses a second owner even if two claims race here.
     await db
       .prepare("INSERT INTO members (castle, person, status, role, invite, asked) VALUES (?, ?, 'pending', 'owner', NULL, ?) ON CONFLICT(castle, person) DO UPDATE SET status = 'pending', role = 'owner', asked = excluded.asked, decided = NULL")
       .bind(castle.name, person, now())
@@ -377,7 +391,7 @@ export async function claimCastle(db, code, person) {
 
 export async function listRequests(db, castle) {
   const { results } = await db
-    .prepare('SELECT m.person, p.name, m.status, m.role, m.invite, (SELECT i.label FROM invites i WHERE i.id = m.invite AND i.castle = m.castle) AS label, m.asked, m.decided, p.providers FROM members m JOIN people p ON p.id = m.person WHERE m.castle = ? ORDER BY m.asked DESC LIMIT 200')
+    .prepare('SELECT m.person, p.name, p.handle, m.status, m.role, m.invite, (SELECT i.label FROM invites i WHERE i.id = m.invite AND i.castle = m.castle) AS label, m.asked, m.decided, p.providers FROM members m JOIN people p ON p.id = m.person WHERE m.castle = ? ORDER BY m.asked DESC LIMIT 200')
     .bind(castle)
     .all();
   return results;
@@ -393,27 +407,120 @@ export async function decide(db, castle, person, approve) {
 }
 
 export async function listInvites(db, castle) {
-  const { results } = await db.prepare('SELECT id, created, expires, max_uses AS maxUses, uses, revoked, label FROM invites WHERE castle = ? ORDER BY created DESC LIMIT 100').bind(castle).all();
-  return results;
+  const { results } = await db
+    .prepare('SELECT id, created, expires, max_uses, uses, revoked, one_person, bound_person, label, note, summary FROM invites WHERE castle = ? ORDER BY created DESC LIMIT 100')
+    .bind(castle)
+    .all();
+  return results.map(formatInviteRow);
 }
 
-/** A new invite: the key is answered once and only its hash is kept. Null: out of bounds. */
-export async function createInvite(db, castle, { expiresIn, maxUses, label }) {
-  const seconds = expiresIn == null ? null : Number(expiresIn);
-  if (seconds != null && (!Number.isInteger(seconds) || seconds < 60 || seconds > MAX_INVITE_SECONDS)) return null;
-  const cap = maxUses == null ? null : Number(maxUses);
-  if (cap != null && (!Number.isInteger(cap) || cap < 1 || cap > MAX_INVITE_USES)) return null;
-  if (label != null && (typeof label !== 'string' || [...label].length > MAX_LABEL * 2)) return null;
-  const who = cleanText(label, MAX_LABEL) || null;
-  const key = randomKey(24);
+/**
+ * Creates a new invite with bounds enforced:
+ * - expires or expiresIn: required, 1 minute to 90 days from now
+ * - maxUses: 1..=50 (default 1)
+ * - onePerson: boolean (default true)
+ * - label: optional, <= 60 chars (owner-only)
+ * - note: optional, <= 280 chars plain text (shown escaped on invite page)
+ * - summary: optional array of plain-word grant strings (<= 20 items, <= 120 chars each)
+ */
+export async function createInvite(db, castle, fields = {}, at = now()) {
+  const expires = parseInviteExpiry({ expires: fields.expires, expiresIn: fields.expiresIn }, at);
+  if (expires === null) return null;
+  const cap = fields.maxUses == null ? DEFAULT_INVITE_USES : Number(fields.maxUses);
+  if (!Number.isInteger(cap) || cap < 1 || cap > MAX_INVITE_USES) return null;
+  const onePerson = fields.onePerson === undefined ? true : fields.onePerson;
+  if (typeof onePerson !== 'boolean') return null;
+  if (fields.label != null && (typeof fields.label !== 'string' || [...fields.label].length > MAX_LABEL * 2)) return null;
+  if (fields.note != null && (typeof fields.note !== 'string' || [...fields.note].length > MAX_NOTE * 2)) return null;
+  const summaryCheck = validateSummary(fields.summary);
+  if (!summaryCheck.ok) return null;
+
+  const who = fields.label == null ? null : cleanText(fields.label, MAX_LABEL) || null;
+  const noteText = fields.note == null ? null : cleanText(fields.note, MAX_NOTE) || null;
+  const key = randomKey(32);
   const id = randomKey(ID_BYTES);
-  const at = now();
+
   await db
-    .prepare('INSERT INTO invites (id, castle, key_hash, created, expires, max_uses, label) VALUES (?, ?, ?, ?, ?, ?, ?)')
-    .bind(id, castle, await sha256(key), at, seconds == null ? null : at + seconds, cap, who)
+    .prepare('INSERT INTO invites (id, castle, key_hash, created, expires, max_uses, one_person, label, note, summary) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind(id, castle, await sha256(key), at, expires, cap, onePerson ? 1 : 0, who, noteText, summaryCheck.value)
     .run();
   await note(db, castle, null, 'invite.made', id);
-  return { id, key, created: at, expires: seconds == null ? null : at + seconds, maxUses: cap, uses: 0, revoked: 0, label: who };
+  return {
+    id,
+    key,
+    created: at,
+    expires,
+    maxUses: cap,
+    uses: 0,
+    revoked: 0,
+    onePerson,
+    boundPerson: null,
+    label: who,
+    note: noteText,
+    summary: summaryCheck.list,
+  };
+}
+
+/** Updates an existing invite's editable fields (box-signed only). */
+export async function editInvite(db, castle, fields = {}, at = now()) {
+  const id = typeof fields.id === 'string' ? fields.id : '';
+  if (!id || id.length > MAX_KEY_CHARS) return { error: 'missing invite id', status: 400 };
+  const existing = await db
+    .prepare('SELECT id, created, expires, max_uses, uses, revoked, one_person, bound_person, label, note, summary FROM invites WHERE id = ? AND castle = ?')
+    .bind(id, castle)
+    .first();
+  if (!existing) return { error: 'no such invite', status: 404 };
+
+  let expires = existing.expires;
+  if (fields.expires !== undefined || fields.expiresIn !== undefined) {
+    const parsed = parseInviteExpiry({ expires: fields.expires, expiresIn: fields.expiresIn }, at);
+    if (parsed === null) return { error: 'expires must be between 1 minute and 90 days from now', status: 400 };
+    expires = parsed;
+  }
+
+  let maxUses = existing.max_uses;
+  if (fields.maxUses !== undefined) {
+    const cap = Number(fields.maxUses);
+    if (!Number.isInteger(cap) || cap < 1 || cap > MAX_INVITE_USES) return { error: 'maxUses must be an integer between 1 and 50', status: 400 };
+    maxUses = cap;
+  }
+
+  let onePerson = existing.one_person !== 0;
+  if (fields.onePerson !== undefined) {
+    if (typeof fields.onePerson !== 'boolean') return { error: 'onePerson must be true or false', status: 400 };
+    onePerson = fields.onePerson;
+  }
+
+  let label = existing.label;
+  if (fields.label !== undefined) {
+    if (fields.label !== null && (typeof fields.label !== 'string' || [...fields.label].length > MAX_LABEL * 2)) return { error: 'label is invalid', status: 400 };
+    label = fields.label == null ? null : cleanText(fields.label, MAX_LABEL) || null;
+  }
+
+  let noteText = existing.note;
+  if (fields.note !== undefined) {
+    if (fields.note !== null && (typeof fields.note !== 'string' || [...fields.note].length > MAX_NOTE * 2)) return { error: 'note is invalid', status: 400 };
+    noteText = fields.note == null ? null : cleanText(fields.note, MAX_NOTE) || null;
+  }
+
+  let summaryRaw = existing.summary;
+  if (fields.summary !== undefined) {
+    const check = validateSummary(fields.summary);
+    if (!check.ok) return { error: 'summary must be an array of up to 20 short strings', status: 400 };
+    summaryRaw = check.value;
+  }
+
+  await db
+    .prepare('UPDATE invites SET expires = ?, max_uses = ?, one_person = ?, label = ?, note = ?, summary = ? WHERE id = ? AND castle = ?')
+    .bind(expires, maxUses, onePerson ? 1 : 0, label, noteText, summaryRaw, id, castle)
+    .run();
+  await note(db, castle, null, 'invite.edited', id);
+
+  const updated = await db
+    .prepare('SELECT id, created, expires, max_uses, uses, revoked, one_person, bound_person, label, note, summary FROM invites WHERE id = ? AND castle = ?')
+    .bind(id, castle)
+    .first();
+  return { invite: formatInviteRow(updated) };
 }
 
 export async function revokeInvite(db, castle, id) {
@@ -424,23 +531,26 @@ export async function revokeInvite(db, castle, id) {
 }
 
 /**
- * A box keeps its own shown name and door address current. The first call from a box whose
- * secret is set makes the castle's row, so nobody edits the database by hand.
+ * A box keeps its own shown name and door address current. Enforces the 4..=30 castle-name
+ * rule, reserved first path segments, and D1 `reserved` table.
  * @returns {Promise<{castle: object} | {error: string}>}
  */
-export async function updateCastle(db, name, { title, door }) {
-  if (!validName(name) || ROUTE_NAMES.includes(name)) return { error: 'that name cannot be a castle' };
+export async function updateCastle(env, db, name, { title, door }) {
+  if (!isAllowedCastleName(name)) return { error: 'that name cannot be a castle' };
   if (title != null && typeof title !== 'string') return { error: 'title must be text' };
-  if (door != null && (typeof door !== 'string' || !DOOR_ADDRESS.test(door))) return { error: 'door must be https://<name>[:port] with nothing after it' };
+  const canonicalDoor = castleDoorUrl(env, name);
+  if (door != null && (typeof door !== 'string' || !DOOR_ADDRESS.test(door))) {
+    return { error: `door must be a valid https:// address such as ${canonicalDoor}` };
+  }
   const shown = title == null ? null : cleanText(title, MAX_TITLE);
   if (title != null && !shown) return { error: 'title cannot be empty' };
   const had = await db.prepare('SELECT name, title, door FROM castles WHERE name = ?').bind(name).first();
   if (!had) {
-    if (!door) return { error: 'a new castle needs its door address' };
     if (await db.prepare('SELECT name FROM reserved WHERE name = ?').bind(name).first()) return { error: 'that name cannot be a castle' };
-    await db.prepare('INSERT INTO castles (name, title, door, created) VALUES (?, ?, ?, ?)').bind(name, shown || name, door, now()).run();
+    const doorAddr = door || canonicalDoor;
+    await db.prepare('INSERT INTO castles (name, title, door, created) VALUES (?, ?, ?, ?)').bind(name, shown || name, doorAddr, now()).run();
     await note(db, name, null, 'castle.made');
-    return { castle: { name, title: shown || name, door } };
+    return { castle: { name, title: shown || name, door: doorAddr } };
   }
   const next = { name, title: shown ?? had.title, door: door ?? had.door };
   if (next.title !== had.title || next.door !== had.door) {

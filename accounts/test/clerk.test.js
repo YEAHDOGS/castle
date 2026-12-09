@@ -19,17 +19,17 @@ test('the Frontend API host is read out of the publishable key, test or live', (
   assert.equal(config.host, FAPI);
   assert.equal(config.issuer, `https://${FAPI}`);
   assert.equal(config.development, true);
-  const live = clerkConfig({ CLERK_PUBLISHABLE_KEY: `pk_live_${Buffer.from('clerk.c.dogs.red$').toString('base64')}`, CLERK_SECRET_KEY: 'sk_live_x' });
-  assert.equal(live.host, 'clerk.c.dogs.red');
+  const live = clerkConfig({ CLERK_PUBLISHABLE_KEY: `pk_live_${Buffer.from('clerk.castle.dogs.red$').toString('base64')}`, CLERK_SECRET_KEY: 'sk_live_x' });
+  assert.equal(live.host, 'clerk.castle.dogs.red');
   assert.equal(live.development, false);
   assert.equal(clerkConfig({ CLERK_PUBLISHABLE_KEY: PUBLISHABLE }), null, 'no secret key, no sign-in');
   assert.equal(clerkConfig({ CLERK_PUBLISHABLE_KEY: `pk_test_${Buffer.from('evil.example/x$').toString('base64')}`, CLERK_SECRET_KEY: 'x' }), null, 'a host with a path is refused');
   assert.equal(clerkConfig({ CLERK_PUBLISHABLE_KEY: `pk_test_${Buffer.from(FAPI).toString('base64')}`, CLERK_SECRET_KEY: 'x' }), null, 'no trailing $');
 });
 
-test('a good token passes and names the Clerk user', async () => {
-  const said = await check(await makeToken(keys));
-  assert.deepEqual(said, { ok: true, subject: 'user_test1', session: 'sess_1' });
+test('a good token passes for castle.dogs.red and transition c.dogs.red', async () => {
+  assert.deepEqual(await check(await makeToken(keys, { azp: 'https://castle.dogs.red' })), { ok: true, subject: 'user_test1', session: 'sess_1' });
+  assert.deepEqual(await check(await makeToken(keys, { azp: 'https://c.dogs.red' })), { ok: true, subject: 'user_test1', session: 'sess_1' });
 });
 
 test('the keys are fetched once and kept', async () => {
@@ -43,7 +43,7 @@ test('a token from another issuer, for another site, or out of its time is refus
   const at = Math.floor(Date.now() / 1000);
   const cases = [
     [{ iss: 'https://evil.clerk.accounts.dev' }, /another issuer/],
-    [{ azp: 'https://castle.dogs.red' }, /another site/],
+    [{ azp: 'https://evil.example' }, /another site/],
     [{ azp: undefined }, /another site/],
     [{ exp: at - 60 }, /expired/],
     [{ exp: undefined }, /expired/],
@@ -66,7 +66,6 @@ test('algorithm confusion: none, HS256 and a header without a key id never reach
   const head = (h) => b64url(new TextEncoder().encode(JSON.stringify(h)));
   assert.equal((await check(`${head({ alg: 'none', kid: keys.kid })}.${payload}.`)).ok, false);
   assert.equal((await check(`${head({ alg: 'none', kid: keys.kid })}.${payload}.AAAA`)).ok, false);
-  // An HS256 "signature" made with the public key's text as the secret.
   const secret = await crypto.subtle.importKey('raw', new TextEncoder().encode(JSON.stringify(keys.jwks.keys[0])), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const h = head({ alg: 'HS256', kid: keys.kid });
   const mac = b64url(await crypto.subtle.sign('HMAC', secret, new TextEncoder().encode(`${h}.${payload}`)));
@@ -79,7 +78,7 @@ test('algorithm confusion: none, HS256 and a header without a key id never reach
 test('a changed payload, another key with the same id, or an unknown key id is refused', async () => {
   const good = await makeToken(keys);
   const [h, , s] = good.split('.');
-  const forged = b64url(new TextEncoder().encode(JSON.stringify({ iss: `https://${FAPI}`, sub: 'user_admin', azp: 'https://c.dogs.red', exp: 9999999999 })));
+  const forged = b64url(new TextEncoder().encode(JSON.stringify({ iss: `https://${FAPI}`, sub: 'user_admin', azp: 'https://castle.dogs.red', exp: 9999999999 })));
   assert.match((await check(`${h}.${forged}.${s}`)).why, /bad signature/);
   assert.match((await check(await makeToken(other))).why, /bad signature/);
   assert.match((await check(await makeToken(keys, {}, { kid: 'ins_unknown' }))).why, /does not know/);
@@ -97,22 +96,21 @@ test('when the keys cannot be read, sign-in fails closed', async () => {
   assert.equal(said.ok, false);
 });
 
-test('what is kept of a Clerk user: a real name and the kinds of ways in, never an email address', async () => {
+test('what is kept of a Clerk user: a real name, lowercase handle, and ways in — never an email address', async () => {
   const config = clerkConfig(env);
   const users = {
-    user_a: { id: 'user_a', first_name: 'Sam', last_name: 'Doe', email_addresses: [{ email_address: 'sam@example.com' }], external_accounts: [{ provider: 'oauth_google', provider_user_id: '1234567890', verification: { status: 'verified' } }] },
-    user_b: { id: 'user_b', first_name: null, last_name: null, username: 'sam99', password_enabled: true, email_addresses: [{ email_address: 'b@example.com' }], phone_numbers: [{ phone_number: '+15555550100' }], external_accounts: [] },
-    user_c: { id: 'user_c', first_name: '', phone_numbers: [{ phone_number: '+15555550100' }] },
-    user_d: { id: 'user_d', external_accounts: [{ provider: 'oauth_facebook', first_name: 'Alex', last_name: '', provider_user_id: '99', verification: { status: 'verified' } }, { provider: 'oauth_google', provider_user_id: 'g1', verification: { status: 'unverified' } }] },
+    user_a: { id: 'user_a', first_name: 'Sam', last_name: 'Doe', username: 'SamDoe', email_addresses: [{ email_address: 'sam@example.com' }], external_accounts: [{ provider: 'oauth_google', provider_user_id: '1234567890', verification: { status: 'verified' } }] },
+    user_b: { id: 'user_b', first_name: null, last_name: null, username: 'Sam99', password_enabled: true, email_addresses: [{ email_address: 'b@example.com' }], external_accounts: [] },
+    user_c: { id: 'user_c', first_name: 'bad@example.com', email_addresses: [{ email_address: 'c@example.com' }] },
+    user_d: { id: 'user_d', username: 'alex_d', external_accounts: [{ provider: 'oauth_facebook', first_name: 'Alex', last_name: '', provider_user_id: '99', verification: { status: 'verified' } }, { provider: 'oauth_google', provider_user_id: 'g1', verification: { status: 'unverified' } }] },
   };
   const f = fakeClerkFetch(keys, users);
-  assert.deepEqual(await clerkPerson(config, 'user_a', { fetcher: f }), { name: 'Sam Doe', nameFrom: 'name', providers: 'google', earlier: [{ provider: 'google', subject: '1234567890' }] });
+  assert.deepEqual(await clerkPerson(config, 'user_a', { fetcher: f }), { name: 'Sam Doe', nameFrom: 'name', handle: 'samdoe', providers: 'google', earlier: [{ provider: 'google', subject: '1234567890' }] });
   const b = await clerkPerson(config, 'user_b', { fetcher: f });
-  assert.deepEqual(b, { name: 'sam99', nameFrom: 'username', providers: 'password', earlier: [] });
-  assert.deepEqual(await clerkPerson(config, 'user_c', { fetcher: f }), { name: '', nameFrom: '', providers: '', earlier: [] });
-  // Facebook's ids differ per app and an unverified account is not trusted: neither is carried over.
-  assert.deepEqual(await clerkPerson(config, 'user_d', { fetcher: f }), { name: 'Alex', nameFrom: 'name', providers: 'facebook,google', earlier: [] });
+  assert.deepEqual(b, { name: 'Sam99', nameFrom: 'username', handle: 'sam99', providers: 'password', earlier: [] });
+  assert.deepEqual(await clerkPerson(config, 'user_c', { fetcher: f }), { name: '', nameFrom: '', handle: '', providers: '', earlier: [] });
+  assert.deepEqual(await clerkPerson(config, 'user_d', { fetcher: f }), { name: 'Alex', nameFrom: 'name', handle: 'alex_d', providers: 'facebook,google', earlier: [] });
   assert.equal(await clerkPerson(config, 'user_missing', { fetcher: f }), null);
   assert.equal(await clerkPerson(config, 'bad/../id', { fetcher: f }), null);
-  for (const said of [b]) assert.ok(!JSON.stringify(said).includes('@') && !JSON.stringify(said).includes('555'));
+  assert.ok(!JSON.stringify(b).includes('@'));
 });

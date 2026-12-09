@@ -1,5 +1,4 @@
-// c.dogs.red/: Welcome to Castle, or your castles. On castle.dogs.red this falls through to
-// the static landing page. See accounts/lib/routes.js.
+// castle.dogs.red/ stays the static landing page; c.dogs.red/ 301-redirects to castle.dogs.red/.
 
 import { home } from '../accounts/lib/routes.js';
 

@@ -1,7 +1,7 @@
-// c.dogs.red/<castle>/apps/<app>/...: a program on the castle's box, opened through its
-// public door with a ticket once the person is signed in and let in. See accounts/lib/routes.js
-// and accounts/lib/apppath.js.
+// castle.dogs.red/<castle>/apps/<app>/*: direct GET links without __Secure-castle go through
+// the cloud ticket hand-off; requests carrying __Secure-castle, Bearer auth, non-GET methods,
+// or WebSocket upgrades proxy directly through env.EDGE to the box's door.
 
 import { castleApp } from '../../../accounts/lib/routes.js';
 
-export const onRequestGet = (context) => castleApp(context);
+export const onRequest = (context) => castleApp(context);

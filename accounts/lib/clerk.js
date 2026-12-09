@@ -1,14 +1,15 @@
 // Clerk is the one outside service Castle signs people in with. It holds email addresses,
-// usernames, passwords and the links to Google, Apple and Facebook; c.dogs.red keeps none of
-// them but a username a person may be shown by (below). This file is everything the server does with Clerk:
+// usernames, passwords and the links to Google, Apple and Facebook; castle.dogs.red keeps
+// none of that contact data — only a chosen handle (username) and a display name.
 //
+// This file is everything the server does with Clerk:
 // - reads the instance's Frontend API host out of the publishable key,
 // - checks a session token (an RS256 JWT) against the instance's public keys with Web Crypto,
-// - asks the Backend API once per sign-in for the person's name and which ways in they have.
+// - asks the Backend API once per sign-in for the person's name, handle, and sign-in methods.
 //
 // No Clerk package: two fetches and one signature check.
 
-import { cleanText, fromB64url, now, siteOf } from './util.js';
+import { allowedClerkOrigins, cleanText, fromB64url, normalizeHandle, now } from './util.js';
 
 const BACKEND_API = 'https://api.clerk.com';
 const JWKS_FRESH_SECONDS = 3600;
@@ -100,7 +101,8 @@ function part(text) {
 
 /**
  * Checks a Clerk session token: RS256 under one of the instance's keys, issued by this
- * instance, for this site (`azp`), inside its time window, and for a finished session.
+ * instance, for this site (`azp` accepts https://castle.dogs.red and https://c.dogs.red during
+ * transition), inside its time window, and for a finished session.
  * @returns {Promise<{ok: true, subject: string, session: string} | {ok: false, why: string}>}
  */
 export async function verifySessionToken(env, token, { fetcher = fetch, config = clerkConfig(env) } = {}) {
@@ -129,7 +131,7 @@ export async function verifySessionToken(env, token, { fetcher = fetch, config =
   if (typeof claims.exp !== 'number' || claims.exp + CLOCK_SKEW < at) return no('the token has expired');
   if (claims.nbf != null && (typeof claims.nbf !== 'number' || claims.nbf - CLOCK_SKEW > at)) return no('the token is not valid yet');
   if (claims.iat != null && (typeof claims.iat !== 'number' || claims.iat - CLOCK_SKEW > at)) return no('the token is from the future');
-  if (claims.azp !== siteOf(env)) return no('the token was made for another site');
+  if (!allowedClerkOrigins(env).includes(claims.azp)) return no('the token was made for another site');
   if (typeof claims.sub !== 'string' || !SUBJECT.test(claims.sub)) return no('the token names no one');
   if (claims.sts != null && claims.sts !== 'active') return no('this sign-in is not finished');
   return { ok: true, subject: claims.sub, session: typeof claims.sid === 'string' ? claims.sid.slice(0, 64) : '' };
@@ -144,14 +146,13 @@ const WAYS = /^[a-z]{2,20}$/;
 const EARLIER = ['google', 'apple'];
 
 /**
- * What c.dogs.red keeps of a Clerk user: a name to show and which ways in they have, by kind
- * ("google,apple", or "password" when there is no social account).
+ * What castle.dogs.red keeps of a Clerk user: a name to show, their lowercase handle (from
+ * Clerk's username), and which ways in they have, by kind ("google,apple,password").
  *
- * The name is the first and last name when there is one (the user's own, else a social
+ * The shown name is the first and last name when there is one (the user's own, else a social
  * account's), otherwise the username: a handle the person chose, not a way to reach them.
  * `nameFrom` says which ('name', 'username' or ''), so a username-only person is offered
- * "What should we call you?" once. An email address is never used, not even as a fallback.
- * Nothing here depends on the instance having usernames switched on.
+ * "What should we call you?" once. An email address is never used as a name or handle.
  * Null when the Backend API cannot be asked.
  */
 export async function clerkPerson(config, subject, { fetcher = fetch } = {}) {
@@ -169,14 +170,16 @@ export async function clerkPerson(config, subject, { fetcher = fetch } = {}) {
   }
   if (!user || user.id !== subject) return null;
   const accounts = Array.isArray(user.external_accounts) ? user.external_accounts : [];
-  const fullName = (source) => cleanText([source?.first_name, source?.last_name].filter((word) => typeof word === 'string').join(' '), MAX_NAME);
+  const fullName = (source) => {
+    const joined = cleanText([source?.first_name, source?.last_name].filter((word) => typeof word === 'string').join(' '), MAX_NAME);
+    return joined.includes('@') ? '' : joined;
+  };
   const realName = fullName(user) || accounts.map(fullName).find(Boolean) || '';
-  const handle = typeof user.username === 'string' && !user.username.includes('@') ? cleanText(user.username, MAX_NAME) : '';
-  const name = realName || handle;
-  const nameFrom = realName ? 'name' : handle ? 'username' : '';
+  const rawUsername = typeof user.username === 'string' && !user.username.includes('@') ? cleanText(user.username, MAX_NAME) : '';
+  const handle = normalizeHandle(user.username);
+  const name = realName || rawUsername;
+  const nameFrom = realName ? 'name' : rawUsername ? 'username' : '';
   const ways = [];
-  // The provider's own id of each verified social account: how someone who signed in to
-  // Castle before Clerk (with the site's own Google or Apple sign-in) keeps their place.
   const earlier = [];
   for (const account of accounts.slice(0, 10)) {
     const kind = String(account?.provider || '').replace(/^oauth_/, '');
@@ -186,5 +189,5 @@ export async function clerkPerson(config, subject, { fetcher = fetch } = {}) {
     if (EARLIER.includes(kind) && account?.verification?.status === 'verified' && typeof id === 'string' && /^[A-Za-z0-9._-]{1,255}$/.test(id)) earlier.push({ provider: kind, subject: id });
   }
   if (user.password_enabled === true) ways.push('password');
-  return { name, nameFrom, providers: ways.slice(0, 6).join(','), earlier };
+  return { name, nameFrom, handle, providers: ways.slice(0, 6).join(','), earlier };
 }

@@ -1,22 +1,40 @@
-// Small helpers for c.dogs.red's Pages Functions: encoding, hashing, signing, cookies, origins.
-// Web Crypto only; no packages.
+// Small helpers for castle.dogs.red's Pages Functions: encoding, hashing, signing, cookies,
+// origins, canonical host redirects, and castle/handle name validation. Web Crypto only.
 
 export const DAY_SECONDS = 86400;
-export const SITE = 'https://c.dogs.red';
+export const SITE = 'https://castle.dogs.red';
+export const LEGACY_SITE = 'https://c.dogs.red';
+export const LEGACY_HOST = 'c.dogs.red';
 
 const encoder = new TextEncoder();
 
 /**
- * The one origin sign-in happens on. Always https://c.dogs.red, unless DOOR_SITE names another
- * (a local run: DOOR_SITE=http://localhost:8799 in .dev.vars; never set in production).
+ * The canonical origin for Castle accounts and doors. Always https://castle.dogs.red,
+ * unless DOOR_SITE names another (a local run: DOOR_SITE=http://localhost:8799 in .dev.vars;
+ * never set in production).
  */
 export function siteOf(env) {
   const given = String(env?.DOOR_SITE || '').trim().replace(/\/+$/, '');
   return /^https?:\/\/[a-z0-9.-]+(:\d{1,5})?$/.test(given) ? given : SITE;
 }
 
-/** Whether this request came to the sign-in origin itself (not castle.dogs.red or a preview). */
+/** Whether this request came to the canonical origin itself. */
 export const onSite = (request, env) => new URL(request.url).origin === siteOf(env);
+
+/** Whether this request arrived on the legacy c.dogs.red host. */
+export const isLegacyHost = (request) => new URL(request.url).hostname.toLowerCase() === LEGACY_HOST;
+
+/** 301 redirect keeping the exact path and query onto the canonical host. */
+export function toCanonical(request, env) {
+  const url = new URL(request.url);
+  return redirect(`${siteOf(env)}${url.pathname}${url.search}`, {}, 301);
+}
+
+/** Origins accepted in Clerk's `azp` claim: canonical site, plus c.dogs.red during transition. */
+export function allowedClerkOrigins(env) {
+  const canonical = siteOf(env);
+  return canonical === SITE ? [SITE, LEGACY_SITE] : [canonical];
+}
 
 export const now = () => Math.floor(Date.now() / 1000);
 
@@ -106,7 +124,7 @@ export function cleanText(text, max) {
 }
 
 /** The caller's address, as Cloudflare saw it. */
-export const clientIp = (request) => request.headers.get('CF-Connecting-IP') || 'unknown';
+export const clientIp = (request) => request?.headers?.get('CF-Connecting-IP') || 'unknown';
 
 export function json(body, status = 200, headers = {}) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...headers } });
@@ -118,12 +136,90 @@ export function redirect(location, headers = {}, status = 302) {
 
 /** Adds several Set-Cookie headers to a response (Headers.append keeps each one). */
 export function withCookies(response, cookies) {
-  for (const value of cookies) response.headers.append('Set-Cookie', value);
+  for (const value of cookies) {
+    if (value) response.headers.append('Set-Cookie', value);
+  }
   return response;
 }
 
-/** A castle or person name: lower-case letters, digits and dashes, 2 to 40 long. */
-export const validName = (name) => typeof name === 'string' && /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/.test(name) && name.length >= 2;
+// ---- Castle names and user handles ----
+
+/** Reserved first path segments that may never be claimed as a castle name. */
+export const RESERVED_CASTLE_NAMES = new Set([
+  'u',
+  'account',
+  'link',
+  'claim',
+  'sso-callback',
+  'demo',
+  'api',
+  'assets',
+  'invite',
+  'apps',
+  'static',
+  '_',
+  'admin',
+  'login',
+  'signin',
+  'signup',
+  'join',
+  'auth',
+  'settings',
+  'health',
+  'status',
+  'privacy',
+  'docs',
+  'thanks',
+  'derp',
+  'cdn-cgi',
+  // Existing landing / route segments
+  'd',
+  'index',
+  'shots',
+  'robots',
+  'sitemap',
+  'favicon',
+  '404',
+]);
+
+const CASTLE_NAME_RE = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9]))*[a-z0-9]$/;
+
+/** Normalizes a candidate castle name: trims, lowercases, and converts spaces to hyphens. */
+export function normalizeCastleName(input) {
+  if (typeof input !== 'string') return '';
+  return input.trim().toLowerCase().replace(/\s+/g, '-');
+}
+
+/**
+ * Valid castle name: 4..=30 chars, lowercase ASCII [a-z0-9-], no leading/trailing/consecutive
+ * hyphens. Does not check reserved list (use isAllowedCastleName for full eligibility).
+ */
+export function validCastleName(name) {
+  return typeof name === 'string' && name.length >= 4 && name.length <= 30 && CASTLE_NAME_RE.test(name);
+}
+
+/** Alias kept for existing callers. */
+export const validName = validCastleName;
+
+/** Whether a first path segment is blocked from being a castle name. */
+export const isReservedCastleName = (name) => typeof name === 'string' && RESERVED_CASTLE_NAMES.has(name.toLowerCase());
+
+/** Valid castle name AND not in the reserved first-path-segment list. */
+export const isAllowedCastleName = (name) => validCastleName(name) && !RESERVED_CASTLE_NAMES.has(name);
+
+const HANDLE_RE = /^[a-z0-9](?:[a-z0-9_-]{0,38}[a-z0-9])?$/;
+
+/** Normalizes a Clerk username to a lowercase handle, or '' when invalid / looks like an email. */
+export function normalizeHandle(input) {
+  if (typeof input !== 'string' || input.includes('@')) return '';
+  const cleaned = input.trim().toLowerCase();
+  return validHandle(cleaned) ? cleaned : '';
+}
+
+/** Valid user handle for /u/<username>: lowercase ASCII letters, digits, underscores, hyphens. */
+export function validHandle(handle) {
+  return typeof handle === 'string' && handle.length >= 2 && handle.length <= 40 && HANDLE_RE.test(handle);
+}
 
 /** The bearer secret a call carries, or ''. */
 export function bearer(request) {

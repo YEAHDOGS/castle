@@ -1,11 +1,11 @@
-// The pages c.dogs.red shows: Welcome to Castle, your castles and account, a castle's own
-// base page, an invite, the wait for approval, linking an app, linking an owner. Mobile first
-// (a phone in Safari is the main visitor), plain HTML, styled like castle.dogs.red.
+// The pages castle.dogs.red shows: Welcome to Castle (/account), a person's private hub
+// (/u/<username>), a castle's own base page (/<castle>), an invite (/<castle>/invite?k=),
+// the wait for approval, linking an app (/link), and linking an owner (/claim).
 //
-// Signing in is Clerk's own component, mounted into the page and themed to it: email or username
-// with a password, Google, Apple, Facebook, codes, password reset and account linking are all
-// Clerk's flows. Nothing here builds a credential form. Every page carries a strict content
-// policy with a nonce for its own script; pages without sign-in load nothing from elsewhere.
+// Signing in is Clerk's own component, mounted into the page and themed to it: email or
+// username with a password, plus Google, Apple, and Facebook OAuth. Nothing here builds a
+// credential form. Every page carries a strict content policy with a nonce for its own
+// script; pages without sign-in load nothing from elsewhere.
 
 import { escapeHtml as e, scriptValue } from './util.js';
 import { inkOn } from './basepage.js';
@@ -30,20 +30,22 @@ const STYLE = `
 :root[data-theme="light"] { color-scheme: light; }
 * { box-sizing: border-box; }
 html, body { margin: 0; min-height: 100%; background: var(--cream); color: var(--ink); font: 17px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; -webkit-text-size-adjust: 100%; }
-main { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; justify-content: center; padding: max(24px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom)); max-width: 460px; margin: 0 auto; }
+main { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; justify-content: center; padding: max(24px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom)); max-width: 520px; margin: 0 auto; }
 .spine { border-left: 1px solid var(--line); padding-left: 20px; animation: rise .5s cubic-bezier(.2,.8,.2,1) both; }
 .mark { font-weight: 700; letter-spacing: .3em; font-size: 13px; color: var(--soft); margin: 0 0 28px; }
 .mark a { color: inherit; text-decoration: none; }
 h1 { font-size: clamp(26px, 7vw, 34px); line-height: 1.15; margin: 0 0 12px; letter-spacing: -.01em; overflow-wrap: anywhere; }
 h2 { font-size: 13px; letter-spacing: .14em; text-transform: uppercase; color: var(--soft); margin: 36px 0 12px; font-weight: 700; }
+h4 { font-size: 14px; letter-spacing: .06em; text-transform: uppercase; color: var(--soft); margin: 0 0 8px; }
 p { margin: 0 0 20px; color: var(--soft); }
 a { color: inherit; }
 .actions { display: grid; gap: 12px; margin: 28px 0 0; }
 .btn { display: flex; align-items: center; justify-content: center; gap: 12px; width: 100%; min-height: 54px; padding: 0 18px; border-radius: 14px; border: 1px solid var(--line); background: var(--card); color: var(--ink); font: inherit; font-weight: 600; text-decoration: none; cursor: pointer; transition: transform .15s cubic-bezier(.3,1.6,.5,1), border-color .15s; -webkit-tap-highlight-color: transparent; }
 .btn:hover { border-color: var(--accent); }
 .btn:active { transform: scale(.97); }
-.btn:focus-visible, .row:focus-visible, .field:focus-visible, .link:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.btn:focus-visible, .row:focus-visible, .field:focus-visible, .link:focus-visible, .tab:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.btn.danger { border-color: #c2413b; color: #c2413b; }
 .btn[disabled] { opacity: .55; cursor: default; }
 form { margin: 0; }
 .link { background: none; border: 0; padding: 0; font: inherit; font-size: 15px; color: var(--soft); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
@@ -52,7 +54,10 @@ form { margin: 0; }
 .pulse { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--accent); margin-right: 10px; animation: pulse 1.6s ease-in-out infinite; }
 .signin { margin: 8px 0 0; }
 .signin .clerk { margin: 0 -4px; }
-.rows { display: grid; gap: 10px; margin: 20px 0 0; padding: 0; list-style: none; }
+.tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 24px; }
+.tab { display: inline-block; padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line); font-size: 14px; font-weight: 600; text-decoration: none; color: var(--soft); background: var(--card); }
+.tab.active { border-color: var(--accent); color: var(--accent); }
+.rows { display: grid; gap: 10px; margin: 16px 0 0; padding: 0; list-style: none; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 64px; padding: 12px 16px; border-radius: 14px; border: 1px solid var(--line); background: var(--card); color: var(--ink); text-decoration: none; transition: transform .15s cubic-bezier(.3,1.6,.5,1), border-color .15s; }
 a.row:hover { border-color: var(--accent); }
 a.row:active { transform: scale(.98); }
@@ -60,13 +65,23 @@ a.row:active { transform: scale(.98); }
 .row small { display: block; font-size: 14px; color: var(--soft); }
 .row .go { flex: none; font-size: 14px; font-weight: 600; color: var(--accent); white-space: nowrap; }
 .row .wait { color: var(--soft); font-weight: 500; }
+.badge { display: inline-block; font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--line); color: var(--ink); margin-left: 6px; vertical-align: middle; }
 .field { display: block; width: 100%; min-height: 54px; padding: 0 16px; border-radius: 14px; border: 1px solid var(--line); background: var(--card); color: var(--ink); font: inherit; }
+.inline-form { display: flex; gap: 10px; align-items: center; margin: 14px 0 18px; }
+.inline-form .field { min-height: 46px; }
+.inline-form .btn { width: auto; min-height: 46px; padding: 0 18px; flex: none; }
 .me { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
 .me p { margin: 0; }
+.handle { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 15px; color: var(--soft); }
+.privacy-line { margin: 36px 0 0; padding-top: 18px; border-top: 1px solid var(--line); font-size: 14px; color: var(--soft); }
+.invite-note { margin: 0 0 18px; padding: 14px 16px; border-left: 3px solid var(--accent); border-radius: 0 12px 12px 0; background: var(--cream); color: var(--ink); font-style: normal; overflow-wrap: anywhere; }
+.invite-grants { margin: 0 0 20px; padding: 14px 16px; border-radius: 12px; border: 1px solid var(--line); background: var(--cream); }
+.invite-grants ul { margin: 0; padding-left: 20px; color: var(--ink); }
+.invite-grants li { margin: 4px 0; overflow-wrap: anywhere; }
 @keyframes rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
 @keyframes pulse { 0%, 100% { opacity: .25; transform: scale(.8); } 50% { opacity: 1; transform: scale(1); } }
 @media (prefers-reduced-motion: reduce) { .spine, .sheet, .pulse { animation: none; } .btn, .row { transition: none; } }
-@media (min-width: 900px) and (min-height: 900px) { html, body { font-size: 19px; } main { max-width: 540px; } }
+@media (min-width: 900px) and (min-height: 900px) { html, body { font-size: 19px; } main { max-width: 580px; } }
 
 /* A castle's own page: its picture, its name, its words. */
 body.castle main { justify-content: flex-start; max-width: 620px; padding-top: 0; }
@@ -120,17 +135,12 @@ export function policy(nonce, clerkHost = '') {
   ].join('; ');
 }
 
-/** The look a castle chose for its page: a forced theme and its accent colour, or nothing. */
 function look({ theme = 'auto', accent = '' } = {}) {
   const forced = theme === 'light' || theme === 'dark' ? ` data-theme="${theme}"` : '';
   const colour = /^#[0-9a-f]{6}$/.test(accent) ? `<style>:root { --castle-accent: ${accent}; --castle-accent-ink: ${inkOn(accent)}; }</style>` : '';
   return { forced, colour };
 }
 
-/**
- * A whole page. `script` runs with the page's nonce. `clerk` (from clerkConfig) loads Clerk's
- * browser script, and its component bundle too when `ui` is set.
- */
 export function page({ title, body, status = 200, script = '', clerk = null, ui = false, style = {}, castle = false }) {
   const nonce = crypto.randomUUID().replace(/-/g, '');
   const { forced, colour } = look(style);
@@ -172,9 +182,13 @@ export function messagePage(heading, text, status = 400, { back = '', backText =
   return page({ title: heading, status, body: `<h1>${e(heading)}</h1><p>${e(text)}</p>${back ? `<a class="quiet" href="${e(back)}">${e(backText)}</a>` : ''}` });
 }
 
+/** Plain, uniform 404 for /u/<username> (never leaks whether a handle exists). */
+export function notFoundPage() {
+  return messagePage('Not found', 'There is nothing at this address.', 404);
+}
+
 // ---- Signing in: Clerk's component, mounted and themed ----
 
-/** Where a finished sign-in goes: the page that trades Clerk's session for Castle's own. */
 export function doneUrl(ctx) {
   const q = new URLSearchParams();
   if (ctx.castle) q.set('castle', ctx.castle);
@@ -187,15 +201,10 @@ export function doneUrl(ctx) {
   return `/sso-callback${text ? `?${text}` : ''}`;
 }
 
-/** How Clerk's component is asked to lay out: ours, with the social buttons first. */
 const LAYOUT = { socialButtonsPlacement: 'top', socialButtonsVariant: 'blockButton', privacyPageUrl: PRIVACY, unsafe_disableDevelopmentModeWarnings: true };
 const FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
 const ELEMENTS = { rootBox: { width: '100%' }, cardBox: { width: '100%', maxWidth: '100%', boxShadow: 'none', border: '0' }, card: { boxShadow: 'none', background: 'transparent' } };
 
-/**
- * Castle's colours for Clerk, light and dark (the page picks one as it loads). Both the
- * current and the earlier names of each colour are given; Clerk reads the ones it knows.
- */
 export function clerkLook(accent = '') {
   const own = /^#[0-9a-f]{6}$/.test(accent) ? accent : '';
   const scheme = (primary, ink, fg, muted, bg, input) => ({
@@ -225,7 +234,6 @@ export function clerkLook(accent = '') {
   };
 }
 
-/** The browser half of clerkLook: the appearance for this page's light or dark. */
 const APPEARANCE_JS = `function appearance(look) {
     var forced = document.documentElement.getAttribute('data-theme');
     var dark = forced ? forced === 'dark' : !!(window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches);
@@ -243,8 +251,6 @@ function signInScript(cfg) {
     already.hidden = true; say('');
     Clerk.mountSignIn(box, { routing: 'hash', withSignUp: true, forceRedirectUrl: cfg.done, signUpForceRedirectUrl: cfg.done, fallbackRedirectUrl: cfg.done, signUpFallbackRedirectUrl: cfg.done, appearance: look });
   }
-  // The apps' shortcut: start one provider at once. It comes back to this page, where
-  // Clerk's component finishes it (and asks for anything the account still needs).
   function shortcut() {
     say('Opening ' + cfg.providerName + '\\u2026');
     Clerk.client.signIn.authenticateWithRedirect({ strategy: 'oauth_' + cfg.provider, redirectUrl: location.origin + cfg.here + '#/sso-callback', redirectUrlComplete: location.origin + cfg.done }).catch(mount);
@@ -252,8 +258,7 @@ function signInScript(cfg) {
   function start() {
     var midway = location.hash.indexOf('#/') === 0;
     if (Clerk.session && !midway) {
-      // Clerk still knows this browser. Nobody is signed back in without a tap.
-      var name = Clerk.user && Clerk.user.firstName;
+      var name = Clerk.user && (Clerk.user.firstName || Clerk.user.username);
       document.getElementById('go').textContent = name ? 'Continue as ' + name : 'Continue';
       already.hidden = false; say('');
       return;
@@ -275,18 +280,6 @@ function signInScript(cfg) {
 })();`;
 }
 
-/**
- * The sign-in part of a page: where Clerk's component mounts, and the script that mounts it.
- * @param {object} o
- * @param {object|null} o.clerk from clerkConfig; null: sign-in is not switched on
- * @param {object} o.ctx where this sign-in is headed: { castle, invite, device, claim, to, account }
- * @param {string} o.here this page's own path and query (without any provider shortcut)
- * @param {string} o.title the component's heading
- * @param {string} [o.subtitle]
- * @param {string} [o.provider] google, apple or facebook: start it at once
- * @param {string} [o.accent] the castle's own colour for the buttons
- * @returns {{html: string, script: string, clerk: object|null, ui: boolean}}
- */
 export function signInBlock({ clerk, ctx, here, title, subtitle = '', provider = '', accent = '' }) {
   if (!clerk) return { html: `<p>${NOT_ON}</p>`, script: '', clerk: null, ui: false };
   const start = { title, titleCombined: title, subtitle, subtitleCombined: subtitle };
@@ -307,8 +300,8 @@ export function signInBlock({ clerk, ctx, here, title, subtitle = '', provider =
   return { html, script: signInScript(cfg), clerk, ui: true };
 }
 
-/** c.dogs.red, signed out: Welcome to Castle. */
-export function welcomePage({ clerk, ctx = {}, here = '/', provider = '', title = 'Welcome to Castle', subtitle = '' }) {
+/** castle.dogs.red/account (signed out): Welcome to Castle. */
+export function welcomePage({ clerk, ctx = {}, here = '/account', provider = '', title = 'Welcome to Castle', subtitle = '' }) {
   const signIn = signInBlock({ clerk, ctx, here, title, subtitle, provider });
   return page({
     title: 'Welcome to Castle',
@@ -322,7 +315,7 @@ export function welcomePage({ clerk, ctx = {}, here = '/', provider = '', title 
 
 /** /sso-callback: Clerk has signed someone in; trade that for Castle's own session and go on. */
 export function finishPage({ clerk, ctx, back }) {
-  if (!clerk) return messagePage('Welcome to Castle', NOT_ON, 503, { back: '/' });
+  if (!clerk) return messagePage('Welcome to Castle', NOT_ON, 503, { back: '/account' });
   const cfg = { ctx, back };
   return page({
     title: 'Signing you in',
@@ -352,8 +345,8 @@ export function finishPage({ clerk, ctx, back }) {
   });
 }
 
-/** "What should we call you?": asked once, of someone whose account came with no name. */
-export function namePage({ then = '/', name = '', wrong = false }) {
+/** "What should we call you?": asked once, or when editing the shown name. */
+export function namePage({ then = '/account', name = '', wrong = false }) {
   return page({
     title: 'What should we call you?',
     status: wrong ? 400 : 200,
@@ -367,80 +360,145 @@ export function namePage({ then = '/', name = '', wrong = false }) {
   });
 }
 
-// ---- Signed in at c.dogs.red: your castles, your account ----
+// ---- Private user hub: castle.dogs.red/u/<username> ----
 
 const DAY_FORMAT = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
-const day = (seconds) => DAY_FORMAT.format(new Date(seconds * 1000));
-const WAYS = { google: 'Google', apple: 'Apple', facebook: 'Facebook', microsoft: 'Microsoft', password: 'a password' };
+const day = (seconds) => (seconds ? DAY_FORMAT.format(new Date(seconds * 1000)) : 'recently');
+const WAYS = { google: 'Google', apple: 'Apple', facebook: 'Facebook', microsoft: 'Microsoft', password: 'password' };
 
 function castleRow(castle) {
-  const owner = castle.role === 'owner' ? 'Owner · ' : '';
+  const roleLabel = castle.role === 'owner' ? 'Owner · ' : 'Member · ';
   if (castle.status === 'approved') {
-    return `<li><a class="row" href="/${e(castle.name)}"><span><b>${e(castle.title)}</b><small>${owner}c.dogs.red/${e(castle.name)}</small></span><span class="go">Open →</span></a></li>`;
+    return `<li><a class="row" href="/${e(castle.name)}"><span><b>${e(castle.title)}</b><small>${roleLabel}castle.dogs.red/${e(castle.name)}</small></span><span class="go">Open →</span></a></li>`;
   }
   const words = castle.status === 'pending' ? 'Waiting for approval' : 'Not let in';
-  return `<li><a class="row" href="/${e(castle.name)}"><span><b>${e(castle.title)}</b><small>${owner}c.dogs.red/${e(castle.name)}</small></span><span class="go wait">${words}</span></a></li>`;
+  return `<li><a class="row" href="/${e(castle.name)}"><span><b>${e(castle.title)}</b><small>${roleLabel}castle.dogs.red/${e(castle.name)}</small></span><span class="go wait">${words}</span></a></li>`;
 }
 
-/** c.dogs.red, signed in: your castles, then your account and the apps signed in to it. */
-export function homePage({ person, castles, tokens, clerk }) {
-  const list = castles.length
-    ? `<ul class="rows">${castles.map(castleRow).join('')}</ul>`
-    : `<p>You are not in a castle yet. Ask a castle's owner for an invite link, and open it in this browser.</p>`;
+/**
+ * Private user hub at castle.dogs.red/u/<username> (plus /castles, /devices, /security).
+ * Everything server-rendered and escaped.
+ */
+export function hubPage({ person, castles, sessions = [], tokens = [], currentSessionId = '', clerk = null, section = '' }) {
+  const basePath = person.handle ? `/u/${person.handle}` : '/account';
+  const showAll = !section;
+  const approved = castles.filter((c) => c.status === 'approved');
+  const pendingOrOther = castles.filter((c) => c.status !== 'approved');
   const ways = String(person.providers || '').split(',').map((way) => WAYS[way]).filter(Boolean);
-  const apps = tokens.length
+
+  const nav = person.handle
+    ? `<nav class="tabs" aria-label="Account sections">
+<a class="tab${section === '' ? ' active' : ''}" href="${e(basePath)}">Overview</a>
+<a class="tab${section === 'castles' ? ' active' : ''}" href="${e(basePath)}/castles">Castles</a>
+<a class="tab${section === 'devices' ? ' active' : ''}" href="${e(basePath)}/devices">Devices &amp; sessions</a>
+<a class="tab${section === 'security' ? ' active' : ''}" href="${e(basePath)}/security">Security</a>
+</nav>`
+    : '';
+
+  const profileSection = `<div class="me">
+<div>
+<h1>${e(person.name || person.handle || 'Your account')}</h1>
+${person.handle ? `<p class="handle">@${e(person.handle)} · castle.dogs.red/u/${e(person.handle)}</p>` : ''}
+${ways.length ? `<p>Sign-in methods: ${e(ways.join(', '))}</p>` : ''}
+</div>
+<form method="post" action="/api/door/signout" id="signout"><button class="link" type="submit">Sign out</button></form>
+</div>
+<form method="post" action="/api/door/name" class="inline-form">
+<input type="hidden" name="then" value="${e(section ? `${basePath}/${section}` : basePath)}">
+<input class="field" type="text" name="name" value="${e(person.name || '')}" maxlength="60" required aria-label="Shown name" placeholder="What should we call you?">
+<button class="btn" type="submit">Save name</button>
+</form>`;
+
+  const castlesSection = `<section id="castles">
+<h2>Your castles</h2>
+${approved.length ? `<ul class="rows">${approved.map(castleRow).join('')}</ul>` : '<p>You are not in a castle yet. Ask a castle\'s owner for an invite link, and open it in this browser.</p>'}
+${pendingOrOther.length ? `<h2>Pending invites &amp; requests</h2><ul class="rows">${pendingOrOther.map(castleRow).join('')}</ul>` : ''}
+</section>`;
+
+  const sessionRows = sessions.length
+    ? `<ul class="rows">${sessions
+        .map((s) => {
+          const isHere = s.id === currentSessionId;
+          const place = s.ipHint ? ` · ${e(s.ipHint)}` : '';
+          return `<li><div class="row"><span><b>${e(s.label || 'Browser')}${isHere ? '<span class="badge">This browser</span>' : ''}</b><small>Signed in ${e(day(s.created))} · active ${e(day(s.lastSeen))}${place}</small></span>
+<form method="post" action="/api/door/sessions/revoke"><input type="hidden" name="id" value="${e(s.id)}"><input type="hidden" name="then" value="${e(`${basePath}/devices`)}"><button class="link" type="submit">End</button></form></div></li>`;
+        })
+        .join('')}</ul>`
+    : '<p>No active browser sessions.</p>';
+
+  const tokenRows = tokens.length
     ? `<ul class="rows">${tokens
         .map(
-          (token) => `<li><div class="row"><span><b>${e(token.name)}</b><small>Connected ${e(day(token.created))} · last used ${e(day(token.used))}</small></span>
-<form method="post" action="/api/door/tokens/revoke"><input type="hidden" name="id" value="${e(token.id)}"><button class="link" type="submit">Disconnect</button></form></div></li>`,
+          (token) => `<li><div class="row"><span><b>${e(token.name)}</b><small>Connected ${e(day(token.created))} · last used ${e(day(token.lastSeen))}</small></span>
+<form method="post" action="/api/door/tokens/revoke"><input type="hidden" name="id" value="${e(token.id)}"><input type="hidden" name="then" value="${e(`${basePath}/devices`)}"><button class="link" type="submit">End</button></form></div></li>`,
         )
         .join('')}</ul>`
-    : '<p>No app is signed in to your account.</p>';
-  const security = clerk
-    ? `<h2>How you sign in</h2>
-<p>Add a second way in, so your account never depends on one: a password, or another of Google, Apple and Facebook.</p>
+    : '<p>No connected Castle apps or devices.</p>';
+
+  const devicesSection = `<section id="devices">
+<h2>Browser sessions</h2>
+${sessionRows}
+<h2>Connected apps &amp; devices</h2>
+${tokenRows}
+<div class="actions"><form method="post" action="/api/door/sessions/revoke-all"><button class="btn danger" type="submit">End all sessions and disconnect all apps</button></form></div>
+</section>`;
+
+  const mountSecurity = !!clerk && (showAll || section === 'security');
+  const securitySection = mountSecurity
+    ? `<section id="security">
+<h2>How you sign in</h2>
+<p>Manage your email, username, password, and linked Google, Apple, or Facebook accounts so no single provider can lock you out.</p>
 <div id="clerk-box" class="clerk"></div>
 <p class="note" id="said" aria-live="polite">Loading…</p>
-<a class="btn" id="again" href="/?again" hidden>Sign in again to change how you sign in</a>`
+<a class="btn" id="again" href="/account?again" hidden>Sign in again to change how you sign in</a>
+</section>`
     : '';
-  return page({
-    title: 'Your castles',
-    clerk,
-    ui: !!clerk,
-    body: `<h1>Your castles</h1>
-${list}
-<h2>Account</h2>
-<div class="me"><p>Signed in as <b>${e(person.name || 'you')}</b>${ways.length ? ` with ${e(ways.join(', '))}` : ''} · <a href="/?name">Change name</a></p>
-<form method="post" action="/api/door/signout" id="signout"><button class="link" type="submit">Sign out</button></form></div>
-<h2>Connected apps</h2>
-${apps}
-${security}`,
-    script: clerk
-      ? `(function () {
-  var cfg = ${scriptValue({ look: clerkLook() })};
+
+  const body = `${nav}
+${showAll ? profileSection : `<h1>${e(person.name || person.handle || 'Your account')}</h1>`}
+${showAll || section === 'castles' ? castlesSection : ''}
+${showAll || section === 'devices' ? devicesSection : ''}
+${securitySection}
+<p class="privacy-line">Castle keeps only your chosen name, handle, and castle memberships — never your email address or password.</p>`;
+
+  const script = clerk
+    ? `(function () {
+  var cfg = ${scriptValue({ look: clerkLook(), mountProfile: mountSecurity })};
   ${APPEARANCE_JS}
   var look = appearance(cfg.look);
   var said = document.getElementById('said'), out = document.getElementById('signout'), going = false;
-  // Signing out ends Clerk's session in this browser too, then Castle's own.
-  out.addEventListener('submit', function (event) {
-    if (going || !window.Clerk || !Clerk.loaded || !Clerk.session) return;
-    event.preventDefault();
-    var go = function () { if (!going) { going = true; out.submit(); } };
-    setTimeout(go, 4000);
-    Clerk.signOut(function () {}).then(go, go);
-  });
+  if (out) {
+    out.addEventListener('submit', function (event) {
+      if (going || !window.Clerk || !Clerk.loaded || !Clerk.session) return;
+      event.preventDefault();
+      var go = function () { if (!going) { going = true; out.submit(); } };
+      setTimeout(go, 4000);
+      Clerk.signOut(function () {}).then(go, go);
+    });
+  }
   window.addEventListener('load', function () {
-    if (!window.Clerk) { said.textContent = 'This part could not load. Check the connection, then open this page again.'; return; }
-    Clerk.load({ ui: { ClerkUI: window.__internal_ClerkUICtor }, appearance: look, telemetry: false, signInUrl: '/?again', afterSignOutUrl: '/' }).then(function () {
-      said.textContent = '';
-      if (!Clerk.session) { document.getElementById('again').hidden = false; return; }
+    if (!window.Clerk) { if (said) said.textContent = 'This part could not load. Check the connection, then open this page again.'; return; }
+    Clerk.load({ ui: { ClerkUI: window.__internal_ClerkUICtor }, appearance: look, telemetry: false, signInUrl: '/account?again', afterSignOutUrl: '/account' }).then(function () {
+      if (!cfg.mountProfile) return;
+      if (said) said.textContent = '';
+      if (!Clerk.session) { var a = document.getElementById('again'); if (a) a.hidden = false; return; }
       Clerk.mountUserProfile(document.getElementById('clerk-box'), { routing: 'hash', appearance: look });
-    }).catch(function () { said.textContent = 'This part could not load. Open this page again in a moment.'; });
+    }).catch(function () { if (said) said.textContent = 'This part could not load. Open this page again in a moment.'; });
   });
 })();`
-      : '',
+    : '';
+
+  return page({
+    title: person.handle ? `${person.name || person.handle} (@${person.handle})` : 'Your Castle account',
+    clerk,
+    ui: mountSecurity,
+    body,
+    script,
   });
 }
+
+// Keep homePage exported as an alias for compatibility with any caller.
+export const homePage = hubPage;
 
 // ---- A castle's own page ----
 
@@ -457,20 +515,19 @@ const poll = (castle, title) => `(function () {
   document.addEventListener('visibilitychange', function () { if (!document.hidden) look(); });
 })();`;
 
-/**
- * c.dogs.red/<castle> for someone who is not let in (yet): the Owner's own page, with the
- * right thing to do next.
- * @param {object} o
- * @param {{name: string, title: string}} o.castle
- * @param {object} o.page from readPage
- * @param {'signin'|'pending'|'denied'|'none'|'invite'|'join'|'ended'} o.state
- * @param {{name: string}|null} o.person the signed-in person
- * @param {string} [o.role] 'owner' while an owner link waits
- * @param {object|null} o.signIn from signInBlock, for the states that sign in
- * @param {string} [o.invite] the invite key, for 'join'
- * @param {boolean} [o.forceSignIn] show sign-in even when the page hides it (an app's address)
- */
-export function castlePage({ castle, page: doc, state, person = null, role = 'member', signIn = null, invite = '', forceSignIn = false }) {
+function inviteDetailsHtml(inviteInfo) {
+  if (!inviteInfo) return '';
+  let out = '';
+  if (inviteInfo.note) {
+    out += `<blockquote class="invite-note">${e(inviteInfo.note)}</blockquote>`;
+  }
+  if (Array.isArray(inviteInfo.summary) && inviteInfo.summary.length) {
+    out += `<div class="invite-grants"><h4>What this invite opens</h4><ul>${inviteInfo.summary.map((item) => `<li>${e(item)}</li>`).join('')}</ul></div>`;
+  }
+  return out;
+}
+
+export function castlePage({ castle, page: doc, state, person = null, role = 'member', signIn = null, invite = '', inviteInfo = null, forceSignIn = false }) {
   const published = doc.published === true;
   const title = (published && doc.title) || castle.title || castle.name;
   const invited = state === 'invite' || state === 'join' || state === 'ended';
@@ -481,16 +538,19 @@ export function castlePage({ castle, page: doc, state, person = null, role = 'me
       ? doc.tagline
       : 'A private castle';
   const cover = published && doc.cover ? `<div class="cover"><img src="/api/door/cover?castle=${e(encodeURIComponent(castle.name))}&amp;v=${Number(doc.updated) || 0}" alt=""></div>` : '';
-  const who = e(person?.name || 'you');
+  const who = e(person?.name || person?.handle || 'you');
+  const accountLink = person?.handle ? `/u/${e(person.handle)}` : '/account';
+  const details = state === 'invite' || state === 'join' ? inviteDetailsHtml(inviteInfo) : '';
+
   let panel = '';
   let script = '';
   if (state === 'signin' || state === 'invite') {
     if (signIn && (state === 'invite' || forceSignIn || !published || doc.showSignIn !== false)) {
-      panel = signIn.html;
+      panel = `${details}${signIn.html}`;
       script = signIn.script;
     }
   } else if (state === 'join') {
-    panel = `<h3>Join as ${who}</h3><p>${e(title)}'s owner is asked to let you in. You get in as soon as they say yes.</p>
+    panel = `${details}<h3>Join as ${who}</h3><p>${e(title)}'s owner is asked to let you in. You get in as soon as they say yes.</p>
 <form method="post" action="/api/door/join" class="actions"><input type="hidden" name="castle" value="${e(castle.name)}"><input type="hidden" name="k" value="${e(invite)}"><button class="btn primary" type="submit">Ask to join</button></form>`;
   } else if (state === 'ended') {
     panel = '<h3>This invite has ended</h3><p>It expired, was used up or was taken back. Ask for a new one.</p>';
@@ -513,7 +573,7 @@ export function castlePage({ castle, page: doc, state, person = null, role = 'me
   }
   const body = published && !invited && doc.body ? `<div class="prose">${renderMarkdown(doc.body)}</div>` : '';
   const account = person
-    ? `<span>Signed in as ${who} · <a href="/?account">Your castles</a></span><form method="post" action="/api/door/signout"><button class="link" type="submit">Sign out</button></form>`
+    ? `<span>Signed in as ${who} · <a href="${accountLink}">Your account</a></span><form method="post" action="/api/door/signout"><button class="link" type="submit">Sign out</button></form>`
     : `<span>Kept at home on <a href="${LANDING}">Castle</a></span>`;
   return page({
     title: heading,
@@ -541,15 +601,15 @@ const postJson = `function post(path, body) {
     .then(function (res) { return res.json().then(function (said) { return { ok: res.ok, said: said }; }); });
 }`;
 
-/** Signed in, a device is waiting: say yes or no to it. */
 export function approvePage({ person, device }) {
+  const accountLink = person?.handle ? `/u/${e(person.handle)}` : '/account';
   return page({
     title: `Sign in to Castle on ${device.name}?`,
     body: `<h1>Sign in to Castle on ${e(device.name)}?</h1>
-<p id="about">It will be signed in as <b>${e(person.name || 'you')}</b>. Say yes only if you started this yourself, just now, on that device.</p>
+<p id="about">It will be signed in as <b>${e(person.name || person.handle || 'you')}</b>. Say yes only if you started this yourself, just now, on that device.</p>
 <div class="actions" id="choice"><button class="btn primary" id="yes" type="button">Approve</button><button class="btn" id="no" type="button">Cancel</button></div>
 <p class="note" id="said" aria-live="polite"></p>
-<a class="quiet" href="/?account">Your castles</a>`,
+<a class="quiet" href="${accountLink}">Your account</a>`,
     script: `(function () {
   var code = ${scriptValue(device.code)}, name = ${scriptValue(device.name)};
   var said = document.getElementById('said'), choice = document.getElementById('choice');
@@ -573,11 +633,12 @@ export function approvePage({ person, device }) {
 
 export function claimPage({ person, castle, code }) {
   const title = castle.title || castle.name;
+  const accountLink = person?.handle ? `/u/${e(person.handle)}` : '/account';
   return page({
     title: `Link ${title} to your account`,
     body: `<h1>Link ${e(title)} to your Castle account?</h1>
-<p id="about">You, <b>${e(person.name || 'you')}</b>, become its Owner at c.dogs.red/${e(castle.name)}. ${e(title)} then asks an admin at home to confirm it in the Castle app: nothing is linked until they do.</p>
-<div class="actions" id="choice"><button class="btn primary" id="yes" type="button">Link this castle</button><a class="btn" href="/?account">Cancel</a></div>
+<p id="about">You, <b>${e(person.name || person.handle || 'you')}</b>, become its Owner at castle.dogs.red/${e(castle.name)}. ${e(title)} then asks an admin at home to confirm it in the Castle app: nothing is linked until they do.</p>
+<div class="actions" id="choice"><button class="btn primary" id="yes" type="button">Link this castle</button><a class="btn" href="${accountLink}">Cancel</a></div>
 <p class="note" id="said" aria-live="polite"></p>`,
     script: `(function () {
   var code = ${scriptValue(code)};

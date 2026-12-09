@@ -1,133 +1,52 @@
-# Castle accounts: c.dogs.red and the public door
+# Castle accounts: `castle.dogs.red`, `castle-edge`, and the public door
 
-How a family member reaches a castle from a phone's browser with nothing installed and no
-password: an invite link, Sign in with Google, Apple or Facebook, the Owner's approval in the
-Castle app, then straight into the castle's Shared photos, videos and files. The design is
-`notes/accounts-and-public-door-plan.md`; this is what is built and how to set it up.
+How a person reaches a castle from a phone's browser or the Castle app with no Tailscale
+Funnel and no box password: Clerk sign-in (email/username + password, or Google, Apple,
+Facebook), strongly consistent Durable Object sessions, Owner approval on the private box,
+and a Workers VPC reverse proxy under `https://castle.dogs.red/<castle>/`.
 
-## The flow
+## Canonical URLs
 
-1. **The Owner makes an invite** in the Castle app (Settings > People > Invite people): how long
-   it works (15 minutes, 1 hour, 1 day, 1 week, 1 month, never) and how many people may use it
-   (1, 5, 10, 50, no limit). The app asks the box, the box asks c.dogs.red (a call signed with
-   the box's secret). The link, `https://c.dogs.red/<castle>?join=<key>`, is shown once: D1
-   keeps only the SHA-256 of the key. Invites can be revoked.
-2. **They open it**: "You've been invited to <castle> on Castle", with **Create account** and
-   **Sign in to Castle**. Both lead to the sign-in buttons (only the providers that are set up
-   show). No email or password form.
-3. **They sign in.** Using the invite counts one use in a single conditional `UPDATE` (atomic: a
-   capped invite can never be used past its cap) and makes a **pending** request. Never access.
-   Their page says "<castle> requires admin approval. We'll notify you soon." with a link to
-   download the Castle app, and checks every 5 seconds.
-4. **The Owner is told at once.** The box asks c.dogs.red for requests every 20 seconds; a new
-   one goes to the Global log and the alert stream, and the Owner's app opens "New member wishes
-   to join: Approve / Deny" (`app/src/components/JoinPrompt.svelte`). Deny refuses it and logs it,
-   on the box and in D1. Approve makes them a member of the box (a person with a random password
-   nobody knows: they sign in only through the door), then tells c.dogs.red.
-5. **They are let in.** Their waiting page notices, and c.dogs.red sends the browser to the box's
-   public door with a ticket (60 seconds, one use, HMAC-SHA256 with the box's secret). The box
-   checks it, checks this is someone it approved itself, and starts a session as a `__Host-`
-   cookie. They see the castle's Shared folder: photos and videos to view, files to download,
-   and Upload.
-6. **Next time** they open `c.dogs.red/<castle>` (or `castle.dogs.red/<castle>`, which moves to
-   `c.`): signed in there for 60 days, they go straight in.
+- `https://castle.dogs.red/` — static landing page (`_routes.json` excluded)
+- `https://castle.dogs.red/demo/` — static public demo (`_routes.json` excluded)
+- `https://castle.dogs.red/account` — Welcome to Castle when signed out; `302` to `/u/<handle>` when signed in
+- `https://castle.dogs.red/u/<username>` (+ `/castles`, `/devices`, `/security`) — strictly private user hub (identical plain `404` for anyone other than the signed-in owner; zero handle enumeration)
+- `https://castle.dogs.red/sso-callback`, `/link`, `/claim` — Clerk callback, device-flow approval, and Owner castle claim
+- `https://castle.dogs.red/<castle>` — approved member receives a browser ticket redirect to `/<castle>/enter?t=...`; everyone else sees the castle's customizable base page
+- `https://castle.dogs.red/<castle>/invite?k=<key>` — expiring invite page (only `?k=` is read; permissions live on the box; note and grant summary rendered escaped)
+- `https://castle.dogs.red/<castle>/<rest>` — proxied through the `castle-edge` Worker over Workers VPC to `http://127.0.0.1:8788` with path unchanged and `X-Castle-Edge` HMAC-SHA256 authentication
+- `https://c.dogs.red/<anything>` — `301` redirect to `https://castle.dogs.red/<same path and query>`
 
-Removing someone: Settings > People > Remove access ends their devices' sessions on the box and
-marks them refused at c.dogs.red. Their files stay.
-
-## What is where
+## Architecture
 
 | Piece | Where |
 | --- | --- |
-| Pages Functions | `functions/[name].js` (a castle's address), `functions/api/door/[[path]].js` (sign-in, join, status, the box's calls) |
-| Shared code | `accounts/lib/` (`providers.js`, `door.js`, `box.js`, `pages.js`, `limits.js`, `util.js`) |
-| Schema | `accounts/migrations/` (D1, versioned SQL) |
-| The box's side | `castled/src/door.rs` and its member page `castled/src/door/` |
-| The Owner's screens | `app/src/components/settings/InvitesPanel.svelte`, `JoinPrompt.svelte`, `app/src/lib/door.svelte.js` |
+| Pages Functions | `functions/_middleware.js`, `functions/account.js`, `functions/u/[handle].js`, `functions/u/[handle]/[[section]].js`, `functions/[name].js`, `functions/[name]/invite.js`, `functions/[name]/apps/[[path]].js`, `functions/[name]/[[path]].js`, `functions/api/door/[[path]].js`, `functions/sso-callback.js`, `functions/link.js`, `functions/claim.js` |
+| Cloud libraries | `accounts/lib/` (`util.js`, `clerk.js`, `sessions.js`, `door.js`, `box.js`, `basepage.js`, `markdown.js`, `apppath.js`, `pages.js`, `routes.js`, `api.js`, `limits.js`) |
+| Dedicated Edge Worker | `accounts/edge/wrangler.jsonc` + `accounts/edge/worker.js` (`castle-edge`: Workers VPC `DOOR` binding + SQLite-backed `SessionStore` Durable Object) |
+| D1 Schema | `accounts/migrations/` (`0001_accounts.sql`, `0002_clerk_accounts.sql`, `0003_handles_invites_edge.sql`) |
 
-D1 keeps: people (an id and the name the provider gave), provider subject ids, castles (name,
-shown name, the box's public address), the reserved names, invites (hashed), memberships,
-sessions (hashed), sign-ins in progress (ten minutes), an event log and rate-limit counters.
-No email addresses, no passwords, no provider tokens. Real names of people and castles and the
-reserved list live only in D1 and in Cloudflare secrets, never in this repository.
+## Session Store (`SessionStore` SQLite Durable Object)
 
-## Cloudflare set-up (done once; the free plan covers it)
+- **Browser sessions (`__Host-door`)**: idle 12 hours, absolute 7 days, rotated at least every 1 hour of use and on every sign-in or privilege change.
+- **App tokens (`Authorization: Bearer ...`)**: idle 14 days, absolute 30 days, rotated on every `POST /api/door/enter`.
+- **Device codes & claim codes**: 10 minutes, one use.
+- **Ticket nonces**: 60 seconds, one use.
+- Only SHA-256 hashes of secrets are stored. One Durable Object per person (`idFromName("person:" + id)`) makes single-session revocation and "End all sessions" atomic and immediate.
 
-- D1 database `castle-accounts`, bound as `DB` to the Pages project `castle` for production,
-  and `castle-accounts-preview` for previews (never the production one). Apply each file in
-  `accounts/migrations/` to both, in order, before the code that needs it is pushed.
-- A castle is a row: `INSERT INTO castles (name, title, door, created) VALUES ('<name>',
-  '<Shown name>', 'https://<box>.<tailnet>.ts.net:8443', unixepoch());`
-- Secrets on the Pages project (Settings > Variables and Secrets, type Secret, Production):
+## Cloudflare Deployment Checklist
 
-| Secret | What |
-| --- | --- |
-| `DOOR_BOX_KEYS` | `{"<castle>": ["<64 hex>"]}`: each box's secret, newest first. The same hex is the box's `door.key`. |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Sign in with Google |
-| `APPLE_CLIENT_ID`, `APPLE_TEAM_ID`, `APPLE_KEY_ID`, `APPLE_PRIVATE_KEY` | Sign in with Apple |
-| `FACEBOOK_APP_ID`, `FACEBOOK_APP_SECRET` | Facebook Login |
-| `TURNSTILE_SITE_KEY` (plain), `TURNSTILE_SECRET` | Optional: Turnstile on the sign-in buttons |
-
-**Pages reads secrets when it deploys.** After adding or changing one, redeploy: Deployments >
-the latest production deployment > Retry deployment (or push to `master`).
-
-## Sign in with Google (required)
-
-1. <https://console.cloud.google.com/> > create a project (for example "Castle").
-2. APIs & Services > OAuth consent screen (Google Auth Platform > Branding): app name Castle,
-   your support email, authorized domain `dogs.red`, privacy policy
-   `https://castle.dogs.red/privacy.html`. Audience: **External**, then **Publish app** (in
-   production). Castle asks only for `openid` and `profile`, which need no Google review.
-3. Clients > Create client > **Web application**, named Castle.
-   - Authorized JavaScript origins: `https://c.dogs.red`
-   - Authorized redirect URIs: `https://c.dogs.red/api/door/auth/google/callback`
-4. Copy the client ID and secret into `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`. Redeploy.
-
-## Sign in with Apple (required; needs the paid Apple Developer account)
-
-1. <https://developer.apple.com/account/resources/identifiers/list> > **+** > App IDs > App:
-   for example `red.dogs.castle`, with **Sign in with Apple** ticked (skip if the iOS app's ID
-   exists: tick it there).
-2. **+** > **Services IDs**: description Castle, identifier for example `red.dogs.castle.web`.
-   This identifier is `APPLE_CLIENT_ID`. Tick Sign in with Apple > Configure:
-   - Primary App ID: the one from step 1
-   - Domains and Subdomains: `c.dogs.red`
-   - Return URLs: `https://c.dogs.red/api/door/auth/apple/callback`
-3. Keys > **+**: name Castle sign-in, tick Sign in with Apple > Configure > the App ID from step
-   1. Download the `.p8` file (only once). Its Key ID is `APPLE_KEY_ID`; its whole text,
-   `-----BEGIN PRIVATE KEY-----` to `-----END PRIVATE KEY-----`, is `APPLE_PRIVATE_KEY`.
-4. Your Team ID (top right of the developer site, 10 characters) is `APPLE_TEAM_ID`. Redeploy.
-
-c.dogs.red makes Apple's client secret itself on every sign-in (an ES256 JWT signed with that
-key through Web Crypto), so nothing expires every six months. Apple gives a person's name only
-the first time they sign in to Castle; it is kept then.
-
-## Facebook Login (nice to have)
-
-1. <https://developers.facebook.com/apps/> > Create app > use case **Authenticate and request
-   data from users with Facebook Login**.
-2. Facebook Login > Settings > Valid OAuth Redirect URIs:
-   `https://c.dogs.red/api/door/auth/facebook/callback`. Permissions: `public_profile` only.
-3. App settings > Basic: privacy policy `https://castle.dogs.red/privacy.html`, app domain
-   `c.dogs.red`. Copy App ID and App secret into `FACEBOOK_APP_ID` and `FACEBOOK_APP_SECRET`.
-4. Switch the app to **Live**. Redeploy.
-
-## Security notes
-
-- Codes are traded for tokens straight with each provider's token endpoint over TLS, with PKCE
-  for Google; the ID token's audience, expiry and nonce are checked (OpenID Connect Core
-  3.1.3.7 lets the TLS connection stand for the signature there). Facebook calls carry
-  `appsecret_proof`.
-- Sign-in state is a random value in a `__Host-` cookie (SameSite=None only because Apple posts
-  back from its own site), matched against D1 and used once within ten minutes.
-- The c.dogs.red session is a `__Host-door` cookie, HttpOnly, Secure, SameSite=Lax, 60 days;
-  D1 keeps its SHA-256.
-- Form posts are refused from any other origin. Pages carry a strict content policy (a nonce
-  for the one script), `noindex`, no referrer.
-- Rate limits per address in D1: pages 60, sign-ins 20, status checks 400 per ten minutes; a
-  box's calls 900 per ten minutes.
-- A box's calls are signed over its name, the time (90 seconds of skew), the method, the path
-  and the body's SHA-256; a ticket is signed under a different label, so neither passes as the
-  other.
-- A compromised Cloudflare account could mint tickets, but the box lets in only people it
-  approved, never an admin, and only into Shared.
+1. **Apply D1 migration** `0003_handles_invites_edge.sql` to `castle-accounts` (and preview DB).
+2. **Deploy `castle-edge` Worker** (`cd accounts/edge && wrangler deploy`):
+   - Workers VPC binding `DOOR` -> service ID `01a25cc7-d9cd-71d1-8d63-ff7255acc6f1`
+   - SQLite Durable Object `SESSIONS` -> `SessionStore` (`migrations` tag `v1`, `new_sqlite_classes`)
+   - Secret `DOOR_BOX_KEYS` (same JSON map `{"<castle>": ["<64 hex>"]}` as on Pages)
+3. **Pages Project (`castle`) Bindings & Secrets**:
+   - D1 binding: `DB` -> `castle-accounts`
+   - Service Binding: `EDGE` -> `castle-edge`
+   - Secrets: `CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY`, `DOOR_BOX_KEYS`
+4. **Clerk Instance Settings**:
+   - Email required, password required, username required (username sign-in enabled), Google/Apple/Facebook OAuth enabled, no phone sign-in.
+   - Authorized origin / redirect URLs for `https://castle.dogs.red` (`https://c.dogs.red` accepted during transition).
+5. **Cloudflare Redirect Rule (optional for static paths on legacy host)**:
+   - `http.host eq "c.dogs.red"` -> `301` to `concat("https://castle.dogs.red", http.request.full_uri)` (covers `/` and `/demo/*` which `_routes.json` excludes from Pages Functions).

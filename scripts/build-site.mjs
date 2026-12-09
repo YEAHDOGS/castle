@@ -53,17 +53,28 @@ for (const page of readdirSync(out).filter((f) => f.endsWith('.html'))) {
   });
   writeFileSync(path, html);
 }
-// Which addresses run the Pages Functions (functions/): a castle's address is any single
-// name (c.dogs.red/<castle>), so every request would reach the function. The site's own files
-// and folders are listed as excluded here, so they are served straight from the edge and
-// count against no function quota (Cloudflare allows 100 rules in all).
+
+// Which addresses run the Pages Functions (functions/):
+// Dynamic cloud routes (/account, /u/*, /sso-callback, /link, /claim, /api/door/*, and
+// /<castle>/*) are served by Pages Functions via `include: ['/*']`.
+// The landing page (/), the static demo (/demo/*), and top-level static files stay excluded
+// so they are served straight from Cloudflare's static edge with zero function invocations.
 const ROUTE_RULES_MAX = 100;
+const DYNAMIC_PREFIXES = new Set(['/account', '/u', '/sso-callback', '/link', '/claim', '/api']);
 const excluded = ['/'];
 for (const entry of readdirSync(out, { withFileTypes: true })) {
-  if (entry.isDirectory()) excluded.push(`/${entry.name}/*`);
-  else excluded.push(`/${entry.name}`);
-  // Pages also serves page.html at /page.
-  if (entry.isFile() && entry.name.endsWith('.html') && entry.name !== 'index.html') excluded.push(`/${entry.name.slice(0, -5)}`);
+  const base = `/${entry.name}`;
+  if (DYNAMIC_PREFIXES.has(base)) fail(`static asset ${base} collides with a dynamic Pages Function route`);
+  if (entry.isDirectory()) {
+    excluded.push(base, `${base}/*`);
+  } else {
+    excluded.push(base);
+    // Pages also serves page.html at /page.
+    if (entry.name.endsWith('.html') && entry.name !== 'index.html') {
+      const bare = `/${entry.name.slice(0, -5)}`;
+      if (!DYNAMIC_PREFIXES.has(bare)) excluded.push(bare);
+    }
+  }
 }
 if (excluded.length + 3 > ROUTE_RULES_MAX) fail('too many top-level files for _routes.json');
 writeFileSync(join(out, '_routes.json'), JSON.stringify({ version: 1, include: ['/*'], exclude: excluded }, null, 2));

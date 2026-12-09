@@ -1,7 +1,9 @@
-// c.dogs.red/<castle>/apps/<app>[/<rest>][?query]: the address of a program that runs on a
-// castle's box behind its public door (Money24, for example). The cloud keeps no list of
+// castle.dogs.red/<castle>/apps/<app>[/<rest>][?query]: the address of a program that runs
+// on a castle's box behind its public door (Money24, for example). The cloud keeps no list of
 // apps: it checks only that the address is well formed and hands it to the door, which knows
 // its own apps and decides who may open them (castled, the apps registry).
+
+import { validCastleName } from './util.js';
 
 export const APP_NAME = /^[a-z0-9-]{1,32}$/;
 export const MAX_REST = 1024;
@@ -19,16 +21,18 @@ function decoded(text) {
 
 /**
  * Reads an app's address. `pathname` and `search` are exactly as the request had them
- * (still percent-encoded). Answers { castle, app, next } where `next` is the path the door
- * opens (`/apps/<app>/<rest>?<query>`, passed on encoded exactly as it came), or null when
- * the address is not one: a bad app name, a rest over 1024 characters, or anything in it that
- * could lead somewhere else (`//`, a backslash, a scheme, `.` or `..` steps, control characters).
+ * (still percent-encoded). Answers { castle, app, next } where `next` is the prefixed path
+ * the door opens (`/<castle>/apps/<app>/<rest>?<query>`, passed on encoded exactly as it came),
+ * or null when the address is not one: a bad castle or app name, a rest over 1024 characters,
+ * or anything in it that could lead somewhere else (`//`, a backslash, a scheme, `.` or `..`
+ * steps, control characters).
  */
 export function appTarget(pathname, search = '') {
   if (typeof pathname !== 'string') return null;
-  const found = /^\/([a-z0-9-]{2,40})\/apps\/([^/]*)(\/.*)?$/.exec(pathname);
+  const found = /^\/([a-z0-9-]{4,30})\/apps\/([^/]*)(\/.*)?$/.exec(pathname);
   if (!found) return null;
   const [, castle, app, tail = ''] = found;
+  if (!validCastleName(castle)) return null;
   if (!APP_NAME.test(app)) return null;
   if (tail.startsWith('//')) return null;
   const rest = tail.slice(1);
@@ -45,5 +49,5 @@ export function appTarget(pathname, search = '') {
     if (plain.includes('//') || /^[a-z][a-z0-9+.-]*:/i.test(plain) || /[a-z][a-z0-9+.-]*:\/\//i.test(plain)) return null;
     if (plain.split('/').some((step) => step === '.' || step === '..')) return null;
   }
-  return { castle, app, next: `/apps/${app}/${rest}${query === '?' ? '' : query}` };
+  return { castle, app, next: `/${castle}/apps/${app}/${rest}${query === '?' ? '' : query}` };
 }
