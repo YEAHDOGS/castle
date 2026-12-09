@@ -1,17 +1,17 @@
 // Signing the app in with a Castle account: the steps, as one small machine.
 //
 // The app never shows a password, an email or a token. A button on the Welcome screen:
-//   1. asks c.dogs.red for a pair of codes for this device (cloud.deviceStart),
+//   1. asks castle.dogs.red for a pair of codes for this device (cloud.deviceStart),
 //   2. opens the person's own browser at the page for it (with &provider=… for Google, Apple
 //      or Facebook; without, the page shows the whole sign-in, email or username included),
 //   3. asks every few seconds whether they have finished there (cloud.devicePoll),
 //   4. keeps the app token it is handed, in the app's own storage,
 //   5. asks which castles they are in (cloud.me) and shows the list (straight in when one),
-//   6. trades a ticket from c.dogs.red (cloud.enter) for a session at that castle's own door
+//   6. trades a ticket from castle.dogs.red (cloud.enter) for a session at that castle's own door
 //      (enterDoor), and hands that to the app (`entered`).
 //
 // Everything it needs from outside is passed in, so the whole of it runs in a test with a
-// pretend c.dogs.red (signin.test.js). The Welcome screen reads `state` (lib/account.svelte.js).
+// pretend castle.dogs.red (signin.test.js). The Welcome screen reads `state` (lib/account.svelte.js).
 //
 // state.phase:
 //   'welcome'   the buttons                     'waiting'   "Finish signing in in your browser"
@@ -115,7 +115,7 @@ export class SignIn {
         answer = await this.deps.cloud.devicePoll(begun.device_code);
       } catch (err) {
         if (!live()) return;
-        // A code c.dogs.red no longer knows has run out or been used.
+        // A code castle.dogs.red no longer knows has run out or been used.
         if (err.kind === 'missing') return this.toWelcome(SIGNIN_WORDS.expired);
         if (err.kind === 'refused') return this.toWelcome(SIGNIN_WORDS.denied);
         if (++misses >= MISSES_ALLOWED) return this.toWelcome(wordsOf(err));
@@ -134,13 +134,13 @@ export class SignIn {
     }
   }
 
-  /** Cancel, on the waiting screen: stops asking. The code runs out by itself at c.dogs.red. */
+  /** Cancel, on the waiting screen: stops asking. The code runs out by itself at castle.dogs.red. */
   cancel() {
     this.toWelcome();
   }
 
   /**
-   * Asks c.dogs.red who this is and which castles they are in, with the token this device
+   * Asks castle.dogs.red who this is and which castles they are in, with the token this device
    * keeps. `auto`: go straight in when there is exactly one castle and it is open to them.
    * With no token it is the Welcome screen.
    */
@@ -171,7 +171,7 @@ export class SignIn {
     if (auto && castles.length === 1 && open.length === 1) return this.enter(open[0].name);
   }
 
-  /** Goes into one castle: a ticket from c.dogs.red, then a session at the castle's own door. */
+  /** Goes into one castle: a ticket from castle.dogs.red, then a session at the castle's own door. */
   async enter(name) {
     const kept = this.deps.tokens.read();
     if (!kept?.token) return this.toWelcome();
@@ -181,7 +181,7 @@ export class SignIn {
     const live = () => run === this.run;
     this.set({ phase: 'entering', castle: name, error: '' });
     const back = (error) => live() && this.set({ phase: 'picking', castle: '', error });
-    // 1. c.dogs.red vouches for who this is, for one minute.
+    // 1. castle.dogs.red vouches for who this is, for one minute.
     let pass;
     try {
       pass = await this.deps.cloud.enter(kept.token, name);
@@ -196,6 +196,8 @@ export class SignIn {
       return back(wordsOf(err));
     }
     if (!live()) return;
+    // The app token is replaced on every entry: the new one is kept, the old one is over.
+    if (typeof pass?.token === 'string' && pass.token) this.deps.tokens.write({ token: pass.token, person: this.state.person || kept.person || null });
     // 2. The castle's own box decides, and gives this device a session.
     try {
       const inside = await this.deps.enterDoor(pass.door, pass.ticket, { title });
@@ -209,8 +211,8 @@ export class SignIn {
   }
 
   /**
-   * Signs the account out on this device: the token is ended at c.dogs.red and forgotten
-   * here. Resolves to whether c.dogs.red heard it (the token is forgotten either way).
+   * Signs the account out on this device: the token is ended at castle.dogs.red and forgotten
+   * here. Resolves to whether castle.dogs.red heard it (the token is forgotten either way).
    */
   async signOut() {
     const kept = this.deps.tokens.read();

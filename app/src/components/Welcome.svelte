@@ -1,17 +1,18 @@
 <!-- Welcome: all the app shows while it is not in a castle. Sign in with a Castle account
      (Google, Apple or Facebook first, then email or username), pick a castle, and go in. Signing
-     in happens in the person's own browser at c.dogs.red (lib/signin.js): the app never shows
+     in happens in the person's own browser at castle.dogs.red (lib/signin.js): the app never shows
      a password field of its own and never sees one. In a plain browser the buttons are links
-     to c.dogs.red, which does all of it.
+     to castle.dogs.red, which does all of it.
 
      Under them, folded away: the Local box emergency sign-in (a box's address and token, or a
      name and password at home), kept for development and for a home network with no internet. -->
 <script>
   import { onMount } from 'svelte';
   import { fade } from 'svelte/transition';
-  import { LoaderCircle, ArrowRight, ExternalLink, Copy, Check, LogOut, RefreshCw, ChevronRight, Crown } from '@lucide/svelte';
+  import { LoaderCircle, ExternalLink, Copy, Check, LogOut, RefreshCw, ChevronRight, Crown, UserRound, MonitorSmartphone } from '@lucide/svelte';
   import { account } from '../lib/account.svelte.js';
-  import { PROVIDERS, CLOUD_URL, DEMO_URL } from '../lib/cloud.js';
+  import { PROVIDERS, ACCOUNT_URL, DEMO_URL, personPage } from '../lib/cloud.js';
+  import { openOutside } from '../lib/outside.js';
   import { castleNote, SIGNIN_WORDS } from '../lib/signin.js';
   import { store } from '../lib/store.svelte.js';
   import ConnectPanel from './ConnectPanel.svelte';
@@ -24,7 +25,13 @@
   let emergencyOpen = $state(!!store.connectUrl);
   let copied = $state(false);
 
-  const linkFor = (provider) => `${CLOUD_URL}/${provider ? `?provider=${provider}` : ''}`;
+  const linkFor = (provider) => `${ACCOUNT_URL}${provider ? `?provider=${provider}` : ''}`;
+  const handle = $derived(s.person?.handle ? String(s.person.handle) : '');
+
+  /** The person's own page at castle.dogs.red/u/<username>, in the browser. */
+  async function openPage(part = '') {
+    if (!(await openOutside(personPage(handle, part)))) store.toast(`Open ${personPage(handle, part).replace('https://', '')} in a browser`);
+  }
   const castleTitle = (name) => s.castles.find((c) => c.name === name)?.title || name;
   const busy = $derived(s.phase in BUSY_WORDS || s.phase === 'entering');
 
@@ -34,7 +41,7 @@
 
   onMount(() => {
     account.resume();
-    // Asking c.dogs.red goes on only while this screen waits for it.
+    // Asking castle.dogs.red goes on only while this screen waits for it.
     return () => {
       if (account.state.phase === 'waiting' || account.state.phase === 'starting') account.cancel();
     };
@@ -90,7 +97,7 @@
         {/if}
       </div>
       <p class="mt-5 text-center text-[12px] leading-relaxed text-text-faint">
-        {account.inApp ? 'Signing in happens in your browser, at c.dogs.red. Castle never sees your password.' : 'Signing in happens at c.dogs.red. Your castle never sees your password.'}
+        {account.inApp ? 'Signing in happens in your browser, at castle.dogs.red. Castle never sees your password.' : 'Signing in happens at castle.dogs.red. Your castle never sees your password.'}
       </p>
     {:else if s.phase === 'waiting'}
       <section class="glass p-5" aria-live="polite">
@@ -144,7 +151,12 @@
         {:else if !s.error}
           <p class="glass p-4 text-[13px] leading-relaxed text-text-dim">{SIGNIN_WORDS.none}</p>
         {/if}
-        <button class="micro expo t-hover mt-5 flex w-full items-center justify-center gap-1.5 text-text-faint hover:text-white" onclick={() => account.signOut()}><LogOut size={13} /> SIGN OUT OF YOUR CASTLE ACCOUNT</button>
+        {#if handle}<p class="mt-3 text-center text-[12px] text-text-faint">@{handle}</p>{/if}
+        <div class="mt-3 grid grid-cols-2 gap-2">
+          <button class="micro expo t-hover flex h-9 items-center justify-center gap-1.5 border border-hairline text-text-dim hover:border-chiral/60 hover:text-white" onclick={() => openPage()}><UserRound size={13} /> YOUR PAGE</button>
+          <button class="micro expo t-hover flex h-9 items-center justify-center gap-1.5 border border-hairline text-text-dim hover:border-chiral/60 hover:text-white" onclick={() => openPage('devices')} title="Every session and device signed in to your account, to end any of them"><MonitorSmartphone size={13} /> DEVICES</button>
+        </div>
+        <button class="micro expo t-hover mt-4 flex w-full items-center justify-center gap-1.5 text-text-faint hover:text-white" onclick={() => account.signOut()}><LogOut size={13} /> SIGN OUT OF YOUR CASTLE ACCOUNT</button>
       </section>
     {:else if busy}
       <p class="flex items-center justify-center gap-2 py-6 text-[14px] text-text-dim" aria-live="polite">

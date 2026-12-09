@@ -1,6 +1,6 @@
 <!-- AppTiles: the apps on the box this person was given (GET /me `apps`, lib/shell.svelte.js
      appTiles), each a tile that opens its path: in this tab through the public door in a
-     browser, otherwise at c.dogs.red/<castle>/apps/<id> in the browser. A sensitive app not
+     browser, otherwise at castle.dogs.red/<castle>/apps/<id> in the browser. A sensitive app not
      yet approved for this device says so; the door shows a waiting page until an admin at
      home approves it. -->
 <script>

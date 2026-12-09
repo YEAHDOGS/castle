@@ -1,16 +1,17 @@
 // node --test src/lib/signin.test.js
 //
-// The app's sign-in against a pretend c.dogs.red and a pretend castle door: every call goes
+// The app's sign-in against a pretend castle.dogs.red and a pretend castle door: every call goes
 // through a mocked fetch, so the wire shapes of the accounts contract are what is tested.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createCloud, enterDoor, linkAddress, cleanDoor, providerWords, WORDS } from './cloud.js';
+import { createCloud, enterDoor, linkAddress, cleanDoor, providerWords, personPage, ACCOUNT_URL, WORDS } from './cloud.js';
 import { SignIn, SIGNIN_WORDS, castleNote } from './signin.js';
 
-const DOOR = 'https://box.tail1234.ts.net:8443';
+// A castle's door lives under its own path on castle.dogs.red (the edge forwards it to the box).
+const DOOR = 'https://castle.dogs.red/home';
 const json = (status, body) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 
-/** A c.dogs.red and a door that answer from a script, and remember what they were asked. */
+/** A castle.dogs.red and a door that answer from a script, and remember what they were asked. */
 function world(script = {}) {
   const asked = [];
   let clock = 1_000_000;
@@ -24,15 +25,15 @@ function world(script = {}) {
     const reply = script.reply?.(url, { body, auth });
     if (reply === 'offline') throw new TypeError('Failed to fetch');
     if (reply) return reply;
-    if (url === 'https://c.dogs.red/api/door/device/start') return json(200, { device_code: 'dev-code', user_code: 'BCDF-GHJK', url: 'https://c.dogs.red/link?code=BCDF-GHJK', interval: 3, expires_in: 600 });
-    if (url === 'https://c.dogs.red/api/door/device/poll') {
+    if (url === 'https://castle.dogs.red/api/door/device/start') return json(200, { device_code: 'dev-code', user_code: 'BCDF-GHJK', url: 'https://castle.dogs.red/link?code=BCDF-GHJK', interval: 3, expires_in: 600 });
+    if (url === 'https://castle.dogs.red/api/door/device/poll') {
       const next = polls.length > 1 ? polls.shift() : polls[0];
       if (next === 'offline') throw new TypeError('Failed to fetch');
       return next.http ? json(next.http, next.body || {}) : json(200, next);
     }
-    if (url === 'https://c.dogs.red/api/door/me') return json(200, { person: { id: 'p1', name: 'Ada' }, castles: script.castles || [{ name: 'home', title: 'Home', status: 'approved', role: 'member' }] });
-    if (url === 'https://c.dogs.red/api/door/enter') return json(200, { door: DOOR, ticket: 'ticket.sig' });
-    if (url === 'https://c.dogs.red/api/door/signout') return json(200, { ok: true });
+    if (url === 'https://castle.dogs.red/api/door/me') return json(200, { person: { id: 'p1', name: 'Ada' }, castles: script.castles || [{ name: 'home', title: 'Home', status: 'approved', role: 'member' }] });
+    if (url === 'https://castle.dogs.red/api/door/enter') return json(200, { door: DOOR, ticket: 'ticket.sig' });
+    if (url === 'https://castle.dogs.red/api/door/signout') return json(200, { ok: true });
     if (url === `${DOOR}/api/v1/enter`) return json(200, { session: 'door-session', person: { id: 'ada', name: 'Ada' }, castle: 'home', grants: { storage: { shared: 'write', home: 'none', folders: [] }, apps: ['storage'] } });
     return json(404, { error: 'not found' });
   };
@@ -67,7 +68,7 @@ test('a provider button: codes, the browser, polling, the token, straight into t
   // The device is named, and nothing else is sent.
   assert.deepEqual(w.calls('/device/start')[0].body, { name: 'Castle app on Windows' });
   // The browser opens the page for that provider.
-  assert.deepEqual(w.opened, ['https://c.dogs.red/link?code=BCDF-GHJK&provider=google']);
+  assert.deepEqual(w.opened, ['https://castle.dogs.red/link?code=BCDF-GHJK&provider=google']);
   // Asked twice: pending, then approved. Only the device code goes with it.
   assert.equal(w.calls('/device/poll').length, 2);
   assert.deepEqual(w.calls('/device/poll')[0].body, { device_code: 'dev-code' });
@@ -92,9 +93,9 @@ test('a provider button: codes, the browser, polling, the token, straight into t
 test('"Use email or username": the same flow with no provider on the address', async () => {
   const w = world();
   await w.signIn.start('');
-  assert.deepEqual(w.opened, ['https://c.dogs.red/link?code=BCDF-GHJK']);
+  assert.deepEqual(w.opened, ['https://castle.dogs.red/link?code=BCDF-GHJK']);
   assert.equal(w.signIn.state.phase, 'entered');
-  assert.equal(linkAddress('https://c.dogs.red/link', 'apple'), 'https://c.dogs.red/link?provider=apple');
+  assert.equal(linkAddress('https://castle.dogs.red/link', 'apple'), 'https://castle.dogs.red/link?provider=apple');
 });
 
 test('several castles: a list, and nothing is entered until one is picked', async () => {
@@ -128,20 +129,20 @@ test('no castles: says so', async () => {
   assert.match(SIGNIN_WORDS.none, /not in a castle yet/);
 });
 
-test('the code runs out: at c.dogs.red, and on this device\'s own clock', async () => {
+test('the code runs out: at castle.dogs.red, and on this device\'s own clock', async () => {
   const said = world({ polls: [{ status: 'pending' }, { status: 'expired' }] });
   await said.signIn.start('google');
   assert.equal(said.signIn.state.phase, 'welcome');
   assert.equal(said.signIn.state.error, SIGNIN_WORDS.expired);
   assert.equal(said.kept(), null);
 
-  // c.dogs.red keeps saying pending: after ten minutes the app stops by itself.
+  // castle.dogs.red keeps saying pending: after ten minutes the app stops by itself.
   const never = world({ polls: [{ status: 'pending' }] });
   await never.signIn.start('google');
   assert.equal(never.signIn.state.error, SIGNIN_WORDS.expired);
   assert.equal(never.calls('/device/poll').length, 199); // every 3 seconds, stopping at the 600th
 
-  // A code c.dogs.red no longer knows (404) has run out too.
+  // A code castle.dogs.red no longer knows (404) has run out too.
   const gone = world({ polls: [{ http: 404, body: { error: 'no such code' } }] });
   await gone.signIn.start('google');
   assert.equal(gone.signIn.state.error, SIGNIN_WORDS.expired);
@@ -204,7 +205,7 @@ test('the browser does not open: the address is shown to open by hand', async ()
   };
   await w.signIn.start('google');
   assert.equal(seen.note, SIGNIN_WORDS.noBrowser);
-  assert.equal(seen.url, 'https://c.dogs.red/link?code=BCDF-GHJK&provider=google');
+  assert.equal(seen.url, 'https://castle.dogs.red/link?code=BCDF-GHJK&provider=google');
   assert.equal(seen.code, 'BCDF-GHJK');
 });
 
@@ -266,9 +267,11 @@ test('entering: not approved, the box not answering, the box saying no', async (
   assert.equal(expired.kept(), null);
 });
 
-test('a door address is followed only when it is https, and only its origin', async () => {
-  assert.equal(cleanDoor('https://box.tail1234.ts.net:8443/anything?x=1'), 'https://box.tail1234.ts.net:8443');
-  for (const bad of ['http://box.tail1234.ts.net:8443', 'javascript:alert(1)', 'https://user:pw@evil.example', '', null, 'file:///c:/x']) {
+test('a door address is followed only when it is https: its path kept, nothing else', async () => {
+  assert.equal(cleanDoor('https://castle.dogs.red/home'), 'https://castle.dogs.red/home');
+  assert.equal(cleanDoor('https://castle.dogs.red/home/?x=1#y'), 'https://castle.dogs.red/home');
+  assert.equal(cleanDoor('https://box.tail1234.ts.net:8443'), 'https://box.tail1234.ts.net:8443');
+  for (const bad of ['http://castle.dogs.red/home', 'javascript:alert(1)', 'https://user:pw@evil.example/home', '', null, 'file:///c:/x', 'https://castle.dogs.red/ho%20me', 'https://castle.dogs.red/a/b/c/d/e']) {
     assert.throws(() => cleanDoor(bad), /no door/, String(bad));
   }
   const kept = { token: 'kept-token', person: null };
@@ -279,14 +282,14 @@ test('a door address is followed only when it is https, and only its origin', as
   assert.equal(w.asked.filter((a) => a.url.startsWith('http://')).length, 0, 'nothing was sent to a plain http address');
 });
 
-test('signing out ends the token at c.dogs.red and forgets it here', async () => {
+test('signing out ends the token at castle.dogs.red and forgets it here', async () => {
   const w = world({ kept: { token: 'kept-token', person: null } });
   assert.equal(await w.signIn.signOut(), true);
   assert.equal(w.kept(), null);
   assert.equal(w.calls('/api/door/signout')[0].auth, 'Bearer kept-token');
   assert.equal(w.signIn.state.phase, 'welcome');
 
-  // c.dogs.red not answering: forgotten here all the same, and the caller is told.
+  // castle.dogs.red not answering: forgotten here all the same, and the caller is told.
   const off = world({ kept: { token: 'kept-token', person: null }, reply: () => 'offline' });
   assert.equal(await off.signIn.signOut(), false);
   assert.equal(off.kept(), null);
@@ -298,4 +301,25 @@ test('how someone signed in is named, never shown', () => {
   // An address or a number that arrived by mistake is not passed on.
   assert.deepEqual(providerWords('ada@example.com,+15550102030,google'), ['Google']);
   assert.deepEqual(providerWords(undefined), []);
+});
+
+test('the app token is replaced on each entry when castle.dogs.red sends a new one', async () => {
+  const kept = { token: 'old-token', person: { id: 'p1', name: 'Ada', handle: 'ada' } };
+  const castles = [{ name: 'home', title: 'Home', status: 'approved', role: 'member' }];
+  const w = world({ kept, castles, reply: (url) => (url.endsWith('/api/door/enter') ? json(200, { door: DOOR, ticket: 't', token: 'new-token' }) : null) });
+  await w.signIn.loadCastles();
+  await w.signIn.enter('home');
+  assert.equal(w.signIn.state.phase, 'entered');
+  assert.equal(w.kept().token, 'new-token');
+  assert.equal(w.calls('/api/door/enter')[0].auth, 'Bearer old-token');
+  // The door's own calls go under its path.
+  assert.equal(w.calls(`${DOOR}/api/v1/enter`).length, 1);
+  assert.equal(w.entered[0].url, DOOR);
+});
+
+test("the account pages: castle.dogs.red/account, and a person's own page by handle", () => {
+  assert.equal(ACCOUNT_URL, 'https://castle.dogs.red/account');
+  assert.equal(personPage('ada'), 'https://castle.dogs.red/u/ada');
+  assert.equal(personPage('Ada_1', 'devices'), 'https://castle.dogs.red/u/ada_1/devices');
+  for (const bad of ['', null, '../x', 'a/b', 'ada?x=1', 'a b']) assert.equal(personPage(bad), ACCOUNT_URL, String(bad));
 });

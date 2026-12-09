@@ -1,5 +1,5 @@
 <!-- AppsPanel: the apps on this box that open through the castle's public door, at
-     c.dogs.red/<castle>/apps/<id> (the box's registry, castled), who may open each, and the
+     castle.dogs.red/<castle>/apps/<id> (the box's registry, castled), who may open each, and the
      devices waiting to open a sensitive one. Nobody may open an app until an admin gives it to
      them (Permissions, under People); a sensitive one also needs each new device approved
      here, and that approval ends with the device's session. Shown only on a box with apps. -->
@@ -23,7 +23,7 @@
   <section class="glass mb-4 p-5" aria-label="Apps on this castle">
     <h2 class="text-[15px] font-bold text-white">Apps on this castle</h2>
     <p class="mt-1 text-[13px] leading-relaxed text-text-dim">
-      Each opens at c.dogs.red/{door.status?.name || 'your-castle'}/apps/&lt;app&gt;, for the people you give it to under Permissions. A
+      Each opens at castle.dogs.red/{door.status?.name || 'your-castle'}/apps/&lt;app&gt;, for the people you give it to under Permissions. A
       sensitive app also asks you here the first time each device opens it.
     </p>
     {#if door.registry.length}

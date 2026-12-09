@@ -380,7 +380,7 @@ class DriveStore {
   }
 
   /**
-   * Into a castle with a Castle account: lib/signin.js has been through c.dogs.red and the
+   * Into a castle with a Castle account: lib/signin.js has been through castle.dogs.red and the
    * castle's public door, and hands over a session of this device's own there. What the
    * person may open comes from the box next (shell.loadPeople), and Storage opens then.
    * @param {{ url: string, session: string, castle: string, title?: string }} inside
@@ -459,7 +459,7 @@ class DriveStore {
     const heard = await this.adapter.signOut();
     if (throughDoor) {
       // Came in with a Castle account: the account is signed out on this device too, so the
-      // token c.dogs.red gave it is ended, and the app is back at Welcome.
+      // token castle.dogs.red gave it is ended, and the app is back at Welcome.
       await endAccount();
       this.stayAtWelcome();
     } else {

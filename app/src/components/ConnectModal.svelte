@@ -33,7 +33,7 @@
         <div class="space-y-4 p-5">
           <p class="micro text-text-faint">IN THE CASTLE</p>
           <p class="text-[16px] font-semibold text-white">{store.adapter.castleTitle || store.adapter.castle}</p>
-          <p class="break-all text-[12px] text-text-faint">c.dogs.red/{store.adapter.castle} · through {store.boxUrl.replace(/^https:\/\//, '')}</p>
+          <p class="break-all text-[12px] text-text-faint">castle.dogs.red/{store.adapter.castle} · through {store.boxUrl.replace(/^https:\/\//, '')}</p>
           <p class="text-[13px] text-text-dim">You came in with your Castle account. Leaving ends this device's time in this castle and shows your castles again. Signing out also signs this device out of your Castle account.</p>
           <div class="grid grid-cols-2 gap-2">
             <button class="expo t-hover micro h-10 border border-hairline font-bold text-white transition-colors hover:border-chiral/60" onclick={() => store.leaveCastle()}>LEAVE CASTLE</button>

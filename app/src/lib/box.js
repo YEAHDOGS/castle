@@ -54,6 +54,10 @@ const SESSION_START = '/session/start';
 const SESSION_END = '/session/end';
 const SIGNED_OUT = 'Signed out. Connect to the box again with its token.';
 const DOOR_SIGNED_OUT = 'Your time in this castle ended. Sign in again.';
+// Through a castle's public door every request crosses Cloudflare, which takes at most 100 MB
+// in one. The box takes a file in one request, so a bigger one is refused before it is sent.
+export const DOOR_UPLOAD_MAX = 100_000_000;
+const TOO_BIG_FOR_DOOR = (name) => `${name} is larger than 100 MB. Away from home, files up to 100 MB go up through the castle's door; send bigger ones at home.`;
 const SIGN_OUT_MS = 4000; // how long Sign out waits for the box to hear it before going anyway
 
 /**
@@ -791,6 +795,14 @@ export class HttpAdapter extends StorageAdapter {
     const host = isHostId(parentId);
     const bucket = isBucketId(parentId);
     const route = bucket ? '/bucket/upload' : host ? '/host/upload' : '/upload';
+    if (this.door) {
+      const big = files.findIndex((f) => Number(f.size) > DOOR_UPLOAD_MAX);
+      if (big >= 0) {
+        const err = new Error(TOO_BIG_FOR_DOOR(files[big].name || 'That file'));
+        onEach(big, 'failed', err);
+        throw err;
+      }
+    }
     for (const [index, file] of files.entries()) {
       const parent = bucket ? bucketKey(parentId) : host ? hostPath(parentId) : toBoxId(parentId);
       // To the vault or a folder on the box, the size goes too: a file that arrives short is
@@ -813,6 +825,22 @@ export class HttpAdapter extends StorageAdapter {
     return made;
   }
 
+  /**
+   * The whole address of a path the box gave (a download, a share link, a film). A castle's
+   * door lives under its own path (castle.dogs.red/<castle>): a path the box gave with that
+   * prefix already on it is not given it twice.
+   */
+  href(path) {
+    try {
+      const { origin, pathname } = new URL(this.url);
+      const prefix = pathname.replace(/\/+$/, '');
+      if (prefix && (path === prefix || path.startsWith(`${prefix}/`))) return origin + path;
+    } catch {
+      /* not an address: as it is */
+    }
+    return this.url + path;
+  }
+
   objectUrl(node) {
     return this.thumbs.get(`${node.id}:${node.modified}`) || null;
   }
@@ -832,7 +860,7 @@ export class HttpAdapter extends StorageAdapter {
   /** Opens a download link: the browser saves it by itself, never through this page. */
   saveLink(link) {
     const a = document.createElement('a');
-    a.href = this.url + link.url;
+    a.href = this.href(link.url);
     a.download = link.name;
     a.rel = 'noopener';
     document.body.appendChild(a);
@@ -1537,7 +1565,7 @@ export class HttpAdapter extends StorageAdapter {
     await this.post('/people/remove', { id });
   }
 
-  // ---- The public door: invites and join requests (castled/src/door.rs, kept at c.dogs.red) ----
+  // ---- The public door: invites and join requests (castled/src/door.rs, kept at castle.dogs.red) ----
 
   /**
    * { on, name, address, door, requests: [{ person, name, status, asked, providers, local,
@@ -1567,12 +1595,12 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call(`/people/${encodeURIComponent(id)}/grants`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(grants) })).json();
   }
 
-  /** The castle's own page at c.dogs.red/<castle>, as the Owner last saved it (lib/page.js). */
+  /** The castle's own page at castle.dogs.red/<castle>, as the Owner last saved it (lib/page.js). */
   async doorPage() {
     return (await this.call('/door/page')).json();
   }
 
-  /** Saves the castle's page: the box checks it, then sends it to c.dogs.red. */
+  /** Saves the castle's page: the box checks it, then sends it to castle.dogs.red. */
   async doorPageSave(page) {
     return (await this.call('/door/page', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(page) })).json();
   }
@@ -1640,7 +1668,7 @@ export class HttpAdapter extends StorageAdapter {
   /** A share link for one vault file: resolves to the whole address, to copy. */
   async shareLink(id, days = 0) {
     const { url } = await (await this.post('/share', { id, days })).json();
-    return this.url + url;
+    return this.href(url);
   }
 
   /** This person's share links: [{ hint, id, created, ends }]. */
@@ -2252,9 +2280,9 @@ export class HttpAdapter extends StorageAdapter {
   playLink(link) {
     return {
       ...link,
-      url: this.url + link.url,
-      captions: { ...link.captions, url: this.url + link.captions.url },
-      subtitles: link.subtitles.map((s) => ({ ...s, url: this.url + s.url })),
+      url: this.href(link.url),
+      captions: { ...link.captions, url: this.href(link.captions.url) },
+      subtitles: link.subtitles.map((s) => ({ ...s, url: this.href(s.url) })),
     };
   }
 

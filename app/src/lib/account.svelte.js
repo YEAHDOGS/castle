@@ -1,4 +1,4 @@
-// The Welcome screen's state: lib/signin.js (the steps) wired to the real c.dogs.red, the
+// The Welcome screen's state: lib/signin.js (the steps) wired to the real castle.dogs.red, the
 // person's browser, this device's storage and the app's store.
 
 import { createCloud, enterDoor, CLOUD_URL } from './cloud.js';
@@ -36,7 +36,7 @@ class Account {
   state = $state({ phase: 'welcome', provider: '', url: '', code: '', person: null, castles: [], castle: '', error: '', note: '' });
   /**
    * Inside the installed app the buttons sign this device in. A page in a browser has
-   * c.dogs.red for that, and the buttons are links to it.
+   * castle.dogs.red for that, and the buttons are links to it.
    */
   inApp = isDesktopApp();
   site = CLOUD_URL + '/';
@@ -89,7 +89,7 @@ class Account {
 
   async signOut() {
     const heard = await this.#signIn.signOut();
-    store.toast(heard ? 'Signed out of your Castle account on this device.' : 'Signed out here. c.dogs.red did not answer, so it may still list this device for a while.');
+    store.toast(heard ? 'Signed out of your Castle account on this device.' : 'Signed out here. castle.dogs.red did not answer, so it may still list this device for a while.');
   }
 }
 

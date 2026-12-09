@@ -1,5 +1,5 @@
-// The castle's own page at c.dogs.red/<castle>: what the Owner writes in the app, and the
-// preview the editor shows while they write. The box checks it again and c.dogs.red renders
+// The castle's own page at castle.dogs.red/<castle>: what the Owner writes in the app, and the
+// preview the editor shows while they write. The box checks it again and castle.dogs.red renders
 // it with its own renderer, everything escaped (accounts contract, "The castle's base page").
 //
 //   { title: '…80', tagline: '…160', body: 'markdown subset, …8000', accent: '#rrggbb',
@@ -18,7 +18,7 @@ const COVER = /^data:image\/webp;base64,[A-Za-z0-9+/]+={0,2}$/;
 /** Cover images are made this wide at most before they are sent (PagePanel.svelte). */
 export const COVER_WIDTH = 1600;
 
-/** A page that was never set: not published, so c.dogs.red shows the minimal one. */
+/** A page that was never set: not published, so castle.dogs.red shows the minimal one. */
 export const blankPage = () => ({ title: '', tagline: '', body: '', accent: DEFAULT_ACCENT, theme: 'auto', cover: '', showSignIn: true, showAskToJoin: false, published: false });
 
 const text = (value, max) =>

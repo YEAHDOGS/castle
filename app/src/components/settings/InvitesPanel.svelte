@@ -2,7 +2,7 @@
      (who it is for, expiry, a cap on uses, what they may open, revoke), shown with Copy, Share
      and a QR code; everyone who asked to join (approve, deny, permissions, remove access);
      and linking this castle to the Owner's own Castle account. lib/door.svelte.js talks to
-     the box; the box to c.dogs.red (castled/src/door.rs). Every approval happens here. -->
+     the box; the box to castle.dogs.red (castled/src/door.rs). Every approval happens here. -->
 <script>
   import { LoaderCircle, Crown, Link2, SlidersHorizontal } from '@lucide/svelte';
   import { door, INVITE_EXPIRY, INVITE_USES, INVITE_LABEL_MAX } from '../../lib/door.svelte.js';
@@ -61,7 +61,7 @@
 <section class="glass mb-4 p-5" aria-label="Invites and join requests">
   <h2 class="text-[15px] font-bold text-white">Invite people</h2>
   {#if !door.status && !door.error}
-    <p class="mt-2 flex items-center gap-2 text-[13px] text-text-dim"><LoaderCircle size={14} class="animate-spin" /> Asking c.dogs.red…</p>
+    <p class="mt-2 flex items-center gap-2 text-[13px] text-text-dim"><LoaderCircle size={14} class="animate-spin" /> Asking castle.dogs.red…</p>
   {:else if door.error}
     <p class="mt-2 text-[13px] text-red-400">{door.error}</p>
   {:else if !door.on}
@@ -69,7 +69,7 @@
   {:else}
     <p class="mt-1 text-[13px] leading-relaxed text-text-dim">
       Send a link or show the code. They open it on any phone or computer, make a Castle account (Google, Apple, Facebook, or an email
-      and password), and wait for you to approve them here. They reach this castle at <span class="text-white">c.dogs.red/{door.status.name || 'your castle'}</span>,
+      and password), and wait for you to approve them here. They reach this castle at <span class="text-white">castle.dogs.red/{door.status.name || 'your castle'}</span>,
       and only what you give them.
     </p>
 
@@ -185,7 +185,7 @@
     {/if}
     {#if !owners.some((r) => r.status === 'approved')}
       <p class="mt-2 text-[13px] leading-relaxed text-text-dim">
-        Link this castle to your own Castle account, so it is listed when you sign in at c.dogs.red or in the app anywhere. Through the
+        Link this castle to your own Castle account, so it is listed when you sign in at castle.dogs.red or in the app anywhere. Through the
         public door even the Owner sees only what is given there: the rest of Castle stays at home.
       </p>
       <button class="micro expo t-hover mt-3 flex h-10 items-center gap-1.5 border border-chiral/60 px-4 font-bold text-chiral hover:bg-chiral hover:text-black disabled:opacity-40" disabled={door.busy === 'link'} onclick={linkAccount}>

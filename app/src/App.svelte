@@ -48,6 +48,7 @@
   import JoinPrompt from './components/JoinPrompt.svelte';
   import Welcome from './components/Welcome.svelte';
   import { isDesktopApp } from './lib/box.js';
+  import { sectionById } from './lib/sections.js';
 
   const SECTION_VIEWS = { home: HomeSection, storage: StorageSection, ai: AiSection, arcade: ArcadeSection, theater: TheaterSection, comms: CommsSection, contacts: ContactsSection, links: LinksSection, clones: ClonesSection, phoenix: PhoenixSection, network: NetworkSection, security: SecuritySection, settings: SettingsSection, wallet: WalletSection, transfers: TransfersSection, calendar: CalendarSection };
   const Section = $derived(SECTION_VIEWS[shell.section] || StorageSection);
@@ -114,7 +115,20 @@
   <!-- Changing section, or switching between live and demo, fades and settles the whole interface in, rather than cutting to it. -->
   {#key `${shell.section}:${store.isDemo}`}
     <div in:scale={sectionIn()}>
-      <Section />
+      {#if shell.refused}
+        <!-- the address asked for a section that is not part of this person's access -->
+        <main class="grid h-app place-items-center bg-void p-8 text-center text-white">
+          <div class="max-w-sm">
+            <p class="text-[17px] font-semibold">{sectionById(shell.refused).label} is not part of your access</p>
+            <p class="mt-2 text-[13px] leading-relaxed text-text-dim">The castle's owner chooses what each person can open. Ask them if you need it.</p>
+            {#if shell.sections.some((s) => !s.app && !s.homeOnly)}
+              <button class="micro expo t-hover mt-5 h-10 bg-chiral px-5 font-bold text-black" onclick={() => shell.setSection(shell.sections.find((s) => !s.app && !s.homeOnly).id)}>OPEN {shell.sections.find((s) => !s.app && !s.homeOnly).label.toUpperCase()}</button>
+            {/if}
+          </div>
+        </main>
+      {:else}
+        <Section />
+      {/if}
     </div>
   {/key}
 

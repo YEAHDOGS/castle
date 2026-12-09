@@ -1,10 +1,10 @@
-// Castle accounts: the calls the app makes to c.dogs.red, and the one it makes to a castle's
-// public door. c.dogs.red only says who someone is and which castles they are in; the
+// Castle accounts: the calls the app makes to castle.dogs.red, and the one it makes to a castle's
+// public door. castle.dogs.red only says who someone is and which castles they are in; the
 // castle's own box decides whether they come in (accounts/README.md).
 //
 // Every call here has the wire shape of the accounts contract, and nothing else in the app
-// talks to c.dogs.red. The app never sees an email address, a username or a password:
-// signing in happens in the browser, at c.dogs.red, and the app is handed a token of its own
+// talks to castle.dogs.red. The app never sees an email address, a username or a password:
+// signing in happens in the browser, at castle.dogs.red, and the app is handed a token of its own
 // (the device flow, lib/signin.js).
 //
 //   POST /api/door/device/start { name }         -> { device_code, user_code, url, interval, expires_in }
@@ -14,7 +14,17 @@
 //   POST /api/door/signout                       -> { ok }
 //   POST <door>/api/v1/enter    { t }            -> { session, person, castle, grants }
 
-export const CLOUD_URL = 'https://c.dogs.red';
+export const CLOUD_URL = 'https://castle.dogs.red';
+/** Welcome to Castle when signed out; the person's own page (/u/<username>) when signed in. */
+export const ACCOUNT_URL = `${CLOUD_URL}/account`;
+const HANDLE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+
+/** A person's own page at castle.dogs.red/u/<username>, private to them; the account page when the handle is not known. */
+export function personPage(handle, part = '') {
+  const h = String(handle || '').toLowerCase();
+  if (!HANDLE.test(h)) return ACCOUNT_URL;
+  return `${CLOUD_URL}/u/${h}${part ? `/${part}` : ''}`;
+}
 export const DEMO_URL = 'https://castle.dogs.red/demo/';
 const API = '/api/door';
 const CALL_MS = 15_000;
@@ -59,7 +69,7 @@ export class CloudError extends Error {
 }
 
 export const WORDS = {
-  offline: "Can't reach c.dogs.red. Check this device's connection and try again.",
+  offline: "Can't reach castle.dogs.red. Check this device's connection and try again.",
   busy: 'Too many tries. Wait a minute and try again.',
   signedOut: 'You were signed out. Sign in again.',
   failed: 'Castle accounts are not answering properly right now. Try again in a minute.',
@@ -100,7 +110,7 @@ async function ask(fetcher, url, { method = 'GET', token = '', body } = {}) {
 }
 
 /**
- * The app's side of c.dogs.red.
+ * The app's side of castle.dogs.red.
  * @param {{ base?: string, fetch?: typeof fetch }} [options] `fetch` is replaced in tests
  */
 export function createCloud({ base = CLOUD_URL, fetch: fetcher = (...a) => globalThis.fetch(...a) } = {}) {
@@ -113,9 +123,9 @@ export function createCloud({ base = CLOUD_URL, fetch: fetcher = (...a) => globa
     devicePoll: (deviceCode) => ask(fetcher, at('/device/poll'), { method: 'POST', body: { device_code: deviceCode } }),
     /** Who this token is, and the castles they are in. */
     me: (token) => ask(fetcher, at('/me'), { token }),
-    /** A one-minute ticket for one castle's door. */
+    /** A one-minute ticket for one castle's door: { door, ticket }, and the app token's replacement (`token`) when castle.dogs.red rotates it. */
     enter: (token, castle) => ask(fetcher, at('/enter'), { method: 'POST', token, body: { castle } }),
-    /** Ends this token at c.dogs.red. */
+    /** Ends this token at castle.dogs.red. */
     signOut: (token) => ask(fetcher, at('/signout'), { method: 'POST', token, body: {} }),
   };
 }
@@ -126,19 +136,26 @@ export function linkAddress(url, provider = '') {
   return `${url}${url.includes('?') ? '&' : '?'}provider=${encodeURIComponent(provider)}`;
 }
 
+const DOOR_PATH = /^(\/[A-Za-z0-9._~-]{1,64}){0,4}$/;
+
 /**
- * A door address from c.dogs.red, checked before the app follows it: https only, and
- * nothing but the origin is kept. Throws on anything else.
+ * A door address from castle.dogs.red, checked before the app follows it: https only, no
+ * credentials, and its path kept (a castle's door lives at castle.dogs.red/<castle>), with
+ * no query, fragment or trailing slash. Every call then goes to <door>/api/v1/…. Throws on
+ * anything else.
  */
 export function cleanDoor(raw) {
+  const refuse = () => new CloudError('That castle has no door to come in by yet.', 'failed');
   let parsed;
   try {
     parsed = new URL(String(raw || ''));
   } catch {
-    throw new CloudError('That castle has no door to come in by yet.', 'failed');
+    throw refuse();
   }
-  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) throw new CloudError('That castle has no door to come in by yet.', 'failed');
-  return parsed.origin;
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) throw refuse();
+  const path = parsed.pathname.replace(/\/+$/, '');
+  if (!DOOR_PATH.test(path) || path.split('/').some((part) => part === '.' || part === '..')) throw refuse();
+  return parsed.origin + path;
 }
 
 /**

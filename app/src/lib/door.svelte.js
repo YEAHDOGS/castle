@@ -1,6 +1,6 @@
 // The public door, as the Owner's app sees it (castled/src/door.rs): join requests waiting
 // for Approve or Deny, and the invite links. The box keeps nothing of this itself but who it
-// let in and what each may open; requests and invites live at c.dogs.red, and the box asks
+// let in and what each may open; requests and invites live at castle.dogs.red, and the box asks
 // for them. Also here: the apps on the box (its registry) and the devices waiting to open a
 // sensitive one, which an admin at home approves the same way.
 
@@ -157,7 +157,7 @@ class Door {
 
   /**
    * A one-use address for the Owner to link this castle to their own Castle account:
-   * { code, url, expires_in }. Opened while signed in at c.dogs.red, it asks this box to
+   * { code, url, expires_in }. Opened while signed in at castle.dogs.red, it asks this box to
    * confirm, which an admin does here like any join request.
    */
   async link() {

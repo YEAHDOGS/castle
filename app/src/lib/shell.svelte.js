@@ -154,31 +154,33 @@ class Shell {
       });
   }
 
-  /** The castle's name in its address (c.dogs.red/<name>), when this session knows it. */
+  /** The castle's name in its address (castle.dogs.red/<name>), when this session knows it. */
   get castleName() {
     return store.adapter.castle || this.access?.castle || door.status?.name || '';
   }
 
   /**
-   * Opens an app on the box. Through the public door in a browser it is the same site, so it
-   * opens in this tab. Anywhere else (the installed app, the private door at home) it opens
-   * at its public address, c.dogs.red/<castle>/apps/<id>, in the browser: the door checks
-   * the person there, and for a sensitive app the device too.
+   * Opens an app on the box. Its path (`/apps/<id>/`) is under the castle's door, which lives
+   * at castle.dogs.red/<castle>: in a browser already at that door it opens in this tab.
+   * Anywhere else (the installed app, the private door at home) it opens at its public
+   * address, castle.dogs.red/<castle>/apps/<id>/, in the browser: the door checks the person
+   * there, and for a sensitive app the device too.
    */
   async openApp(app) {
     this.wheelOpen = false;
-    const sameSite = this.viaDoor && !isDesktopApp() && typeof location !== 'undefined' && location.origin === store.boxUrl;
-    if (sameSite && typeof app.path === 'string' && app.path.startsWith('/apps/') && !app.path.includes('//')) {
-      location.assign(app.path);
+    const path = typeof app.path === 'string' && /^\/apps\/[a-z0-9-]{1,32}\/$/.test(app.path) ? app.path : `/apps/${encodeURIComponent(app.id)}/`;
+    const atDoor = this.viaDoor && !isDesktopApp() && typeof location !== 'undefined' && !!store.boxUrl && location.href.startsWith(`${store.boxUrl}/`);
+    if (atDoor) {
+      location.assign(store.boxUrl + path);
       return;
     }
     const castle = this.castleName;
     if (!castle) {
-      store.toast(`${app.title || app.id} opens from your castle's address at c.dogs.red, under /apps/${app.id}`);
+      store.toast(`${app.title || app.id} opens from your castle's address at castle.dogs.red, under /apps/${app.id}/`);
       return;
     }
-    const opened = await openOutside(`${CLOUD_URL}/${encodeURIComponent(castle)}/apps/${encodeURIComponent(app.id)}`);
-    if (!opened) store.toast(`Open c.dogs.red/${castle}/apps/${app.id} in a browser`);
+    const opened = await openOutside(`${CLOUD_URL}/${encodeURIComponent(castle)}${path}`);
+    if (!opened) store.toast(`Open castle.dogs.red/${castle}${path} in a browser`);
     else if (app.sensitive && app.approved === false) store.toast(`${app.title || app.id} asks an admin at home to approve this device first.`);
   }
 

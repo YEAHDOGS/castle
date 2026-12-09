@@ -5,7 +5,7 @@
 // with room to spare). What it leaves out on purpose: the numeric, alphanumeric and kanji
 // modes, the other correction levels and the larger versions. ISO/IEC 18004 is the standard.
 //
-//   qrMatrix('https://c.dogs.red/home/invite?k=…')  -> { version, size, mask, modules }
+//   qrMatrix('https://castle.dogs.red/home/invite?k=…')  -> { version, size, mask, modules }
 //   qrSvg(text)                                      -> an <svg> as a string
 //
 // `modules[y][x]` is true for a dark square. Tested against known vectors (qr.test.js).

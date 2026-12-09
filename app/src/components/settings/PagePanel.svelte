@@ -1,6 +1,6 @@
-<!-- PagePanel: the castle's own page at c.dogs.red/<castle>, what a visitor who is not in it
+<!-- PagePanel: the castle's own page at castle.dogs.red/<castle>, what a visitor who is not in it
      sees. The Owner writes it here and sees it as they type; Save sends it to the box, which
-     checks it and passes it on to c.dogs.red (lib/page.js has the limits and the preview's
+     checks it and passes it on to castle.dogs.red (lib/page.js has the limits and the preview's
      markdown). Unpublished, the address shows only the castle's name, "A private castle" and
      Sign in. -->
 <script>
@@ -50,7 +50,7 @@
     try {
       await store.adapter.doorPageSave(clean);
       saved = JSON.stringify(clean);
-      store.toast(clean.published ? 'Your castle’s page is saved and showing at c.dogs.red' : 'Saved. The page stays private until you publish it.');
+      store.toast(clean.published ? 'Your castle’s page is saved and showing at castle.dogs.red' : 'Saved. The page stays private until you publish it.');
     } catch (err) {
       error = err?.message || 'The page could not be saved';
     }
@@ -85,7 +85,7 @@
   }
 
   async function view() {
-    if (!(await openOutside(`${CLOUD_URL}/${encodeURIComponent(name)}`))) store.toast(`Open c.dogs.red/${name} in a browser`);
+    if (!(await openOutside(`${CLOUD_URL}/${encodeURIComponent(name)}`))) store.toast(`Open castle.dogs.red/${name} in a browser`);
   }
 
   const count = (value, max) => `${String(value || '').length} / ${max}`;
@@ -96,7 +96,7 @@
     <div class="min-w-0 flex-1">
       <h2 class="text-[15px] font-bold text-white">Your castle’s page</h2>
       <p class="mt-1 text-[13px] leading-relaxed text-text-dim">
-        What someone sees at <span class="text-white">c.dogs.red/{name || 'your-castle'}</span> before they are in: yours to write. Members who
+        What someone sees at <span class="text-white">castle.dogs.red/{name || 'your-castle'}</span> before they are in: yours to write. Members who
         are approved go straight past it.
       </p>
     </div>
@@ -169,7 +169,7 @@
         </div>
       </div>
 
-      <!-- the preview: as c.dogs.red will show it -->
+      <!-- the preview: as castle.dogs.red will show it -->
       <div>
         <div class="mb-2 flex items-center justify-between">
           <span class="micro flex items-center gap-1.5 text-text-faint">{#if clean.published}<Globe size={12} /> PREVIEW{:else}<EyeOff size={12} /> PREVIEW · NOT PUBLISHED{/if}</span>
