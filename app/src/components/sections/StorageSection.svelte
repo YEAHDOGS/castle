@@ -3,7 +3,7 @@
      all of them, with the box, layout and sort controls beside it. -->
 <script>
   import { onMount } from 'svelte';
-  import { HardDrive, Users, History, Star, Trash2, Monitor, Usb, Disc3, MemoryStick, Cloud, ChevronDown } from '@lucide/svelte';
+  import { HardDrive, Users, History, Star, Trash2, Monitor, Usb, Disc3, MemoryStick, Cloud, ChevronDown, Folder, FolderLock } from '@lucide/svelte';
   import { attachShortcuts } from '../../lib/keys.js';
   import { store } from '../../lib/store.svelte.js';
   import { fmtSize } from '../../lib/format.js';
@@ -17,6 +17,8 @@
   import DriveControls from '../DriveControls.svelte';
   import SelectionBar from '../SelectionBar.svelte';
   import FolderPicker from '../FolderPicker.svelte';
+  import AppTiles from '../AppTiles.svelte';
+  import { shell } from '../../lib/shell.svelte.js';
   import { backStep } from '../../lib/back.js';
   import { hostId } from '../../lib/computer.js';
 
@@ -40,8 +42,19 @@
   const offered = $derived(VIEWS.filter((v) => (v.id !== 'computer' || store.computer) && (v.id !== 'bucket' || store.bucket)));
   const inBucket = $derived(store.view === 'bucket' && !!store.bucket?.connected);
 
+  // Someone held to what they were given (a member with permissions, anyone through the
+  // public door) sees those places and nothing else: Shared, their own folder, any folders
+  // given to them, then Recent and Starred, which the box fills from the same places.
+  const PLACE_ITEM = 'place:';
+  const PLACE_ICONS = { shared: Users, home: HardDrive, folder: Folder };
+  const held = $derived(!!store.places);
+  const placeViews = $derived(
+    (store.places || []).map((p) => ({ id: PLACE_ITEM + p.id, label: p.name, short: p.name, icon: p.mode === 'read' ? FolderLock : PLACE_ICONS[p.kind] || Folder })),
+  );
+
   // Each plugged-in drive gets its own row under This computer.
   const views = $derived.by(() => {
+    if (held) return [...placeViews, ...VIEWS.filter((v) => v.id === 'recent' || v.id === 'starred')];
     const list = offered;
     if (!store.computer) return list;
     const plugged = store.computer.drives
@@ -53,6 +66,7 @@
 
   // Inside a plugged-in drive, its own row is the one lit.
   const active = $derived.by(() => {
+    if (held && store.view === 'drive') return PLACE_ITEM + (store.path[0]?.id || '');
     if (store.view !== 'computer') return store.view;
     const top = store.path[1]?.id;
     const drive = store.computer?.drives.find((d) => d.removable && hostId(d.path) === top);
@@ -61,7 +75,8 @@
 
   function pick(id) {
     viewsOpen = false;
-    if (id.startsWith(DRIVE_ITEM)) store.openHost(id.slice(DRIVE_ITEM.length));
+    if (id.startsWith(PLACE_ITEM)) store.openPlace(id.slice(PLACE_ITEM.length));
+    else if (id.startsWith(DRIVE_ITEM)) store.openHost(id.slice(DRIVE_ITEM.length));
     else store.setView(id);
   }
 
@@ -152,8 +167,18 @@
         {/each}
       </nav>
     {/if}
+    {#if held && shell.appTiles.length}<div class="shrink-0 border-b border-hairline-faint px-4 py-3 md:px-6"><AppTiles /></div>{/if}
     <Breadcrumbs />
-    {#if store.atComputerTop}
+    {#if held && !store.places.length}
+      <!-- given nothing in Storage (yet): say so, rather than show a folder that would refuse -->
+      <div class="grid flex-1 place-items-center p-8 text-center">
+        <div class="max-w-sm">
+          <FolderLock class="mx-auto h-8 w-8 text-text-faint" strokeWidth={1.5} />
+          <p class="mt-3 text-[15px] font-semibold text-white">No folders are open to you here yet</p>
+          <p class="mt-1 text-[13px] leading-relaxed text-text-dim">The castle's owner chooses what each person can open. Ask them to give you a folder.</p>
+        </div>
+      </div>
+    {:else if store.atComputerTop}
       <ComputerView />
     {:else if store.atBucketDoor}
       <BucketDoor />

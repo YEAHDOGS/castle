@@ -190,8 +190,9 @@ class Alerts {
       if (said) {
         this.#announced = true;
         store.toast(said);
-      } else if (data?.action === 'door.join-request') {
-        // The prompt (JoinPrompt.svelte) offers Approve and Deny once the request is fetched.
+      } else if (typeof data?.action === 'string' && (data.action.startsWith('door.') || data.action.startsWith('apps.'))) {
+        // A join request, an owner linking their account, a device asking to open a sensitive
+        // app: the prompt (JoinPrompt.svelte) offers Approve and Deny once it is fetched.
         door.load();
       } else if (data?.action === 'download.finished' || data?.action === 'download.failed') {
         store.toast(data.detail, 6000);

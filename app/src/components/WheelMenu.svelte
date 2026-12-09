@@ -108,6 +108,7 @@
 
   /** A section's label split around its letter, so the letter can be marked. */
   function labelParts(section) {
+    if (!section.key) return { before: section.label, key: '', after: '' }; // an app on the box: no letter of its own
     const at = section.label.toLowerCase().indexOf(section.key);
     if (at < 0) return { before: section.label, key: '', after: '' };
     return { before: section.label.slice(0, at), key: section.label[at], after: section.label.slice(at + 1) };

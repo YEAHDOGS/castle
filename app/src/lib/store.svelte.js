@@ -1009,6 +1009,21 @@ class DriveStore {
     await this.refresh();
   }
 
+  /**
+   * Opens one of the places a held person was given (lib/grants.js storagePlaces): it is the
+   * top of the trail, with nothing above it.
+   */
+  async openPlace(id) {
+    const place = this.places?.find((p) => p.id === id);
+    if (!place) return;
+    this.view = 'drive';
+    this.slideDir = 1;
+    this.path = [{ id: place.id, name: place.name }];
+    this.query = '';
+    this.clearSelection();
+    await this.refresh();
+  }
+
   async openNode(node) {
     if (!node) return;
     // A folder found by a search can be many levels down: open it by its whole path, so the

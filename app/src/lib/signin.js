@@ -3,7 +3,7 @@
 // The app never shows a password, an email or a token. A button on the Welcome screen:
 //   1. asks c.dogs.red for a pair of codes for this device (cloud.deviceStart),
 //   2. opens the person's own browser at the page for it (with &provider=… for Google, Apple
-//      or Facebook; without, the page shows the whole sign-in, email or phone included),
+//      or Facebook; without, the page shows the whole sign-in, email or username included),
 //   3. asks every few seconds whether they have finished there (cloud.devicePoll),
 //   4. keeps the app token it is handed, in the app's own storage,
 //   5. asks which castles they are in (cloud.me) and shows the list (straight in when one),
@@ -77,7 +77,7 @@ export class SignIn {
 
   /**
    * A button on the Welcome screen. `provider` is 'google', 'apple', 'facebook', or '' for
-   * the page's own sign-in (email or phone).
+   * the page's own sign-in (email or username, and password).
    */
   async start(provider = '') {
     const run = ++this.run;

@@ -50,6 +50,18 @@
         </div>
       {/if}
 
+      {#if store.adapter.door}
+        <!-- in a castle with a Castle account: where you are, and the way out -->
+        <div class="border-t border-hairline px-3 py-3">
+          <p class="micro mb-1 text-text-faint">CASTLE</p>
+          <p class="truncate text-[14px] font-semibold text-white">{store.adapter.castleTitle || store.adapter.castle}</p>
+          <div class="mt-2 grid grid-cols-2 gap-2">
+            <button class="micro expo t-hover h-9 border border-hairline text-text-dim hover:border-chiral/60 hover:text-white" onclick={() => { close(); store.leaveCastle(); }}>LEAVE</button>
+            <button class="micro expo t-hover h-9 border border-hairline text-text-dim hover:border-red-400/60 hover:text-red-400" onclick={() => { close(); store.signOut(); }}>SIGN OUT</button>
+          </div>
+        </div>
+      {/if}
+
       {#if shell.isAdmin && shell.boxSource}
         <div class="border-t border-hairline px-3 py-3">
           <p class="micro mb-2 text-text-faint">THE BOX</p>

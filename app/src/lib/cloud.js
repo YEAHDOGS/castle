@@ -3,7 +3,7 @@
 // castle's own box decides whether they come in (accounts/README.md).
 //
 // Every call here has the wire shape of the accounts contract, and nothing else in the app
-// talks to c.dogs.red. The app never sees an email address, a phone number or a password:
+// talks to c.dogs.red. The app never sees an email address, a username or a password:
 // signing in happens in the browser, at c.dogs.red, and the app is handed a token of its own
 // (the device flow, lib/signin.js).
 //
@@ -19,7 +19,7 @@ export const DEMO_URL = 'https://castle.dogs.red/demo/';
 const API = '/api/door';
 const CALL_MS = 15_000;
 
-/** The ways to sign in the Welcome screen offers, in order. `email` is Clerk's own email or phone form, in the browser. */
+/** The ways to sign in the Welcome screen offers, in order. No provider is Clerk's own email or username form, in the browser. */
 export const PROVIDERS = [
   { id: 'google', label: 'Google' },
   { id: 'apple', label: 'Apple' },
@@ -27,7 +27,7 @@ export const PROVIDERS = [
 ];
 
 /** How someone signed in, in words. Never an address or a number: only which kind. */
-const PROVIDER_WORDS = { google: 'Google', apple: 'Apple', facebook: 'Facebook', email: 'Email', phone: 'Phone' };
+const PROVIDER_WORDS = { google: 'Google', apple: 'Apple', facebook: 'Facebook', email: 'Email', username: 'Username', password: 'Password' };
 
 /**
  * "google,email" or ['google', 'email'] -> ['Google', 'Email']. Anything unknown is left out,

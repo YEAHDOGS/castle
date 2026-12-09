@@ -89,7 +89,7 @@ test('a provider button: codes, the browser, polling, the token, straight into t
   assert.deepEqual([...new Set(w.states)], ['starting', 'waiting', 'loading', 'picking', 'entering', 'entered']);
 });
 
-test('"Use email or phone": the same flow with no provider on the address', async () => {
+test('"Use email or username": the same flow with no provider on the address', async () => {
   const w = world();
   await w.signIn.start('');
   assert.deepEqual(w.opened, ['https://c.dogs.red/link?code=BCDF-GHJK']);
@@ -294,7 +294,7 @@ test('signing out ends the token at c.dogs.red and forgets it here', async () =>
 
 test('how someone signed in is named, never shown', () => {
   assert.deepEqual(providerWords('google,apple'), ['Google', 'Apple']);
-  assert.deepEqual(providerWords(['oauth_facebook', 'email_address', 'phone_number', 'email']), ['Facebook', 'Email', 'Phone']);
+  assert.deepEqual(providerWords(['oauth_facebook', 'email_address', 'username', 'email', 'phone_number']), ['Facebook', 'Email', 'Username']);
   // An address or a number that arrived by mistake is not passed on.
   assert.deepEqual(providerWords('ada@example.com,+15550102030,google'), ['Google']);
   assert.deepEqual(providerWords(undefined), []);

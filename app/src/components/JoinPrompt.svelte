@@ -1,33 +1,57 @@
-<!-- JoinPrompt: "New member wishes to join: Approve / Deny", shown to an admin the moment the
-     box hears of a join request at the public door (lib/door.svelte.js, castled/src/door.rs). -->
+<!-- JoinPrompt: Approve / Deny, shown to an admin the moment the box hears that someone is
+     waiting at the public door (lib/door.svelte.js, castled/src/door.rs):
+       - "New member wishes to join", from an invite or the castle's page,
+       - "Link your Castle account as Owner", after the Owner opened their link,
+       - "New device wants to open Money24", for a sensitive app on the box.
+     LATER puts one aside until the next; it stays in Settings > People. -->
 <script>
   import { fly } from 'svelte/transition';
-  import { UserPlus } from '@lucide/svelte';
-  import { door } from '../lib/door.svelte.js';
+  import { UserPlus, Crown, MonitorSmartphone } from '@lucide/svelte';
+  import { door, deviceKey } from '../lib/door.svelte.js';
+  import { providerWords } from '../lib/cloud.js';
   import { reducedMotion, DUR, expoOut } from '../lib/motion.js';
+
+  const motion = () => (reducedMotion() ? { duration: 0 } : { duration: DUR.UI, easing: expoOut, y: -12, opacity: 0 });
+  const how = (request) => providerWords(request.providers).join(', ');
 </script>
 
-{#if door.prompts.length}
+{#if door.prompts.length || door.devicePrompts.length}
   <div class="fixed inset-x-3 bottom-[calc(var(--strip)+5rem)] z-[61] flex flex-col gap-2 sm:inset-x-auto sm:right-4 sm:top-16 sm:bottom-auto sm:w-96" aria-live="assertive">
     {#each door.prompts as request (request.person)}
-      <div
-        transition:fly={reducedMotion() ? { duration: 0 } : { duration: DUR.UI, easing: expoOut, y: -12, opacity: 0 }}
-        class="glass border border-chiral/50 p-4"
-        role="alertdialog"
-        aria-label="New member wishes to join"
-        style="box-shadow: 0 8px 32px rgba(0,0,0,.55)"
-      >
+      {@const owner = request.role === 'owner'}
+      {@const title = owner ? 'Link your Castle account as Owner' : 'New member wishes to join'}
+      <div transition:fly={motion()} class="glass border border-chiral/50 p-4" role="alertdialog" aria-label={title} style="box-shadow: 0 8px 32px rgba(0,0,0,.55)">
         <div class="flex items-start gap-3">
-          <UserPlus size={18} class="mt-0.5 shrink-0 text-chiral" />
+          {#if owner}<Crown size={18} class="mt-0.5 shrink-0 text-chiral" />{:else}<UserPlus size={18} class="mt-0.5 shrink-0 text-chiral" />{/if}
           <div class="min-w-0 flex-1">
-            <p class="text-[14px] font-bold text-white">New member wishes to join</p>
-            <p class="mt-0.5 truncate text-[13px] text-text-dim">{request.name || 'Someone'}{request.providers ? ` · signed in with ${request.providers.split(',').join(', ')}` : ''}</p>
+            <p class="text-[14px] font-bold text-white">{title}</p>
+            <p class="mt-0.5 truncate text-[13px] text-text-dim">
+              {request.name || 'Someone'}{how(request) ? ` · signed in with ${how(request)}` : ''}{!owner && request.label ? ` · invite for ${request.label}` : ''}
+            </p>
+            {#if owner}<p class="mt-1 text-[12px] leading-relaxed text-text-dim">Confirm only if this is you: that account will list this castle.</p>{/if}
           </div>
         </div>
         <div class="mt-3 grid grid-cols-[1fr_1fr_auto] gap-2">
-          <button class="micro expo t-hover h-10 bg-chiral font-bold text-black disabled:opacity-40" disabled={door.busy === request.person} onclick={() => door.decide(request, true)}>APPROVE</button>
+          <button class="micro expo t-hover h-10 bg-chiral font-bold text-black disabled:opacity-40" disabled={door.busy === request.person} onclick={() => door.decide(request, true)}>{owner ? 'CONFIRM' : 'APPROVE'}</button>
           <button class="micro expo t-hover h-10 border border-hairline text-text-dim hover:border-red-400/60 hover:text-red-400 disabled:opacity-40" disabled={door.busy === request.person} onclick={() => door.decide(request, false)}>DENY</button>
           <button class="micro expo t-hover h-10 px-3 text-text-faint hover:text-white" onclick={() => door.dismiss(request)} title="Decide later in Settings > People">LATER</button>
+        </div>
+      </div>
+    {/each}
+    {#each door.devicePrompts as device (deviceKey(device))}
+      {@const app = door.appTitle(device.app)}
+      <div transition:fly={motion()} class="glass border border-chiral/50 p-4" role="alertdialog" aria-label={`New device wants to open ${app}`} style="box-shadow: 0 8px 32px rgba(0,0,0,.55)">
+        <div class="flex items-start gap-3">
+          <MonitorSmartphone size={18} class="mt-0.5 shrink-0 text-chiral" />
+          <div class="min-w-0 flex-1">
+            <p class="text-[14px] font-bold text-white">New device wants to open {app}</p>
+            <p class="mt-0.5 text-[13px] text-text-dim">{[device.name || 'Someone', device.device, device.address].filter(Boolean).join(' · ')}</p>
+          </div>
+        </div>
+        <div class="mt-3 grid grid-cols-[1fr_1fr_auto] gap-2">
+          <button class="micro expo t-hover h-10 bg-chiral font-bold text-black disabled:opacity-40" disabled={door.busy === deviceKey(device)} onclick={() => door.decideDevice(device, true)}>APPROVE</button>
+          <button class="micro expo t-hover h-10 border border-hairline text-text-dim hover:border-red-400/60 hover:text-red-400 disabled:opacity-40" disabled={door.busy === deviceKey(device)} onclick={() => door.decideDevice(device, false)}>DENY</button>
+          <button class="micro expo t-hover h-10 px-3 text-text-faint hover:text-white" onclick={() => door.dismissDevice(device)} title="Decide later in Settings > People">LATER</button>
         </div>
       </div>
     {/each}

@@ -15,6 +15,10 @@
   import SectionFrame from '../SectionFrame.svelte';
   import AddonsView from '../settings/AddonsView.svelte';
   import InvitesPanel from '../settings/InvitesPanel.svelte';
+  import PagePanel from '../settings/PagePanel.svelte';
+  import AppsPanel from '../settings/AppsPanel.svelte';
+  import GrantsEditor from '../settings/GrantsEditor.svelte';
+  import { door } from '../../lib/door.svelte.js';
   import MasterSwitch from '../MasterSwitch.svelte';
   import { tour } from '../tour/tour.svelte.js';
   import { THEMES, COLOR_PARTS, currentTheme, customColors, themeColors, pickTheme, setColor } from '../../lib/theme.svelte.js';
@@ -58,6 +62,8 @@
   let spaceName = $state('');
   let spaceMembers = $state({});
   let makingSpace = $state(false);
+  // The member whose permissions are open (GrantsEditor), by id.
+  let grantsFor = $state('');
 
   async function loadSpaces() {
     if (!accounts) return;
@@ -380,10 +386,18 @@
                   onclick={() => grantMaster(person, !person.master)}
                 >{person.master ? 'MASTER: ALLOWED' : 'ALLOW MASTER'}</button>
               {/if}
+              {#if shell.isAdmin && person.role !== 'admin' && person.id !== shell.me?.id && person.id !== 'owner'}
+                <button class="micro expo t-hover h-8 shrink-0 border border-hairline px-3 text-text-dim hover:border-chiral/60 hover:text-white" aria-expanded={grantsFor === person.id} onclick={() => (grantsFor = grantsFor === person.id ? '' : person.id)}>PERMISSIONS</button>
+              {/if}
               {#if shell.isAdmin && person.id !== shell.me?.id && person.id !== 'owner'}
                 <button class="micro expo t-hover h-8 shrink-0 border border-hairline px-3 text-text-dim hover:border-red-400/60 hover:text-red-400" onclick={() => removePerson(person)}>REMOVE</button>
               {/if}
             </li>
+            {#if grantsFor === person.id}
+              <li class="border-b border-hairline-faint px-3 py-2.5 last:border-0">
+                <GrantsEditor personId={person.id} name={person.name} onclose={() => (grantsFor = '')} />
+              </li>
+            {/if}
           {/each}
         </ul>
         {#if shell.isAdmin}
@@ -401,6 +415,10 @@
       </section>
       {#if shell.isAdmin}
         <InvitesPanel />
+        {#if door.on}
+          <AppsPanel />
+          <PagePanel />
+        {/if}
       {/if}
       {#if store.master?.may}
         <section class="glass mb-4 p-5" aria-label="Master">

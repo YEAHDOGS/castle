@@ -57,6 +57,14 @@ export function pageProblems(page) {
   return problems;
 }
 
+/** Black or white, whichever reads better on the accent colour (a button's text). */
+export function accentInk(accent) {
+  const hex = ACCENT.test(accent || '') ? accent.slice(1) : DEFAULT_ACCENT.slice(1);
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((c) => (c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4));
+  const light = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return light > 0.179 ? '#000' : '#fff';
+}
+
 // ---- the markdown subset, for the preview ----
 
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');

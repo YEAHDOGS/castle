@@ -103,6 +103,8 @@ class Shell {
   /** People on this box: the demo's, the box's accounts, or the one owner of a box without them. */
   get users() {
     if (store.isDemo) return DEMO_USERS;
+    // Through the public door the box names only the person signed in, never the others.
+    if (!this.people.length && this.me && this.viaDoor) return [{ id: this.me.id, name: this.me.name || 'You', role: ROLE_WORDS.member || 'Member', tone: TONES[0], locked: false }];
     if (!this.people.length) return [OWNER];
     return this.people.map((p, i) => ({ id: p.id, name: p.name, role: ROLE_WORDS[p.role] || p.role, tone: TONES[i % TONES.length], locked: p.id !== this.me?.id }));
   }
@@ -261,6 +263,11 @@ class Shell {
     if (!found) return;
     if (found.app) {
       this.openApp(found.app);
+      return;
+    }
+    if (found.homeOnly) {
+      // Theirs, but it needs the castle's own network: the public door does not offer it.
+      store.toast(`${found.label} opens at home, on the castle's own network.`);
       return;
     }
     this.refused = null;

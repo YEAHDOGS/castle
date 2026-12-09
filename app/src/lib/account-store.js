@@ -1,6 +1,6 @@
 // The Castle account this device is signed in with: the app token c.dogs.red handed it
 // (lib/signin.js), kept in the app's own storage and never shown. Nothing else is kept: no
-// email, no phone number, no password. Only the name c.dogs.red shows for the person.
+// email, no username, no password. Only the name c.dogs.red shows for the person.
 
 import { createCloud } from './cloud.js';
 

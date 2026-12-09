@@ -4,7 +4,7 @@
 // never let markup or a script through from what was typed.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanPage, pageProblems, renderBody, inlineText, safeLink, blankPage, PAGE_LIMITS, DEFAULT_ACCENT } from './page.js';
+import { cleanPage, pageProblems, renderBody, inlineText, safeLink, blankPage, accentInk, PAGE_LIMITS, DEFAULT_ACCENT } from './page.js';
 
 test('a page is made whole: defaults, limits, nothing unknown', () => {
   assert.deepEqual(cleanPage(null), blankPage());
@@ -67,4 +67,12 @@ test('nothing typed becomes markup', () => {
   assert.ok(html.includes('&lt;script&gt;'));
   assert.ok(!html.includes('\u0000'));
   assert.equal(inlineText('\u00000\u0000'), '0'); // a stray placeholder byte cannot pull in anything held
+});
+
+test('button text reads on the accent colour', () => {
+  assert.equal(accentInk('#ff6a00'), '#000');
+  assert.equal(accentInk('#ffffff'), '#000');
+  assert.equal(accentInk('#1a237e'), '#fff');
+  assert.equal(accentInk('#000000'), '#fff');
+  assert.equal(accentInk('nonsense'), '#000'); // the default accent
 });

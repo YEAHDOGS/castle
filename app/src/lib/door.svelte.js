@@ -106,7 +106,9 @@ class Door {
     this.busy = request.person;
     try {
       await store.adapter.doorDecide(request.person, approve);
-      store.toast(approve ? `${request.name || 'They'} can come in now` : `Request from ${request.name || 'them'} refused`);
+      const owner = request.role === 'owner';
+      if (owner) store.toast(approve ? `${request.name || 'That Castle account'} is linked as this castle's Owner` : 'The owner link was refused');
+      else store.toast(approve ? `${request.name || 'They'} can come in now` : request.status === 'approved' ? `${request.name || 'They'} can no longer come in` : `Request from ${request.name || 'them'} refused`);
       await this.load();
     } catch (err) {
       store.toast(err?.message || 'That did not work');
@@ -148,6 +150,20 @@ class Door {
       const made = await store.adapter.doorInvite(expiresIn, maxUses, label.trim().slice(0, INVITE_LABEL_MAX), grants);
       await this.load();
       return made;
+    } finally {
+      this.busy = '';
+    }
+  }
+
+  /**
+   * A one-use address for the Owner to link this castle to their own Castle account:
+   * { code, url, expires_in }. Opened while signed in at c.dogs.red, it asks this box to
+   * confirm, which an admin does here like any join request.
+   */
+  async link() {
+    this.busy = 'link';
+    try {
+      return await store.adapter.doorLink();
     } finally {
       this.busy = '';
     }

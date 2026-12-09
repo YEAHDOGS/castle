@@ -20,6 +20,7 @@
   import SectionFrame from '../SectionFrame.svelte';
   import BoxDoors from '../BoxDoors.svelte';
   import ConnectPanel from '../ConnectPanel.svelte';
+  import AppTiles from '../AppTiles.svelte';
   import SpecsView, { specViews, SPEC_SUBTITLES } from '../home/SpecsView.svelte';
   import UpdatesCard from '../UpdatesCard.svelte';
   import OutageView from '../home/OutageView.svelte';
@@ -344,6 +345,7 @@
     {/if}
     <!-- first thing on Home for an admin: the box's own screen and terminal, one tap away -->
     <div class="mb-3"><BoxDoors wide /></div>
+    {#if shell.appTiles.length}<div class="mb-3"><AppTiles /></div>{/if}
     <div class="mb-3 grid gap-3 md:grid-cols-2">
       {#if up}
         <div class="uptime hud-corners glass flex flex-wrap items-end justify-between gap-x-6 gap-y-2 px-5 py-4">
