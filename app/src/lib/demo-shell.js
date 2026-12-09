@@ -1113,7 +1113,7 @@ export class DemoBox {
 
   async boxInfo() {
     return {
-      version: '0.1.0',
+      version: '0.2.0',
       listen: '127.0.0.1:8787',
       loopback: true,
       clones: true,
@@ -1147,7 +1147,7 @@ function demoGlobal() {
   const now = Date.now();
   const rows = [
     [3 * MINUTE, 'signin.ssh', 'notice', 'owner signed in over SSH from 192.168.1.129 (publickey).'],
-    [51 * MINUTE, 'castle.started', 'notice', 'Castle 0.1.0 started, 17 seconds after the box did.'],
+    [51 * MINUTE, 'castle.started', 'notice', 'Castle 0.2.0 started, 17 seconds after the box did.'],
     [52 * MINUTE, 'box.started', 'notice', 'The box started, 17 minutes after its last record before that.'],
     [69 * MINUTE, 'box.power-lost', 'alert', 'The box went down without shutting down: the power was cut, the power button was held, or it froze. This is its last record; the half minute before it may not have reached the disk.'],
     [107 * MINUTE, 'network.back', 'notice', 'back on the network as 192.168.1.127/24 after 6 minute(s) off it'],
@@ -1161,7 +1161,7 @@ function demoGlobal() {
 
 const demoHash = (n) => Array.from({ length: DEMO_HASH_CHARS }, (_, i) => ((n * 7 + i * 13 + ((n * i) % 11)) % 16).toString(16)).join('');
 const DEMO_ACTIVITY = [
-  ['box.start', 'castled 0.1.0 on 127.0.0.1:8787', 26 * HOUR],
+  ['box.start', 'castled 0.2.0 on 127.0.0.1:8787', 26 * HOUR],
   ['upload', '200 parent=photos&name=harbour.jpg', 25 * HOUR],
   ['mkdir', '200 name=Taxes 2026 parent=documents', 22 * HOUR],
   ['rename', '200 id=documents/scan0001.pdf name=passport.pdf', 21 * HOUR],

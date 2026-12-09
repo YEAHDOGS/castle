@@ -1,36 +1,36 @@
 [package]
 name = "castled"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
 # Password hashing (people.rs): RustCrypto, approved by the owner 2026-11-30 for accounts.
-argon2 = "0.5"
+argon2 = "0.6.0"
 # Encrypted private spaces (space.rs): RustCrypto, approved by the owner 2026-11-30.
-chacha20poly1305 = "0.10"
+chacha20poly1305 = "0.11.0"
 axum = "0.8.9"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
-fs4 = "1.1.0"
+fs4 = "1.1.1"
 futures-util = "0.3.34"
-getrandom = "0.4.3"
-mail-parser = "1.0.1"
+getrandom = "0.4.4"
+mail-parser = "1.0.4"
 mime_guess = "2.0.5"
 quick-xml = "0.42.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "native-tls", "json", "stream"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
-sha2 = "0.11.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+sha2 = "0.11.3"
 subtle = "2.6.1"
-sysinfo = "0.40.1"
+sysinfo = "0.40.5"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "signal"] }
 tokio-util = { version = "0.7.20", features = ["io"] }
 # Already in every build through axum (same features); named here so the MCP door
 # (mcp.rs) can hand a tool call to the box's own calls. No new crate.
-tower = { version = "0.5", default-features = false, features = ["util"] }
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors", "fs"] }
-trash = "5"
-zip = { version = "9.5.1", default-features = false, features = ["deflate"] }
+trash = "5.4.0"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
+tower = { version = "0.5.3", features = ["util"] }
