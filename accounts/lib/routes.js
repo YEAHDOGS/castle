@@ -82,6 +82,17 @@ async function castleOf(env, name) {
   return castleByName(env.DB, name);
 }
 
+/** If a visitor typed uppercase letters for a real castle (e.g. /DOGS), 301 to the lowercase path. */
+async function lowercaseCastleRedirect(env, request, rawName) {
+  const lower = String(rawName || '').toLowerCase();
+  if (!rawName || rawName === lower) return null;
+  const castle = await castleOf(env, lower);
+  if (!castle) return null;
+  const url = new URL(request.url);
+  const rest = url.pathname.slice(1 + rawName.length);
+  return redirect(`${url.origin}/${castle.name}${rest}${url.search}`, {}, 301);
+}
+
 async function castleContext(env, request, castle) {
   const db = env.DB;
   const session = env.EDGE ? await sessionState(env, db, request) : null;
@@ -276,7 +287,10 @@ export async function claim({ request, env }) {
 
 export async function castleHome({ request, env, params, next }) {
   if (isLegacyHost(request)) return toCanonical(request, env);
-  const castle = await castleOf(env, String(params?.name || ''));
+  const rawName = String(params?.name || '');
+  const lowerRedir = await lowercaseCastleRedirect(env, request, rawName);
+  if (lowerRedir) return lowerRedir;
+  const castle = await castleOf(env, rawName);
   if (!castle) return next();
   if (!onSite(request, env)) return toCanonical(request, env);
   const url = new URL(request.url);
@@ -312,7 +326,10 @@ export async function castleHome({ request, env, params, next }) {
 
 export async function castleInvite({ request, env, params, next }) {
   if (isLegacyHost(request)) return toCanonical(request, env);
-  const castle = await castleOf(env, String(params?.name || ''));
+  const rawName = String(params?.name || '');
+  const lowerRedir = await lowercaseCastleRedirect(env, request, rawName);
+  if (lowerRedir) return lowerRedir;
+  const castle = await castleOf(env, rawName);
   if (!castle) return next();
   if (!onSite(request, env)) return toCanonical(request, env);
   const db = env.DB;
@@ -357,7 +374,10 @@ export async function castleInvite({ request, env, params, next }) {
 
 export async function castleApp({ request, env, params, next }) {
   if (isLegacyHost(request)) return toCanonical(request, env);
-  const castle = await castleOf(env, String(params?.name || ''));
+  const rawName = String(params?.name || '');
+  const lowerRedir = await lowercaseCastleRedirect(env, request, rawName);
+  if (lowerRedir) return lowerRedir;
+  const castle = await castleOf(env, rawName);
   if (!castle) return next();
   if (!onSite(request, env)) return toCanonical(request, env);
   // Already-signed-in browsers, app bearer calls, non-GETs, and WebSockets pass straight to VPC door.
@@ -395,7 +415,10 @@ export async function castleApp({ request, env, params, next }) {
 
 export async function castleDoorProxy({ request, env, params, next }) {
   if (isLegacyHost(request)) return toCanonical(request, env);
-  const castle = await castleOf(env, String(params?.name || ''));
+  const rawName = String(params?.name || '');
+  const lowerRedir = await lowercaseCastleRedirect(env, request, rawName);
+  if (lowerRedir) return lowerRedir;
+  const castle = await castleOf(env, rawName);
   if (!castle) return next();
   if (!onSite(request, env)) return toCanonical(request, env);
 
