@@ -274,9 +274,11 @@ export function corsHeaders(origin) {
 export function sameOrigin(request, env) {
   const origin = request.headers.get('Origin');
   const site = siteOf(env);
-  if (origin) return origin === site;
-  if (request.method !== 'GET' && request.method !== 'HEAD') return false;
+  if (origin && origin !== 'null') return origin === site;
   const fetchSite = request.headers.get('Sec-Fetch-Site');
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return fetchSite === 'same-origin';
+  }
   return !fetchSite || fetchSite === 'same-origin' || fetchSite === 'none';
 }
 

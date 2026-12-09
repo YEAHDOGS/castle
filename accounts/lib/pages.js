@@ -165,7 +165,7 @@ export function page({ title, body, status = 200, script = '', clerk = null, ui 
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow">
-<meta name="referrer" content="no-referrer">
+<meta name="referrer" content="same-origin">
 <title>${e(title)}</title>
 <link rel="icon" href="/favicon.svg">
 <style>${STYLE}</style>${colour}
@@ -183,7 +183,7 @@ ${script ? `<script nonce="${nonce}">${script}</script>` : ''}
       'Cache-Control': 'no-store',
       'Content-Security-Policy': policy(nonce, clerk ? clerk.host : ''),
       'X-Robots-Tag': 'noindex, nofollow',
-      'Referrer-Policy': 'no-referrer',
+      'Referrer-Policy': 'same-origin',
       'X-Content-Type-Options': 'nosniff',
     },
   });
