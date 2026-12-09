@@ -2,6 +2,11 @@
 Description=Castle box daemon
 After=network-online.target
 Wants=network-online.target
+# The vault and the places live on the storage drive: start after it is mounted, so Castle never
+# makes its folders on the system disk underneath an empty mount point. Wants, not Requires: a
+# drive that fails to mount must not keep Castle (and its log of what went wrong) down.
+After=srv-castle-drives-data.mount srv-castle-drives-bigship.mount
+Wants=srv-castle-drives-data.mount srv-castle-drives-bigship.mount
 
 [Service]
 User=castle
