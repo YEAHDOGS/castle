@@ -115,16 +115,15 @@ h3 { font-size: 1.2rem; font-weight: 700; letter-spacing: -0.005em; font-stretch
 .head-nav { display: flex; gap: 1.6rem; margin-left: auto; }
 .head-nav a { color: var(--dim); text-decoration: none; font-size: 0.92rem; font-weight: 500; transition: color 0.2s; }
 .head-nav a:hover { color: var(--text); }
-.head-demo { margin-left: 0.5rem; }
-.head-demo svg { width: 0.8rem; height: 0.8rem; }
+.head-launch { margin-left: 0.5rem; }
 .head-cta { margin-left: 0; }
-@media (max-width: 900px) { .head-nav { display: none; } .head-demo { margin-left: auto; } }
-/* phones: the brand never gets squeezed under the buttons; Demo becomes a square play button */
+@media (max-width: 900px) { .head-nav { display: none; } .head-launch { margin-left: auto; } }
+/* phones: the brand never gets squeezed under the buttons; "Launch Castle" is said in one word */
 @media (max-width: 560px) {
   .head-row { gap: 0.6rem; }
   .brand { flex-shrink: 0; }
-  .head-demo { width: 2.4rem; padding: 0; }
-  .head-demo-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .head-launch { padding-inline: 0.8rem; font-size: 0.8rem; }
+  .head-launch-more { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .head-cta { padding-inline: 0.8rem; font-size: 0.8rem; }
 }
 @media (max-width: 345px) { .brand .word { display: none; } }
@@ -194,6 +193,11 @@ h3 { font-size: 1.2rem; font-weight: 700; letter-spacing: -0.005em; font-stretch
 .proof li { display: flex; align-items: center; gap: 0.5rem; }
 .proof li::before { content: ""; width: 5px; height: 5px; background: var(--bridge); }
 @media (max-width: 560px) { .hero-ctas .btn { flex: 1 1 100%; } }
+/* the demo, one click away under the buttons */
+.see-demo { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 0.9rem; margin: 1.1rem 0 0; color: var(--faint); font-size: 0.92rem; }
+.see-demo a { display: inline-flex; align-items: center; gap: 0.45rem; min-height: 2.4rem; color: var(--bridge); font-weight: 600; text-decoration: none; }
+.see-demo a:hover { text-decoration: underline; text-underline-offset: 0.25em; }
+.see-demo svg { width: 0.8rem; height: 0.8rem; }
 
 /* the hero card: the box at a glance, storage used and what it backed up tonight */
 .hud-card {
@@ -354,6 +358,8 @@ h3 { font-size: 1.2rem; font-weight: 700; letter-spacing: -0.005em; font-stretch
 /* ---- gallery and the demo call, one screen ---- */
 .gallery-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 2rem; margin-bottom: clamp(1.5rem, 3.5vh, 2.5rem); }
 .gallery-head .btn { flex-shrink: 0; }
+.gallery-ctas { display: flex; flex-wrap: wrap; gap: 0.8rem; flex-shrink: 0; }
+@media (max-width: 560px) { .gallery-ctas .btn { flex: 1 1 100%; } }
 @media (max-width: 760px) { .gallery-head { flex-direction: column; align-items: stretch; } }
 .gallery { display: grid; grid-auto-flow: column; grid-auto-columns: min(78%, 520px); gap: 1rem; overflow-x: auto; scroll-snap-type: x mandatory; padding: 0.5rem var(--gutter) 1.5rem; margin: 0 calc(-1 * var(--gutter)); scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
 .gallery figure { margin: 0; scroll-snap-align: center; }

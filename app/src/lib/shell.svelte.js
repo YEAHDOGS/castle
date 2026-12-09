@@ -18,9 +18,19 @@ import { prefs } from './prefs.svelte.js';
 import { SHOWCASE, readOnly } from './showcase.js';
 
 import { isDesktopApp, readBox } from './box.js';
+import { AppWindow } from '@lucide/svelte';
+import { isHeld, visibleSections, storagePlaces, cleanGrants, appKey } from './grants.js';
+import { openOutside } from './outside.js';
+import { CLOUD_URL } from './cloud.js';
 
 const SECTION_KEY = 'castle-section';
 const WRONG_PIN = 'Wrong PIN';
+
+/** The section an address names (/?section=security), or null. */
+function linkedSection() {
+  const linked = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('section');
+  return SECTIONS.some((s) => s.id === linked) ? linked : null;
+}
 
 function readSection() {
   if (!SHOWCASE && isDesktopApp() && !readBox()) return 'home';
@@ -51,6 +61,15 @@ class Shell {
   me = $state(null);
   /** The box has said who this device is (loadPeople). Until then a box's device is treated as a member's. */
   peopleKnown = $state(false);
+  /**
+   * What this session may open, as the box says it (GET /me): { admin, door, grants, apps }.
+   * null in the demo, with no box, and on a box from before permissions (then: admin or member).
+   */
+  access = $state(null);
+  /** This session came through a castle's public door, with a Castle account. */
+  viaDoor = $state(!!store.adapter.door);
+  /** The section the address asked for, when it is not part of this person's access (App shows the page that says so). */
+  refused = $state(null);
   wheelOpen = $state(false);
   userMenuOpen = $state(false);
   userId = $state(null); // null = the first person in `users`
@@ -84,6 +103,8 @@ class Shell {
   /** People on this box: the demo's, the box's accounts, or the one owner of a box without them. */
   get users() {
     if (store.isDemo) return DEMO_USERS;
+    // Through the public door the box names only the person signed in, never the others.
+    if (!this.people.length && this.me && this.viaDoor) return [{ id: this.me.id, name: this.me.name || 'You', role: ROLE_WORDS.member || 'Member', tone: TONES[0], locked: false }];
     if (!this.people.length) return [OWNER];
     return this.people.map((p, i) => ({ id: p.id, name: p.name, role: ROLE_WORDS[p.role] || p.role, tone: TONES[i % TONES.length], locked: p.id !== this.me?.id }));
   }
@@ -93,49 +114,125 @@ class Shell {
     return this.users.find((u) => u.id === this.userId) || this.users[0];
   }
 
-  /** An admin sees every section; a member Home, Storage, Transfers, Calendar, Wallet and Settings. */
+  /**
+   * An admin signed in at home sees every section. Nobody is an admin through the public
+   * door, the Owner included. On a box from before permissions: a member has Home, Storage,
+   * Transfers, Calendar, Wallet and Settings.
+   */
   get isAdmin() {
     if (store.isDemo || !store.boxUrl) return true;
     if (!this.peopleKnown) return false;
+    if (this.access) return !!this.access.admin && !this.access.door;
+    if (this.viaDoor) return false;
     return !this.me || this.me.role === 'admin'; // no me: a box from before accounts, all the owner's
   }
 
+  /** Held to permissions: a member, or anyone through the public door (lib/grants.js). */
+  get held() {
+    if (store.isDemo || !store.boxUrl) return false;
+    return isHeld(this.access) || (this.viaDoor && !this.access);
+  }
+
+  /**
+   * The sections this person may open, then the apps on the box they were given (each an
+   * entry that opens the app instead of a section: `app` set, see openApp).
+   */
   get sections() {
-    return this.isAdmin ? SECTIONS : SECTIONS.filter((s) => MEMBER_SECTIONS.includes(s.id));
+    if (this.held) return [...visibleSections(SECTIONS, this.access || { door: true, grants: null }), ...this.appTiles];
+    const own = this.isAdmin ? SECTIONS : SECTIONS.filter((s) => MEMBER_SECTIONS.includes(s.id));
+    return this.appTiles.length ? [...own, ...this.appTiles] : own;
+  }
+
+  /** The apps on the box this person may open, as entries for the wheel and Home. */
+  get appTiles() {
+    if (store.isDemo || !store.boxUrl) return [];
+    return (this.access?.apps || [])
+      .filter((a) => a && typeof a.id === 'string')
+      .map((a) => {
+        const waiting = !!a.sensitive && a.approved === false;
+        return { id: appKey(a.id), key: '', label: a.title || a.id, tagline: waiting ? 'Waiting for approval at home' : 'An app on this castle', note: waiting ? 'Waiting for approval at home' : 'Opens in your browser', icon: AppWindow, app: a, waiting };
+      });
+  }
+
+  /** The castle's name in its address (castle.dogs.red/<name>), when this session knows it. */
+  get castleName() {
+    return store.adapter.castle || this.access?.castle || door.status?.name || '';
+  }
+
+  /**
+   * Opens an app on the box. Its path (`/apps/<id>/`) is under the castle's door, which lives
+   * at castle.dogs.red/<castle>: in a browser already at that door it opens in this tab.
+   * Anywhere else (the installed app, the private door at home) it opens at its public
+   * address, castle.dogs.red/<castle>/apps/<id>/, in the browser: the door checks the person
+   * there, and for a sensitive app the device too.
+   */
+  async openApp(app) {
+    this.wheelOpen = false;
+    const path = typeof app.path === 'string' && /^\/apps\/[a-z0-9-]{1,32}\/$/.test(app.path) ? app.path : `/apps/${encodeURIComponent(app.id)}/`;
+    const atDoor = this.viaDoor && !isDesktopApp() && typeof location !== 'undefined' && !!store.boxUrl && location.href.startsWith(`${store.boxUrl}/`);
+    if (atDoor) {
+      location.assign(store.boxUrl + path);
+      return;
+    }
+    const castle = this.castleName;
+    if (!castle) {
+      store.toast(`${app.title || app.id} opens from your castle's address at castle.dogs.red, under /apps/${app.id}/`);
+      return;
+    }
+    const opened = await openOutside(`${CLOUD_URL}/${encodeURIComponent(castle)}${path}`);
+    if (!opened) store.toast(`Open castle.dogs.red/${castle}${path} in a browser`);
+    else if (app.sensitive && app.approved === false) store.toast(`${app.title || app.id} asks an admin at home to approve this device first.`);
   }
 
   /** Asks the box who this device is signed in as, and who else is on it. */
   async loadPeople() {
     const adapter = store.adapter;
     this.peopleKnown = false;
+    this.viaDoor = !!adapter.door;
+    this.refused = null;
     if (store.isDemo || typeof adapter.people !== 'function') {
       this.people = [];
       this.me = null;
+      this.access = null;
       store.member = false;
+      store.places = null;
       this.peopleKnown = true;
       return;
     }
-    try {
-      const { me, people } = await adapter.people();
-      this.people = people || [];
-      this.me = me || null;
-    } catch {
-      // A box from before accounts: one owner.
-      this.people = [];
-      this.me = null;
+    // What this session may open (the box decides; an older box has no such call), and who
+    // is on the box. Through the public door the list of people is not offered: only "me".
+    const [access, listed] = await Promise.all([
+      typeof adapter.me === 'function' ? adapter.me().catch(() => undefined) : null,
+      adapter.door ? null : adapter.people().catch(() => null),
+    ]);
+    if (adapter !== store.adapter) return; // switched box while asking
+    this.people = listed?.people || [];
+    this.me = listed?.me || null;
+    if (access && typeof access === 'object') {
+      const person = access.person || (access.id ? { id: access.id, name: access.name, ...(access.handle ? { handle: access.handle } : {}) } : null);
+      this.access = { admin: !!access.admin, door: !!access.door || !!adapter.door, grants: cleanGrants(access.grants), apps: Array.isArray(access.apps) ? access.apps : [], castle: typeof access.castle === 'string' ? access.castle : '', person };
+      if (!this.me && person?.id) this.me = { id: person.id, name: person.name || '', role: access.admin ? 'admin' : 'member' };
+    } else if (adapter.door) {
+      // The door did not say (not answering just now): nothing is offered until it does.
+      this.access = { admin: false, door: true, grants: cleanGrants(null), apps: [], castle: adapter.castle || '', person: null, unknown: access === undefined };
+    } else {
+      this.access = null;
     }
     this.peopleKnown = true;
     store.member = !this.isAdmin;
+    // Held to permissions: Storage shows the places that were given, and opens in the first.
+    store.places = this.held ? storagePlaces(this.access?.grants, this.me?.id || '') : null;
     // Storage opens in the person's own folder (Documents, Music, Pictures, ...), not the vault's top.
-    store.myFolder = this.me && !store.isDemo ? { id: `People/${this.me.id}`, name: this.me.name || 'My files' } : null;
+    store.myFolder = this.me && !store.isDemo && !this.held ? { id: `People/${this.me.id}`, name: this.me.name || 'My files' } : null;
     alerts.follow(adapter, this.isAdmin);
     door.follow(this.isAdmin);
     torrentNotices.follow(adapter, this.isAdmin);
     // Master (store.master): whether this device may open the box's administrative storage.
     // It was off while nobody was known; the drives and the bucket follow what the box says now.
     await store.loadMaster();
-    if (store.member && !this.sections.some((s) => s.id === this.section)) this.setSection('storage');
-    if (store.myFolder && store.view === 'drive' && store.path.length === 1) {
+    this.landOnAllowed();
+    const opensElsewhere = store.places ? store.places.length > 0 : !!store.myFolder;
+    if (opensElsewhere && store.view === 'drive' && store.path.length === 1) {
       store.path = store.homeTrail();
       try {
         await store.refresh();
@@ -145,8 +242,37 @@ class Shell {
     }
   }
 
+  /**
+   * After the box has said what this person may open: a section that is not theirs is left.
+   * One the address itself asked for (/?section=security) gets the page that says it is not
+   * part of their access; anything else (where they were last time) just moves to the first
+   * section that is.
+   */
+  landOnAllowed() {
+    if (store.isDemo || !store.boxUrl) return;
+    const open = this.sections.filter((s) => !s.app);
+    if (open.some((s) => s.id === this.section)) return;
+    if (linkedSection() === this.section) {
+      this.refused = this.section;
+      return;
+    }
+    const first = open.find((s) => !s.homeOnly) || open[0];
+    if (first) this.setSection(first.id);
+  }
+
   setSection(id) {
-    if (!this.sections.some((s) => s.id === id)) return;
+    const found = this.sections.find((s) => s.id === id);
+    if (!found) return;
+    if (found.app) {
+      this.openApp(found.app);
+      return;
+    }
+    if (found.homeOnly) {
+      // Theirs, but it needs the castle's own network: the public door does not offer it.
+      store.toast(`${found.label} opens at home, on the castle's own network.`);
+      return;
+    }
+    this.refused = null;
     this.section = id;
     try {
       sessionStorage.setItem(SECTION_KEY, id);

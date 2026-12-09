@@ -103,7 +103,9 @@
 </ul>
 
 <p class="mt-2 px-2 text-[12px] leading-relaxed text-text-dim">
-  {#if store.isDemo}
+  {#if store.adapter.door}
+    Signed in with your Castle account. What you can open here is up to the castle's owner.
+  {:else if store.isDemo}
     Demo people. Each has their own storage; locked ones open with PIN {DEMO_PIN}.
   {:else}
     This box has one person so far. Separate people with their own storage and sign-in are being tried in Demo first.

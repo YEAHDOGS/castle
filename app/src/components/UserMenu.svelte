@@ -3,7 +3,7 @@
      Solid, so the section under it does not show through. An admin also gets the box's
      screen and terminal. -->
 <script>
-  import { X } from '@lucide/svelte';
+  import { X, UserRound } from '@lucide/svelte';
   import BoxDoors from './BoxDoors.svelte';
   import { scale, fade } from 'svelte/transition';
   import { shell } from '../lib/shell.svelte.js';
@@ -11,6 +11,17 @@
   import PeopleList from './PeopleList.svelte';
   import MasterSwitch from './MasterSwitch.svelte';
   import { store } from '../lib/store.svelte.js';
+  import { account } from '../lib/account.svelte.js';
+  import { personPage } from '../lib/cloud.js';
+  import { openOutside } from '../lib/outside.js';
+
+  const handle = $derived(shell.access?.person?.handle || account.handle || '');
+
+  async function openYourPage() {
+    const url = personPage(handle);
+    close();
+    if (!(await openOutside(url))) store.toast(`Open ${url.replace('https://', '')} in a browser`);
+  }
 
   function close() {
     shell.userMenuOpen = false;
@@ -47,6 +58,28 @@
       {#if store.master?.may}
         <div class="border-t border-hairline px-3 py-3">
           <MasterSwitch />
+        </div>
+      {/if}
+
+      {#if store.adapter.door}
+        <!-- in a castle with a Castle account: where you are, your page, and the way out -->
+        <div class="border-t border-hairline px-3 py-3">
+          <p class="micro mb-1 text-text-faint">CASTLE</p>
+          <p class="truncate text-[14px] font-semibold text-white">{store.adapter.castleTitle || store.adapter.castle}</p>
+          {#if handle}
+            <p class="mt-0.5 truncate text-[12px] text-text-faint">@{handle}</p>
+          {/if}
+          <button class="micro expo t-hover mt-2 flex h-9 w-full items-center justify-center gap-1.5 border border-hairline text-text-dim hover:border-chiral/60 hover:text-white" onclick={openYourPage}><UserRound size={13} /> YOUR PAGE</button>
+          <div class="mt-2 grid grid-cols-2 gap-2">
+            <button class="micro expo t-hover h-9 border border-hairline text-text-dim hover:border-chiral/60 hover:text-white" onclick={() => { close(); store.leaveCastle(); }}>LEAVE</button>
+            <button class="micro expo t-hover h-9 border border-hairline text-text-dim hover:border-red-400/60 hover:text-red-400" onclick={() => { close(); store.signOut(); }}>SIGN OUT</button>
+          </div>
+        </div>
+      {:else if handle}
+        <div class="border-t border-hairline px-3 py-3">
+          <p class="micro mb-1 text-text-faint">CASTLE ACCOUNT</p>
+          <p class="truncate text-[13px] text-text-dim">@{handle}</p>
+          <button class="micro expo t-hover mt-2 flex h-9 w-full items-center justify-center gap-1.5 border border-hairline text-text-dim hover:border-chiral/60 hover:text-white" onclick={openYourPage}><UserRound size={13} /> YOUR PAGE</button>
         </div>
       {/if}
 

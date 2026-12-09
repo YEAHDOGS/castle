@@ -53,6 +53,11 @@ const NO_BUCKET_ZIP = 'A bucket’s files download one at a time, not in a zip';
 const SESSION_START = '/session/start';
 const SESSION_END = '/session/end';
 const SIGNED_OUT = 'Signed out. Connect to the box again with its token.';
+const DOOR_SIGNED_OUT = 'Your time in this castle ended. Sign in again.';
+// Through a castle's public door every request crosses Cloudflare, which takes at most 100 MB
+// in one. The box takes a file in one request, so a bigger one is refused before it is sent.
+export const DOOR_UPLOAD_MAX = 100_000_000;
+const TOO_BIG_FOR_DOOR = (name) => `${name} is larger than 100 MB. Away from home, files up to 100 MB go up through the castle's door; send bigger ones at home.`;
 const SIGN_OUT_MS = 4000; // how long Sign out waits for the box to hear it before going anyway
 
 /**
@@ -72,8 +77,12 @@ export function readBox() {
   }
 }
 
-/** Only what is needed: the address and the session (or a session-less box's token). */
-const keptOf = (box) => (box.session ? { url: box.url, session: box.session } : { url: box.url, token: box.token });
+/**
+ * Only what is needed: the address and the session (or a session-less box's token). A session
+ * that came through a castle's public door (lib/signin.js) also keeps which castle it is.
+ */
+const keptOf = (box) =>
+  box.session ? { url: box.url, session: box.session, ...(box.door ? { door: true, castle: box.castle || '', title: box.title || '' } : {}) } : { url: box.url, token: box.token };
 
 /** An access-log filter as a query string, without the empty fields. */
 const accessQuery = (filter) =>
@@ -85,11 +94,12 @@ function writeBox(box) {
   } catch {
     /* storage blocked: the connection lasts for this session only */
   }
-  rememberBox(box);
+  // A castle entered with a Castle account is found again through the account, not this list.
+  if (!box.door) rememberBox(box);
 }
 
 // Who this device is, in the box's list of signed-in devices (Security > Access).
-function deviceName() {
+export function deviceName() {
   if (typeof navigator === 'undefined') return '';
   const ua = navigator.userAgent || '';
   const system = /Android/i.test(ua) ? 'Android' : /iPhone|iPad|iPod/i.test(ua) ? 'iPhone or iPad' : /Windows/i.test(ua) ? 'Windows' : /Mac OS X|Macintosh/i.test(ua) ? 'Mac' : /Linux/i.test(ua) ? 'Linux' : 'a device';
@@ -226,7 +236,12 @@ async function endSession(box) {
   const stop = new AbortController();
   const timer = setTimeout(() => stop.abort(), SIGN_OUT_MS);
   try {
-    const res = await fetch(box.url + API_BASE + SESSION_END, { method: 'POST', headers: { Authorization: `Bearer ${box.session}` }, signal: stop.signal, cache: 'no-store' });
+    const headers = { Authorization: `Bearer ${box.session}` };
+    let res = await fetch(box.url + API_BASE + SESSION_END, { method: 'POST', headers, signal: stop.signal, cache: 'no-store' });
+    // A castle's public door may know sign-out only by its own name (castled/src/door.rs).
+    if (box.door && (res.status === 404 || res.status === 405)) {
+      res = await fetch(`${box.url}/signout`, { method: 'POST', headers: { ...headers, 'x-castle-door': '1' }, signal: stop.signal, cache: 'no-store' });
+    }
     return res.ok || res.status === 401; // 401: it had already ended
   } catch {
     return false;
@@ -301,7 +316,7 @@ export function knownBoxes() {
   }
   // A box connected to before this list existed is in it all the same.
   const current = readBox();
-  if (current && !list.some((b) => b.url === current.url)) list.push({ ...current, name: '', last: 0 });
+  if (current && !current.door && !list.some((b) => b.url === current.url)) list.push({ ...current, name: '', last: 0 });
   return list.sort((a, b) => (b.last || 0) - (a.last || 0));
 }
 
@@ -439,6 +454,10 @@ export class HttpAdapter extends StorageAdapter {
     this.url = box.url;
     this.session = box.session || '';
     this.token = secretOf(box); // what is sent: the session, or a session-less box's token
+    // Came in through the castle's public door with a Castle account: which castle, by name.
+    this.door = !!box.door;
+    this.castle = box.castle || '';
+    this.castleTitle = box.title || '';
     // Set once this device keeps the session (writeBox): from then on, losing it here signs out.
     this.guarded = false;
     this.thumbs = new Map(); // `${id}:${modified}` -> object URL
@@ -455,7 +474,7 @@ export class HttpAdapter extends StorageAdapter {
   /** The box, or this device, says the session is over: the app drops what it shows. */
   lost() {
     this.token = '';
-    if (this.guarded) onLost?.(SIGNED_OUT);
+    if (this.guarded) onLost?.(this.door ? DOOR_SIGNED_OUT : SIGNED_OUT);
   }
 
   /** One request to the box. Throws an Error whose message is fit to show in a toast. */
@@ -776,6 +795,14 @@ export class HttpAdapter extends StorageAdapter {
     const host = isHostId(parentId);
     const bucket = isBucketId(parentId);
     const route = bucket ? '/bucket/upload' : host ? '/host/upload' : '/upload';
+    if (this.door) {
+      const big = files.findIndex((f) => Number(f.size) > DOOR_UPLOAD_MAX);
+      if (big >= 0) {
+        const err = new Error(TOO_BIG_FOR_DOOR(files[big].name || 'That file'));
+        onEach(big, 'failed', err);
+        throw err;
+      }
+    }
     for (const [index, file] of files.entries()) {
       const parent = bucket ? bucketKey(parentId) : host ? hostPath(parentId) : toBoxId(parentId);
       // To the vault or a folder on the box, the size goes too: a file that arrives short is
@@ -798,6 +825,22 @@ export class HttpAdapter extends StorageAdapter {
     return made;
   }
 
+  /**
+   * The whole address of a path the box gave (a download, a share link, a film). A castle's
+   * door lives under its own path (castle.dogs.red/<castle>): a path the box gave with that
+   * prefix already on it is not given it twice.
+   */
+  href(path) {
+    try {
+      const { origin, pathname } = new URL(this.url);
+      const prefix = pathname.replace(/\/+$/, '');
+      if (prefix && (path === prefix || path.startsWith(`${prefix}/`))) return origin + path;
+    } catch {
+      /* not an address: as it is */
+    }
+    return this.url + path;
+  }
+
   objectUrl(node) {
     return this.thumbs.get(`${node.id}:${node.modified}`) || null;
   }
@@ -817,7 +860,7 @@ export class HttpAdapter extends StorageAdapter {
   /** Opens a download link: the browser saves it by itself, never through this page. */
   saveLink(link) {
     const a = document.createElement('a');
-    a.href = this.url + link.url;
+    a.href = this.href(link.url);
     a.download = link.name;
     a.rel = 'noopener';
     document.body.appendChild(a);
@@ -1522,25 +1565,93 @@ export class HttpAdapter extends StorageAdapter {
     await this.post('/people/remove', { id });
   }
 
-  // ---- The public door: invites and join requests (castled/src/door.rs, kept at c.dogs.red) ----
+  // ---- The public door: invites and join requests (castled/src/door.rs, kept at castle.dogs.red) ----
 
-  /** { on, name, address, door, requests: [{ person, name, status, asked, providers, local }], invites } */
+  /**
+   * { on, name, address, door, requests: [{ person, name, status, asked, providers, local,
+   * invite, label, role, grants }], invites }. `role: 'owner'` is the Owner linking their own
+   * Castle account, confirmed like any request.
+   */
   async doorStatus() {
     return (await this.call('/door')).json();
   }
 
-  /** A new invite link. `expiresIn` in seconds or null for never; `maxUses` or null for no cap. Answers { invite, url }. */
-  async doorInvite(expiresIn, maxUses) {
-    return (await this.post('/door/invites', { expiresIn, maxUses })).json();
+  /**
+   * A new invite link. Accepts `{ label?, expires?, expiresIn?, maxUses?, onePerson?, grants?,
+   * note? }` (or legacy positional args). Answers `{ invite, url }`.
+   */
+  async doorInvite(options, maxUses, label = '', grants = null) {
+    const body =
+      options && typeof options === 'object'
+        ? options
+        : { expiresIn: options, maxUses, ...(label ? { label } : {}), ...(grants ? { grants } : {}) };
+    return (await this.post('/door/invites', body)).json();
+  }
+
+  /** Edits an invite's label, expiry, maxUses, onePerson, note or grant preset. Admins only. */
+  async doorInviteEdit(patch) {
+    return (await this.post('/door/invites/edit', patch)).json();
+  }
+
+  /** What one person may open: { storage: { shared, home, folders }, apps }. Admins only. */
+  async personGrants(id) {
+    return (await this.call(`/people/${encodeURIComponent(id)}/grants`)).json();
+  }
+
+  /** Sets what one person may open. It takes effect on their next call; nobody is signed out. */
+  async setPersonGrants(id, grants) {
+    return (await this.call(`/people/${encodeURIComponent(id)}/grants`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(grants) })).json();
+  }
+
+  /** The castle's own page at castle.dogs.red/<castle>, as the Owner last saved it (lib/page.js). */
+  async doorPage() {
+    return (await this.call('/door/page')).json();
+  }
+
+  /** Saves the castle's page: the box checks it, then sends it to castle.dogs.red. */
+  async doorPageSave(page) {
+    return (await this.call('/door/page', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(page) })).json();
+  }
+
+  /** A one-use address for the Owner to link this castle to their Castle account: { code, url, expires_in }. */
+  async doorLink() {
+    return (await this.post('/door/link', {})).json();
+  }
+
+  /**
+   * The apps on this box (its registry), who may open each, and the devices waiting to open
+   * a sensitive one: { apps: [{ id, title, sensitive, granted }], pending: [{ session, app,
+   * person, name, device, address, asked }] }.
+   */
+  async doorApps() {
+    return (await this.call('/door/apps')).json();
+  }
+
+  /** Lets one device open a sensitive app, or refuses it. */
+  async doorAppDecide(session, app, approve) {
+    return (await this.post('/door/apps/decide', { session, app, approve })).json();
+  }
+
+  /**
+   * What this session may open: { admin, door, grants, apps } (castled, GET /me on both
+   * doors). An older box has no such call: null, and the app falls back to admin or member.
+   */
+  async me() {
+    try {
+      return await (await this.call('/me', { within: QUICK_MS })).json();
+    } catch (err) {
+      if (err?.status === 404 || err?.status === 405) return null;
+      throw err;
+    }
   }
 
   async doorRevoke(id) {
     return (await this.post('/door/invites/revoke', { id })).json();
   }
 
-  /** Approve or deny a join request (or end an approved member's way in). */
-  async doorDecide(person, approve) {
-    return (await this.post('/door/decide', { person, approve })).json();
+  /** Approve or deny a join request (or end an approved member's way in). Optionally applies edited grants on approval. */
+  async doorDecide(person, approve, grants = null) {
+    return (await this.post('/door/decide', { person, approve, ...(approve && grants ? { grants } : {}) })).json();
   }
 
   // ---- Shared spaces and share links (castled/src/spaces.rs) ----
@@ -1565,7 +1676,7 @@ export class HttpAdapter extends StorageAdapter {
   /** A share link for one vault file: resolves to the whole address, to copy. */
   async shareLink(id, days = 0) {
     const { url } = await (await this.post('/share', { id, days })).json();
-    return this.url + url;
+    return this.href(url);
   }
 
   /** This person's share links: [{ hint, id, created, ends }]. */
@@ -1596,7 +1707,7 @@ export class HttpAdapter extends StorageAdapter {
 
   /** Signs this device out: the box ends the session, then this device forgets it. */
   async signOut() {
-    const box = { url: this.url, session: this.session };
+    const box = { url: this.url, session: this.session, door: this.door };
     this.token = '';
     this.guarded = false;
     const heard = await endSession(box);
@@ -2177,9 +2288,9 @@ export class HttpAdapter extends StorageAdapter {
   playLink(link) {
     return {
       ...link,
-      url: this.url + link.url,
-      captions: { ...link.captions, url: this.url + link.captions.url },
-      subtitles: link.subtitles.map((s) => ({ ...s, url: this.url + s.url })),
+      url: this.href(link.url),
+      captions: { ...link.captions, url: this.href(link.captions.url) },
+      subtitles: link.subtitles.map((s) => ({ ...s, url: this.href(s.url) })),
     };
   }
 
@@ -2310,6 +2421,21 @@ export async function connectBox(rawUrl, rawToken) {
     .system()
     .then((reading) => reading?.host && rememberBox(box, reading.host))
     .catch(() => {});
+  return adapter;
+}
+
+/**
+ * The adapter for a castle entered with a Castle account: a session of this device's own at
+ * the castle's public door (lib/signin.js got it there). Kept like any session, with the
+ * castle's name, so the app opens in the castle again next time.
+ * @param {{ url: string, session: string, castle: string, title?: string }} entered
+ * @returns {HttpAdapter}
+ */
+export function doorAdapter(entered) {
+  const box = { url: entered.url, session: entered.session, door: true, castle: entered.castle, title: entered.title || '' };
+  const adapter = new HttpAdapter(box);
+  writeBox(box);
+  adapter.guarded = true;
   return adapter;
 }
 

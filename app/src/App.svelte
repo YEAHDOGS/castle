@@ -16,6 +16,7 @@
   import CommsSection from './components/sections/CommsSection.svelte';
   import ContactsSection from './components/sections/ContactsSection.svelte';
   import CalendarSection from './components/sections/CalendarSection.svelte';
+  import InvitesSection from './components/sections/InvitesSection.svelte';
   import LinksSection from './components/sections/LinksSection.svelte';
   import ClonesSection from './components/sections/ClonesSection.svelte';
   import PhoenixSection from './components/sections/PhoenixSection.svelte';
@@ -46,9 +47,16 @@
   import UpdateNotice from './components/UpdateNotice.svelte';
   import YourPassword from './components/YourPassword.svelte';
   import JoinPrompt from './components/JoinPrompt.svelte';
+  import Welcome from './components/Welcome.svelte';
+  import { isDesktopApp } from './lib/box.js';
+  import { sectionById } from './lib/sections.js';
 
-  const SECTION_VIEWS = { home: HomeSection, storage: StorageSection, ai: AiSection, arcade: ArcadeSection, theater: TheaterSection, comms: CommsSection, contacts: ContactsSection, links: LinksSection, clones: ClonesSection, phoenix: PhoenixSection, network: NetworkSection, security: SecuritySection, settings: SettingsSection, wallet: WalletSection, transfers: TransfersSection, calendar: CalendarSection };
+  const SECTION_VIEWS = { home: HomeSection, storage: StorageSection, ai: AiSection, arcade: ArcadeSection, theater: TheaterSection, comms: CommsSection, contacts: ContactsSection, links: LinksSection, clones: ClonesSection, phoenix: PhoenixSection, network: NetworkSection, security: SecuritySection, settings: SettingsSection, wallet: WalletSection, transfers: TransfersSection, calendar: CalendarSection, invites: InvitesSection };
   const Section = $derived(SECTION_VIEWS[shell.section] || StorageSection);
+  // Not in a castle (no box, not the demo): the Welcome screen is all there is. The desktop
+  // app first tries the box on its own computer, so it waits for that before saying Welcome.
+  const welcome = $derived(!SHOWCASE && !store.isDemo && !store.boxUrl);
+  const starting = $derived(welcome && !store.booted && isDesktopApp());
 
   // Who this device is signed in as decides which sections show (shell.sections).
   $effect(() => {
@@ -96,28 +104,51 @@
   });
 </script>
 
-<!-- Changing section, or switching between live and demo, fades and settles the whole interface in, rather than cutting to it. -->
-{#key `${shell.section}:${store.isDemo}`}
-  <div in:scale={sectionIn()}>
-    <Section />
-  </div>
-{/key}
+{#if welcome}
+  {#if starting}
+    <div class="grid min-h-dvh place-items-center bg-void" aria-busy="true" aria-label="Castle is starting"></div>
+  {:else}
+    <Welcome />
+  {/if}
+  <AskDialog />
+  <Toasts />
+{:else}
+  <!-- Changing section, or switching between live and demo, fades and settles the whole interface in, rather than cutting to it. -->
+  {#key `${shell.section}:${store.isDemo}`}
+    <div in:scale={sectionIn()}>
+      {#if shell.refused}
+        <!-- the address asked for a section that is not part of this person's access -->
+        <main class="grid h-app place-items-center bg-void p-8 text-center text-white">
+          <div class="max-w-sm">
+            <p class="text-[17px] font-semibold">{sectionById(shell.refused).label} is not part of your access</p>
+            <p class="mt-2 text-[13px] leading-relaxed text-text-dim">The castle's owner chooses what each person can open. Ask them if you need it.</p>
+            {#if shell.sections.some((s) => !s.app && !s.homeOnly)}
+              <button class="micro expo t-hover mt-5 h-10 bg-chiral px-5 font-bold text-black" onclick={() => shell.setSection(shell.sections.find((s) => !s.app && !s.homeOnly).id)}>OPEN {shell.sections.find((s) => !s.app && !s.homeOnly).label.toUpperCase()}</button>
+            {/if}
+          </div>
+        </main>
+      {:else}
+        <Section />
+      {/if}
+    </div>
+  {/key}
 
-<WheelMenu />
-<UserMenu />
-<ContextMenu />
-<PreviewModal />
-<MusicBar />
-<ConnectModal />
-<AskDialog />
-<Toasts />
-<JoinPrompt />
-<DropZone />
-<TransfersPanel />
-<UpdateNotice />
-<YourPassword />
-<PadHints />
-<TvStrip />
-{#if SHOWCASE}<ShowcaseBanner />{/if}
-<!-- Each section's tutorial: on by itself in the showcase, from Settings anywhere else. -->
-<Tour />
+  <WheelMenu />
+  <UserMenu />
+  <ContextMenu />
+  <PreviewModal />
+  <MusicBar />
+  <ConnectModal />
+  <AskDialog />
+  <Toasts />
+  <JoinPrompt />
+  <DropZone />
+  <TransfersPanel />
+  <UpdateNotice />
+  <YourPassword />
+  <PadHints />
+  <TvStrip />
+  {#if SHOWCASE}<ShowcaseBanner />{/if}
+  <!-- Each section's tutorial: on by itself in the showcase, from Settings anywhere else. -->
+  <Tour />
+{/if}

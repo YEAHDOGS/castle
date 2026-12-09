@@ -20,6 +20,7 @@
   import SectionFrame from '../SectionFrame.svelte';
   import BoxDoors from '../BoxDoors.svelte';
   import ConnectPanel from '../ConnectPanel.svelte';
+  import AppTiles from '../AppTiles.svelte';
   import SpecsView, { specViews, SPEC_SUBTITLES } from '../home/SpecsView.svelte';
   import UpdatesCard from '../UpdatesCard.svelte';
   import OutageView from '../home/OutageView.svelte';
@@ -35,7 +36,7 @@
   // What a tile says when its section has nothing live to report: a word or two, no more.
   const SHORT = {
     storage: 'Files', ai: 'Images and chat', arcade: 'Games', theater: 'Films and music', comms: 'Texts and calls',
-    contacts: 'People', links: 'Saved pages', clones: 'Machines', phoenix: 'Clean and set up', network: 'Traffic', security: 'Checks', settings: 'Configure',
+    contacts: 'People', links: 'Saved pages', clones: 'Machines', phoenix: 'Clean and set up', network: 'Traffic', invites: 'Invite links', security: 'Checks', settings: 'Configure',
   };
   const SECOND_MS = 1000;
   const MINUTE_MS = 60 * SECOND_MS;
@@ -344,6 +345,7 @@
     {/if}
     <!-- first thing on Home for an admin: the box's own screen and terminal, one tap away -->
     <div class="mb-3"><BoxDoors wide /></div>
+    {#if shell.appTiles.length}<div class="mb-3"><AppTiles /></div>{/if}
     <div class="mb-3 grid gap-3 md:grid-cols-2">
       {#if up}
         <div class="uptime hud-corners glass flex flex-wrap items-end justify-between gap-x-6 gap-y-2 px-5 py-4">

@@ -1,21 +1,32 @@
 // The public door, as the Owner's app sees it (castled/src/door.rs): join requests waiting
 // for Approve or Deny, and the invite links. The box keeps nothing of this itself but who it
-// let in; requests and invites live at c.dogs.red, and the box asks for them.
+// let in and what each may open; requests and invites live at castle.dogs.red, and the box asks
+// for them. Also here: the apps on the box (its registry) and the devices waiting to open a
+// sensitive one, which an admin at home approves the same way.
 
 import { store } from './store.svelte.js';
+import { cleanGrants, sameGrants } from './grants.js';
+import {
+  INVITE_EXPIRY_PRESETS,
+  INVITE_LABEL_MAX,
+  INVITE_NOTE_MAX,
+  INVITE_USES_MIN,
+  INVITE_USES_MAX,
+  INVITE_MAX_DAYS,
+  buildInvitePayload,
+  buildInviteEditPayload,
+  cleanInviteUrl,
+} from './invites.js';
 
-/** Expiry choices for a new invite, in seconds (null: never). */
-export const INVITE_EXPIRY = [
-  { label: '15 minutes', seconds: 15 * 60 },
-  { label: '1 hour', seconds: 60 * 60 },
-  { label: '1 day', seconds: 24 * 60 * 60 },
-  { label: '1 week', seconds: 7 * 24 * 60 * 60 },
-  { label: '1 month', seconds: 30 * 24 * 60 * 60 },
-  { label: 'Never', seconds: null },
-];
-/** Use caps for a new invite (null: no cap). */
-export const INVITE_USES = [1, 5, 10, 50, null];
+export { INVITE_EXPIRY_PRESETS, INVITE_LABEL_MAX, INVITE_NOTE_MAX, INVITE_USES_MIN, INVITE_USES_MAX, INVITE_MAX_DAYS };
+/** Expiry choices for a new invite, in seconds (max 90 days). */
+export const INVITE_EXPIRY = INVITE_EXPIRY_PRESETS;
+/** Common use-cap shortcuts for a new invite (1 to 50). */
+export const INVITE_USES = [1, 5, 10, 25, 50];
 const LOOK_EVERY_MS = 60_000;
+
+/** One waiting device for one app, as a key. */
+export const deviceKey = (d) => `device:${d.session}:${d.app}`;
 
 class Door {
   /** What GET /door answered, or null before the first answer. */
@@ -24,6 +35,14 @@ class Door {
   busy = $state('');
   /** Request ids the Owner put aside for now (the prompt hides them until the next one). */
   dismissed = $state([]);
+  /**
+   * The apps on this box and the devices waiting to open a sensitive one: { apps: [{ id,
+   * title, sensitive, granted }], pending: [{ session, app, person, name, device, address,
+   * asked }] }. null on a box without apps.
+   */
+  apps = $state(null);
+  /** Invite URLs created during this session (`id -> url`), so the Owner can copy or scan again while open. */
+  madeLinks = $state({});
   #timer = null;
 
   get on() {
@@ -38,6 +57,24 @@ class Door {
     return this.pending.filter((r) => !this.dismissed.includes(r.person));
   }
 
+  /** The box's apps, by id. */
+  get registry() {
+    return Array.isArray(this.apps?.apps) ? this.apps.apps : [];
+  }
+
+  /** Devices waiting for an admin to let them open a sensitive app. */
+  get devicesWaiting() {
+    return Array.isArray(this.apps?.pending) ? this.apps.pending.filter((d) => d?.session && d?.app) : [];
+  }
+
+  get devicePrompts() {
+    return this.devicesWaiting.filter((d) => !this.dismissed.includes(deviceKey(d)));
+  }
+
+  appTitle(id) {
+    return this.registry.find((a) => a.id === id)?.title || id;
+  }
+
   /** Whether this window can ask: a box adapter that knows the door's calls. */
   get able() {
     return !store.isDemo && typeof store.adapter?.doorStatus === 'function' && !!store.boxUrl;
@@ -45,12 +82,17 @@ class Door {
 
   async load() {
     if (!this.able) return;
+    const adapter = store.adapter;
+    // The apps are asked for alongside: a box from before them says 404, which is "none".
+    const apps = typeof adapter.doorApps === 'function' ? adapter.doorApps().catch(() => null) : null;
     try {
-      this.status = await store.adapter.doorStatus();
+      this.status = await adapter.doorStatus();
       this.error = '';
     } catch (err) {
       this.error = err?.message || 'The public door could not be reached';
     }
+    const answered = await apps;
+    if (adapter === store.adapter) this.apps = answered && typeof answered === 'object' ? answered : null;
   }
 
   /** Looks now and then every minute while an admin is signed in; stops otherwise. */
@@ -59,18 +101,31 @@ class Door {
     this.#timer = null;
     if (!admin || !this.able) {
       this.status = null;
+      this.apps = null;
       return;
     }
     this.load();
     this.#timer = setInterval(() => this.load(), LOOK_EVERY_MS);
   }
 
-  async decide(request, approve) {
+  async decide(request, approve, grants = null) {
     this.busy = request.person;
     try {
-      await store.adapter.doorDecide(request.person, approve);
-      store.toast(approve ? `${request.name || 'They'} can come in now` : `Request from ${request.name || 'them'} refused`);
+      const cleaned = approve && grants ? cleanGrants(grants) : null;
+      const answered = await store.adapter.doorDecide(request.person, approve, cleaned);
       await this.load();
+      // If the Owner edited the preset before approving and the box did not apply it in decide, save it right away.
+      if (cleaned && request.role !== 'owner') {
+        const updated = (this.status?.requests || []).find((r) => r.person === request.person);
+        const localId = answered?.local || updated?.local || request.local;
+        if (localId && (!updated?.grants || !sameGrants(updated.grants, cleaned))) {
+          await store.adapter.setPersonGrants(localId, cleaned);
+          await this.load();
+        }
+      }
+      const owner = request.role === 'owner';
+      if (owner) store.toast(approve ? `${request.name || 'That Castle account'} is linked as this castle's Owner` : 'The owner link was refused');
+      else store.toast(approve ? `${request.name || 'They'} can come in now` : request.status === 'approved' ? `${request.name || 'They'} can no longer come in` : `Request from ${request.name || 'them'} refused`);
     } catch (err) {
       store.toast(err?.message || 'That did not work');
     } finally {
@@ -82,13 +137,73 @@ class Door {
     this.dismissed = [...this.dismissed, request.person];
   }
 
-  /** Makes an invite and answers its link (shown once: only its hash is kept). */
-  async invite(expiresIn, maxUses) {
+  /** Lets one device open a sensitive app, or refuses it. */
+  async decideDevice(device, approve) {
+    this.busy = deviceKey(device);
+    try {
+      await store.adapter.doorAppDecide(device.session, device.app, approve);
+      const who = device.name || 'That device';
+      store.toast(approve ? `${who} can open ${this.appTitle(device.app)} on that device now` : `${this.appTitle(device.app)} stays closed to that device`);
+      await this.load();
+    } catch (err) {
+      store.toast(err?.message || 'That did not work');
+    } finally {
+      this.busy = '';
+    }
+  }
+
+  dismissDevice(device) {
+    this.dismissed = [...this.dismissed, deviceKey(device)];
+  }
+
+  /**
+   * Makes an invite and answers `{ url, invite }`. The link carries only `?k=<key>` and is
+   * kept in memory for this session only (the server keeps only its hash).
+   */
+  async invite(draftOrExpiresIn, maxUses, label = '', grants = null) {
+    const draft =
+      draftOrExpiresIn && typeof draftOrExpiresIn === 'object'
+        ? draftOrExpiresIn
+        : { expiresIn: draftOrExpiresIn, maxUses: maxUses ?? 1, label, grants, onePerson: true };
+    const { payload, error } = buildInvitePayload(draft);
+    if (error) throw new Error(error);
     this.busy = 'invite';
     try {
-      const made = await store.adapter.doorInvite(expiresIn, maxUses);
+      const made = await store.adapter.doorInvite(payload);
+      const url = cleanInviteUrl(made?.url) || made?.url || '';
+      if (made?.invite?.id && url) {
+        this.madeLinks = { ...this.madeLinks, [made.invite.id]: url };
+      }
       await this.load();
-      return made.url;
+      return { ...made, url };
+    } finally {
+      this.busy = '';
+    }
+  }
+
+  /** Edits an invite's label, expiry, maxUses, onePerson, note or grant preset. */
+  async editInvite(id, patch) {
+    const { payload, error } = buildInviteEditPayload(id, patch);
+    if (error) throw new Error(error);
+    this.busy = `edit:${id}`;
+    try {
+      const updated = await store.adapter.doorInviteEdit(payload);
+      await this.load();
+      return updated;
+    } finally {
+      this.busy = '';
+    }
+  }
+
+  /**
+   * A one-use address for the Owner to link this castle to their own Castle account:
+   * { code, url, expires_in }. Opened while signed in at castle.dogs.red, it asks this box to
+   * confirm, which an admin does here like any join request.
+   */
+  async link() {
+    this.busy = 'link';
+    try {
+      return await store.adapter.doorLink();
     } finally {
       this.busy = '';
     }

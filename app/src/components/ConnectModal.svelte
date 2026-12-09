@@ -28,7 +28,19 @@
         </button>
       </div>
 
-      {#if store.boxUrl}
+      {#if store.boxUrl && store.adapter.door}
+        <!-- in a castle through its public door, with a Castle account (lib/signin.js) -->
+        <div class="space-y-4 p-5">
+          <p class="micro text-text-faint">IN THE CASTLE</p>
+          <p class="text-[16px] font-semibold text-white">{store.adapter.castleTitle || store.adapter.castle}</p>
+          <p class="break-all text-[12px] text-text-faint">castle.dogs.red/{store.adapter.castle} · through {store.boxUrl.replace(/^https:\/\//, '')}</p>
+          <p class="text-[13px] text-text-dim">You came in with your Castle account. Leaving ends this device's time in this castle and shows your castles again. Signing out also signs this device out of your Castle account.</p>
+          <div class="grid grid-cols-2 gap-2">
+            <button class="expo t-hover micro h-10 border border-hairline font-bold text-white transition-colors hover:border-chiral/60" onclick={() => store.leaveCastle()}>LEAVE CASTLE</button>
+            <button class="expo t-hover micro h-10 border border-hairline font-bold text-text-dim transition-colors hover:border-red-400/60 hover:text-red-400" onclick={() => store.signOut()}>SIGN OUT</button>
+          </div>
+        </div>
+      {:else if store.boxUrl}
         <div class="space-y-4 p-5">
           <p class="micro text-text-faint">CONNECTED TO</p>
           <p class="break-all text-[14px] text-bridge">{store.boxUrl}</p>

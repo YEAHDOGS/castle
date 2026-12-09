@@ -234,6 +234,32 @@ fn open_in_browser(url: &str) {
   let _ = command.spawn();
 }
 
+/// Where Castle accounts live. The app may send the person's browser there and nowhere else.
+const CASTLE_PAGES: [&str; 2] = ["https://c.dogs.red/", "https://castle.dogs.red/"];
+const CASTLE_PAGE_MAX: usize = 2048;
+
+/// True for an address on Castle's own sites, made only of characters an address is made of.
+fn is_castle_page(url: &str) -> bool {
+  url.len() <= CASTLE_PAGE_MAX
+    && CASTLE_PAGES.iter().any(|site| url.starts_with(site))
+    && url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b))
+}
+
+/// Opens a Castle accounts page in the person's own browser: where signing in happens
+/// (app/src/lib/signin.js), so the app itself never shows a password. Any other address is refused.
+#[tauri::command]
+fn open_castle_page(url: String) -> Result<(), String> {
+  if !is_castle_page(&url) {
+    return Err("That is not a Castle page.".to_string());
+  }
+  // A phone's shell opens pages its own way (scripts/android-shell.mjs); there is no command to run there.
+  if cfg!(mobile) {
+    return Err("This device opens pages another way.".to_string());
+  }
+  open_in_browser(&url);
+  Ok(())
+}
+
 fn stop_child(child: &mut Option<Child>) {
   if let Some(mut c) = child.take() {
     let _ = c.kill();
@@ -849,7 +875,7 @@ pub fn run() {
     .manage(Tunnel::default())
     .manage(MonitorState::default())
     .manage(ServerState::default())
-    .invoke_handler(tauri::generate_handler![local_box, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable])
+    .invoke_handler(tauri::generate_handler![local_box, open_castle_page, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable])
     .on_window_event(|_window, _event| {
       #[cfg(desktop)]
       on_window_event(_window, _event);
@@ -914,4 +940,31 @@ pub fn run() {
         stop_everything(app);
       }
     });
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn only_castle_pages_open_in_the_browser() {
+    assert!(is_castle_page("https://c.dogs.red/link?code=BCDF-GHJK&provider=google"));
+    assert!(is_castle_page("https://c.dogs.red/home/apps/money24"));
+    assert!(is_castle_page("https://castle.dogs.red/demo/"));
+    for bad in [
+      "http://c.dogs.red/link",
+      "https://c.dogs.red.evil.example/link",
+      "https://c.dogs.red",
+      "https://evil.example/https://c.dogs.red/",
+      "https://c.dogs.red/link?code=a b",
+      "https://c.dogs.red/link\" & calc",
+      "https://c.dogs.red/
+",
+      "file:///C:/Windows/System32/calc.exe",
+      "",
+    ] {
+      assert!(!is_castle_page(bad), "{bad}");
+    }
+    assert!(!is_castle_page(&format!("https://c.dogs.red/{}", "a".repeat(CASTLE_PAGE_MAX))));
+  }
 }
