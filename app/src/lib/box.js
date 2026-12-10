@@ -666,6 +666,16 @@ export class HttpAdapter extends StorageAdapter {
     return (await (await this.call('/tree')).json()).map((n) => this.toNode(n));
   }
 
+  /**
+   * Everything this person starred: kept on the box, each person's own, so every device they
+   * sign in on shows the same. Vault items, and with Master on the computer's (This computer,
+   * BIGSHIP). Ones that are gone are left out.
+   */
+  async starred() {
+    const got = await (await this.call('/starred')).json();
+    return [...(got.vault || []).map((n) => this.toNode(n)), ...(got.host || []).map((n) => this.toHostNode(n))];
+  }
+
   async get(id) {
     try {
       if (isBucketId(id)) return this.toBucketNode(await (await this.call(`/bucket/stat?path=${encodeURIComponent(bucketKey(id))}`)).json());

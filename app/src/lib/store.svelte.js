@@ -833,11 +833,24 @@ class DriveStore {
     } else if (this.view === 'recent') {
       items = await this.adapter.recent(20);
     } else if (this.view === 'starred') {
-      items = (await this.adapter.all()).filter((n) => n.starred && !n.trashed);
+      items = await this.starredItems();
     } else if (this.view === 'trash') {
       items = (await this.adapter.all()).filter((n) => n.trashed);
     }
     return items;
+  }
+
+  /** What this person starred, from the box (each person's own, on every device), the
+   *  computer's files included; a box too old to say gives the vault's from the whole tree. */
+  async starredItems() {
+    if (typeof this.adapter.starred === 'function') {
+      try {
+        return await this.adapter.starred();
+      } catch {
+        // an older box: no /starred yet
+      }
+    }
+    return (await this.adapter.all()).filter((n) => n.starred && !n.trashed);
   }
 
   /** The open computer folder, filtered by the search box and the hidden-files setting. */
@@ -1084,7 +1097,8 @@ class DriveStore {
       await this.refresh();
       return;
     }
-    if (node.kind === 'folder' && isHostId(node.id) && this.query.trim()) {
+    // From search or Starred: open a computer folder at its own place, trail and all.
+    if (node.kind === 'folder' && isHostId(node.id) && (this.query.trim() || this.view === 'starred')) {
       await this.openHost(hostPath(node.id));
       return;
     }

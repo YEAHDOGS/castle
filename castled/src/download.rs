@@ -147,6 +147,13 @@ pub fn counted(body: Body, progress: Arc<Progress>) -> Body {
         progress: Arc<Progress>,
         ended: bool,
     }
+    impl Watch {
+        /// Ends it as `state`; dropped after this, it says nothing more.
+        fn finish(&mut self, state: &'static str) {
+            self.progress.end(state);
+            self.ended = true;
+        }
+    }
     impl Drop for Watch {
         fn drop(&mut self) {
             if !self.ended {
@@ -166,13 +173,11 @@ pub fn counted(body: Body, progress: Arc<Progress>) -> Body {
                 Some((Ok(bytes), (stream, watch)))
             }
             Some(Err(e)) => {
-                watch.progress.end("failed");
-                watch.ended = true;
+                watch.finish("failed");
                 Some((Err(e), (stream, watch)))
             }
             None => {
-                watch.progress.end("done");
-                watch.ended = true;
+                watch.finish("done");
                 None
             }
         }

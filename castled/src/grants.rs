@@ -218,6 +218,8 @@ const CALLS: &[(&str, Need)] = &[
     ("/jobs", Storage(Read)),
     ("/jobs/stop", Storage(Add)),
     ("/download", Storage(Read)),
+    // Each person's own stars; the computer's only with Master on (main.rs, starred).
+    ("/starred", Anyone),
     // Only ever the asking session's own links (download.rs), from Storage or Theater.
     ("/download-progress", Anyone),
     ("/spaces", Storage(Read)),

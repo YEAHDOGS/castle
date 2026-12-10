@@ -203,7 +203,7 @@ pub(crate) fn test_box(root: &Path) -> Shared {
         home_root: None,
         downloads: crate::download::Downloads::default(),
         changes: crate::changes::Changes::open(meta.join("changes")),
-        stars: Mutex::new(BTreeSet::new()),
+        stars: crate::stars::Stars::open(meta.join("stars.json"), BTreeSet::new(), people::OWNER),
         docked_tasks: crate::docked::tasks::Store::new(meta.join("docked-tasks.json")),
         docked_used: crate::docked::used::Used::new(meta.join("docked-used.json")),
         clones: RwLock::new(None),

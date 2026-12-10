@@ -18,7 +18,7 @@
 //! file in a sealed folder can be a favourite: nothing is written beside it.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -30,7 +30,6 @@ use serde::Serialize;
 
 use crate::{ApiError, ApiResult, drives::is_within, rules::Rules};
 
-const STARS_FILE: &str = "host-stars.json";
 /// A listing stops here so one enormous folder cannot stall the box.
 const MAX_LISTED: usize = 50_000;
 const MAX_PATH_LEN: usize = 4096;
@@ -125,7 +124,7 @@ pub fn valid_name(name: &str) -> bool {
     true
 }
 
-fn text_of(path: &Path) -> String {
+pub fn text_of(path: &Path) -> String {
     crate::plain_path(path).to_string_lossy().to_string()
 }
 
@@ -163,7 +162,6 @@ pub struct Host {
     names: Arc<Mutex<HashMap<PathBuf, Names>>>,
     rules: Arc<Rules>,
     /// The favourites, by whole path.
-    stars: Mutex<BTreeSet<String>>,
     /// The box's storage layout, when it has one: every person's folder and the box's secrets
     /// stay closed from here too (layout.rs, `is_private`).
     layout: Option<crate::layout::Layout>,
@@ -290,9 +288,8 @@ impl Host {
     pub fn new(vault: &Path, rules: Arc<Rules>) -> Self {
         let vault = vault.canonicalize().unwrap_or_else(|_| vault.to_path_buf());
         let keep_out = crate::plain_path(&vault.join(crate::META_DIR));
-        let stars = std::fs::read(keep_out.join(STARS_FILE)).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
         let people = crate::plain_path(&vault.join("People"));
-        Self { keep_out, people, vault: crate::plain_path(&vault), names: Arc::default(), rules, stars: Mutex::new(stars), layout: None }
+        Self { keep_out, people, vault: crate::plain_path(&vault), names: Arc::default(), rules, layout: None }
     }
 
     /// Keeps the private folders of the box's storage layout closed from this view as well.
@@ -371,7 +368,8 @@ impl Host {
         let rule = if is_dir { self.rules.kind_of(path) } else { around.unwrap_or_else(|| self.rules.kind_of(path.parent().unwrap_or(path))) };
         let id = text_of(path);
         HostNode {
-            starred: self.stars.lock().is_ok_and(|stars| stars.contains(&id)),
+            // Each person's own: the handler marks the asker's (main.rs, stars.rs).
+            starred: false,
             rule: rule.name(),
             id,
             kind: if is_dir { "folder" } else { "file" },
@@ -395,23 +393,6 @@ impl Host {
     pub fn rule(&self, folder: &Path) -> ApiResult<crate::rules::Kind> {
         self.guard(folder)?;
         Ok(self.rules.kind_of(folder))
-    }
-
-    /// Makes a file or folder a favourite, or stops it being one.
-    pub fn star(&self, path: &Path) -> ApiResult<HostNode> {
-        self.guard(path)?;
-        std::fs::symlink_metadata(path)?;
-        {
-            let mut stars = self.stars.lock().map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "favourites are unavailable".into()))?;
-            let id = text_of(path);
-            if !stars.remove(&id) {
-                stars.insert(id);
-            }
-            let tmp = self.keep_out.join(format!("{STARS_FILE}.tmp"));
-            std::fs::write(&tmp, serde_json::to_vec(&*stars).unwrap_or_default())?;
-            std::fs::rename(tmp, self.keep_out.join(STARS_FILE))?;
-        }
-        self.stat(path)
     }
 
     /// What a copy needs checked before it starts: each item may be read, the folder may be
@@ -771,9 +752,8 @@ mod tests {
         let listed = host.list(&dir.join("archive/album")).unwrap();
         assert_eq!((listed[0].name.as_str(), listed[0].rule, listed[0].starred), ("photo.jpg", "sealed", false));
         assert!(host.readable_file(&photo).is_ok());
-        assert!(host.star(&photo).unwrap().starred, "a favourite is Castle's note, not a change to the file");
-        assert!(host.list(&dir.join("archive/album")).unwrap()[0].starred);
-        assert!(!host.star(&photo).unwrap().starred);
+        // A star is Castle's note, kept per person (stars.rs): it only needs the file seen.
+        assert!(host.stat(&photo).is_ok());
         assert!(host.mkdir(&dir.join("archive/album"), "new").is_err());
         assert!(host.folder_for_new(&dir.join("archive"), "upload.jpg").is_err());
         assert!(host.rename(&photo, "renamed.jpg").is_err());

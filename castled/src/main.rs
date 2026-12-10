@@ -17,6 +17,7 @@
 
 mod access;
 mod audit;
+mod stars;
 mod addons;
 mod activity;
 mod ai;
@@ -182,7 +183,8 @@ struct AppState {
     downloads: download::Downloads,
     /// What changed in the watched folders, day by day (see changes.rs).
     changes: changes::Changes,
-    stars: Mutex<BTreeSet<String>>,
+    /// Each person's stars (stars.rs).
+    stars: stars::Stars,
     /// Each docked phone's saved tasks (docked/tasks.rs).
     docked_tasks: docked::tasks::Store,
     /// When Castle last used each docked phone from afar (docked/used.rs).
@@ -465,7 +467,8 @@ fn node_from(st: &AppState, id: &str, meta: &std::fs::Metadata) -> Node {
         },
         size: if is_dir { 0 } else { meta.len() },
         modified: meta.modified().map(millis).unwrap_or(0),
-        starred: st.stars.lock().unwrap().contains(id),
+        // Stars are each person's own: the handler marks the asker's (mark_stars).
+        starred: false,
         trashed: false,
         shared: false,
     }
@@ -589,30 +592,35 @@ fn stars_file(root: &Path) -> PathBuf {
     root.join(META_DIR).join("stars.json")
 }
 
-fn save_stars(st: &AppState, stars: &BTreeSet<String>) -> ApiResult<()> {
-    let tmp = stars_file(&st.root).with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(stars).unwrap_or_default())?;
-    std::fs::rename(tmp, stars_file(&st.root))?;
-    Ok(())
+/// Keeps stars attached when an item (and everything under it) moves, and drops them when
+/// it goes away (`to` is None), for everyone who starred it.
+fn retarget_stars(st: &AppState, from: &str, to: Option<&str>) -> ApiResult<()> {
+    Ok(st.stars.moved(stars::Place::Vault, from, to)?)
 }
 
-/// Keeps stars attached when an item (and everything under it) moves, and drops them when
-/// it goes away (`to` is None).
-fn retarget_stars(st: &AppState, from: &str, to: Option<&str>) -> ApiResult<()> {
-    let mut stars = st.stars.lock().unwrap();
-    let under = format!("{from}/");
-    let hit: Vec<String> =
-        stars.iter().filter(|s| *s == from || s.starts_with(&under)).cloned().collect();
-    if hit.is_empty() {
-        return Ok(());
+/// Marks what `who` starred among `nodes`: stars are each person's own (stars.rs).
+fn mark_stars(st: &AppState, who: &Who, nodes: &mut [Node]) {
+    let mine = st.stars.mine(&who.person);
+    for n in nodes {
+        n.starred = mine.vault.contains(&n.id);
     }
-    for old in hit {
-        stars.remove(&old);
-        if let Some(to) = to {
-            stars.insert(format!("{to}{}", &old[from.len()..]));
-        }
+}
+
+fn mark_host_stars(st: &AppState, who: &Who, nodes: &mut [host::HostNode]) {
+    let mine = st.stars.mine(&who.person);
+    for n in nodes {
+        n.starred = mine.host.contains(&n.id);
     }
-    save_stars(st, &stars)
+}
+
+fn starred_node(st: &AppState, who: &Who, mut node: Node) -> Node {
+    mark_stars(st, who, std::slice::from_mut(&mut node));
+    node
+}
+
+fn starred_host_node(st: &AppState, who: &Who, mut node: host::HostNode) -> host::HostNode {
+    mark_host_stars(st, who, std::slice::from_mut(&mut node));
+    node
 }
 
 // ---------------------------------------------------------------------------------------
@@ -685,7 +693,9 @@ async fn hello() -> Json<serde_json::Value> {
 }
 
 async fn list(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PathQuery>) -> ApiResult<Json<Vec<Node>>> {
-    Ok(Json(list_dir(&st, &who, &q.path)?))
+    let mut nodes = list_dir(&st, &who, &q.path)?;
+    mark_stars(&st, &who, &mut nodes);
+    Ok(Json(nodes))
 }
 
 #[derive(Deserialize)]
@@ -737,6 +747,7 @@ async fn tree(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiRe
         let mut out = Vec::new();
         walk(&st, &who, "", &mut out)?;
         out.extend(list_trash(&st, &who)?);
+        mark_stars(&st, &who, &mut out);
         Ok(out)
     })
     .await
@@ -748,7 +759,7 @@ async fn stat(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q)
     if q.path.is_empty() || !may_see(&who, &q.path) {
         return Err(ApiError::bad("invalid path"));
     }
-    Ok(Json(stat_node(&st, &q.path)?))
+    Ok(Json(starred_node(&st, &who, stat_node(&st, &q.path)?)))
 }
 
 async fn mkdir(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<MkdirBody>) -> ApiResult<Json<Node>> {
@@ -812,14 +823,14 @@ async fn rename(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b
     if !valid_name(&b.name) {
         return Err(ApiError::bad("invalid name"));
     }
-    Ok(Json(relocate(&st, &who, &b.id, &join_id(parent_of(&b.id), &b.name))?))
+    Ok(Json(starred_node(&st, &who, relocate(&st, &who, &b.id, &join_id(parent_of(&b.id), &b.name))?)))
 }
 
 async fn move_item(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<MoveBody>) -> ApiResult<Json<Node>> {
     if !resolve_for(&st, &who, &b.target)?.is_dir() {
         return Err(ApiError::not_found());
     }
-    Ok(Json(relocate(&st, &who, &b.id, &join_id(&b.target, name_of(&b.id)))?))
+    Ok(Json(starred_node(&st, &who, relocate(&st, &who, &b.id, &join_id(&b.target, name_of(&b.id)))?)))
 }
 
 async fn star(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<IdBody>) -> ApiResult<Json<Node>> {
@@ -827,14 +838,8 @@ async fn star(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b):
         return Err(ApiError::bad("invalid path"));
     }
     std::fs::symlink_metadata(resolve_for(&st, &who, &b.id)?)?;
-    {
-        let mut stars = st.stars.lock().unwrap();
-        if !stars.remove(&b.id) {
-            stars.insert(b.id.clone());
-        }
-        save_stars(&st, &stars)?;
-    }
-    Ok(Json(stat_node(&st, &b.id)?))
+    st.stars.toggle(&who.person, stars::Place::Vault, &b.id)?;
+    Ok(Json(starred_node(&st, &who, stat_node(&st, &b.id)?)))
 }
 
 async fn trash(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<IdBody>) -> ApiResult<StatusCode> {
@@ -1593,8 +1598,13 @@ async fn host_drives(State(st): State<Shared>) -> ApiResult<Json<serde_json::Val
     .await
 }
 
-async fn host_list(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Json<Vec<host::HostNode>>> {
-    host_call(st, move |_, host| host.list(&host::parse(&q.path)?).map(Json)).await
+async fn host_list(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PathQuery>) -> ApiResult<Json<Vec<host::HostNode>>> {
+    host_call(st, move |st, host| {
+        let mut nodes = host.list(&host::parse(&q.path)?)?;
+        mark_host_stars(st, &who, &mut nodes);
+        Ok(Json(nodes))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1612,12 +1622,17 @@ async fn host_find_text(State(st): State<Shared>, Query(q): Query<HostSearchQuer
 }
 
 /// Finds files and folders by name anywhere under a folder (see `host::Host::search`).
-async fn host_search(State(st): State<Shared>, Query(q): Query<HostSearchQuery>) -> ApiResult<Json<host::Found>> {
-    host_call(st, move |_, host| host.search(&host::parse(&q.path)?, &q.q).map(Json)).await
+async fn host_search(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<HostSearchQuery>) -> ApiResult<Json<host::Found>> {
+    host_call(st, move |st, host| {
+        let mut found = host.search(&host::parse(&q.path)?, &q.q)?;
+        mark_host_stars(st, &who, &mut found.results);
+        Ok(Json(found))
+    })
+    .await
 }
 
-async fn host_stat(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Json<host::HostNode>> {
-    host_call(st, move |_, host| host.stat(&host::parse(&q.path)?).map(Json)).await
+async fn host_stat(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PathQuery>) -> ApiResult<Json<host::HostNode>> {
+    host_call(st, move |st, host| Ok(Json(starred_host_node(st, &who, host.stat(&host::parse(&q.path)?)?)))).await
 }
 
 async fn host_file(State(st): State<Shared>, Query(q): Query<PathQuery>, headers: HeaderMap) -> ApiResult<Response> {
@@ -1630,20 +1645,73 @@ async fn host_mkdir(State(st): State<Shared>, Json(b): Json<HostMkdirBody>) -> A
     host_call(st, move |_, host| host.mkdir(&host::parse(&b.parent)?, &b.name).map(Json)).await
 }
 
-async fn host_rename(State(st): State<Shared>, Json(b): Json<HostRenameBody>) -> ApiResult<Json<host::HostNode>> {
-    host_call(st, move |_, host| host.rename(&host::parse(&b.path)?, &b.name).map(Json)).await
+async fn host_rename(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<HostRenameBody>) -> ApiResult<Json<host::HostNode>> {
+    host_call(st, move |st, host| {
+        let from = host::parse(&b.path)?;
+        let node = host.rename(&from, &b.name)?;
+        st.stars.moved(stars::Place::Host, &host::text_of(&from), Some(&node.id))?;
+        Ok(Json(starred_host_node(st, &who, node)))
+    })
+    .await
 }
 
-async fn host_move(State(st): State<Shared>, Json(b): Json<HostMoveBody>) -> ApiResult<Json<host::HostNode>> {
-    host_call(st, move |_, host| host.move_to(&host::parse(&b.path)?, &host::parse(&b.target)?).map(Json)).await
+async fn host_move(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<HostMoveBody>) -> ApiResult<Json<host::HostNode>> {
+    host_call(st, move |st, host| {
+        let from = host::parse(&b.path)?;
+        let node = host.move_to(&from, &host::parse(&b.target)?)?;
+        st.stars.moved(stars::Place::Host, &host::text_of(&from), Some(&node.id))?;
+        Ok(Json(starred_host_node(st, &who, node)))
+    })
+    .await
 }
 
 async fn host_rule(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Json<serde_json::Value>> {
     host_call(st, move |_, host| host.rule(&host::parse(&q.path)?).map(rule_answer)).await
 }
 
-async fn host_star(State(st): State<Shared>, Json(b): Json<HostPathBody>) -> ApiResult<Json<host::HostNode>> {
-    host_call(st, move |_, host| host.star(&host::parse(&b.path)?).map(Json)).await
+async fn host_star(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<HostPathBody>) -> ApiResult<Json<host::HostNode>> {
+    host_call(st, move |st, host| {
+        // stat checks the path may be reached, and gives its id.
+        let node = host.stat(&host::parse(&b.path)?)?;
+        st.stars.toggle(&who.person, stars::Place::Host, &node.id)?;
+        Ok(Json(starred_host_node(st, &who, node)))
+    })
+    .await
+}
+
+/// Everything the asker starred, on every device they use: vault items they may still see,
+/// and, with Master on, the computer's files and folders (This computer, BIGSHIP). Ones that
+/// are gone are left out.
+async fn starred(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiResult<Json<serde_json::Value>> {
+    let answer = tokio::task::spawn_blocking(move || {
+        let mine = st.stars.mine(&who.person);
+        let vault: Vec<Node> = mine
+            .vault
+            .iter()
+            .filter(|id| may_see(&who, id))
+            .filter_map(|id| stat_node(&st, id).ok())
+            .map(|mut n| {
+                n.starred = true;
+                n
+            })
+            .collect();
+        let host: Vec<host::HostNode> = match (&st.host, who.master) {
+            (Some(host), true) => mine
+                .host
+                .iter()
+                .filter_map(|p| host.stat(Path::new(p)).ok())
+                .map(|mut n| {
+                    n.starred = true;
+                    n
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        serde_json::json!({ "vault": vault, "host": host })
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]
@@ -6016,6 +6084,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
     Calls::new()
         .route("/list", get(list))
         .route("/tree", get(tree))
+        .route("/starred", get(starred))
         .route("/find/text", get(find_text))
         .route("/stat", get(stat))
         .route("/stats", get(stats))
@@ -6438,10 +6507,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for dir in [PEOPLE_DIR, SHARED_DIR, SPACES_DIR] {
         std::fs::create_dir_all(root.join(dir))?;
     }
-    let stars: BTreeSet<String> = std::fs::read(stars_file(&root))
-        .ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default();
+    // The computer's stars from before each person had their own (stars.rs).
+    let old_host_stars: BTreeSet<String> = std::fs::read(root.join(META_DIR).join("host-stars.json")).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+    let stars = stars::Stars::open(stars_file(&root), old_host_stars, people::OWNER);
 
     let addr: SocketAddr = cfg.bind.parse().map_err(|_| format!("bad --bind address: {}", cfg.bind))?;
     // The public door is optional: a setting that is wrong leaves it shut and the box running.
@@ -6510,7 +6578,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         home_root: cfg.homes.clone(),
         downloads: download::Downloads::default(),
         changes: changes::Changes::open(root.join(META_DIR).join("changes")),
-        stars: Mutex::new(stars),
+        stars,
         docked_tasks: docked::tasks::Store::new(root.join(META_DIR).join("docked-tasks.json")),
         docked_used: docked::used::Used::new(root.join(META_DIR).join("docked-used.json")),
         clones: RwLock::new(clones.map(|c| running_clones(c, addr.port()))),
@@ -6979,6 +7047,44 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn each_person_sees_their_own_stars_on_every_device_and_they_follow_a_rename() {
+        let root = std::env::temp_dir().join(format!("castled-stars-{}", random_hex(6)));
+        let st = crate::wallet::tests::test_box(&root);
+        std::fs::create_dir_all(st.root.join("Shared/Trip")).unwrap();
+        std::fs::write(st.root.join("Shared/Trip/beach.jpg"), b"x").unwrap();
+        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: vec![], master: true, shut: None, grants: None, door: false, mode: grants::Mode::Read };
+        let sam = Who { person: "sam".into(), admin: false, sealed: false, space: None, first: false, spaces: vec![], master: false, shut: None, grants: Some(grants::Grants::home_default()), door: false, mode: grants::Mode::Read };
+        let listed = |who: &Who| {
+            let (st, who) = (st.clone(), who.clone());
+            async move { list(State(st), Extension(who), Query(PathQuery { path: "Shared/Trip".into() })).await.unwrap().0 }
+        };
+        // The owner stars the photo; sam does not see it starred.
+        let node = star(State(st.clone()), Extension(owner.clone()), Json(IdBody { id: "Shared/Trip/beach.jpg".into() })).await.unwrap().0;
+        assert!(node.starred);
+        assert!(listed(&owner).await[0].starred);
+        assert!(!listed(&sam).await[0].starred);
+        // Sam's own star on the folder is theirs alone.
+        let _ = star(State(st.clone()), Extension(sam.clone()), Json(IdBody { id: "Shared/Trip".into() })).await.unwrap();
+        let mine = |who: &Who| {
+            let (st, who) = (st.clone(), who.clone());
+            async move {
+                let all = starred(State(st), Extension(who)).await.unwrap().0;
+                all["vault"].as_array().unwrap().iter().map(|n| n["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(mine(&owner).await, ["Shared/Trip/beach.jpg"]);
+        assert_eq!(mine(&sam).await, ["Shared/Trip"]);
+        // Renamed: both stars follow.
+        let _ = rename(State(st.clone()), Extension(owner.clone()), Json(RenameBody { id: "Shared/Trip".into(), name: "Trip 2019".into() })).await.unwrap();
+        assert_eq!(mine(&owner).await, ["Shared/Trip 2019/beach.jpg"]);
+        assert_eq!(mine(&sam).await, ["Shared/Trip 2019"]);
+        // Kept on the box: read again after a restart, the same.
+        let again = stars::Stars::open(stars_file(&st.root), BTreeSet::new(), people::OWNER);
+        assert!(again.mine("sam").vault.contains("Shared/Trip 2019"));
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn a_private_space_opens_for_its_person_alone_an_admin_included() {
