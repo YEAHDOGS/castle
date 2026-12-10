@@ -1,28 +1,14 @@
-<!-- DriveControls: which box the files are on, how they are laid out and how they are sorted.
+<!-- DriveControls: how the files are laid out and how they are sorted (which box they are on
+     is in the top-left menu now).
      In the bar on a wide screen (TopBar), and on the row under it on a phone (StorageSection),
      where the bar itself has room only for search and New.
-     between: optional snippet shown after the box button (the bar puts live/demo there). -->
+     between: optional snippet shown first. -->
 <script>
-  import { LayoutGrid, List, ArrowDownUp, ArrowUp, ArrowDown, Server } from '@lucide/svelte';
+  import { LayoutGrid, List, ArrowDownUp, ArrowUp, ArrowDown } from '@lucide/svelte';
   import { store, SORT_LABELS } from '../lib/store.svelte.js';
-  import { SHOWCASE } from '../lib/showcase.js';
 
   let { between = null } = $props();
 </script>
-
-<!-- box connection: cyan when files are on a real box, faint otherwise. Not in the showcase: it has no box. -->
-{#if !SHOWCASE}
-<button
-  class="expo t-hover flex h-10 items-center gap-1.5 border border-hairline px-2.5 transition-colors {store.boxUrl ? 'text-bridge' : 'text-text-faint hover:text-white'}"
-  onclick={() => (store.connectOpen = true)}
-  title={store.boxUrl ? `Connected to ${store.boxUrl}` : store.isDemo ? 'Demo: sample files, reset on reload' : 'Local drive. Connect to a Castle box'}
-  aria-label={store.boxUrl ? `Connected to ${store.boxUrl}` : 'Connect to a Castle box'}
->
-  <Server class="h-4 w-4" strokeWidth={1.75} />
-  <span class="micro hidden lg:inline">{store.boxUrl ? 'BOX' : store.isDemo ? 'DEMO' : 'LOCAL'}</span>
-</button>
-{/if}
-
 
 {#if between}{@render between()}{/if}
 

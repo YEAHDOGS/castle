@@ -3,7 +3,7 @@
      Solid, so the section under it does not show through. An admin also gets the box's
      screen and terminal. -->
 <script>
-  import { X, UserRound } from '@lucide/svelte';
+  import { X, UserRound, Server } from '@lucide/svelte';
   import BoxDoors from './BoxDoors.svelte';
   import { scale, fade } from 'svelte/transition';
   import { shell } from '../lib/shell.svelte.js';
@@ -14,6 +14,7 @@
   import { account } from '../lib/account.svelte.js';
   import { personPage } from '../lib/cloud.js';
   import { openOutside } from '../lib/outside.js';
+  import { SHOWCASE } from '../lib/showcase.js';
 
   const handle = $derived(shell.access?.person?.handle || account.handle || '');
 
@@ -87,6 +88,18 @@
         <div class="border-t border-hairline px-3 py-3">
           <p class="micro mb-2 text-text-faint">THE BOX</p>
           <BoxDoors onopen={close} />
+        </div>
+      {/if}
+
+      {#if !SHOWCASE && !store.adapter.door}
+        <!-- which box this device uses, and the way out of sample data (no longer in the header) -->
+        <div class="border-t border-hairline px-3 py-3">
+          <button class="micro expo t-hover flex h-9 w-full items-center justify-center gap-1.5 border border-hairline hover:border-chiral/60 hover:text-white {store.boxUrl ? 'text-bridge' : 'text-text-dim'}" title={store.boxUrl ? `Connected to ${store.boxUrl}` : 'Connect to a Castle box'} onclick={() => { close(); store.connectOpen = true; }}>
+            <Server size={13} /> {store.boxUrl ? 'BOX CONNECTION' : 'CONNECT A BOX'}
+          </button>
+          {#if store.isDemo}
+            <button class="micro expo t-hover mt-2 flex h-9 w-full items-center justify-center border border-bridge/40 text-bridge hover:text-white" onclick={() => { close(); shell.setDemo(false); }}>LEAVE SAMPLE DATA</button>
+          {/if}
         </div>
       {/if}
     </div>

@@ -1,7 +1,6 @@
 <!-- TopBar: search and New, and on a wide screen the box, layout and sort controls too.
      Minimal words, HUD chrome. -->
 <script>
-  import ModeSwitch from './ModeSwitch.svelte';
   import { Search, Plus, X, ArrowUpDown } from '@lucide/svelte';
   import { scale } from 'svelte/transition';
   import { store } from '../lib/store.svelte.js';
@@ -67,11 +66,7 @@
 
   <!-- box, layout and sort: here on a wide screen, on their own row under the bar on a phone -->
   <div class="hidden items-center gap-2 md:flex md:gap-3">
-    <DriveControls>
-      {#snippet between()}
-        <div class="hidden sm:block"><ModeSwitch /></div>
-      {/snippet}
-    </DriveControls>
+    <DriveControls />
   </div>
 
   <!-- uploads and downloads: the drawer, with how many this device has going -->

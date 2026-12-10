@@ -7,7 +7,6 @@
   import { viewIn } from '../lib/motion.js';
   import Sidebar from './Sidebar.svelte';
   import Avatar from './Avatar.svelte';
-  import ModeSwitch from './ModeSwitch.svelte';
   import { SHOWCASE } from '../lib/showcase.js';
   import { backStep } from '../lib/back.js';
   import { ChevronDown } from '@lucide/svelte';
@@ -74,7 +73,6 @@
       {#if actions}
         {@render actions()}
       {/if}
-      <div class="hidden sm:block"><ModeSwitch /></div>
     </header>
 
     {#if items.length}
