@@ -129,7 +129,10 @@ export async function account({ request, env }) {
   const session = await sessionState(env, db, request);
   const person = session?.person || null;
 
-  if (!person || q.has('again')) {
+  // ?out: the app's Sign out. The session here is already ended; Clerk's is ended on the page
+  // too (the sign-in script signs out before it shows sign-in), so nothing signs back in.
+  const out = q.has('out');
+  if (!person || q.has('again') || out) {
     const here = person ? '/account?again' : '/account';
     if (!(await hasBetaPass(env, request))) {
       return withSessionCookie(betaGatePage({ then: here }), session);
@@ -137,7 +140,7 @@ export async function account({ request, env }) {
     return withSessionCookie(
       welcomePage({
         clerk,
-        ctx: person ? { account: true } : {},
+        ctx: person || out ? { account: true } : {},
         here,
         provider: q.get('provider') || '',
       }),

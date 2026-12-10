@@ -458,7 +458,7 @@ class DriveStore {
     if (!this.adapter.isBox) return;
     const url = this.adapter.url;
     const throughDoor = !!this.adapter.door;
-    const heard = await this.adapter.signOut();
+    const heard = await this.adapter.signOut({ account: throughDoor });
     if (throughDoor) {
       // Came in with a Castle account: the account is signed out on this device too, so the
       // token castle.dogs.red gave it is ended, and the app is back at Welcome.

@@ -1725,7 +1725,11 @@ export class HttpAdapter extends StorageAdapter {
   }
 
   /** Signs this device out: the box ends the session, then this device forgets it. */
-  async signOut() {
+  /**
+   * Ends this device's session. In a browser through a castle's door, `account` also signs the
+   * Castle account out (Sign out); without it the browser goes back to the castles (Leave).
+   */
+  async signOut({ account = false } = {}) {
     if (this.cookie) {
       let heard = false;
       try {
@@ -1738,7 +1742,14 @@ export class HttpAdapter extends StorageAdapter {
       } catch {
         /* redirect either way */
       }
-      if (typeof location !== 'undefined') location.assign(`${location.origin}/account`);
+      if (typeof location !== 'undefined') {
+        if (account) {
+          await fetch(`${location.origin}/api/door/signout`, { method: 'POST', credentials: 'same-origin' }).catch(() => {});
+          location.assign(`${location.origin}/account?out`);
+        } else {
+          location.assign(`${location.origin}/account`);
+        }
+      }
       return heard;
     }
     const box = { url: this.url, session: this.session, door: this.door };
