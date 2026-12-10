@@ -198,25 +198,6 @@ export function messagePage(heading, text, status = 400, { back = '', backText =
   return page({ title: heading, status, body: `<h1>${e(heading)}</h1><p>${e(text)}</p>${back ? `<a class="quiet" href="${e(back)}">${e(backText)}</a>` : ''}${help}` });
 }
 
-/** Server-verified beta password gate shown before Clerk account creation or castle join. */
-export function betaGatePage({ then = '/account', subtitle = '', wrong = false } = {}) {
-  const safeThen = then && then.startsWith('/') ? then : '/account';
-  return page({
-    title: 'Welcome to Castle — Beta access',
-    status: wrong ? 401 : 200,
-    body: `<h1>Welcome to Castle</h1>
-<p>${e(subtitle || 'Castle is in private beta. Enter the beta password to continue.')}</p>
-${wrong ? '<p class="note" role="alert" style="color:#c2413b;margin:0 0 14px;">Wrong beta password. Try again.</p>' : ''}
-<form method="post" action="/api/door/beta" class="actions" autocomplete="off">
-<input type="hidden" name="then" value="${e(safeThen)}">
-<input class="field" type="password" name="beta" maxlength="256" required autofocus autocomplete="off" aria-label="Beta password" placeholder="Beta password">
-<button class="btn primary" type="submit">Continue</button>
-</form>
-<a class="quiet" href="${DEMO}">or launch demo</a>
-<p class="help-line">Having problems? Email Brando: <a href="mailto:brando@dogs.red">brando@dogs.red</a></p>`,
-  });
-}
-
 /** Plain, uniform 404 for /u/<username> (never leaks whether a handle exists). */
 export function notFoundPage() {
   return messagePage('Not found', 'There is nothing at this address.', 404);
@@ -282,8 +263,13 @@ function signInScript(cfg) {
   ${APPEARANCE_JS}
   var look = appearance(cfg.look);
   function say(text) { said.textContent = text || ''; }
+  // An emailed invitation lands here with Clerk's ticket: a new person gets the sign-up form
+  // (their address already filled in and checked), someone with an account the sign-in form.
+  var ticket = new URLSearchParams(location.search);
+  var newcomer = ticket.has('__clerk_ticket') && ticket.get('__clerk_status') === 'sign_up';
   function mount() {
     say('');
+    if (newcomer) return Clerk.mountSignUp(box, { routing: 'hash', forceRedirectUrl: cfg.done, fallbackRedirectUrl: cfg.done, signInForceRedirectUrl: cfg.done, signInFallbackRedirectUrl: cfg.done, signInUrl: cfg.here, appearance: look });
     Clerk.mountSignIn(box, { routing: 'hash', withSignUp: true, forceRedirectUrl: cfg.done, signUpForceRedirectUrl: cfg.done, fallbackRedirectUrl: cfg.done, signUpFallbackRedirectUrl: cfg.done, appearance: look });
   }
   function shortcut() {
@@ -604,7 +590,7 @@ function inviteDetailsHtml(inviteInfo) {
   return out;
 }
 
-export function castlePage({ castle, page: doc, state, person = null, role = 'member', signIn = null, invite = '', inviteInfo = null, forceSignIn = false, needBeta = false, betaWrong = false }) {
+export function castlePage({ castle, page: doc, state, person = null, role = 'member', signIn = null, invite = '', inviteInfo = null, forceSignIn = false }) {
   const published = doc.published === true;
   const title = (published && doc.title) || castle.title || castle.name;
   const invited = state === 'invite' || state === 'join' || state === 'ended';
@@ -627,11 +613,8 @@ export function castlePage({ castle, page: doc, state, person = null, role = 'me
       script = signIn.script;
     }
   } else if (state === 'join') {
-    const betaField = needBeta
-      ? `${betaWrong ? '<p class="note" role="alert" style="color:#c2413b;margin:0;">Wrong beta password. Try again.</p>' : ''}<input class="field" type="password" name="beta" maxlength="256" required autocomplete="off" aria-label="Beta password" placeholder="Beta password">`
-      : '';
     panel = `${details}<h3>Join as ${who}</h3><p>${e(title)}'s owner is asked to let you in. You get in as soon as they say yes.</p>
-<form method="post" action="/api/door/join" class="actions"><input type="hidden" name="castle" value="${e(castle.name)}"><input type="hidden" name="k" value="${e(invite)}">${betaField}<button class="btn primary" type="submit">Ask to join</button></form>`;
+<form method="post" action="/api/door/join" class="actions"><input type="hidden" name="castle" value="${e(castle.name)}"><input type="hidden" name="k" value="${e(invite)}"><button class="btn primary" type="submit">Ask to join</button></form>`;
   } else if (state === 'ended') {
     panel = '<h3>This invite has ended</h3><p>It expired, was used up or was taken back. Ask for a new one.</p>';
   } else if (state === 'pending') {
@@ -645,12 +628,9 @@ export function castlePage({ castle, page: doc, state, person = null, role = 'me
   } else if (state === 'denied') {
     panel = `<h3>${e(title)} did not let you in</h3><p>Its owner said no to this request. If that is a mistake, ask them for a new invite.</p>`;
   } else if (state === 'none') {
-    const betaField = needBeta
-      ? `${betaWrong ? '<p class="note" role="alert" style="color:#c2413b;margin:0;">Wrong beta password. Try again.</p>' : ''}<input class="field" type="password" name="beta" maxlength="256" required autocomplete="off" aria-label="Beta password" placeholder="Beta password">`
-      : '';
     const ask =
       published && doc.showAskToJoin === true
-        ? `<form method="post" action="/api/door/ask" class="actions"><input type="hidden" name="castle" value="${e(castle.name)}">${betaField}<button class="btn primary" type="submit">Ask to join</button></form>`
+        ? `<form method="post" action="/api/door/ask" class="actions"><input type="hidden" name="castle" value="${e(castle.name)}"><button class="btn primary" type="submit">Ask to join</button></form>`
         : '';
     panel = `<h3>You are not in ${e(title)} yet</h3><p>You are signed in as ${who}, but ${e(title)} has not invited you. ${ask ? 'You can ask its owner to let you in.' : 'Ask its owner for an invite link.'}</p>${ask}`;
   }

@@ -5,7 +5,9 @@
 // This file is everything the server does with Clerk:
 // - reads the instance's Frontend API host out of the publishable key,
 // - checks a session token (an RS256 JWT) against the instance's public keys with Web Crypto,
-// - asks the Backend API once per sign-in for the person's name, handle, and sign-in methods.
+// - asks the Backend API once per sign-in for the person's name, handle, and sign-in methods,
+// - asks Clerk to email an invitation when an owner invites someone by address (sign-up is by
+//   invitation only); the address goes straight on to Clerk and is not kept here.
 //
 // No Clerk package: two fetches and one signature check.
 
@@ -155,6 +157,47 @@ const EARLIER = ['google', 'apple'];
  * "What should we call you?" once. An email address is never used as a name or handle.
  * Null when the Backend API cannot be asked.
  */
+/** something@somewhere.tld with no spaces, checked without a backtracking pattern. */
+export function inviteEmailOk(address) {
+  if (address.length > 254 || /\s/.test(address)) return false;
+  const at = address.indexOf('@');
+  const domain = address.slice(at + 1);
+  const dot = domain.lastIndexOf('.');
+  return at > 0 && at <= 64 && !domain.includes('@') && dot > 0 && dot < domain.length - 1;
+}
+
+/**
+ * Has Clerk email `email` an invitation to make a Castle account, landing on `redirectUrl` (the
+ * castle's invite link) with Clerk's ticket. Someone who already has an account needs no
+ * invitation: they are told to send the link. Returns { ok: true } or { ok: false, why }.
+ */
+export async function inviteToClerk(config, email, redirectUrl, { fetcher = fetch } = {}) {
+  const address = String(email || '').trim();
+  if (!config) return { ok: false, why: 'sign-in is not switched on' };
+  if (!inviteEmailOk(address)) return { ok: false, why: 'that email address does not look right' };
+  let res;
+  try {
+    res = await fetcher(`${config.api}/v1/invitations`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${config.secretKey}`, Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email_address: address, redirect_url: redirectUrl, notify: true, ignore_existing: true }),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+  } catch {
+    return { ok: false, why: 'the sign-in service did not answer' };
+  }
+  if (res.ok) return { ok: true };
+  let codes = [];
+  try {
+    const body = await res.json();
+    codes = Array.isArray(body?.errors) ? body.errors.map((error) => String(error?.code || '')) : [];
+  } catch {
+    /* no body */
+  }
+  if (codes.some((code) => code === 'form_identifier_exists' || code === 'duplicate_record')) return { ok: false, why: 'they already have a Castle account', exists: true };
+  return { ok: false, why: `the sign-in service said no (${res.status})` };
+}
+
 export async function clerkPerson(config, subject, { fetcher = fetch } = {}) {
   if (!config || !SUBJECT.test(String(subject))) return null;
   let user;

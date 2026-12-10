@@ -106,6 +106,8 @@ export function buildInvitePayload(draft = {}, nowMs = Date.now()) {
   const note = cleanInviteNote(draft.note);
   const onePerson = draft.onePerson !== false;
   const grants = draft.grants ? cleanGrants(draft.grants) : null;
+  const email = String(draft.email ?? '').trim();
+  if (email && !isInviteEmail(email)) return { payload: null, error: 'That email address does not look right.' };
   const payload = {
     ...(draft.expiryMode === 'custom' ? { expires: timing.expires } : { expiresIn: timing.expiresIn, expires: timing.expires }),
     maxUses: rawUses,
@@ -113,9 +115,19 @@ export function buildInvitePayload(draft = {}, nowMs = Date.now()) {
     ...(label ? { label } : {}),
     ...(note ? { note } : {}),
     ...(grants ? { grants } : {}),
+    ...(email ? { email } : {}),
   };
   return { payload, error: '' };
 }
+
+/** An address Clerk can send an invitation to: something@somewhere.tld, no spaces, at most 254 characters. */
+export const isInviteEmail = (email) => {
+  if (email.length > 254 || /\s/.test(email)) return false;
+  const at = email.indexOf('@');
+  const domain = email.slice(at + 1);
+  const dot = domain.lastIndexOf('.');
+  return at > 0 && !domain.includes('@') && dot > 0 && dot < domain.length - 1;
+};
 
 /**
  * Builds and validates the body for `POST /api/v1/door/invites/edit`.

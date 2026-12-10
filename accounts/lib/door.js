@@ -116,6 +116,17 @@ export async function syncHandle(db, personId, currentHandle, givenHandle, at = 
  * @param {{name: string, handle?: string, providers: string, earlier?: Array} | null} seen
  * @returns {Promise<{id: string, name: string, handle: string | null, fresh: boolean} | null>}
  */
+/**
+ * Keeps the verified Google and Apple ids next to the Clerk id. A Google account's id is the
+ * same under every Clerk instance, so moving Clerk (development to production) gives the same
+ * person a new Clerk id that still finds its way back here through these.
+ */
+async function keepEarlier(db, person, seen, at = now()) {
+  const ways = (seen?.earlier || []).slice(0, 4);
+  if (!ways.length) return;
+  await db.batch(ways.map(({ provider, subject }) => db.prepare('INSERT OR IGNORE INTO identities (provider, subject, person, created) VALUES (?, ?, ?, ?)').bind(provider, subject, person, at)));
+}
+
 export async function personFor(db, subject, seen) {
   const found = await db
     .prepare("SELECT p.id, p.name, p.handle, p.providers FROM identities i JOIN people p ON p.id = i.person WHERE i.provider = 'clerk' AND i.subject = ?")
@@ -127,6 +138,7 @@ export async function personFor(db, subject, seen) {
       await db.prepare('UPDATE people SET name = ?, providers = ? WHERE id = ?').bind(name, seen.providers, found.id).run();
     }
     const handle = seen?.handle ? await syncHandle(db, found.id, found.handle, seen.handle) : found.handle || null;
+    await keepEarlier(db, found.id, seen);
     return { id: found.id, name, handle, fresh: false };
   }
   if (!seen) return null;
@@ -149,6 +161,7 @@ export async function personFor(db, subject, seen) {
     db.prepare("INSERT INTO identities (provider, subject, person, created) VALUES ('clerk', ?, ?, ?)").bind(subject, id, at),
   ]);
   const handle = seen.handle ? await syncHandle(db, id, null, seen.handle, at) : null;
+  await keepEarlier(db, id, seen, at);
   return { id, name: seen.name, handle, fresh: true };
 }
 

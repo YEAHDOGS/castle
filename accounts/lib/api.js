@@ -10,10 +10,9 @@
 
 import { allow } from './limits.js';
 import { appTarget } from './apppath.js';
-import { betaCookie, checkBetaPassword, hasBetaPass } from './beta.js';
 import { boxCaller, mintTicket } from './box.js';
 import { checkPage, coverOf, readPage, readPageForBox, savePage } from './basepage.js';
-import { clerkConfig, clerkPerson, verifySessionToken } from './clerk.js';
+import { clerkConfig, clerkPerson, inviteToClerk, verifySessionToken } from './clerk.js';
 import {
   askToJoin,
   castleByName,
@@ -53,7 +52,7 @@ import {
   tidyUserCode,
   tokenState,
 } from './sessions.js';
-import { betaGatePage, messagePage, namePage } from './pages.js';
+import { messagePage, namePage } from './pages.js';
 import {
   bearer,
   clientIp,
@@ -116,7 +115,7 @@ export async function whoCalls(env, request, { rotateToken = false, forceRotateS
 
 // ---- Signing in (the site's pages) ----
 
-export async function nextAfterSignIn(db, person, fields, { askName = false, betaOk = true } = {}) {
+export async function nextAfterSignIn(db, person, fields, { askName = false } = {}) {
   let next = hubUrlFor(person);
   const castle = validCastleName(fields.castle) ? await castleByName(db, fields.castle) : null;
   const device = tidyUserCode(fields.device);
@@ -126,10 +125,8 @@ export async function nextAfterSignIn(db, person, fields, { askName = false, bet
   if (device) next = `/link?code=${device}`;
   else if (claimCode) next = `/claim?code=${encodeURIComponent(claimCode)}`;
   else if (castle && invite) {
-    if (betaOk) {
-      const live = await liveInvite(db, castle.name, invite, person.id);
-      if (live) await useInvite(db, live, castle.name, person.id);
-    }
+    const live = await liveInvite(db, castle.name, invite, person.id);
+    if (live) await useInvite(db, live, castle.name, person.id);
     next = `/${castle.name}/invite?k=${encodeURIComponent(invite)}`;
   } else if (to && castle && isCastlePath(to, castle.name)) next = to;
   else if (castle) next = `/${castle.name}`;
@@ -156,16 +153,6 @@ async function session(env, request) {
   if (!body?.json) return json({ error: 'bad body' }, 400);
   const checked = await verifySessionToken(env, bearer(request), { config: clerk });
   if (!checked.ok) return json({ error: `Castle could not check this sign-in: ${checked.why}. Try again.` }, 401);
-  const betaOk = await hasBetaPass(env, request);
-  if (!betaOk) {
-    const existing = await db
-      .prepare("SELECT person FROM identities WHERE provider = 'clerk' AND subject = ?")
-      .bind(checked.subject)
-      .first();
-    if (!existing) {
-      return json({ error: 'A beta password is required to create a Castle account.' }, 403);
-    }
-  }
   const seen = await clerkPerson(clerk, checked.subject);
   const person = await personFor(db, checked.subject, seen);
   if (!person) return json({ error: 'Castle could not reach the sign-in service. Try again in a minute.' }, 503);
@@ -173,23 +160,8 @@ async function session(env, request) {
   await endSession(env, request);
   const started = await startSession(env, person.id, request);
   if (person.fresh) await note(db, null, person.id, 'person.made');
-  const next = await nextAfterSignIn(db, person, body.fields, { askName: person.fresh && seen?.nameFrom !== 'name', betaOk });
+  const next = await nextAfterSignIn(db, person, body.fields, { askName: person.fresh && seen?.nameFrom !== 'name' });
   return withCookies(json({ ok: true, next }), [started.cookie]);
-}
-
-async function betaCall(env, request) {
-  const db = env.DB;
-  if (!sameOrigin(request, env)) return refused();
-  if (!(await allow(db, 'auth', clientIp(request)))) return messagePage('Slow down', TOO_MANY, 429);
-  const body = await readBody(request, 2048);
-  const then = localPath(String(body?.fields.then || '')) || '/account';
-  const ok = await checkBetaPassword(env, body?.fields.beta);
-  if (!ok) {
-    await new Promise((resolve) => setTimeout(resolve, 800));
-    return betaGatePage({ then, wrong: true });
-  }
-  const cookieHeader = await betaCookie(env);
-  return withCookies(redirect(then, {}, 303), cookieHeader ? [cookieHeader] : []);
 }
 
 // ---- The account: who am I, sign out, session & token management ----
@@ -344,17 +316,9 @@ async function joinCall(env, request, caller) {
   const key = String(body.fields.k || '').slice(0, MAX_CODE + 1);
   const back = `/${castle.name}/invite?k=${encodeURIComponent(key)}`;
   if (!caller.person) return redirect(back, {}, 303);
-  let grantedCookie = '';
-  if (!(await hasBetaPass(env, request))) {
-    if (!(await checkBetaPassword(env, body.fields.beta))) {
-      await new Promise((resolve) => setTimeout(resolve, 800));
-      return redirect(`${back}&beta=wrong`, {}, 303);
-    }
-    grantedCookie = await betaCookie(env);
-  }
   const invite = await liveInvite(db, castle.name, key, caller.person.id);
   if (invite) await useInvite(db, invite, castle.name, caller.person.id);
-  return withCookies(redirect(back, {}, 303), grantedCookie ? [grantedCookie] : []);
+  return redirect(back, {}, 303);
 }
 
 async function askCall(env, request, caller) {
@@ -365,17 +329,9 @@ async function askCall(env, request, caller) {
   if (!castle) return redirect('/account', {}, 303);
   const back = `/${castle.name}`;
   if (!caller.person) return redirect(back, {}, 303);
-  let grantedCookie = '';
-  if (!(await hasBetaPass(env, request))) {
-    if (!(await checkBetaPassword(env, body.fields.beta))) {
-      await new Promise((resolve) => setTimeout(resolve, 800));
-      return redirect(`${back}?beta=wrong`, {}, 303);
-    }
-    grantedCookie = await betaCookie(env);
-  }
   const doc = await readPage(db, castle.name);
   if (doc.published === true && doc.showAskToJoin === true) await askToJoin(db, castle.name, caller.person.id);
-  return withCookies(redirect(back, {}, 303), grantedCookie ? [grantedCookie] : []);
+  return redirect(back, {}, 303);
 }
 
 async function revokeSessionCall(env, request, caller) {
@@ -484,7 +440,15 @@ async function boxCall(env, request, rest) {
         400,
       );
     }
-    return json({ invite, url: `${site}/${castle}/invite?k=${invite.key}` });
+    const url = `${site}/${castle}/invite?k=${invite.key}`;
+    // An address: Clerk emails them an invitation to make their account (sign-up is by
+    // invitation only), landing on this invite. The address is passed on, never stored.
+    if (typeof fields.email === 'string' && fields.email.trim()) {
+      const sent = await inviteToClerk(clerkConfig(env), fields.email, url);
+      if (sent.ok) return json({ invite, url, emailed: true });
+      return json({ invite, url, emailed: false, emailError: sent.exists ? 'they already have a Castle account, so send them the link' : sent.why });
+    }
+    return json({ invite, url });
   }
   if (route === 'POST invites/edit') {
     const done = await editInvite(db, castle, fields);
@@ -539,7 +503,6 @@ export async function doorApi({ request, env, params }) {
     if (method === 'OPTIONS') return preflight(request);
     if (parts[0] === 'box') return await boxCall(env, request, parts.slice(1).join('/'));
     if (route === 'POST session') return await session(env, request);
-    if (route === 'POST beta') return await betaCall(env, request);
     if (route === 'POST device/start') return answer(await deviceStart(env, request));
     if (route === 'POST device/poll') return answer(await devicePoll(env, request));
     if (route === 'GET cover') return await cover(env, request);

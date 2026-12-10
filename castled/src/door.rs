@@ -758,6 +758,19 @@ pub struct InviteBody {
     /// What whoever uses it may reach once approved; none: the door's default.
     #[serde(default)]
     grants: Option<grants::Grants>,
+    /// Who to email it to. castle.dogs.red has Clerk send them an invitation to make their
+    /// Castle account (sign-up is by invitation only); neither the box nor castle.dogs.red
+    /// keeps the address.
+    #[serde(default)]
+    email: Option<String>,
+}
+
+/// An address Clerk can send to: something@somewhere.tld, no spaces, at most 254 characters.
+fn check_invite_email(email: &str) -> Result<String, String> {
+    let email = email.trim();
+    let (local, domain) = email.split_once('@').unwrap_or(("", ""));
+    let ok = email.len() <= 254 && !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.') && !email.chars().any(|c| c.is_whitespace() || c.is_control()) && !domain.contains('@');
+    if ok { Ok(email.to_string()) } else { Err("that email address does not look right".into()) }
 }
 
 #[derive(Deserialize)]
@@ -867,6 +880,7 @@ pub async fn invite(State(st): State<Shared>, Extension(who): Extension<crate::W
     let label = b.label.as_deref().map(check_invite_label).transpose().map_err(|e| ApiError::bad(&e))?.unwrap_or_default();
     let note = b.note.as_deref().map(check_invite_note).transpose().map_err(|e| ApiError::bad(&e))?.unwrap_or_default();
     let grants = b.grants.map(grants::Grants::cleaned).transpose().map_err(|e| ApiError::bad(&e))?;
+    let email = b.email.as_deref().filter(|e| !e.trim().is_empty()).map(check_invite_email).transpose().map_err(|e| ApiError::bad(&e))?;
     let effective = grants.clone().unwrap_or_else(grants::Grants::door_default);
     let summary = grants::summarize(&effective, &door.apps.list());
     let cloud_body = serde_json::json!({
@@ -876,6 +890,7 @@ pub async fn invite(State(st): State<Shared>, Extension(who): Extension<crate::W
         "label": (!label.is_empty()).then_some(&label),
         "note": (!note.is_empty()).then_some(&note),
         "summary": summary,
+        "email": email,
     });
     let made = door.cloud(Method::POST, "/api/door/box/invites", Some(cloud_body)).await.map_err(cloud_error)?;
     let id = made
@@ -1794,6 +1809,15 @@ mod tests {
             door.remember(cloud, Some(local)).unwrap();
         }
         (door, dir)
+    }
+
+    #[test]
+    fn an_invite_email_is_checked_before_it_leaves_the_box() {
+        assert_eq!(check_invite_email(" mom@example.com ").as_deref(), Ok("mom@example.com"));
+        for bad in ["", "mom", "@example.com", "mom@", "mom@example", "mom@.com", "mom@example.", "m o m@example.com", "a@b@c.com"] {
+            assert!(check_invite_email(bad).is_err(), "{bad}");
+        }
+        assert!(check_invite_email(&format!("{}@example.com", "a".repeat(250))).is_err());
     }
 
     #[test]

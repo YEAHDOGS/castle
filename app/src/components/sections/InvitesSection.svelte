@@ -47,6 +47,7 @@
 
   // ---- New invite form ----
   let label = $state('');
+  let email = $state(''); // sent to Clerk with the invitation; Castle keeps no copy
   let expiryMode = $state(DEFAULT_INVITE_EXPIRY_ID); // '1h' | '24h' | '7d' | '30d' | 'custom'
   let customDate = $state(toDateTimeLocal(Math.floor(Date.now() / 1000) + 7 * 86400));
   let maxUses = $state(1);
@@ -140,6 +141,7 @@
     try {
       const answer = await door.invite({
         label,
+        email,
         expiryMode,
         customDate,
         maxUses: Number(maxUses),
@@ -147,8 +149,10 @@
         note,
         grants,
       });
-      created = { id: answer?.invite?.id || '', url: answer.url, label: label.trim() };
+      created = { id: answer?.invite?.id || '', url: answer.url, label: label.trim(), emailed: answer?.emailed ? email.trim() : '', emailError: answer?.emailError || '' };
+      if (created.emailed) store.toast(`Invitation emailed to ${created.emailed}`);
       label = '';
+      email = '';
       note = '';
       if (view === 'new') view = 'overview';
     } catch (err) {
@@ -337,6 +341,17 @@
           </p>
 
           <form class="mt-4 space-y-4" onsubmit={createInvite}>
+            <label class="grid gap-1">
+              <span class="micro text-text-faint">THEIR EMAIL</span>
+              <input
+                type="email"
+                bind:value={email}
+                autocomplete="off"
+                placeholder="name@example.com"
+                class="h-10 border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none"
+              />
+              <span class="text-[12px] leading-relaxed text-text-faint">Castle accounts are by invitation. They get an email from Castle's sign-in to make their account, and it brings them straight to this invite. Leave it empty for someone who already has an account.</span>
+            </label>
             <div class="grid gap-3 sm:grid-cols-2">
               <label class="grid gap-1">
                 <span class="flex items-center justify-between">
@@ -491,6 +506,11 @@
           </form>
 
           {#if created?.url}
+            {#if created.emailed}
+              <p class="mt-4 text-[13px] text-text-dim">Invitation emailed to <span class="text-white">{created.emailed}</span>. The link below works too.</p>
+            {:else if created.emailError}
+              <p class="mt-4 text-[13px] text-red-400" role="alert">The invite is made, but the email did not go: {created.emailError}. Send them the link below.</p>
+            {/if}
             <div class="mt-4">
               <LinkOut
                 url={created.url}

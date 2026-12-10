@@ -134,3 +134,17 @@ test('GET /api/door/me returns person: { id, name, handle }', async () => {
   const body = await res.json();
   assert.deepEqual(body.person, { id: 'p_alice', name: 'Alice', handle: 'alice' });
 });
+
+test('a new Clerk instance (development to production) finds the same person through their Google id', async () => {
+  const { personFor } = await import('../lib/door.js');
+  const { makeD1 } = await import('./helpers.js');
+  const db = makeD1();
+  const google = [{ provider: 'google', subject: '1234567890' }];
+  const first = await personFor(db, 'user_dev', { name: 'Sam', providers: 'google', handle: 'sam', earlier: google });
+  assert.equal(first.fresh, true);
+  const moved = await personFor(db, 'user_prod', { name: 'Sam', providers: 'google', handle: 'sam', earlier: google });
+  assert.equal(moved.fresh, false);
+  assert.equal(moved.id, first.id);
+  const stranger = await personFor(db, 'user_other', { name: 'Sam', providers: 'password', handle: 'sam2', earlier: [] });
+  assert.notEqual(stranger.id, first.id, 'a matching name or handle never carries anyone over');
+});

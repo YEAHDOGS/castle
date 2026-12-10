@@ -176,3 +176,49 @@ test('atomic onePerson binding, maxUses cap, and expiry prevent races and second
   assert.equal(await liveInvite(db2, 'home', shortInv.key, p3.id, baseAt + 61), null);
   assert.equal(await useInvite(db2, shortInv, 'home', p3.id, baseAt + 61), '');
 });
+
+test('POST box/invites with an email has Clerk send the invitation to the invite link, and never stores the address', async () => {
+  const db = makeD1();
+  const env = makeEnv(db);
+  await addCastle(db, 'home', 'Home');
+  const sent = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    if (String(url) !== 'https://api.clerk.com/v1/invitations') return new Response('not here', { status: 404 });
+    const body = JSON.parse(init.body);
+    sent.push({ auth: init.headers.Authorization, body });
+    if (body.email_address === 'has@example.com') return Response.json({ errors: [{ code: 'form_identifier_exists' }] }, { status: 422 });
+    return Response.json({ id: 'inv_1', status: 'pending' });
+  };
+  const make = async (body) => {
+    const res = await doorApi({ request: await boxReq('https://castle.dogs.red/api/door/box/invites', { body }), env, params: { path: ['box', 'invites'] } });
+    return { status: res.status, body: await res.json() };
+  };
+  try {
+    const mailed = await make({ expiresIn: DAY_SECONDS, label: 'Mom', email: ' mom@example.com ' });
+    assert.equal(mailed.status, 200);
+    assert.equal(mailed.body.emailed, true);
+    assert.equal(sent[0].auth, 'Bearer sk_test_not_a_real_key');
+    assert.deepEqual(sent[0].body, { email_address: 'mom@example.com', redirect_url: mailed.body.url, notify: true, ignore_existing: true });
+
+    const already = await make({ expiresIn: DAY_SECONDS, email: 'has@example.com' });
+    assert.equal(already.status, 200, 'the invite is still made');
+    assert.equal(already.body.emailed, false);
+    assert.match(already.body.emailError, /already have a Castle account/);
+
+    const bad = await make({ expiresIn: DAY_SECONDS, email: 'not an address' });
+    assert.equal(bad.body.emailed, false);
+    assert.equal(sent.length, 2, 'a bad address never reaches Clerk');
+
+    const plain = await make({ expiresIn: DAY_SECONDS });
+    assert.equal(plain.body.emailed, undefined);
+    assert.equal(sent.length, 2);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  const tables = (await db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()).results.map((row) => row.name);
+  for (const table of tables) {
+    const rows = (await db.prepare(`SELECT * FROM "${table}"`).all()).results;
+    assert.ok(!JSON.stringify(rows).includes('example.com'), `${table} keeps no address`);
+  }
+});
