@@ -274,7 +274,7 @@ if [ -n "$castled" ]; then
   nsenter -t "$castled" -m sh -c 'for d in /srv/castle/drives/*/Castle/.castle /var/lib/castle/vault/.castle; do [ -d "$d" ] && exit 0; done; exit 1' && ok "Castle sees a vault" || bad "Castle does not see its vault"
 fi
 if systemctl is-active --quiet auditd; then
-  n=$(auditctl -l 2>/dev/null | grep -c 'key=castle-')
+  n=$(auditctl -l 2>/dev/null | grep -c 'castle-')
   [ "$n" -ge 9 ] && ok "every change to BIGSHIP and Castle's setup is audited ($n rules)" || bad "the change watch has $n of Castle's 9 audit rules"
   [ "$(stat -c %G /var/log/audit/audit.log 2>/dev/null)" = castle ] && ok "Castle can read the audit log" || bad "Castle cannot read /var/log/audit/audit.log (log_group = castle)"
 else bad "auditd is not running: changes to BIGSHIP are not being recorded"; fi
