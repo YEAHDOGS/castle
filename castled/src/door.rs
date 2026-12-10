@@ -9,7 +9,7 @@
 //!
 //! It is a router of its own, built here, not a filter on the full one: every path lives under
 //! `/<castle>/` (anything outside is 404). It offers a member page, the few storage calls that
-//! page and the app make (list, stat, download, upload up to 100 MB, and new folder), the apps
+//! page and the app make (list, stat, download, upload of any size in pieces of up to 100 MB each (parts.rs), and new folder), the apps
 //! the box's admin put behind it (`door/apps.rs`), and nothing else. The box terminal and
 //! screen, updates, people admin, the computer's drives, the box token and every other section
 //! do not exist on it. Nobody has an admin's powers here, the Owner included.

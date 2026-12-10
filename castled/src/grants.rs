@@ -222,6 +222,10 @@ const CALLS: &[(&str, Need)] = &[
     ("/shares", Storage(Read)),
     ("/mkdir", Storage(Add)),
     ("/upload", Storage(Add)),
+    // An upload in pieces (parts.rs). Into a folder on this computer it also needs Master,
+    // as `/host/upload` does, which the start checks.
+    ("/upload/parts/start", Storage(Add)),
+    ("/upload/parts/{id}", Storage(Add)),
     ("/copy", Storage(Add)),
     ("/convert", Storage(Add)),
     ("/rename", Storage(Change)),
