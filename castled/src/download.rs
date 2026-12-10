@@ -110,7 +110,11 @@ impl Progress {
 
     fn end(&self, state: &'static str) {
         if let Ok(mut s) = self.seen.lock() {
-            s.state = state;
+            // A file of a known length is let go of as soon as its last byte went, before the
+            // body is asked for more: all of it went, so it is done.
+            let all_went = s.exact && s.size.is_some_and(|size| s.sent >= size);
+            s.state = if state == "stopped" && all_went { "done" } else { state };
+            let state = s.state;
             s.ended = now_ms();
             // A zip's size was a guess: once it is all sent, what was sent is its size.
             if state == "done" {
@@ -425,6 +429,14 @@ mod tests {
         let seen = progress.seen();
         assert_eq!((seen.state, seen.sent, seen.size, seen.exact), ("done", 10, Some(10), true));
         assert!(seen.ended >= seen.started && seen.started > 0);
+
+        // Let go of once every byte went (a body of a known length): done.
+        let whole = Arc::new(Progress::default());
+        whole.begin(0, Some(3), true);
+        let mut body = counted(Body::from("abc"), whole.clone()).into_data_stream();
+        assert_eq!(body.next().await.unwrap().unwrap().len(), 3);
+        drop(body);
+        assert_eq!(whole.seen().state, "done");
 
         // Dropped part way: the connection went.
         let cut = Arc::new(Progress::default());
