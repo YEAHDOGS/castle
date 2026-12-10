@@ -48,3 +48,34 @@ export async function endAccount(cloud = createCloud()) {
     return err?.kind === 'signed-out';
   }
 }
+
+// When a castle's door ends this device's time inside (unused too long, its day is over) while
+// the Castle account is still signed in here, the app goes back in by itself, once a minute at
+// most, instead of asking the person to sign in again.
+const REENTER_KEY = 'castle-reenter';
+const REENTER_AGAIN_MS = 60_000;
+
+/** Notes the castle to go back into after the page starts again. False if it just tried. */
+export function markReenter(castle) {
+  try {
+    const last = JSON.parse(sessionStorage.getItem(REENTER_KEY) || 'null');
+    if (last && Date.now() - Number(last.at) < REENTER_AGAIN_MS) return false;
+    if (!castle || !tokens.read()) return false;
+    sessionStorage.setItem(REENTER_KEY, JSON.stringify({ castle, at: Date.now(), pending: true }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The castle to go back into now, once ('' when none). */
+export function takeReenter() {
+  try {
+    const noted = JSON.parse(sessionStorage.getItem(REENTER_KEY) || 'null');
+    if (!noted?.pending) return '';
+    sessionStorage.setItem(REENTER_KEY, JSON.stringify({ ...noted, pending: false }));
+    return String(noted.castle || '');
+  } catch {
+    return '';
+  }
+}

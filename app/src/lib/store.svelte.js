@@ -5,7 +5,7 @@
 import { alerts } from './alerts.svelte.js';
 import { torrentNotices } from './torrents.svelte.js';
 import { startingAdapter, fixedDemoAdapter, connectBox, signInPerson, takeConnectLink, isDesktopApp, localBox, onTunnel, whenSignedOut, dropSession, upgradeKnownBoxes, doorAdapter } from './box.js';
-import { endAccount } from './account-store.js';
+import { endAccount, markReenter } from './account-store.js';
 import { ruleInPlace } from './grants.js';
 import { SvelteSet } from 'svelte/reactivity';
 import { uid } from './format.js';
@@ -39,6 +39,8 @@ export const SORT_LABELS = { name: 'NAME', size: 'SIZE', modified: 'MODIFIED' };
 // ---- per-session drive prefs (sort + density). sessionStorage only, no PII. ----
 const PREFS_KEY = 'castle-drive-prefs';
 const GENERIC_ERROR = 'Something went wrong';
+/** What the app's shell says when this build carries no box (the phone app): never shown. */
+const NO_BOX_INSIDE = 'has no box inside it';
 const NO_BUCKET = 'Connect a bucket first';
 const BUCKET_DELETE_ONE = 'Delete this from the bucket? It is gone for good, and its public link stops working.';
 const BUCKET_DISCONNECT = 'Disconnect this bucket? Its files stay where they are; the box forgets the keys.';
@@ -317,7 +319,10 @@ class DriveStore {
         this.toast('The tunnel is up. Enter the box token once to sign this computer in.');
         return false;
       }
-      this.toast(typeof err === 'string' ? err : err?.message || GENERIC_ERROR);
+      const said = typeof err === 'string' ? err : err?.message || GENERIC_ERROR;
+      // The phone app (and any build without the box in it) has no box of its own to start:
+      // that is how it is made, not a problem to tell anyone about.
+      if (!said.includes(NO_BOX_INSIDE)) this.toast(said);
       return false;
     } finally {
       stop?.();
@@ -482,8 +487,11 @@ class DriveStore {
     if (this.wiping) return;
     if (this.adapter.isBox) {
       dropSession(this.adapter.url);
-      if (this.adapter.door) this.stayAtWelcome();
-      else this.stayOut(this.adapter.url); // signed out from elsewhere stays signed out
+      if (this.adapter.door) {
+        this.stayAtWelcome();
+        // Still signed in to the Castle account: straight back in, with nothing to read.
+        if (markReenter(this.adapter.castle)) message = '';
+      } else this.stayOut(this.adapter.url); // signed out from elsewhere stays signed out
     }
     this.wipe(message);
   }
@@ -1575,12 +1583,14 @@ class DriveStore {
     return true;
   }
 
-  /** A short note at the bottom; `ms` keeps it longer (a calendar reminder stays 12 s). */
+  /**
+   * A short note at the bottom; `ms` keeps it longer (a calendar reminder stays 12 s). One at a
+   * time: a new note takes the place of the one showing, never stacks on it.
+   */
   toast(msg, ms = 2600) {
-    // A refused call toasts by itself and its caller often toasts the error again: once is enough.
-    if (msg === REFUSED && this.toasts.some((t) => t.msg === msg)) return;
+    if (this.toasts.some((t) => t.msg === msg)) return;
     const id = uid();
-    this.toasts = [...this.toasts, { id, msg }];
+    this.toasts = [{ id, msg }];
     setTimeout(() => {
       this.toasts = this.toasts.filter((t) => t.id !== id);
     }, ms);

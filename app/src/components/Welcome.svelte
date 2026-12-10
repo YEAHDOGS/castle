@@ -68,7 +68,7 @@
 <main class="welcome grid min-h-dvh place-items-center overflow-y-auto bg-void px-4 py-10 text-white" aria-label="Welcome to Castle">
   <div class="w-full max-w-sm" in:fade={{ duration: 180 }}>
     <div class="mb-8 flex flex-col items-center text-center">
-      <img src="/favicon.svg" alt="" class="mark mb-5 h-16 w-16" />
+      <img src="/favicon.svg" alt="" class="mb-5 h-24 w-24 rounded-2xl bg-black p-2" />
       <h1 class="text-[26px] font-bold tracking-tight">Welcome to Castle</h1>
       {#if s.phase === 'welcome'}
         <p class="mt-2 text-[14px] text-text-dim">Sign in to open your castle.</p>
@@ -186,9 +186,6 @@
 </main>
 
 <style>
-  .mark {
-    filter: invert(1);
-  }
   .provider {
     display: flex;
     height: 3rem;

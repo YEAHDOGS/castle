@@ -360,8 +360,9 @@
           </div>
           <p class="micro pb-1 text-right text-text-faint">RUNNING SINCE {since.toUpperCase()}</p>
           {#if lastOff}
+            <!-- Red only for a recent stop it did not choose (power, a freeze); a clean restart is just history. -->
             {@const recent = Date.now() - lastOff.to < RECENT_OFF_MS}
-            <p class="micro w-full border-t border-hairline pt-2 {recent ? 'text-down' : 'text-text-faint'}">
+            <p class="micro w-full border-t border-hairline pt-2 {recent && !lastOff.clean ? 'text-down' : 'text-text-faint'}">
               LAST DOWN {spanWords(lastOff.ms).toUpperCase()} · {offWhen(lastOff.from)} TO {offWhen(lastOff.to)} · {lastOff.clean ? 'SHUT DOWN CLEANLY' : 'LOST POWER OR FROZE'}
             </p>
           {/if}

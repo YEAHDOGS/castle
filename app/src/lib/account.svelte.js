@@ -3,7 +3,7 @@
 
 import { createCloud, enterDoor, ACCOUNT_URL, personPage } from './cloud.js';
 import { SignIn } from './signin.js';
-import { tokens } from './account-store.js';
+import { tokens, takeReenter } from './account-store.js';
 import { openOutside } from './outside.js';
 import { isDesktopApp, deviceName } from './box.js';
 import { store } from './store.svelte.js';
@@ -75,6 +75,8 @@ class Account {
   /** When the Welcome screen appears: a device already signed in goes to its castles. */
   resume() {
     if (!this.inApp || !this.signedIn || this.state.phase !== 'welcome') return;
+    const again = takeReenter();
+    if (again) return this.#signIn.enter(again);
     const auto = autoAllowed();
     if (auto) holdAuto();
     return this.#signIn.loadCastles({ auto });
