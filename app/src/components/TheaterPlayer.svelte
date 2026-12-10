@@ -7,7 +7,9 @@
      cannot send one), so the browser streams it straight from the box, seeking as it goes.
 
      On a touch screen: swipe left and right for the next and the previous, swipe down to
-     close. The top bar has the file's properties and full screen.
+     close. Photos sit on a strip that follows the finger and slides on, the ones either side
+     already loaded, so an album can be flicked through; the arrows and keys slide it too.
+     The top bar has the file's properties and full screen.
 
      Keys while a film plays (a controller in brackets): Space, Enter or K (A) play and pause;
      left and right (D-pad) jump 10 seconds back and on; up and down change the volume; M mutes;
@@ -16,12 +18,12 @@
 <script>
   import MediaProblem from './MediaProblem.svelte';
   import { X, SkipBack, SkipForward, ChevronLeft, ChevronRight, LoaderCircle, ExternalLink, Info, Maximize, Minimize } from '@lucide/svelte';
-  import { fade, scale } from 'svelte/transition';
+  import { fade } from 'svelte/transition';
   import { untrack } from 'svelte';
   import { store } from '../lib/store.svelte.js';
   import { prefs } from '../lib/prefs.svelte.js';
   import { episodeCode } from '../lib/theater.js';
-  import { modalIn, reducedMotion } from '../lib/motion.js';
+  import { reducedMotion } from '../lib/motion.js';
   import { PAD, setHints } from '../lib/input.svelte.js';
   import { music } from '../lib/music.svelte.js';
   import { openElsewhere, formatLine } from '../lib/handoff.js';
@@ -50,7 +52,6 @@
 
   // ---- properties: what is known about the file showing ----
   let infoOpen = $state(false);
-  let pixels = $state(''); // a photo's own size, read when it loads
   let isFull = $state(false);
   const facts = $derived.by(() => {
     if (!item) return [];
@@ -59,7 +60,7 @@
     if (item.mime) rows.push(['TYPE', item.mime]);
     if (item.size) rows.push(['SIZE', fmtSize(item.size)]);
     if (item.modified) rows.push(['CHANGED', fmtDate(item.modified)]);
-    if (mode === 'photo' && pixels) rows.push(['PICTURE', pixels]);
+    if (mode === 'photo' && sizes[item.id]) rows.push(['PICTURE', sizes[item.id]]);
     if (link?.seconds) rows.push(['LENGTH', clock(link.seconds)]);
     if (link?.height) rows.push(['PICTURE', `${link.height}p`]);
     if (link?.video) rows.push(['VIDEO FORMAT', link.video.toUpperCase()]);
@@ -80,14 +81,35 @@
     const { clientX: x, clientY: y } = e.touches[0];
     if (mode === 'video' && video && y > video.getBoundingClientRect().bottom - VIDEO_CONTROLS_PX) return;
     if (e.target?.closest?.('button, [data-no-swipe]')) return;
-    touch = { x, y };
+    if (sliding) landSlide(); // a flick during a slide: the strip lands at once and goes on
+    touch = { x, y, at: performance.now(), axis: '' };
+  }
+
+  // A photo follows the finger sideways; the first few pixels decide which way the drag is.
+  function touchMove(e) {
+    if (!touch || mode !== 'photo' || e.touches.length !== 1) return;
+    const dx = e.touches[0].clientX - touch.x;
+    const dy = e.touches[0].clientY - touch.y;
+    if (!touch.axis && Math.max(Math.abs(dx), Math.abs(dy)) > AXIS_PX) touch.axis = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
+    if (touch.axis !== 'x') return;
+    // Past the first or the last photo the strip gives, but only a little.
+    const end = (dx > 0 && at === 0) || (dx < 0 && at >= queue.length - 1);
+    drag = end ? dx / 3 : dx;
   }
 
   function touchEnd(e) {
     if (!touch) return;
     const { clientX, clientY } = e.changedTouches[0];
     const [dx, dy] = [clientX - touch.x, clientY - touch.y];
+    const { axis, at: began } = touch;
     touch = null;
+    if (mode === 'photo' && axis === 'x') {
+      // Far enough, or quick enough, goes on; anything less springs back.
+      const fast = Math.abs(dx) / Math.max(1, performance.now() - began) > FLICK_PX_PER_MS;
+      if (Math.abs(dx) > Math.min(SWIPE_PX, paneWidth * 0.2) || (fast && Math.abs(dx) > AXIS_PX * 2)) slide(dx < 0 ? 1 : -1);
+      else settle();
+      return;
+    }
     if (Math.max(Math.abs(dx), Math.abs(dy)) < SWIPE_PX) return;
     if (Math.abs(dx) > Math.abs(dy)) step(dx < 0 ? 1 : -1);
     else if (dy > 0) {
@@ -95,6 +117,104 @@
       else onclose();
     }
   }
+
+  // ---- photos: a strip of the one showing and the ones either side ----
+  const SLIDE_MS = 260;
+  const AXIS_PX = 8;
+  const FLICK_PX_PER_MS = 0.45;
+  let paneWidth = $state(0);
+  let drag = $state(0); // how far the strip is pulled, in pixels
+  let sliding = $state(false); // the strip is moving on its own (to the next, or back)
+  let slideTo = null; // where a slide that is under way lands
+  let slideTimer = 0;
+  // What each photo shows from, its size once drawn, and the ones that would not draw.
+  let photoSrc = $state({});
+  let sizes = $state({});
+  let unshown = $state({});
+  const retried = new Set();
+  const asking = new Map();
+  const slots = $derived(mode === 'photo' ? [-1, 0, 1].map((off) => ({ off, item: queue[at + off] })).filter((s) => s.item && s.item.kind === 'photo') : []);
+
+  /** A photo's link, asked once and shared by the strip and the properties. */
+  function askLink(it) {
+    let asked = asking.get(it.id);
+    if (!asked) {
+      asked = source.theaterPlay(it.id);
+      asking.set(it.id, asked);
+      asked.catch(() => asking.delete(it.id));
+    }
+    return asked;
+  }
+
+  function landSlide() {
+    clearTimeout(slideTimer);
+    sliding = false;
+    drag = 0;
+    if (slideTo !== null) at = slideTo;
+    slideTo = null;
+  }
+
+  /** The strip slides one photo on (1) or back (-1), and that one is showing. */
+  function slide(dir) {
+    if (sliding) landSlide();
+    const next = at + dir;
+    if (next < 0 || next >= queue.length) return settle();
+    if (reducedMotion() || !paneWidth) {
+      drag = 0;
+      at = next;
+      return;
+    }
+    sliding = true;
+    slideTo = next;
+    drag = -dir * paneWidth;
+    slideTimer = setTimeout(landSlide, SLIDE_MS);
+  }
+
+  /** Back to the photo showing, after a drag that was not far enough. */
+  function settle() {
+    if (!drag) return;
+    sliding = true;
+    slideTo = null;
+    drag = 0;
+    clearTimeout(slideTimer);
+    slideTimer = setTimeout(() => (sliding = false), SLIDE_MS);
+  }
+
+  // The photos either side are fetched before they are needed, so a flick never waits.
+  $effect(() => {
+    if (mode !== 'photo') return;
+    for (const off of [1, -1, 2]) {
+      const it = queue[at + off];
+      if (it?.kind !== 'photo' || photoSrc[it.id]) continue;
+      untrack(() =>
+        askLink(it)
+          .then((l) => {
+            if (!photoSrc[it.id]) photoSrc[it.id] = l.url;
+          })
+          .catch(() => {})
+      );
+    }
+  });
+
+  /**
+   * A photo that would not draw. An error from a picture that was since replaced is not this
+   * one's; the first real one asks again with a new link (a hiccup while flicking fast), and
+   * only a second says why it cannot be shown.
+   */
+  function photoFailed(it, src) {
+    if (photoSrc[it.id] !== src) return;
+    if (retried.has(it.id)) {
+      unshown[it.id] = true;
+      return;
+    }
+    retried.add(it.id);
+    asking.delete(it.id);
+    askLink(it)
+      .then((l) => (photoSrc[it.id] = l.url === src ? `${l.url}#again` : l.url))
+      .catch(() => (unshown[it.id] = true));
+  }
+
+  $effect(() => () => clearTimeout(slideTimer));
 
   // A song: the music player takes the songs of this list from here, and this closes.
   $effect(() => {
@@ -113,19 +233,19 @@
     if (!current || current.kind === 'track') return;
     link = null;
     broken = false;
-    pixels = '';
     fallback = null;
     loading = true;
     const from = source;
-    from
-      .theaterPlay(current.id)
+    (current.kind === 'photo' ? untrack(() => askLink(current)) : from.theaterPlay(current.id))
       .then((next) => {
+        if (current.kind === 'photo' && !untrack(() => photoSrc[current.id])) photoSrc[current.id] = next.url;
         if (item === current) link = next;
       })
       .catch(async (err) => {
         if (item !== current) return;
         if (current.kind === 'photo') {
           fallback = await from.theaterArt(current.id, 'thumb');
+          if (fallback) photoSrc[current.id] = fallback;
         } else {
           store.toast(err?.message || 'That could not be played');
           onclose();
@@ -141,6 +261,7 @@
   );
 
   function step(dir) {
+    if (mode === 'photo') return slide(dir);
     const next = at + dir;
     if (next >= 0 && next < queue.length) at = next;
   }
@@ -377,8 +498,38 @@
     </div>
     <!-- The picture fills what is left and always fits it whole (object-contain): a tall phone
          video is as high as the space, a wide one as wide, never cut off. -->
-    <div class="relative grid min-h-0 flex-1 place-items-center overflow-hidden" ontouchstart={touchStart} ontouchend={touchEnd} onclick={tapPicture} role="presentation">
-      {#if loading}
+    <div class="relative grid min-h-0 flex-1 place-items-center overflow-hidden {mode === 'photo' ? 'touch-pan-y' : ''}" ontouchstart={touchStart} ontouchmove={touchMove} ontouchend={touchEnd} onclick={tapPicture} role="presentation" bind:clientWidth={paneWidth}>
+      {#if mode === 'photo'}
+        <!-- the strip: the photo showing, and the ones either side waiting off the edges -->
+        {#each slots as s (s.item.id)}
+          <div class="absolute inset-0 grid place-items-center {sliding ? 'transition-transform ease-out' : ''}" style:transition-duration={sliding ? `${SLIDE_MS}ms` : null} style:transform={`translateX(calc(${s.off * 100}% + ${drag}px))`} aria-hidden={s.off !== 0}>
+            {#if unshown[s.item.id]}
+              {#if s.off === 0}<MediaProblem url={photoSrc[s.item.id]} name={s.item.name || s.item.title} />{/if}
+            {:else if photoSrc[s.item.id]}
+              {@const src = photoSrc[s.item.id]}
+              <img
+                {src}
+                alt={s.item.title}
+                decoding="async"
+                onload={(e) => (sizes[s.item.id] = `${e.currentTarget.naturalWidth} × ${e.currentTarget.naturalHeight}`)}
+                onerror={() => photoFailed(s.item, src)}
+                class="absolute inset-0 m-auto max-h-full max-w-full select-none object-contain"
+                draggable="false"
+              />
+            {:else if s.off === 0}
+              <LoaderCircle class="h-8 w-8 animate-spin text-text-faint" />
+            {/if}
+          </div>
+        {/each}
+        {#if queue.length > 1}
+          <button class="nav-arrow expo t-hover absolute left-3 top-1/2 z-10 -translate-y-1/2 border border-white/15 bg-black/60 p-3 text-white transition-opacity duration-300 hover:border-white/40 disabled:opacity-20 {shown ? '' : 'pointer-events-none !opacity-0'}" tabindex={shown ? 0 : -1} onclick={() => step(-1)} disabled={at === 0} aria-label="Previous photo">
+            <ChevronLeft class="h-6 w-6" />
+          </button>
+          <button data-autofocus class="nav-arrow expo t-hover absolute right-3 top-1/2 z-10 -translate-y-1/2 border border-white/15 bg-black/60 p-3 text-white transition-opacity duration-300 hover:border-white/40 disabled:opacity-20 {shown ? '' : 'pointer-events-none !opacity-0'}" tabindex={shown ? 0 : -1} onclick={() => step(1)} disabled={at >= queue.length - 1} aria-label="Next photo">
+            <ChevronRight class="h-6 w-6" />
+          </button>
+        {/if}
+      {:else if loading}
         <LoaderCircle class="h-8 w-8 animate-spin text-text-faint" />
       {:else if mode === 'video' && link}
         {#key link.url}
@@ -392,22 +543,6 @@
             {/each}
           </video>
         {/key}
-      {:else if mode === 'photo' && (link || fallback)}
-        {#key item.id}
-          {#if broken}
-            <MediaProblem url={link ? link.url : fallback} name={item.name || item.title} />
-          {:else}
-            <img in:scale={modalIn()} src={link ? link.url : fallback} alt={item.title} onload={(e) => (pixels = `${e.currentTarget.naturalWidth} × ${e.currentTarget.naturalHeight}`)} onerror={() => (broken = true)} class="absolute inset-0 m-auto max-h-full max-w-full object-contain" draggable="false" />
-          {/if}
-        {/key}
-        {#if queue.length > 1}
-          <button class="nav-arrow expo t-hover absolute left-3 top-1/2 -translate-y-1/2 border border-white/15 bg-black/60 p-3 text-white transition-opacity duration-300 hover:border-white/40 disabled:opacity-20 {shown ? '' : 'pointer-events-none !opacity-0'}" tabindex={shown ? 0 : -1} onclick={() => step(-1)} disabled={at === 0} aria-label="Previous photo">
-            <ChevronLeft class="h-6 w-6" />
-          </button>
-          <button data-autofocus class="nav-arrow expo t-hover absolute right-3 top-1/2 -translate-y-1/2 border border-white/15 bg-black/60 p-3 text-white transition-opacity duration-300 hover:border-white/40 disabled:opacity-20 {shown ? '' : 'pointer-events-none !opacity-0'}" tabindex={shown ? 0 : -1} onclick={() => step(1)} disabled={at >= queue.length - 1} aria-label="Next photo">
-            <ChevronRight class="h-6 w-6" />
-          </button>
-        {/if}
       {/if}
       {#if flash}
         <p class="micro pointer-events-none absolute left-1/2 top-6 -translate-x-1/2 bg-black/75 px-3 py-2 text-white" role="status">{flash}</p>
