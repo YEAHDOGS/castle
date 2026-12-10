@@ -642,7 +642,7 @@ class ${SERVICE} : Service() {
       .setOnlyAlertOnce(true)
       .setContentIntent(opener())
     // A progress bar shares the Downloads kind with the notices but never makes a sound.
-    if (Build.VERSION.SDK_INT >= 31) progressNote.setSilent(true)
+    silent(progressNote, "castle-progress")
     val note = progressNote.build()
     if (!ending) getSystemService(NotificationManager::class.java).notify(8800 + (hash.hashCode() and 0x3ff), note)
   }
@@ -723,6 +723,14 @@ class ${SERVICE} : Service() {
     return PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
   }
 
+  /**
+   * Keeps one notification from ringing though its kind rings: in a group whose alerts go only
+   * to a summary, and no summary is ever posted (Notification.Builder has no setSilent).
+   */
+  private fun silent(note: Notification.Builder, group: String) {
+    if (Build.VERSION.SDK_INT >= 26) note.setGroup(group).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
+  }
+
   @Suppress("DEPRECATION")
   private fun builder(channel: String): Notification.Builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, channel) else Notification.Builder(this)
 
@@ -737,7 +745,7 @@ class ${SERVICE} : Service() {
       .setContentIntent(opener())
       .addAction(Notification.Action.Builder(null, "Stop watching", stop).build())
     // It sits in Network, which rings for the box going away; this line itself never rings.
-    if (Build.VERSION.SDK_INT >= 31) note.setSilent(true)
+    silent(note, "castle-watching")
     return note.build()
   }
 
