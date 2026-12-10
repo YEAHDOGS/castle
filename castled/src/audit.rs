@@ -370,7 +370,12 @@ fn file_changes(events: &[&Event], name: &dyn Fn(u32) -> String) -> Vec<Change> 
             continue;
         }
         // A change through a file it already had open (fchmod, say) names no file.
+        let on_drives = matches!(e.key.as_str(), "castle-drives" | "castle-bigship");
         let place = match files.first() {
+            // A name the program gave relative to a folder it had opened (install into a folder,
+            // say) comes without that folder, and the working folder is not it. The drive watch
+            // matched, so it was on Castle's drives; the command line (person.ran) names the rest.
+            Some(f) if on_drives && !f.starts_with(DRIVES) => "in a folder it had open on Castle's drives".to_string(),
             Some(f) => format!("in {}", area(f)),
             None if !e.exe.is_empty() => "it had open".to_string(),
             None => continue,
@@ -554,6 +559,10 @@ type=PATH msg=audit(1796290477.910:908): item=0 name="/var/lib/lastlog/lastlog2.
 type=SYSCALL msg=audit(1796290477.920:909): arch=c000003e syscall=59 success=yes exit=0 auid=1000 uid=0 euid=0 comm="unix_chkpwd" exe="/usr/bin/unix_chkpwd" key="castle-person-ran"
 type=EXECVE msg=audit(1796290477.920:909): argc=3 a0="/usr/bin/unix_chkpwd" a1="sam" a2="nullok"
 type=SYSCALL msg=audit(1796290477.950:910): arch=c000003e syscall=91 success=yes exit=0 auid=1000 uid=0 euid=0 comm="install" exe="/usr/bin/install" key="castle-drives"
+type=SYSCALL msg=audit(1796290477.960:911): arch=c000003e syscall=257 success=yes exit=3 auid=1000 uid=0 euid=0 comm="install" exe="/usr/bin/install" key="castle-drives"
+type=CWD msg=audit(1796290477.960:911): cwd="/home/sam"
+type=PATH msg=audit(1796290477.960:911): item=0 name="b.apk" nametype=PARENT
+type=PATH msg=audit(1796290477.960:911): item=1 name="b.apk" nametype=CREATE
 "#;
 
     #[test]
@@ -569,6 +578,7 @@ type=SYSCALL msg=audit(1796290477.950:910): arch=c000003e syscall=91 success=yes
                 ("person.wrote", "sam made 1 item in /tmp, with scp (/usr/bin/scp): app.apk."),
                 ("files.by-castle", "a service running as castle-torrent made 1 item in /srv/castle/drives/data/Open/Torrents, with qbittorrent (/usr/bin/qbittorrent): a.mkv."),
                 ("files.changed", "root, signed in as sam, changed the permissions of 1 item it had open, with install (/usr/bin/install)."),
+                ("files.changed", "root, signed in as sam, made 1 item in a folder it had open on Castle's drives, with install (/usr/bin/install): b.apk."),
             ],
             "the sudo, both commands, the copy into the drive (an alert), the upload to /tmp, a change through an open file; /dev/null is not a file, Castle's helper is Castle, Castle writing its own log, sshd's lastlog and PAM's password check are left out"
         );
