@@ -59,6 +59,24 @@ const MAX_COMMANDS: usize = 80;
 const MAX_COMMAND_CHARS: usize = 400;
 /// What a person writes under these is not a file (a terminal, /dev/null, the kernel's knobs).
 const NOT_FILES: [&str; 3] = ["/dev/", "/proc/", "/sys/"];
+/// The programs of signing in, by their exact place (a copy elsewhere is not one of them): what
+/// they write outside Castle's drives is their own bookkeeping (lastlog, faillock, sudo's
+/// timestamps, the session's own service manager), and the sign-in itself is in the log already.
+/// Their writes to Castle's drives and setup are still written down.
+const SIGN_IN_HELPERS: [&str; 10] = [
+    "/usr/lib/ssh/sshd-session",
+    "/usr/lib/openssh/sshd-session",
+    "/usr/bin/sshd",
+    "/usr/sbin/sshd",
+    "/usr/bin/sudo",
+    "/usr/lib/systemd/systemd",
+    "/usr/bin/login",
+    "/usr/bin/su",
+    "/usr/bin/unix_chkpwd",
+    "/usr/sbin/unix_chkpwd",
+];
+/// PAM's password check, run by sudo and su each time: part of the sign-in, not a command.
+const PASSWORD_CHECKS: [&str; 2] = ["/usr/bin/unix_chkpwd", "/usr/sbin/unix_chkpwd"];
 
 /// Where the audit log was read up to.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
@@ -310,7 +328,8 @@ fn commands(events: &[&Event], name: &dyn Fn(u32) -> String) -> Vec<Change> {
 /// folder, in the order they began; and every program a person ran, word for word (commands).
 /// `name` turns a uid into an account name.
 pub fn changes(events: &[Event], name: &dyn Fn(u32) -> String) -> Vec<Change> {
-    let (ran, rest): (Vec<&Event>, Vec<&Event>) = events.iter().partition(|e| e.key == "castle-person-ran");
+    let (mut ran, rest): (Vec<&Event>, Vec<&Event>) = events.iter().partition(|e| e.key == "castle-person-ran");
+    ran.retain(|e| !PASSWORD_CHECKS.contains(&e.exe.as_str()));
     let mut out = file_changes(&rest, name);
     out.extend(commands(&ran, name));
     out.sort_by_key(|c| c.at);
@@ -347,7 +366,15 @@ fn file_changes(events: &[&Event], name: &dyn Fn(u32) -> String) -> Vec<Change> 
         if e.key == "castle-audit" && e.syscall == 59 && e.comm == "auditctl" && !e.success {
             continue;
         }
-        let Some(first) = files.first().cloned().or_else(|| (!e.exe.is_empty()).then(|| e.exe.clone())) else { continue };
+        if e.key == "castle-person-wrote" && SIGN_IN_HELPERS.contains(&e.exe.as_str()) {
+            continue;
+        }
+        // A change through a file it already had open (fchmod, say) names no file.
+        let place = match files.first() {
+            Some(f) => format!("in {}", area(f)),
+            None if !e.exe.is_empty() => "it had open".to_string(),
+            None => continue,
+        };
         let castle_did_it = by_castle(e, name);
         // Castle writing its own bookkeeping (the global log among it): writing that down would
         // be another write to write down, without end. The box's rules leave it out already;
@@ -358,13 +385,12 @@ fn file_changes(events: &[&Event], name: &dyn Fn(u32) -> String) -> Vec<Change> 
         let action = action_for(&e.key, castle_did_it);
         let what = verb(e.syscall, created);
         let program = if e.comm.is_empty() { e.exe.clone() } else if e.exe.is_empty() { e.comm.clone() } else { format!("{} ({})", e.comm, e.exe) };
-        let place = area(&first);
         let head = if e.success {
             format!("{} {what}", who(e.uid, e.auid, name))
         } else {
             format!("{} tried, and was refused: {what}", who(e.uid, e.auid, name))
         };
-        let head = format!("{head} {{n}} in {place}, with {program}");
+        let head = format!("{head} {{n}} {place}, with {program}");
         let group_key = format!("{action}|{head}");
         let at = e.at;
         match groups.iter_mut().find(|(k, _)| *k == group_key) {
@@ -523,6 +549,11 @@ type=SYSCALL msg=audit(1796290477.800:906): arch=c000003e syscall=257 success=ye
 type=PATH msg=audit(1796290477.800:906): item=1 name="/srv/castle/drives/data/Castle/.castle/security/global.log" nametype=NORMAL
 type=SYSCALL msg=audit(1796290477.900:907): arch=c000003e syscall=59 success=yes exit=0 auid=1000 uid=0 euid=0 comm="install" exe="/usr/bin/install" key="castle-person-ran"
 type=EXECVE msg=audit(1796290477.900:907): argc=4 a0="install" a1="-m" a2="644" a3="/tmp/app.apk"
+type=SYSCALL msg=audit(1796290477.910:908): arch=c000003e syscall=257 success=yes exit=3 auid=1000 uid=0 euid=0 comm="sshd-session" exe="/usr/lib/ssh/sshd-session" key="castle-person-wrote"
+type=PATH msg=audit(1796290477.910:908): item=0 name="/var/lib/lastlog/lastlog2.db" nametype=NORMAL
+type=SYSCALL msg=audit(1796290477.920:909): arch=c000003e syscall=59 success=yes exit=0 auid=1000 uid=0 euid=0 comm="unix_chkpwd" exe="/usr/bin/unix_chkpwd" key="castle-person-ran"
+type=EXECVE msg=audit(1796290477.920:909): argc=3 a0="/usr/bin/unix_chkpwd" a1="sam" a2="nullok"
+type=SYSCALL msg=audit(1796290477.950:910): arch=c000003e syscall=91 success=yes exit=0 auid=1000 uid=0 euid=0 comm="install" exe="/usr/bin/install" key="castle-drives"
 "#;
 
     #[test]
@@ -537,8 +568,9 @@ type=EXECVE msg=audit(1796290477.900:907): argc=4 a0="install" a1="-m" a2="644" 
                 ("files.changed", "root, signed in as sam, made 1 item in /srv/castle/drives/data/People/owner/Downloads, with install (/usr/bin/install): app.apk."),
                 ("person.wrote", "sam made 1 item in /tmp, with scp (/usr/bin/scp): app.apk."),
                 ("files.by-castle", "a service running as castle-torrent made 1 item in /srv/castle/drives/data/Open/Torrents, with qbittorrent (/usr/bin/qbittorrent): a.mkv."),
+                ("files.changed", "root, signed in as sam, changed the permissions of 1 item it had open, with install (/usr/bin/install)."),
             ],
-            "the sudo, both commands, the copy into the drive (an alert), the upload to /tmp; /dev/null is not a file, Castle's helper is Castle, and Castle writing its own log is left out"
+            "the sudo, both commands, the copy into the drive (an alert), the upload to /tmp, a change through an open file; /dev/null is not a file, Castle's helper is Castle, Castle writing its own log, sshd's lastlog and PAM's password check are left out"
         );
         assert_eq!(crate::global::level("files.changed"), "alert");
         assert_eq!(crate::global::level("person.ran"), "notice");

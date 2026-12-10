@@ -5,6 +5,10 @@
 ## what each record is about. What anything but Castle changes on its drives is an alert.
 ## The first rule an event matches gives it its key, so the narrow rules come first.
 
+## Start from nothing, so loading the file again replaces what is loaded instead of adding to it
+## (augenrules --load otherwise stops at the first rule that is already there).
+-D
+
 ## Room for bursts (a deploy, a package update) so no record is dropped.
 -b 8192
 --backlog_wait_time 60000
