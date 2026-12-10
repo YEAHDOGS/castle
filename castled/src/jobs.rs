@@ -373,10 +373,10 @@ impl Jobs {
         self.copy_with(items, target, owner, None, None, Some(then), Some(made))
     }
 
-    /// Whether a copy is running, anyone's.
-    pub fn any_copying(&self) -> bool {
+    /// Whether a job is running, anyone's (a copy, a conversion).
+    pub fn any_running(&self) -> bool {
         let list = self.list.lock().unwrap_or_else(|e| e.into_inner());
-        list.iter().any(|job| job.view.lock().is_ok_and(|v| v.what == "copy" && v.state == RUNNING))
+        list.iter().any(|job| job.view.lock().is_ok_and(|v| v.state == RUNNING))
     }
 
     #[allow(clippy::too_many_arguments)]

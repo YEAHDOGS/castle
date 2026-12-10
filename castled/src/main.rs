@@ -4114,7 +4114,8 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
             std::fs::create_dir_all(&new).map_err(|e| ApiError::conflict(&format!("that folder could not be made: {e}")))?;
             st.files.set_root(new.clone(), None).map_err(|why| ApiError::conflict(&why))?;
             sync_host_roots(&st);
-            homes_changed(&st);
+            // Already off the request (this runs in spawn_blocking).
+            refresh_homes(&st, true);
             if let Err(why) = st.files.ensure_all(&people) {
                 // Not kept: a root without everyone's folders would answer with errors.
                 let _ = st.files.clear_root();
@@ -4145,8 +4146,8 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
             Err(e) => return Err(ApiError::conflict(&format!("the old place could not be read all through: {e}"))),
         }
         // A copy someone started could still be writing into the old root.
-        if st.jobs.any_copying() {
-            return Err(ApiError::conflict("a copy is still running: move everyone's files once it is done"));
+        if st.jobs.any_running() {
+            return Err(ApiError::conflict("a copy or a conversion is still running: move everyone's files once it is done"));
         }
         // So could a download that is not done yet, now or once it is resumed.
         if st.downloader.unsettled_into(&old) {
@@ -4202,12 +4203,23 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
             // The Owner's system marks inside the old root hold in the new one before anyone
             // can use it there: a mark that could not be carried keeps the old root in use.
             st.rules.carry_marks(&from, &to).map_err(|e| format!("the system marks could not be carried, so nothing was switched: {}", e.1))?;
+            // A download or an upload in pieces that began before the move still writes into
+            // the old root (it took its folder when it started): what it lands would be lost.
+            if st.downloader.unsettled_into(&from) {
+                return Err("a download into everyone's files is still running: nothing was switched. Try again when it is done.".into());
+            }
+            st.parts.sweep(parts::IDLE);
+            if st.parts.any_open() {
+                return Err("an upload is still under way: nothing was switched. Try again when it is done.".into());
+            }
             st.files.set_root(to.clone(), Some(from.clone()))?;
-            sync_host_roots(&st);
-            // Everyone's /home links (Shared, Downloads) lead to the new place from now on.
-            homes_changed(&st);
             // Switched: from here on the new copy is the one in use, and is never taken away.
             guard.done = true;
+            sync_host_roots(&st);
+            // Everyone's /home links (Shared, Downloads) lead to the new place from now on.
+            // Called here, not through homes_changed: a job runs on a plain thread, outside
+            // the async runtime.
+            refresh_homes(&st, true);
             let mut left = Vec::new();
             // Stars on My Drive's items keep their ids (they are the root's own); stars on the
             // same folders through This computer follow them to the new place.
@@ -5235,8 +5247,11 @@ fn changes_files(path: &str, need: Option<grants::Need>, method: &Method) -> boo
     if method == Method::GET || path == "/jobs/stop" {
         return false;
     }
-    matches!(need, Some(grants::Need::Storage(mode)) if mode != grants::Mode::Read) || HOST_WRITES.contains(&path)
+    matches!(need, Some(grants::Need::Storage(mode)) if mode != grants::Mode::Read) || HOST_WRITES.contains(&path) || DOWNLOAD_WRITES.contains(&path)
 }
+
+/// Downloads that start (or carry on) writing into a folder.
+const DOWNLOAD_WRITES: [&str; 2] = ["/downloads/start", "/downloads/act"];
 
 fn is_master_call(path: &str) -> bool {
     MASTER_CALLS.contains(&path) || path == "/bucket" || path.starts_with("/bucket/")
@@ -6324,12 +6339,13 @@ pub(crate) async fn run_checked(st: Shared, caller: Caller, mut who: Who, path: 
     }
     // While everyone's files are copied to a new storage root, nothing in them changes: a
     // change made in the old root after it was copied would be lost at the switch.
+    // Counted before the check: a move that begins between the two still waits for it.
+    // Held until the answer is made (an upload's whole body included).
     let changing = changes_files(&path, need, req.method());
+    let _changing = changing.then(Changing::start);
     if changing && st.files.is_moving() {
         return ApiError::conflict("everyone's files are being moved to their new place: changes wait until the move is done").into_response();
     }
-    // Held until the answer is made (an upload's whole body included).
-    let _changing = changing.then(Changing::start);
     let by = if who.person == people::OWNER { String::new() } else { format!(" by={}", who.person) };
     let admin = who.admin;
     req.extensions_mut().insert(caller);
