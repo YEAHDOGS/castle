@@ -1,5 +1,6 @@
 <!-- TheaterSection: films, shows, music, photos and home videos from folders on the box.
-     The rail has Recently added, one row per kind of library, and Libraries (the folders,
+     The rail has Recently added (one row per kind of library, each shut until tapped open),
+     and Libraries (the folders,
      who each is for, and adding one). Films are posters; episodes gather into their show and
      songs into their album; photos and videos are pictures. A card opens its details:
      summary, cast, genres and poster from open sources, what the file is, tags, and Play.
@@ -11,7 +12,7 @@
      page, a film its details) and A on Play plays it, B goes back a step, LB and RB change
      library. On a show's page LB and RB change season; in a card they move through the titles. -->
 <script>
-  import { Clapperboard, Search, Play, X, RefreshCw, FolderPlus, Library, Tag, Shield, Languages, ExternalLink, ChevronLeft, ChevronRight, ChevronUp, Folder, Trash2, LoaderCircle, PenLine, History, Info, Download, MicVocal, FolderOpen } from '@lucide/svelte';
+  import { Clapperboard, Search, Play, X, RefreshCw, FolderPlus, Library, Tag, Shield, Languages, ExternalLink, ChevronLeft, ChevronRight, ChevronUp, ChevronDown, Folder, Trash2, LoaderCircle, PenLine, History, Info, Download, MicVocal, FolderOpen } from '@lucide/svelte';
   import { untrack } from 'svelte';
   import { scale, fade, fly } from 'svelte/transition';
   import { ask } from '../../lib/ask.svelte.js';
@@ -155,6 +156,12 @@
   let fresh = $state(0); // goes up after every load, so the lists are asked for again
   let latest = $state.raw([]); // the newest of each kind, no search
   const recentRows = $derived(latest);
+  // Recently added: each kind is a row that starts shut and opens with a tap. Which are open
+  // is kept on this device, so the page comes back as it was left.
+  const openRows = $derived(prefs.get('theater.recentOpen') || []);
+  function toggleRow(id) {
+    prefs.set('theater.recentOpen', openRows.includes(id) ? openRows.filter((r) => r !== id) : [...openRows, id]);
+  }
   // A search from Recently added looks through all of Theater; from Music, through music
   // (artists, songs, albums). Any other kind narrows its own grid instead.
   const searchMode = $derived(!!query.trim() && (view === RECENT || view === 'music'));
@@ -932,18 +939,31 @@
     </div>
   {:else if view === RECENT}
     <!-- ---------------- recently added ---------------- -->
-    <div class="space-y-8 px-4 py-5 md:px-6">
+    <div class="space-y-3 px-4 py-5 md:px-6">
       {#each recentRows as row (row.kind.id)}
-        <section aria-labelledby={`recent-${row.kind.id}`}>
-          <div class="mb-3 flex items-baseline justify-between">
-            <h2 id={`recent-${row.kind.id}`} class="micro text-chiral">NEW IN {row.kind.label.toUpperCase()}</h2>
-            <button class="micro expo t-hover text-text-faint hover:text-white" onclick={() => pickRail(row.kind.id)}>SEE ALL</button>
+        {@const open = openRows.includes(row.kind.id)}
+        {@const KindIcon = row.kind.icon}
+        <section aria-labelledby={`recent-${row.kind.id}`} class="border border-hairline">
+          <div class="flex items-stretch">
+            <button
+              class="expo t-hover flex min-w-0 flex-1 items-center gap-3 px-4 py-3.5 text-left hover:bg-white/[0.04]"
+              onclick={() => toggleRow(row.kind.id)}
+              aria-expanded={open}
+              aria-controls={`recent-row-${row.kind.id}`}
+            >
+              <KindIcon class="h-4 w-4 shrink-0 {open ? 'text-chiral' : 'text-text-dim'}" />
+              <h2 id={`recent-${row.kind.id}`} class="micro min-w-0 flex-1 truncate {open ? 'text-chiral' : 'text-white'}">{row.kind.label.toUpperCase()} <span class="text-text-faint">{row.total}</span></h2>
+              <ChevronDown class="h-4 w-4 shrink-0 text-text-dim transition-transform {open ? 'rotate-180' : ''}" />
+            </button>
+            <button class="micro expo t-hover border-l border-hairline px-4 text-text-faint hover:text-white" onclick={() => pickRail(row.kind.id)}>SEE ALL</button>
           </div>
-          <ul class="grid gap-3 {SHAPES[row.kind.shape].grid}">
-            {#each row.cards.slice(0, row.kind.shape === 'wide' ? 6 : 7) as c, i (c.key)}
-              {@render card(c, i, row.kind.shape)}
-            {/each}
-          </ul>
+          {#if open}
+            <ul id={`recent-row-${row.kind.id}`} class="grid gap-3 border-t border-hairline p-3 {SHAPES[row.kind.shape].grid}" transition:fade={{ duration: reducedMotion() ? 0 : 140 }}>
+              {#each row.cards.slice(0, row.kind.shape === 'wide' ? 6 : 7) as c, i (c.key)}
+                {@render card(c, i, row.kind.shape)}
+              {/each}
+            </ul>
+          {/if}
         </section>
       {:else}
         <Notice icon={Search} title={query ? 'NOTHING MATCHES' : 'NOTHING HERE YET'}>{query ? 'Try fewer words.' : overview.scanning ? 'The box is scanning your libraries.' : 'Scan the libraries, or add a folder.'}</Notice>
