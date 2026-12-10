@@ -254,9 +254,13 @@ for m in data bigship; do
   if mountpoint -q "$d"; then
     opts=$(findmnt -n -o OPTIONS "$d")
     if [ "$m" = bigship ]; then
-      dev=$(findmnt -n -o SOURCE "$d")
-      case ",$opts," in *,ro,*) ok "BIGSHIP is mounted read-only";; *) bad "BIGSHIP is mounted WRITABLE";; esac
-      [ "$(blockdev --getro "$dev" 2>/dev/null)" = 1 ] && ok "BIGSHIP is write-protected in the kernel too" || bad "BIGSHIP is not write-protected in the kernel (blockdev --getro $dev)"
+      # Since 2026-12-10 BIGSHIP is writable; Castle's folder types keep what is on it sealed.
+      # Every folder at its top must have a type, or Castle would treat it as open.
+      case ",$opts," in *,rw,*) ok "BIGSHIP is mounted";; *) bad "BIGSHIP is mounted read-only (it had an error?)";; esac
+      types=/etc/castle/folders.json
+      untyped=""
+      for sub in "$d"/*/; do sub=${sub%/}; grep -qF "\"$sub\"" "$types" 2>/dev/null || untyped="$untyped ${sub##*/}"; done
+      [ -z "$untyped" ] && ok "every folder at BIGSHIP's top has a type" || bad "BIGSHIP folders with no type (open to changes):$untyped"
     else
       case ",$opts," in *,rw,*) ok "the data drive is mounted";; *) bad "the data drive is mounted read-only (it had an error?)";; esac
     fi
@@ -269,6 +273,11 @@ if [ -n "$castled" ]; then
   fact vault.choice "$(printf %s "$held" | tr -d '\n' | head -c 120)"
   nsenter -t "$castled" -m sh -c 'for d in /srv/castle/drives/*/Castle/.castle /var/lib/castle/vault/.castle; do [ -d "$d" ] && exit 0; done; exit 1' && ok "Castle sees a vault" || bad "Castle does not see its vault"
 fi
+if systemctl is-active --quiet auditd; then
+  n=$(auditctl -l 2>/dev/null | grep -c 'key=castle-')
+  [ "$n" -ge 9 ] && ok "every change to BIGSHIP and Castle's setup is audited ($n rules)" || bad "the change watch has $n of Castle's 9 audit rules"
+  [ "$(stat -c %G /var/log/audit/audit.log 2>/dev/null)" = castle ] && ok "Castle can read the audit log" || bad "Castle cannot read /var/log/audit/audit.log (log_group = castle)"
+else bad "auditd is not running: changes to BIGSHIP are not being recorded"; fi
 failed=$(systemctl list-units --state=failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
 [ -z "$failed" ] && ok "no unit has failed" || bad "failed units: $failed"
 

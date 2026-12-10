@@ -14,7 +14,9 @@
 //! - the wired network going and coming back, from castle-link-watch;
 //! - the 06:20 update window's results, from castle-update;
 //! - sign-ins to the box itself: SSH, sudo, su and the console (the same lines Security >
-//!   Access log shows).
+//!   Access log shows);
+//! - every change to BIGSHIP and to Castle's own setup, by anyone, root included, from the
+//!   kernel's audit records (audit.rs). What anything but Castle changes is an alert.
 //!
 //! How it is kept. One append-only file in the box's private security folder where every
 //! entry carries the hash of the one before it (security.rs), so an entry changed or removed
@@ -83,6 +85,8 @@ pub fn group(action: &str) -> &str {
 pub fn level(action: &str) -> &'static str {
     match action {
         "box.power-lost" | "box.shutdown" | "castle.stopping" | "network.lost" => "alert",
+        "files.changed" | "box.config-changed" | "box.audit-changed" => "alert",
+        "box.castle-changed" | "box.drive-mount" => "notice",
         "box.started" | "castle.started" | "network.back" => "notice",
         "download.finished" | "door.join-request" => "notice",
         "update.failed" | "update.rolled-back" | "network.reconnect" | "network.bounce" | "network.tailscale" | "download.failed" => "warn",
@@ -144,6 +148,9 @@ struct Seen {
 struct State {
     /// Where the journal was read up to.
     cursor: Option<String>,
+    /// Where the kernel's audit log was read up to.
+    #[serde(default)]
+    audit: crate::audit::Place,
     /// The boots already in the log, by the journal's boot id.
     boots: BTreeMap<String, Seen>,
 }
@@ -255,6 +262,25 @@ impl Global {
         self.look_at_journal(&mut state, cutoff);
         let after = (state.cursor.clone(), state.boots.len(), state.boots.values().filter(|s| s.ended).count());
         if before != after {
+            self.save(&state);
+        }
+    }
+
+    /// Reads what is new in the kernel's audit log into the log (audit.rs). Blocking.
+    pub fn look_at_audit(&self) {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else { return };
+        let before = state.audit.clone();
+        let text = crate::audit::read_new(&mut state.audit, now_ms());
+        if !text.is_empty() {
+            let names = crate::audit::account_names();
+            for change in crate::audit::changes(&crate::audit::parse(&text), &names) {
+                self.record_at(change.at, change.action, &change.detail);
+            }
+        }
+        if state.audit != before {
             self.save(&state);
         }
     }

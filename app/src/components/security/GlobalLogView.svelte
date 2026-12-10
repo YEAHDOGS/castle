@@ -6,7 +6,7 @@
 <script>
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
-  import { RefreshCw, Link2, Power, PlugZap, Wifi, WifiOff, LogIn, Package, Castle as CastleIcon, BellRing, BellOff } from '@lucide/svelte';
+  import { RefreshCw, Link2, Power, PlugZap, Wifi, WifiOff, LogIn, Package, Castle as CastleIcon, BellRing, BellOff, FilePen } from '@lucide/svelte';
   import { store } from '../../lib/store.svelte.js';
   import { alerts } from '../../lib/alerts.svelte.js';
   import { viewIn } from '../../lib/motion.js';
@@ -18,6 +18,7 @@
   const MONTH_MS = 30 * 86_400_000;
   const GROUPS = [
     { id: '', label: 'Everything' },
+    { id: 'files', label: 'File changes' },
     { id: 'box', label: 'Box' },
     { id: 'castle', label: 'Castle' },
     { id: 'network', label: 'Network' },
@@ -45,8 +46,14 @@
     'signin.su': 'su',
     'signin.console': 'Console sign-in',
     'signin.desktop': 'Desktop sign-in',
+    'files.changed': 'BIGSHIP changed',
+    'files.by-castle': 'BIGSHIP changed through Castle',
+    'box.config-changed': "Castle's setup changed",
+    'box.castle-changed': 'Castle program changed',
+    'box.audit-changed': 'Change watch changed',
+    'box.drive-mount': 'Drive mounted or unmounted',
   };
-  const ICONS = { box: Power, castle: CastleIcon, update: Package, signin: LogIn };
+  const ICONS = { files: FilePen, box: Power, castle: CastleIcon, update: Package, signin: LogIn };
   const TONES = { alert: 'text-red-400', notice: 'text-live', warn: 'text-chiral', info: 'text-text-dim' };
   const DOTS = { alert: 'bg-red-400', notice: 'bg-[var(--color-live)]', warn: 'bg-[var(--color-chiral)]', info: 'bg-white/30' };
 

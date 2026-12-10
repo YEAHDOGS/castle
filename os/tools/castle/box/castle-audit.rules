@@ -1,0 +1,14 @@
+## Castle: who changes what on the drives and in Castle's own setup, whoever does it.
+## Goes in /etc/audit/rules.d/castle.rules (then: augenrules --load; systemctl enable --now auditd).
+## /etc/audit/auditd.conf: log_group = castle (castled reads the log), num_logs = 20.
+## castled reads the records into Security > Global log (castled/src/audit.rs); the keys say
+## what each record is about. What anything but Castle changes is an alert.
+-a always,exit -F dir=/srv/castle/drives/bigship -F perm=wa -k castle-bigship
+-w /etc/castle -p wa -k castle-config
+-w /etc/fstab -p wa -k castle-config
+-w /etc/udev/rules.d -p wa -k castle-config
+-w /etc/systemd/system -p wa -k castle-config
+-w /opt/castle -p wa -k castle-binaries
+-w /etc/audit -p wa -k castle-audit
+-w /usr/bin/auditctl -p x -k castle-audit
+-a always,exit -F arch=b64 -S mount,umount2 -k castle-mount

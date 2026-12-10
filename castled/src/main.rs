@@ -16,6 +16,7 @@
 //!     never leaves half a file where a whole one is expected.
 
 mod access;
+mod audit;
 mod addons;
 mod activity;
 mod ai;
@@ -6599,6 +6600,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             every.tick().await;
             let state = looker.clone();
             let _ = tokio::task::spawn_blocking(move || state.global.look()).await;
+        }
+    });
+    // The kernel's audit records (who changed BIGSHIP or Castle's setup) are read more often,
+    // so an alert reaches the apps within seconds.
+    let auditor = state.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(audit::LOOK_EVERY);
+        loop {
+            every.tick().await;
+            let state = auditor.clone();
+            let _ = tokio::task::spawn_blocking(move || state.global.look_at_audit()).await;
         }
     });
     // An Owner with no password can only come in with the box token, which lives on this box.
