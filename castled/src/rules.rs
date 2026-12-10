@@ -195,17 +195,9 @@ impl Rules {
         Ok(carried.len())
     }
 
-    /// A folder at or inside `path` that the box's own folder types give a type other than
-    /// open. Castle cannot carry such a type anywhere (the file is the administrator's), so
-    /// what it covers is not moved by Castle.
-    pub fn typed_by_the_box_within(&self, path: &Path) -> Option<PathBuf> {
-        let path = crate::plain_path(path);
-        let loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
-        loaded.table.folders.iter().find(|(folder, kind)| *kind != Kind::Open && is_within(folder, &path)).map(|(folder, _)| folder.clone())
-    }
-
-    /// The type of the folder at `path`: what may be done inside it.
-    pub fn kind_of(&self, path: &Path) -> Kind {
+    /// The table, read again from the box's file when it changed (looked at every few
+    /// seconds at most).
+    fn fresh(&self) -> std::sync::MutexGuard<'_, Loaded> {
         let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
         if self.file.is_some() && loaded.looked.elapsed() > LOOK_AGAIN {
             loaded.looked = Instant::now();
@@ -216,6 +208,21 @@ impl Rules {
                 loaded.stamp = stamp;
             }
         }
+        loaded
+    }
+
+    /// A folder at or inside `path` that the box's own folder types give a type other than
+    /// open. Castle cannot carry such a type anywhere (the file is the administrator's), so
+    /// what it covers is not moved by Castle.
+    pub fn typed_by_the_box_within(&self, path: &Path) -> Option<PathBuf> {
+        let path = crate::plain_path(path);
+        let loaded = self.fresh();
+        loaded.table.folders.iter().find(|(folder, kind)| *kind != Kind::Open && is_within(folder, &path)).map(|(folder, _)| folder.clone())
+    }
+
+    /// The type of the folder at `path`: what may be done inside it.
+    pub fn kind_of(&self, path: &Path) -> Kind {
+        let loaded = self.fresh();
         let written = lookup(&loaded.table, path);
         let real = crate::host::Host::real(path);
         let kind = if real == path { written } else { written.min(lookup(&loaded.table, &real)) };

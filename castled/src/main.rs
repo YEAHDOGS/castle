@@ -509,7 +509,16 @@ fn base_of(st: &AppState, id: &str) -> PathBuf {
 
 /// `resolve` against wherever `id` lives (see storage.rs).
 fn resolve_id(st: &AppState, id: &str) -> ApiResult<PathBuf> {
+    if root_of(st, id).is_some() {
+        root_ready(st)?;
+    }
     resolve(&base_of(st, id), id)
+}
+
+/// Refuses while the storage root's drive is not there (storage.rs `ready`): nothing is
+/// shown from, or made on, the empty folder it is mounted on.
+fn root_ready(st: &AppState) -> ApiResult<()> {
+    if st.files.is_ready() { Ok(()) } else { Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "the drive everyone's files are on is not there now: plug it in (or mount it) and try again".into())) }
 }
 
 /// Whether nothing new may be made in `parent`, or moved into it: My Drive's top, `user/`
@@ -539,6 +548,7 @@ fn stays_put(st: &AppState, id: &str) -> bool {
 /// folder, each with where it really is. Nothing else of the vault shows there; a person's
 /// Private space (`People/<id>`) is opened from its own place in the app.
 fn root_tiles(st: &AppState, who: &Who, root: &Path, every: bool) -> ApiResult<Vec<Node>> {
+    root_ready(st)?;
     let mut out = Vec::new();
     let tile = |id: String, name: &str, kind: &'static str, out: &mut Vec<Node>| -> ApiResult<()> {
         if !may_see(who, &id) {
@@ -1432,7 +1442,7 @@ async fn convert_start(State(st): State<Shared>, Extension(who): Extension<Who>,
             Some(dir) => dir,
             None => {
                 // With Master on copies go to the vault's Converted folder, otherwise to the person's own.
-                let dir = match (&who.folder, st2.files.root()) {
+                let dir = match (&who.folder, st2.files.root().filter(|_| st2.files.is_ready())) {
                     (Some(folder), Some(root)) => root.join(storage::USER_DIR).join(folder).join("Videos").join(CONVERTED_FOLDER),
                     _ if who.master => st2.root.join(CONVERTED_FOLDER),
                     _ => st2.root.join(PEOPLE_DIR).join(&who.person).join(CONVERTED_FOLDER),
@@ -4058,14 +4068,16 @@ struct RootBody {
 /// next move.
 struct MoveGuard {
     st: Shared,
-    made: Vec<PathBuf>,
+    /// What the copy made in the new root, each item once it was whole (jobs.rs): never
+    /// anything that was there before.
+    made: jobs::Made,
     done: bool,
 }
 
 impl Drop for MoveGuard {
     fn drop(&mut self) {
         if !self.done {
-            for path in &self.made {
+            for path in self.made.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 let _ = storage::remove_any(path);
             }
         }
@@ -4095,7 +4107,11 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
         let Some(old) = st.files.root() else {
             std::fs::create_dir_all(&new).map_err(|e| ApiError::conflict(&format!("that folder could not be made: {e}")))?;
             st.files.set_root(new.clone(), None).map_err(|why| ApiError::conflict(&why))?;
-            st.files.ensure_all(&people).map_err(|why| ApiError::conflict(&why))?;
+            if let Err(why) = st.files.ensure_all(&people) {
+                // Not kept: a root without everyone's folders would answer with errors.
+                let _ = st.files.clear_root();
+                return Err(ApiError::conflict(&why));
+            }
             let moved = st.grants.move_to_shared().unwrap_or(0);
             st.global.note("storage.root-set", &format!("Everyone's files now live in {} ({moved} people's folder grants now name its shared folder).", disk_text(&new)));
             return Ok(serde_json::json!({ "root": storage_root_view(&st, &who) }));
@@ -4113,6 +4129,16 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
         if let Some(typed) = st.rules.typed_by_the_box_within(&old) {
             return Err(ApiError::conflict(&format!("the box's folder types give {} a type of its own, which cannot be moved from Castle: change it at the box first", disk_text(&typed))));
         }
+        // A copy leaves links out: a root that holds one is not moved, or the link is lost.
+        match storage::contents(&old) {
+            Ok(found) if found.links > 0 => return Err(ApiError::conflict(&format!("{} holds links, which a move cannot carry: take them out first", disk_text(&old)))),
+            Ok(_) => {}
+            Err(e) => return Err(ApiError::conflict(&format!("the old place could not be read all through: {e}"))),
+        }
+        // A copy someone started could still be writing into the old root.
+        if st.jobs.any_copying() {
+            return Err(ApiError::conflict("a copy is still running: move everyone's files once it is done"));
+        }
         for name in [storage::USER_DIR, storage::SHARED_DIR, storage::TRASH_DIR] {
             if std::fs::symlink_metadata(new.join(name)).is_ok() {
                 return Err(ApiError::conflict(&format!("{} already has a {name} folder: pick an empty folder", disk_text(&new))));
@@ -4121,17 +4147,14 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
         if !st.files.begin_move() {
             return Err(ApiError::conflict("a move is already running"));
         }
-        let mut guard = MoveGuard { st: st.clone(), made: Vec::new(), done: false };
+        let made = jobs::Made::default();
+        let guard = MoveGuard { st: st.clone(), made: made.clone(), done: false };
         std::fs::create_dir_all(&new).map_err(|e| ApiError::conflict(&format!("that folder could not be made: {e}")))?;
         let mut items = Vec::new();
         for entry in std::fs::read_dir(&old)?.flatten() {
-            if entry.file_type().is_ok_and(|t| t.is_symlink()) {
-                continue;
-            }
             if std::fs::symlink_metadata(new.join(entry.file_name())).is_ok() {
                 return Err(ApiError::conflict(&format!("{} already has {}: pick an empty folder", disk_text(&new), entry.file_name().to_string_lossy())));
             }
-            guard.made.push(new.join(entry.file_name()));
             items.push(entry.path());
         }
         let job_state = st.clone();
@@ -4139,20 +4162,24 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
         let then: jobs::Then = Box::new(move || {
             let mut guard = guard;
             let st = job_state;
-            // Read back: every folder and file of the old root is in the new one, the same size.
-            let before = storage::inventory(&from).map_err(|e| format!("the old place could not be read: {e}"))?;
-            let after = storage::inventory(&to).map_err(|e| format!("the copy could not be read back: {e}"))?;
-            if let Some((missing, _)) = before.iter().find(|(path, size)| after.get(*path) != Some(*size)) {
-                return Err(format!("the copy is not complete ({missing} differs): nothing was switched. Try again when nobody is adding files."));
+            // The box's folder types may have changed while the copy ran.
+            if let Some(typed) = st.rules.typed_by_the_box_within(&from) {
+                return Err(format!("the box's folder types now give {} a type of its own: nothing was switched", disk_text(&typed)));
             }
+            // Read back: the new root holds every folder and file of the old one, each with
+            // the same bytes, and nothing else.
+            match storage::first_difference(&from, &to) {
+                Ok(None) => {}
+                Ok(Some(differs)) => return Err(format!("the copy is not the same ({differs} differs): nothing was switched. Try again.")),
+                Err(e) => return Err(format!("the copy could not be read back: {e}")),
+            }
+            // The Owner's system marks inside the old root hold in the new one before anyone
+            // can use it there: a mark that could not be carried keeps the old root in use.
+            st.rules.carry_marks(&from, &to).map_err(|e| format!("the system marks could not be carried, so nothing was switched: {}", e.1))?;
             st.files.set_root(to.clone(), Some(from.clone()))?;
             // Switched: from here on the new copy is the one in use, and is never taken away.
             guard.done = true;
             let mut left = Vec::new();
-            // The Owner's system marks inside the old root hold in the new one too.
-            if let Err(e) = st.rules.carry_marks(&from, &to) {
-                left.push(e.1);
-            }
             // Stars on My Drive's items keep their ids (they are the root's own); stars on the
             // same folders through This computer follow them to the new place.
             if let Err(e) = st.stars.moved(stars::Place::Host, &host::text_of(&from), Some(&host::text_of(&to))) {
@@ -4165,7 +4192,7 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
             st.global.note("storage.root-moved", &format!("Everyone's files moved from {} to {}. The old copy stays until the Owner removes it.{tail}", disk_text(&from), disk_text(&to)));
             Ok(())
         });
-        let job = st.jobs.copy_then(items, new.clone(), &who.person, then);
+        let job = st.jobs.copy_then(items, new.clone(), &who.person, made, then);
         Ok(serde_json::json!({ "root": storage_root_view(&st, &who), "job": job }))
     })
     .await
@@ -4579,7 +4606,7 @@ async fn downloads_check(State(st): State<Shared>, Json(b): Json<CheckBody>) -> 
 
 /// `user/<folder>/Downloads` under the storage root, made when missing.
 fn root_downloads(st: &AppState, who: &Who) -> Option<PathBuf> {
-    let dir = st.files.root()?.join(storage::USER_DIR).join(who.folder.as_ref()?).join(storage::DOWNLOADS);
+    let dir = st.files.root().filter(|_| st.files.is_ready())?.join(storage::USER_DIR).join(who.folder.as_ref()?).join(storage::DOWNLOADS);
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
 }
@@ -5104,6 +5131,18 @@ const MASTER_CALLS: [&str; 24] = [
     "/host/star", "/host/copy", "/host/mkdir", "/host/rename", "/host/move", "/host/trash", "/host/delete", "/host/upload", "/host/speedtest",
     "/storage/places", "/storage/place", "/storage/layout", "/storage/root", "/storage/root/forget",
 ];
+
+/// The calls on This computer that change what is on a drive.
+const HOST_WRITES: [&str; 10] = ["/host/system-mark", "/host/rules", "/host/star", "/host/copy", "/host/mkdir", "/host/rename", "/host/move", "/host/trash", "/host/delete", "/host/upload"];
+
+/// Whether a call changes files: a storage call that adds or changes, or one on This
+/// computer that writes. What waits while the storage root moves.
+fn changes_files(path: &str, need: Option<grants::Need>, method: &Method) -> bool {
+    if method == Method::GET {
+        return false;
+    }
+    matches!(need, Some(grants::Need::Storage(mode)) if mode != grants::Mode::Read) || HOST_WRITES.contains(&path)
+}
 
 fn is_master_call(path: &str) -> bool {
     MASTER_CALLS.contains(&path) || path == "/bucket" || path.starts_with("/bucket/")
@@ -6187,6 +6226,11 @@ pub(crate) async fn run_checked(st: Shared, caller: Caller, mut who: Who, path: 
     if let Err(refused) = needs_met(&mut who, need) {
         return refused.into_response();
     }
+    // While everyone's files are copied to a new storage root, nothing in them changes: a
+    // change made in the old root after it was copied would be lost at the switch.
+    if st.files.is_moving() && changes_files(&path, need, req.method()) {
+        return ApiError::conflict("everyone's files are being moved to their new place: changes wait until the move is done").into_response();
+    }
     let by = if who.person == people::OWNER { String::new() } else { format!(" by={}", who.person) };
     let admin = who.admin;
     req.extensions_mut().insert(caller);
@@ -6954,6 +6998,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     std::fs::create_dir_all(cfg.data.join(META_DIR).join("trash"))?;
     let root = cfg.data.canonicalize()?;
+    // One Castle on a vault at a time: another daemon, or the one-time migration moving
+    // files (storage.rs), holds it. Held for as long as this one runs.
+    let _vault_lock = match storage::vault_lock(&root) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            eprintln!("[castled] another castled (or `castled storage migrate-old`) is using {}: not starting", root.display());
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("[castled] the vault's lock could not be taken: {e}: not starting");
+            std::process::exit(1);
+        }
+    };
     let token = load_or_create_token(&root)?;
     for dir in [PEOPLE_DIR, SHARED_DIR, SPACES_DIR] {
         std::fs::create_dir_all(root.join(dir))?;
@@ -7094,12 +7151,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(files_root) = state.files.root() {
         let people: Vec<(String, String)> = state.people.list().into_iter().map(|p| (p.id, p.name)).collect();
         let checked = storage::check_root(&files_root, &root, &state.rules).map(|_| ());
+        if checked.is_err() {
+            // Not made on, nor served, until its drive is back: looked for again every half minute.
+            state.files.set_ready(false);
+        }
         match checked.and_then(|_| state.files.ensure_all(&people)) {
             Ok(()) => {
                 let _ = state.grants.move_to_shared();
                 eprintln!("[castled] people's files live in {}", files_root.display());
             }
-            Err(why) => eprintln!("[castled] the storage root {} is not ready: {why}", files_root.display()),
+            Err(why) => {
+                eprintln!("[castled] the storage root {} is not ready: {why}", files_root.display());
+                let st = state.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                        let st2 = st.clone();
+                        let back = tokio::task::spawn_blocking(move || {
+                            let Some(files_root) = st2.files.root() else { return true };
+                            if st2.files.is_ready() {
+                                return true;
+                            }
+                            if storage::check_root(&files_root, &st2.root, &st2.rules).is_err() {
+                                return false;
+                            }
+                            st2.files.set_ready(true);
+                            let people: Vec<(String, String)> = st2.people.list().into_iter().map(|p| (p.id, p.name)).collect();
+                            match st2.files.ensure_all(&people) {
+                                Ok(()) => {
+                                    let _ = st2.grants.move_to_shared();
+                                    st2.global.note("storage.root-back", &format!("The drive everyone's files are on is back: {}.", disk_text(&files_root)));
+                                    true
+                                }
+                                Err(why) => {
+                                    eprintln!("[castled] the storage root {} is not ready: {why}", files_root.display());
+                                    false
+                                }
+                            }
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if back {
+                            break;
+                        }
+                    }
+                });
+            }
         }
     }
 

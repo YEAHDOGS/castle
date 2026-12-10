@@ -31,9 +31,12 @@
 //! `Shared/` is. The daemon decides that on every call (main.rs `rules_open`, grants.rs).
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{
+    Mutex, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -79,6 +82,9 @@ pub struct Files {
     kept: RwLock<Kept>,
     /// A move is running: a second one waits until it ends.
     moving: Mutex<bool>,
+    /// The root is there to be used. False while its drive is not mounted (found at start):
+    /// nothing is made there, and nothing under it is served, until it is back.
+    ready: AtomicBool,
 }
 
 impl Files {
@@ -89,7 +95,7 @@ impl Files {
         if kept.root.is_none() {
             kept.root = first.filter(|p| p.is_absolute());
         }
-        Self { file, kept: RwLock::new(kept), moving: Mutex::new(false) }
+        Self { file, kept: RwLock::new(kept), moving: Mutex::new(false), ready: AtomicBool::new(true) }
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Kept> {
@@ -142,6 +148,7 @@ impl Files {
     /// `person`'s folder with its eight folders made, when a root is set. Answers its name.
     pub fn ensure_person(&self, person: &str, name: &str) -> Result<Option<String>, String> {
         let Some(root) = self.root() else { return Ok(None) };
+        self.refuse_unready()?;
         let folder = self.assign(person, name)?;
         make_person(&root, &folder)?;
         Ok(Some(folder))
@@ -151,6 +158,7 @@ impl Files {
     /// missing. Keeps the root (a first start's `--files` is kept from now on).
     pub fn ensure_all(&self, people: &[(String, String)]) -> Result<(), String> {
         let Some(root) = self.root() else { return Ok(()) };
+        self.refuse_unready()?;
         make_shared(&root)?;
         for (id, name) in people {
             let folder = self.assign(id, name)?;
@@ -165,6 +173,7 @@ impl Files {
     pub fn set_root(&self, root: PathBuf, old: Option<PathBuf>) -> Result<(), String> {
         let mut kept = self.write();
         kept.root = Some(root.clone());
+        self.set_ready(true);
         kept.old.retain(|p| *p != root);
         if let Some(old) = old.filter(|o| *o != root) {
             if !kept.old.contains(&old) {
@@ -172,6 +181,26 @@ impl Files {
             }
         }
         self.save(&kept)
+    }
+
+    /// Sets no root at all (a first root whose layout could not be made is not kept).
+    pub fn clear_root(&self) -> Result<(), String> {
+        let mut kept = self.write();
+        kept.root = None;
+        self.save(&kept)
+    }
+
+    /// Whether the root is there to be used (see `ready`).
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::SeqCst)
+    }
+
+    pub fn set_ready(&self, ready: bool) {
+        self.ready.store(ready, Ordering::SeqCst);
+    }
+
+    fn refuse_unready(&self) -> Result<(), String> {
+        if self.is_ready() { Ok(()) } else { Err("the storage root's drive is not there now: nothing is made on it until it is back".into()) }
     }
 
     /// Forgets an old copy (the Owner removed it, or keeps it as their own).
@@ -322,12 +351,70 @@ pub fn move_path_with(from: &Path, to: &Path, rename: impl Fn(&Path, &Path) -> i
     }
 }
 
-/// Fails unless `to` holds every folder and file `from` does, each file the same size: a
-/// copy is read back before its original goes.
+/// Fails unless `to` holds every folder and file `from` does and nothing else, each file
+/// with the same bytes: a copy is read back before its original goes.
 fn same_tree(from: &Path, to: &Path) -> io::Result<()> {
     let (a, b) = (std::fs::symlink_metadata(from)?, std::fs::symlink_metadata(to)?);
-    let same = if a.is_dir() { b.is_dir() && inventory(from)? == inventory(to)? } else { b.is_file() && a.len() == b.len() };
+    let same = if a.is_dir() { b.is_dir() && first_difference(from, to)?.is_none() } else { b.is_file() && same_bytes(from, to)? };
     if same { Ok(()) } else { Err(io::Error::other("the copy did not read back the same, so the original was kept")) }
+}
+
+/// Fills `buf` from `file` as far as the file goes. Answers how much it read.
+fn read_full(file: &mut std::fs::File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut got = 0;
+    while got < buf.len() {
+        match file.read(&mut buf[got..])? {
+            0 => break,
+            n => got += n,
+        }
+    }
+    Ok(got)
+}
+
+/// Whether two files hold the same bytes, read side by side.
+pub fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    let (mut x, mut y) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    if x.metadata()?.len() != y.metadata()?.len() {
+        return Ok(false);
+    }
+    let (mut p, mut q) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let (n, m) = (read_full(&mut x, &mut p)?, read_full(&mut y, &mut q)?);
+        if n != m || p[..n] != q[..m] {
+            return Ok(false);
+        }
+        if n == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+/// The first thing that is not the same under the folders `from` and `to`, by its path inside
+/// them: a folder or file one has and the other has not, or a file whose bytes differ. None
+/// when all of it is the same. Links are left out on both sides, as a copy leaves them.
+pub fn first_difference(from: &Path, to: &Path) -> io::Result<Option<String>> {
+    let (a, b) = (inventory(from)?, inventory(to)?);
+    if let Some(path) = a.keys().chain(b.keys()).find(|k| a.get(*k) != b.get(*k)) {
+        return Ok(Some(path.clone()));
+    }
+    for (path, size) in &a {
+        if size.is_some() && !same_bytes(&from.join(path), &to.join(path))? {
+            return Ok(Some(path.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// Holds the vault for one Castle at a time: the daemon for as long as it runs, the one-time
+/// migration while it moves things (each would write the stars back over the other's).
+/// None when another holds it. Let go when the file is dropped (or the process ends).
+pub fn vault_lock(vault: &Path) -> io::Result<Option<std::fs::File>> {
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(vault.join(crate::META_DIR).join("daemon.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
 }
 
 /// What is under a path: files, the bytes in them, and links (never followed).
@@ -614,6 +701,8 @@ impl Migration<'_> {
         };
         if found.links > 0 {
             steps.push(Step::Keep(from, "it holds links, which a move to another drive cannot carry".into()));
+        } else if found.bytes > 0 && self.rules.may_add(nearest_there(&to)).is_err() {
+            steps.push(Step::Keep(from, format!("the folder type of {} takes nothing new", nearest_there(&to).display())));
         } else if found.bytes == 0 {
             steps.push(Step::Remove(from));
         } else if holds_sealed(&from) {
@@ -705,6 +794,19 @@ impl Migration<'_> {
         }
         steps
     }
+}
+
+/// The folder `path` would be made in: its nearest folder that is there (a folder type is
+/// set on a folder that is there, and holds for what is made inside it).
+fn nearest_there(path: &Path) -> &Path {
+    let mut at = path.parent().unwrap_or(path);
+    while !at.is_dir() {
+        match at.parent() {
+            Some(up) => at = up,
+            None => break,
+        }
+    }
+    at
 }
 
 fn name_text(path: &Path) -> String {
@@ -840,7 +942,16 @@ pub fn run_migrate(run: MigrateRun, args: impl Iterator<Item = String>) -> i32 {
         eprintln!("castled storage migrate-old: the storage root {} is not there (is its drive mounted?)", root.display());
         return 1;
     }
-    if apply_it && run.running {
+    // Held to the end: a daemon started meanwhile finds the vault taken and does not start.
+    let lock = match vault_lock(vault) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("castled storage migrate-old: the vault's lock could not be taken: {e}");
+            return 1;
+        }
+    };
+    let running = run.running || lock.is_none();
+    if apply_it && running {
         eprintln!("castled storage migrate-old: castled is running. Stop it first (it would write its stars back over the moved ones), then run this again.");
         return 1;
     }
@@ -874,7 +985,7 @@ pub fn run_migrate(run: MigrateRun, args: impl Iterator<Item = String>) -> i32 {
         println!("  nothing to do");
     }
     if !apply_it {
-        if run.running {
+        if running {
             println!("castled is running: stop it before running this again with --apply.");
         }
         println!("Nothing was changed. Run again with --apply to do it.");
@@ -884,6 +995,7 @@ pub fn run_migrate(run: MigrateRun, args: impl Iterator<Item = String>) -> i32 {
     let old_host: std::collections::BTreeSet<String> = std::fs::read(meta.join("host-stars.json")).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
     let stars = crate::stars::Stars::open(meta.join("stars.json"), old_host, owner_id);
     let outcomes = apply(&m, &steps, &stars);
+    drop(lock);
     let mut failed = 0;
     for (step, outcome) in steps.iter().zip(&outcomes) {
         if let Err(why) = outcome {
