@@ -8,13 +8,16 @@
      over it opens the dial and turns it, and holding it goes back to Home.
 
      From the keyboard, Shift+Enter opens and closes it anywhere (a controller's Start does
-     the same, see lib/input.svelte.js). While it is open, a section's letter (underlined
-     under its icon) or its number turns straight to it and opens it. -->
+     the same, see lib/input.svelte.js). While it is open, a section's first letter turns
+     straight to it and opens it; where several start with that letter, each press turns to
+     the next of them, alphabetically (T: Theater, Transfers, Theater...), and the one it
+     stops on opens once the presses stop. Its number opens it too. -->
 <script>
   import { untrack } from 'svelte';
   import { X } from '@lucide/svelte';
   import { shell } from '../lib/shell.svelte.js';
-  import { SECTIONS, sectionById, sectionForKey } from '../lib/sections.js';
+  import { sectionById } from '../lib/sections.js';
+  import { sectionForKey } from '../lib/dial-keys.js';
   import { prefs } from '../lib/prefs.svelte.js';
   import { input } from '../lib/input.svelte.js';
 
@@ -34,7 +37,10 @@
   // A phone: the dial and its button move to the bottom-right corner. Kept in step with the
   // `max-width: 767px` rules in the style below, which mirror the dial top to bottom.
   const PHONE = typeof window !== 'undefined' ? window.matchMedia('(max-width: 767px)') : null;
-  const HOLD_HOME_MS = 550; // how long the corner button is held before it goes Home
+  const HOLD_HOME_MS = 550;
+  // Where several sections share a letter, the dial waits this long after the last press
+  // before opening the one it stopped on, so the letter can be pressed again to go on.
+  const LETTER_WAIT_MS = 800; // how long the corner button is held before it goes Home
   const SLOTS = $derived(Array.from({ length: SLOT_COUNT }, (_, k) => ({
     k,
     section: LIST[k % LIST.length],
@@ -83,17 +89,20 @@
 
   let confirmTimer = null;
 
-  function confirm() {
+  function confirm(wait = CONFIRM_DELAY_MS) {
     const chosen = active.id;
     clearTimeout(confirmTimer); // a second choice before the first lands replaces it
     confirmTimer = setTimeout(() => {
       shell.setSection(chosen);
       shell.wheelOpen = false;
-    }, CONFIRM_DELAY_MS);
+    }, wait);
   }
 
-  /** Turns to the nearest slot of a section and opens it: what a letter or number does. */
-  function chooseSection(id) {
+  /**
+   * Turns to the nearest slot of a section and opens it: what a letter or number does.
+   * `wait`: how long it stays before opening (longer while the letter may be pressed again).
+   */
+  function chooseSection(id, wait = CONFIRM_DELAY_MS) {
     let best = null;
     for (const slot of SLOTS) {
       if (slot.section.id !== id) continue;
@@ -103,15 +112,7 @@
     }
     if (best === null) return;
     index += best;
-    confirm();
-  }
-
-  /** A section's label split around its letter, so the letter can be marked. */
-  function labelParts(section) {
-    if (!section.key) return { before: section.label, key: '', after: '' }; // an app on the box: no letter of its own
-    const at = section.label.toLowerCase().indexOf(section.key);
-    if (at < 0) return { before: section.label, key: '', after: '' };
-    return { before: section.label.slice(0, at), key: section.label[at], after: section.label.slice(at + 1) };
+    confirm(wait);
   }
 
   /** Turns the shortest way round to bring slot `k` under the beam, then opens it. */
@@ -171,13 +172,18 @@
   }
 
   function onKey(e) {
-    const jump = !e.ctrlKey && !e.metaKey && !e.altKey ? sectionForKey(e.key) : null;
+    const jump = !e.ctrlKey && !e.metaKey && !e.altKey ? sectionForKey(e.key, LIST, active.id) : null;
     // The next slot waits to the left of the beam, the previous one below it.
-    if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') index += 1;
-    else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') index -= 1;
-    else if (e.key === 'Enter' || e.key === ' ') confirm();
+    // Turning by hand drops a letter's pending choice: what opens is what is under the beam.
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+      clearTimeout(confirmTimer);
+      index += 1;
+    } else if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+      clearTimeout(confirmTimer);
+      index -= 1;
+    } else if (e.key === 'Enter' || e.key === ' ') confirm();
     else if (e.key === 'Escape') close();
-    else if (jump) chooseSection(jump.id);
+    else if (jump) chooseSection(jump.section.id, jump.more ? LETTER_WAIT_MS : CONFIRM_DELAY_MS);
     else return;
     e.preventDefault();
     e.stopPropagation();
@@ -297,7 +303,6 @@
         {#each SLOTS as slot (slot.k)}
           {@const Icon = slot.section.icon}
           {@const isActive = slot.k === activeSlot}
-          {@const label = labelParts(slot.section)}
           <div class="slot" class:front={isActive} style="--a: {slot.angle}deg">
             <button
               class="slot-face"
@@ -306,11 +311,11 @@
               onclick={() => onSlotClick(slot.k)}
               tabindex={isActive ? 0 : -1}
               aria-label={slot.section.label}
-              aria-keyshortcuts={slot.section.key.toUpperCase()}
+              aria-keyshortcuts={slot.section.label[0].toUpperCase()}
               aria-current={slot.section.id === shell.section ? 'page' : undefined}
             >
               <span class="tile"><Icon class="h-6 w-6" strokeWidth={1.5} /></span>
-              <span class="micro label">{label.before}<span class="hotkey">{label.key}</span>{label.after}</span>
+              <span class="micro label">{slot.section.label}</span>
             </button>
           </div>
         {/each}
@@ -328,7 +333,7 @@
       {#if input.mode === 'pad'}
         <p class="micro mt-3 text-text-faint">STICK OR D-PAD TO TURN · {input.padKind === 'playstation' ? '✕' : 'A'} TO OPEN · {input.padKind === 'playstation' ? '○' : 'B'} TO CLOSE</p>
       {:else if input.mode === 'keys'}
-        <p class="micro mt-3 text-text-faint">PRESS A SECTION'S LETTER · ARROWS TO TURN · ENTER TO OPEN · SHIFT+ENTER TO CLOSE</p>
+        <p class="micro mt-3 text-text-faint">PRESS A LETTER, AGAIN FOR THE NEXT · ARROWS TO TURN · ENTER TO OPEN · SHIFT+ENTER TO CLOSE</p>
       {:else if input.mode === 'pointer' && PHONE?.matches}
         <p class="micro mt-3 text-text-faint">DRAG TO TURN · TAP A SECTION TO OPEN IT · TAP OUTSIDE TO CLOSE</p>
       {:else}
@@ -521,9 +526,6 @@
   }
   .slot-face.active .tile::after { opacity: 1; }
   .label { white-space: nowrap; }
-  /* the letter that opens a section from the keyboard */
-  .hotkey { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
-  .slot-face.active .hotkey { color: var(--color-chiral); }
 
   /* ---- readout: the selected section, in words, under the dial ---- */
   .readout {
