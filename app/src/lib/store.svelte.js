@@ -50,7 +50,7 @@ const BUCKET_DISCONNECT = 'Disconnect this bucket? Its files stay where they are
 // taken, token rejected) becomes a toast and a fresh listing instead of a silent dead end.
 const GUARDED_ACTIONS = [
   'newFolder', 'commitRename', 'trashSelection', 'restoreSelection', 'deleteForeverSelection',
-  'toggleStar', 'moveSelection', 'uploadItems', 'setView', 'openNode', 'goUp', 'goToCrumb', 'setQuery', 'setSearchInside',
+  'toggleStar', 'markSystem', 'moveSelection', 'uploadItems', 'setView', 'openNode', 'goUp', 'goToCrumb', 'setQuery', 'setSearchInside',
   'climb', 'openHost', 'revealHost', 'speedTest', 'copySelection', 'starSelection',
 ];
 // The showcase (see showcase.js) refuses these before they start: no rename box opens, no
@@ -1000,6 +1000,18 @@ class DriveStore {
     this.slideDir = dir;
     this.path = hostTrail(path);
     this.clearSelection();
+    await this.refresh();
+  }
+
+  /** The Owner marks a folder as a system folder for everyone (view only, under System files), or unmarks it. */
+  async markSystem(node, on) {
+    if (!isHostId(node?.id) || typeof this.adapter.hostSystemMark !== 'function') return;
+    try {
+      await this.adapter.hostSystemMark(hostPath(node.id), on);
+      this.toast(on ? `${node.name} is a system folder now, for everyone` : `${node.name} is no longer a system folder`);
+    } catch (e) {
+      this.toast(e?.message || 'That could not be changed');
+    }
     await this.refresh();
   }
 

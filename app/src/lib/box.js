@@ -952,6 +952,11 @@ export class HttpAdapter extends StorageAdapter {
   }
 
   /** Times a drive. `write` false only reads files already on it. */
+  /** The Owner marks a folder on the computer as a system folder for everyone, or takes the mark away. */
+  async hostSystemMark(path, on) {
+    return (await this.post('/host/system-mark', { path, on })).json();
+  }
+
   async hostSpeedTest(path, write = true) {
     return (await this.post('/host/speedtest', { path, write })).json();
   }

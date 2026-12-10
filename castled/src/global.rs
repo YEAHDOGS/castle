@@ -86,7 +86,7 @@ pub fn level(action: &str) -> &'static str {
     match action {
         "box.power-lost" | "box.shutdown" | "castle.stopping" | "network.lost" => "alert",
         "files.changed" | "box.config-changed" | "box.audit-changed" => "alert",
-        "box.castle-changed" | "box.drive-mount" => "notice",
+        "box.castle-changed" | "box.drive-mount" | "files.marked-system" | "files.unmarked-system" => "notice",
         "box.started" | "castle.started" | "network.back" => "notice",
         "download.finished" | "door.join-request" => "notice",
         "update.failed" | "update.rolled-back" | "network.reconnect" | "network.bounce" | "network.tailscale" | "download.failed" => "warn",

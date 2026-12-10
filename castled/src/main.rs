@@ -1647,6 +1647,33 @@ async fn host_trash(State(st): State<Shared>, Json(b): Json<HostPathBody>) -> Ap
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct SystemMarkBody {
+    path: String,
+    on: bool,
+}
+
+/// The Owner marks a folder as a system folder for everyone, or takes the mark away
+/// (rules.rs): view only, shown apart under System files.
+async fn host_system_mark(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<SystemMarkBody>) -> ApiResult<Json<serde_json::Value>> {
+    if who.person != people::OWNER {
+        return Err(ApiError(StatusCode::FORBIDDEN, "Only the Owner marks system folders.".into()));
+    }
+    let global = st.global.clone();
+    host_call(st, move |st, host| {
+        let path = host::parse(&b.path)?;
+        if !host.stat(&path)?.kind.eq("folder") {
+            return Err(ApiError::bad("Only a folder can be a system folder."));
+        }
+        st.rules.mark_system(&path, b.on)?;
+        let action = if b.on { "files.marked-system" } else { "files.unmarked-system" };
+        let said = if b.on { "marked as a system folder for everyone" } else { "is no longer marked as a system folder" };
+        global.note(action, &format!("The Owner: {} {said}.", path.display()));
+        Ok(rule_answer(st.rules.kind_of(&path)))
+    })
+    .await
+}
+
 async fn host_delete(State(st): State<Shared>, Json(b): Json<HostPathBody>) -> ApiResult<StatusCode> {
     host_call(st, move |_, host| host.delete(&host::parse(&b.path)?)).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -4602,8 +4629,8 @@ fn not_open_reason(id: &str) -> &'static str {
 /// Calls that reach administrative storage whatever they are given: the computer's drives
 /// and folders, the cloud bucket, and where the vault lives. Each needs Master on, from
 /// anyone, and with it on anyone who may have Master may make them (master.rs).
-const MASTER_CALLS: [&str; 21] = [
-    "/host/drives", "/host/list", "/host/stat", "/host/search", "/host/find/text", "/host/file", "/host/play", "/host/thumb", "/host/rules",
+const MASTER_CALLS: [&str; 22] = [
+    "/host/system-mark", "/host/drives", "/host/list", "/host/stat", "/host/search", "/host/find/text", "/host/file", "/host/play", "/host/thumb", "/host/rules",
     "/host/star", "/host/copy", "/host/mkdir", "/host/rename", "/host/move", "/host/trash", "/host/delete", "/host/upload", "/host/speedtest",
     "/storage/places", "/storage/place", "/storage/layout",
 ];
@@ -5994,6 +6021,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/host/thumb", get(host_thumb))
         .route("/thumb", get(thumb_file))
         .route("/host/rules", get(host_rule))
+        .route("/host/system-mark", post(host_system_mark))
         .route("/host/star", post(host_star))
         .route("/host/copy", post(host_copy))
         .route("/host/mkdir", post(host_mkdir))
@@ -6431,7 +6459,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let downloader = downloads::Downloads::open(root.join(META_DIR).join("downloads"), global.clone(), transfers.clone(), theater::ffmpeg_paths());
     let torrents = torrents::Torrents::open(root.join(META_DIR).join("torrents"), global.clone());
     security.record("box.start", &format!("castled {} on {addr}", env!("CARGO_PKG_VERSION")));
-    let folder_rules = Arc::new(rules::Rules::open(cfg.folder_types.clone(), &root));
+    let folder_rules = Arc::new(rules::Rules::open(cfg.folder_types.clone(), &root).with_marks(root.join(META_DIR).join("folder-marks.json")));
     let box_layout = cfg.layout.clone().map(|castle| {
         layout::Layout::new(
             castle,

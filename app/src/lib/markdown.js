@@ -14,7 +14,14 @@ export const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
 const FENCE = /^(\s*)```\s*([\w-]*)\s*$/;
 const HEADING = /^(#{1,6})\s+(.+?)\s*#*\s*$/;
 const ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
-const TABLE_RULE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+/** A table's rule line, | --- | :--: |, read cell by cell (one pattern over the whole line backtracked on long blank lines). */
+const RULE_CELL = /^:?-{3,}:?$/;
+function isTableRule(line) {
+  let text = line.trim();
+  if (text.startsWith('|')) text = text.slice(1);
+  if (text.endsWith('|')) text = text.slice(0, -1);
+  return text.length > 0 && text.split('|').every((cell) => RULE_CELL.test(cell.trim()));
+}
 
 /** Inline text: code spans first (nothing inside them is read), then links, strong and em. */
 export function inline(text, hooks = {}) {
@@ -106,7 +113,7 @@ const blank = (line) => line.trim() === '';
 function blocks(lines, hooks) {
   const out = [];
   let i = 0;
-  const startsBlock = (line, next) => FENCE.test(line) || HEADING.test(line) || /^\s*>/.test(line) || ITEM.test(line) || (line.trim().startsWith('|') && next !== undefined && TABLE_RULE.test(next));
+  const startsBlock = (line, next) => FENCE.test(line) || HEADING.test(line) || /^\s*>/.test(line) || ITEM.test(line) || (line.trim().startsWith('|') && next !== undefined && isTableRule(next));
 
   while (i < lines.length) {
     const line = lines[i];
@@ -140,7 +147,7 @@ function blocks(lines, hooks) {
       continue;
     }
 
-    if (line.trim().startsWith('|') && i + 1 < lines.length && TABLE_RULE.test(lines[i + 1])) {
+    if (line.trim().startsWith('|') && i + 1 < lines.length && isTableRule(lines[i + 1])) {
       const header = cells(line).map((c) => inline(c, hooks));
       const rows = [];
       i += 2;

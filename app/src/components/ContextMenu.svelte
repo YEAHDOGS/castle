@@ -1,8 +1,9 @@
 <!-- ContextMenu: right-click actions. Pops at the cursor, expo-out. -->
 <script>
-  import { FolderOpen, PenLine, Star, StarOff, Download, FileArchive, Trash2, RotateCcw, XOctagon, Link2, FolderInput, Copy, CheckCheck, Clapperboard } from '@lucide/svelte';
+  import { FolderOpen, PenLine, Star, StarOff, Download, FileArchive, Trash2, RotateCcw, XOctagon, Link2, FolderInput, Copy, CheckCheck, Clapperboard, ShieldCheck, ShieldOff } from '@lucide/svelte';
   import { scale, fade } from 'svelte/transition';
   import { store } from '../lib/store.svelte.js';
+  import { shell } from '../lib/shell.svelte.js';
   import { isHostId } from '../lib/computer.js';
   import { isBucketId } from '../lib/bucket.js';
   import { pop, reducedMotion } from '../lib/motion.js';
@@ -81,6 +82,12 @@
       rows.push({ label: 'Copy a share link', icon: Link2, fn: () => shareLink(node.id) });
     }
     rows.push({ label: 'Pick several', icon: CheckCheck, fn: () => store.startSelecting(node.id) });
+    // The Owner can make any folder on the computer a system folder, for everyone.
+    if (node.kind === 'folder' && !node.group && isHostId(node.id) && shell.me?.id === 'owner') {
+      rows.push(node.rule === 'system'
+        ? { label: 'Unmark system folder', icon: ShieldOff, fn: () => store.markSystem(node, false) }
+        : { label: 'Mark as system folder', icon: ShieldCheck, fn: () => store.markSystem(node, true) });
+    }
     if (!canChange) return rows;
     // A file on the computer goes to the system's bin; one in My Drive to Castle's Trash.
     if (isHostId(node.id)) {

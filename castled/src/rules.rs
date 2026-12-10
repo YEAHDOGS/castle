@@ -26,6 +26,11 @@
 //! unless the file names it. A file that is named and cannot be read seals everything
 //! outside the vault, so a typing mistake never unseals anything.
 //!
+//! The Owner can also mark any folder as a system folder from Castle, for everyone. Those
+//! marks live in a file Castle writes (folder-marks.json in its private folder) and can only
+//! make a folder stricter: a folder is the stricter of what the box's file and the marks say,
+//! so taking a mark away never opens anything the box's file keeps closed.
+//!
 //! A folder that has a type of its own other than open (or holds one) cannot itself be renamed,
 //! moved or removed, even from an open folder: types follow paths, so a move would unseal it
 //! and a removal would take what it seals with it.
@@ -116,6 +121,15 @@ pub struct Rules {
     file: Option<PathBuf>,
     vault: PathBuf,
     loaded: Mutex<Loaded>,
+    /// Folders the Owner marked as system from Castle, and the file they are kept in.
+    marks: Mutex<Vec<PathBuf>>,
+    marks_file: Option<PathBuf>,
+}
+
+#[derive(serde::Serialize, Deserialize, Default)]
+struct MarksShape {
+    #[serde(default)]
+    system: Vec<PathBuf>,
 }
 
 impl Rules {
@@ -124,7 +138,48 @@ impl Rules {
     pub fn open(file: Option<PathBuf>, vault: &Path) -> Self {
         let vault = crate::plain_path(&vault.canonicalize().unwrap_or_else(|_| vault.to_path_buf()));
         let (table, stamp) = read(file.as_deref(), &vault);
-        Self { file, vault, loaded: Mutex::new(Loaded { table, stamp, looked: Instant::now() }) }
+        Self { file, vault, loaded: Mutex::new(Loaded { table, stamp, looked: Instant::now() }), marks: Mutex::new(Vec::new()), marks_file: None }
+    }
+
+    /// Keeps the Owner's system marks in `file` (read now if it is there).
+    pub fn with_marks(mut self, file: PathBuf) -> Self {
+        let shape: MarksShape = std::fs::read(&file).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+        self.marks = Mutex::new(shape.system.iter().map(|p| crate::plain_path(p)).collect());
+        self.marks_file = Some(file);
+        self
+    }
+
+    fn marked(&self, path: &Path) -> bool {
+        let marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
+        marks.iter().any(|m| is_within(path, m))
+    }
+
+    /// Is `folder` itself one the Owner marked (so the mark can be taken away)?
+    pub fn is_marked(&self, folder: &Path) -> bool {
+        let folder = crate::plain_path(folder);
+        self.marks.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|m| *m == folder)
+    }
+
+    /// Marks `folder` as a system folder for everyone, or takes the mark away. Taking it away
+    /// only ends what the mark itself did: the box's own folder types still hold.
+    pub fn mark_system(&self, folder: &Path, on: bool) -> ApiResult<()> {
+        let Some(file) = self.marks_file.as_ref() else { return Err(refused("This box keeps no folder marks.")) };
+        let folder = crate::plain_path(folder);
+        let mut marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
+        if on {
+            if !marks.contains(&folder) {
+                marks.push(folder);
+            }
+        } else {
+            if !marks.contains(&folder) {
+                return Err(refused("This folder is a system folder in the box's own folder types: that is changed at the box, not from Castle."));
+            }
+            marks.retain(|m| *m != folder);
+        }
+        let text = serde_json::to_vec_pretty(&MarksShape { system: marks.clone() }).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let tmp = file.with_extension("json.tmp");
+        std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, file)).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("the folder marks could not be kept: {e}")))?;
+        Ok(())
     }
 
     /// The type of the folder at `path`: what may be done inside it.
@@ -141,7 +196,9 @@ impl Rules {
         }
         let written = lookup(&loaded.table, path);
         let real = crate::host::Host::real(path);
-        if real == path { written } else { written.min(lookup(&loaded.table, &real)) }
+        let kind = if real == path { written } else { written.min(lookup(&loaded.table, &real)) };
+        drop(loaded);
+        if self.marked(path) || (real != path && self.marked(&real)) { Kind::System } else { kind }
     }
 
     /// Refuses unless something new may be put in `folder`.
@@ -172,8 +229,14 @@ impl Rules {
     /// The strictest type given to `item` itself or to a folder inside it, when that is not
     /// open: such a folder stays where it is.
     fn kept_in(&self, item: &Path) -> Option<Kind> {
-        let loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
         let real = crate::host::Host::real(item);
+        {
+            let marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
+            if marks.iter().any(|m| is_within(m, item) || is_within(m, &real)) {
+                return Some(Kind::System);
+            }
+        }
+        let loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
         loaded
             .table
             .folders
@@ -325,6 +388,27 @@ mod tests {
         assert!(rules.may_change(&drive.join("Music/old")).is_err());
         assert!(rules.may_change(&drive.join("Holder")).is_err(), "it holds a sealed folder");
         assert!(rules.may_change(&drive).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_owner_marks_a_folder_system_for_everyone_and_a_mark_never_opens_anything() {
+        let dir = scratch();
+        let file = write(&dir, &serde_json::json!({ "default": "open", "folders": [ { "path": dir.join("archive"), "type": "sealed" } ] }));
+        let marks = dir.join("folder-marks.json");
+        let rules = Rules::open(Some(file.clone()), &dir.join("vault")).with_marks(marks.clone());
+        assert!(rules.mark_system(&dir.join("inbox"), true).is_ok());
+        assert_eq!(rules.kind_of(&dir.join("inbox")), Kind::System);
+        assert!(rules.may_change(&dir.join("inbox")).is_err(), "a marked folder stays where it is");
+        assert!(rules.may_add(&dir.join("inbox")).is_err());
+        let again = Rules::open(Some(file), &dir.join("vault")).with_marks(marks);
+        assert_eq!(again.kind_of(&dir.join("inbox")), Kind::System, "the mark is kept");
+        assert!(again.mark_system(&dir.join("archive"), false).is_err(), "the box's own types are not marks");
+        assert!(again.mark_system(&dir.join("inbox"), false).is_ok());
+        assert_eq!(again.kind_of(&dir.join("inbox")), Kind::Open);
+        assert!(again.mark_system(&dir.join("archive"), true).is_ok());
+        assert!(again.mark_system(&dir.join("archive"), false).is_ok());
+        assert_eq!(again.kind_of(&dir.join("archive")), Kind::Sealed, "taking a mark away leaves the box's type");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

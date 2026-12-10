@@ -14,6 +14,7 @@
   import { fly } from 'svelte/transition';
   import { flip } from 'svelte/animate';
   import { store } from '../lib/store.svelte.js';
+  import { isHostId, hostPath } from '../lib/computer.js';
   import { handleDriveKey } from '../lib/keys.js';
   import { fmtSize, fmtDate } from '../lib/format.js';
   import { itemIn, viewSwap, viewSwapOut, expoOut, reducedMotion } from '../lib/motion.js';
@@ -284,6 +285,8 @@
                   </p>
                   <!-- a search result: the folder it was found in -->
                   {#if node.where}<p class="mt-1 truncate text-[11px] text-bridge" title={node.where}>{node.where}</p>{/if}
+                  <!-- a system folder is shown apart from where it is: say where it really lives on the disk -->
+                  {#if node.rule === 'system' && !node.group && isHostId(node.id)}<p class="mt-1 truncate font-mono text-[10.5px] text-system/80" title={hostPath(node.id)} dir="rtl"><bdi>{hostPath(node.id)}</bdi></p>{/if}
                 {/if}
               </div>
             </div>

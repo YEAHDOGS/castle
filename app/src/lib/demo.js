@@ -29,7 +29,10 @@ const LONG_TEXT = Array.from({ length: 120 }, (_, i) => `Line ${i + 1}: the quic
 /** True when the app was opened at /demo (with or without a trailing slash). */
 export function isDemoRoute() {
   if (typeof location === 'undefined') return false;
-  return location.pathname.replace(/\/+$/, '') === DEMO_PATH;
+  let path = location.pathname;
+  let end = path.length;
+  while (end > 0 && path[end - 1] === '/') end -= 1;
+  return path.slice(0, end) === DEMO_PATH;
 }
 
 /**
