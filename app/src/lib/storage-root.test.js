@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { FOLDERS, cleanFiles, tileOf, railFor, placeOf } from './storage-root.js';
+import { FOLDERS, cleanFiles, tileOf, tileRank, railFor, placeOf } from './storage-root.js';
 
 test('the eight folders are the ones the box makes, in order', () => {
   assert.deepEqual(FOLDERS, ['Documents', 'Music', 'Videos', 'Pictures', 'Games', 'Projects', 'Downloads', 'Backups']);
@@ -38,4 +38,13 @@ test('a tile shows where it lives, or nothing', () => {
   assert.equal(placeOf({ place: '/srv/castle/drives/big/Castle/user/sam/Documents' }), '/srv/castle/drives/big/Castle/user/sam/Documents');
   assert.equal(placeOf({ place: 7 }), '');
   assert.equal(placeOf(undefined), '');
+});
+
+test('the tiles keep their order at the top, Shared last, whatever the sort', () => {
+  const tiles = [...FOLDERS.map((name) => ({ name, tile: name === 'Backups' ? 'backups' : 'folder' })), { name: 'Shared', tile: 'shared' }];
+  const shuffled = [...tiles].sort((a, b) => b.name.localeCompare(a.name));
+  shuffled.sort((a, b) => tileRank(a) - tileRank(b));
+  assert.deepEqual(shuffled.map((t) => t.name), [...FOLDERS, 'Shared']);
+  assert.equal(tileRank({ name: 'notes.txt' }), -1);
+  assert.equal(tileRank({ name: 'Documents', tile: 'nonsense' }), -1);
 });

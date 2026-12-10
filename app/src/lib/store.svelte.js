@@ -33,6 +33,7 @@ import { addTransfers, updateTransfer, clearEnded } from './transfers.js';
 import { fromPicked, planFolders, folderOf, batchName } from './dropped.js';
 import { SHOWCASE, REFUSED, onRefused, refused } from './showcase.js';
 import { insideNote } from './inside-search.js';
+import { tileRank } from './storage-root.js';
 
 export const VIEWS = ['drive', 'computer', 'bucket', 'shared', 'recent', 'starred', 'trash'];
 export const SORT_KEYS = ['name', 'size', 'modified'];
@@ -683,6 +684,10 @@ class DriveStore {
 
   compareNodes(a, b) {
     if (this.view === 'recent') return b.modified - a.modified;
+    // My Drive's top under a storage root: the eight folders and Shared keep their own order.
+    const ra = tileRank(a);
+    const rb = tileRank(b);
+    if (ra >= 0 || rb >= 0) return ra < 0 ? 1 : rb < 0 ? -1 : ra - rb;
     // System files sits first at the top of its folder, apart from everything that is theirs.
     if (!!a.group !== !!b.group) return a.group ? -1 : 1;
     // Starred things come first in their folder, whatever the sort.

@@ -35,6 +35,18 @@ export function tileOf(node) {
 }
 
 /**
+ * Where a tile sits at My Drive's top, whatever the sort: the eight folders in their order,
+ * then Shared. Anything that is not a tile has no place in that order (-1).
+ */
+export function tileRank(node) {
+  const tile = tileOf(node);
+  if (!tile) return -1;
+  if (tile === 'shared') return FOLDERS.length;
+  const at = FOLDERS.indexOf(node.name);
+  return at < 0 ? FOLDERS.length - 1 : at;
+}
+
+/**
  * Which rail row is lit for a trail in My Drive: 'private' inside the Private space,
  * 'shared' inside the shared folder, otherwise 'drive'.
  */
