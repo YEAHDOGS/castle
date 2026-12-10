@@ -87,6 +87,8 @@ const EDGE_MAX_SKEW: u64 = 90;
 /// A ticket lives 60 seconds; this much clock difference between Cloudflare and the box is
 /// forgiven on top.
 const TICKET_MAX_AHEAD: u64 = 120;
+/// How long a hand-off from the app to the browser (POST /handoff) stays good, in seconds.
+const HANDOFF_SECS: u64 = 60;
 const MIN_KEY_BYTES: usize = 32;
 const MAX_TICKET_CHARS: usize = 2048;
 const MAX_NONCES: usize = 10_000;
@@ -297,6 +299,15 @@ struct Ticket {
     a: Option<String>,
 }
 
+/// What a call counts against at the door: signing in, a media or download link, or
+/// anything else.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Limit {
+    Enter = 1,
+    Ticketed = 2,
+    Call = 3,
+}
+
 /// Which kind of ticket an address takes. A ticket of the other kind is refused there.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TicketKind {
@@ -403,6 +414,29 @@ impl Door {
     /// The person on this box that a castle.dogs.red person is, if this box let them in.
     pub fn member(&self, cloud_person: &str) -> Option<String> {
         self.kept.lock().ok()?.members.get(cloud_person).cloned()
+    }
+
+    /// The castle.dogs.red person that a person on this box is, if they came in by the door.
+    fn cloud_person(&self, local: &str) -> Option<String> {
+        self.kept.lock().ok()?.members.iter().find(|(_, id)| id.as_str() == local).map(|(cloud, _)| cloud.clone())
+    }
+
+    /// A browser ticket the box makes itself, for one of its own door sessions to hand to the
+    /// browser on the same device: the same one-minute, one-use ticket castle.dogs.red makes
+    /// (signed with the newest shared secret), checked the same way by `/<castle>/enter`.
+    fn browser_ticket(&self, cloud_person: &str, name: &str) -> Option<String> {
+        let key = self.config.keys.first()?;
+        let ticket = serde_json::json!({
+            "v": 1,
+            "c": self.config.name,
+            "p": cloud_person,
+            "n": name,
+            "nonce": random_hex(16),
+            "exp": now_secs() + HANDOFF_SECS,
+        });
+        let payload = b64url_encode(ticket.to_string().as_bytes());
+        let sig = b64url_encode(&crate::bucket::hmac(key, format!("{TICKET_LABEL}{payload}").as_bytes()));
+        Some(format!("{payload}.{sig}"))
     }
 
     /// Whether the person on this box came in through the door (some castle.dogs.red person
@@ -525,8 +559,11 @@ impl Door {
         Ok((t.p, t.n, local))
     }
 
-    /// Counts a call from `address`; false when it is over the limit, or everyone is.
-    fn allow(&self, address: &str, limit: u32) -> bool {
+    /// Counts a call from `address` against one kind of limit (`bucket`); false when that
+    /// count is over `limit`, or everyone together is over theirs. Each kind is counted apart:
+    /// a burst of ordinary calls (an app waking with a session that has ended) must not use
+    /// up the few sign-ins an address gets.
+    fn allow(&self, address: &str, bucket: Limit, limit: u32) -> bool {
         let Ok(mut counts) = self.counts.lock() else { return false };
         if counts.0.elapsed() >= LIMIT_WINDOW {
             *counts = (Instant::now(), HashMap::new());
@@ -536,7 +573,8 @@ impl Door {
         if *all > OVERALL {
             return false;
         }
-        let mine = counts.1.entry(address.to_string()).or_insert(0);
+        let mine = counts.1.entry(format!("{}
+{address}", bucket as u8)).or_insert(0);
         *mine += 1;
         *mine <= limit
     }
@@ -1228,10 +1266,17 @@ fn refuse(status: StatusCode, msg: &str) -> Response {
 
 /// Over the limit: a page that tries again by itself for a browser opening a page, the usual
 /// JSON answer for the app's calls.
+/// The app gets its CORS header here too (this answer comes before the CORS layer), so it
+/// can read "wait a minute" rather than take the refusal for a box that is not answering.
 fn busy(headers: &HeaderMap) -> Response {
     let page = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("text/html"));
     if !page {
-        return refuse(StatusCode::TOO_MANY_REQUESTS, "too many calls: wait a minute");
+        let mut res = refuse(StatusCode::TOO_MANY_REQUESTS, "too many calls: wait a minute");
+        if let Some(origin) = headers.get(header::ORIGIN).filter(|o| o.to_str().is_ok_and(app_origin)) {
+            res.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
+            res.headers_mut().insert(header::VARY, HeaderValue::from_static("origin"));
+        }
+        return res;
     }
     let html = "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><meta http-equiv=refresh content=10><title>One moment</title><body style=\"background:#111;color:#eee;font:16px system-ui;display:grid;place-items:center;height:100vh;margin:0\"><p>Busy for a moment. Trying again by itself.</p>";
     let mut res = (StatusCode::TOO_MANY_REQUESTS, html).into_response();
@@ -1286,17 +1331,20 @@ async fn guard(State(st): State<Shared>, mut req: Request, next: Next) -> Respon
     // The limit is for strangers. A signed-in person is never counted (video, photos and
     // folders make hundreds of calls a minute), and media and download links carry their own
     // permission, so they only count toward a much higher cap.
-    let enter = path == enter_browser || path == enter_api;
+    // A browser's CORS check before an app's call (OPTIONS, no sign-in on it by the rules of
+    // the web) is an ordinary call, even before /enter: only the sign-in itself counts as one.
+    let preflight = req.method() == Method::OPTIONS && req.headers().contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let enter = !preflight && (path == enter_browser || path == enter_api);
     let signed_in = !enter && door_secret(req.headers()).is_some_and(|(secret, _)| st.sessions.is_live_door(&secret));
     let ticketed = path.starts_with(&format!("/{}/api/v1/media/", door.config.name)) || path.starts_with(&format!("/{}/api/v1/download/", door.config.name));
-    let limit = if enter {
-        ENTER_PER_ADDRESS
+    let (bucket, limit) = if enter {
+        (Limit::Enter, ENTER_PER_ADDRESS)
     } else if ticketed {
-        TICKET_PER_ADDRESS
+        (Limit::Ticketed, TICKET_PER_ADDRESS)
     } else {
-        PER_ADDRESS
+        (Limit::Call, PER_ADDRESS)
     };
-    if !signed_in && !door.allow(&from, limit) {
+    if !signed_in && !door.allow(&from, bucket, limit) {
         return busy(req.headers());
     }
     // Cloudflare takes at most 100 MB in one request: say so plainly before any of it is read.
@@ -1666,6 +1714,35 @@ async fn api_sign_out(State(st): State<Shared>, Extension(caller): Extension<Cal
     end_door_session(&st, &door.config.name, Some(caller.session()))
 }
 
+#[derive(Deserialize)]
+struct HandoffBody {
+    #[serde(default)]
+    next: String,
+}
+
+/// `POST /<castle>/api/v1/handoff { next }`: the Castle app, signed in at the door, opens a
+/// page of the castle (an app under /<castle>/apps/) in the device's browser, which has a
+/// sign-in of its own that may have ended. The answer is `{ url }`: `/<castle>/enter` with a
+/// one-minute, one-use ticket for this same person, going on to `next`. The browser then
+/// gets its own session, as it would through castle.dogs.red; a sensitive app still asks for
+/// that device's approval as before.
+async fn handoff(State(st): State<Shared>, Extension(who): Extension<crate::Who>, Json(b): Json<HandoffBody>) -> Response {
+    let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
+    let Some(cloud) = door.cloud_person(&who.person) else {
+        return refuse(StatusCode::FORBIDDEN, "this person has no Castle account linked to this castle");
+    };
+    let name = st.people.get(&who.person).map(|p| p.name).unwrap_or_default();
+    let Some(ticket) = door.browser_ticket(&cloud, &name) else { return refuse(StatusCode::SERVICE_UNAVAILABLE, "this castle is not linked yet") };
+    let next = safe_next(&door.config.name, &b.next);
+    let url = format!("{}/{}/enter?t={}&next={}", door.config.cloud.trim_end_matches('/'), door.config.name, ticket, encode_query(&next));
+    Json(serde_json::json!({ "url": url })).into_response()
+}
+
+/// Percent-encodes a query value (everything but unreserved characters).
+fn encode_query(value: &str) -> String {
+    value.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 /// `GET /<castle>/me`: who is signed in on this browser, for the member page's header.
 async fn me(State(st): State<Shared>, headers: HeaderMap) -> Response {
     let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
@@ -1684,7 +1761,7 @@ fn asset(kind: &'static str, body: &'static str) -> Response {
 /// The door's own API calls, on top of every call of the private router (main.rs `calls`),
 /// each written down for the test that checks grants.rs maps them all.
 pub(crate) fn door_calls() -> crate::Calls {
-    crate::Calls::new().route("/signout", post(api_sign_out)).route("/apps/{app}/approval", get(apps::approval))
+    crate::Calls::new().route("/signout", post(api_sign_out)).route("/handoff", post(handoff)).route("/apps/{app}/approval", get(apps::approval))
 }
 
 /// The door's own router: everything lives under `/<castle>/` (404 outside it).
@@ -1756,7 +1833,6 @@ pub async fn serve(st: Shared, stopping: tokio::sync::watch::Receiver<bool>) {
         .await;
 }
 
-#[cfg(test)]
 pub(crate) fn b64url_encode(bytes: &[u8]) -> String {
     const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
@@ -1809,6 +1885,38 @@ mod tests {
             door.remember(cloud, Some(local)).unwrap();
         }
         (door, dir)
+    }
+
+    #[test]
+    fn a_burst_of_calls_leaves_the_sign_ins_alone() {
+        // 2026-12-10: the app woke with an ended session, made ~20 calls (401) and their CORS
+        // checks, and its sign-in then got 429 because every call shared one count.
+        let (door, dir) = door_with(&[]);
+        for _ in 0..PER_ADDRESS {
+            assert!(door.allow("1.2.3.4", Limit::Call, PER_ADDRESS));
+        }
+        assert!(!door.allow("1.2.3.4", Limit::Call, PER_ADDRESS));
+        for _ in 0..ENTER_PER_ADDRESS {
+            assert!(door.allow("1.2.3.4", Limit::Enter, ENTER_PER_ADDRESS));
+        }
+        assert!(!door.allow("1.2.3.4", Limit::Enter, ENTER_PER_ADDRESS));
+        assert!(door.allow("5.6.7.8", Limit::Enter, ENTER_PER_ADDRESS));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_box_hands_its_own_door_session_to_the_browser() {
+        let (door, dir) = door_with(&[("cloud-sam", "sam")]);
+        assert_eq!(door.cloud_person("sam").as_deref(), Some("cloud-sam"));
+        assert_eq!(door.cloud_person("nobody"), None);
+        let ticket = door.browser_ticket("cloud-sam", "Sam").unwrap();
+        // A browser ticket, good once, at /enter; never at the app's enter.
+        assert_eq!(door.check_ticket(&ticket, TicketKind::App).unwrap_err(), Refused::WrongKind);
+        let other = door.browser_ticket("cloud-sam", "Sam").unwrap();
+        assert_eq!(door.check_ticket(&other, TicketKind::Browser).unwrap(), ("cloud-sam".into(), "Sam".into(), "sam".into()));
+        assert_eq!(door.check_ticket(&other, TicketKind::Browser).unwrap_err(), Refused::Used);
+        assert_eq!(encode_query("/home/apps/money24/"), "%2Fhome%2Fapps%2Fmoney24%2F");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

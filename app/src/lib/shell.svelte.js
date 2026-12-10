@@ -182,7 +182,10 @@ class Shell {
       store.toast(`${app.title || app.id} opens from your castle's address at castle.dogs.red, under /apps/${app.id}/`);
       return;
     }
-    const opened = await openOutside(`${CLOUD_URL}/${encodeURIComponent(castle)}${path}`);
+    // The browser has a sign-in of its own, which ends after two hours unused: the app, signed
+    // in through the door, hands this person's sign-in over so the app opens without asking.
+    const handed = typeof store.adapter.handoff === 'function' ? await store.adapter.handoff(`/${castle}${path}`) : null;
+    const opened = await openOutside(handed || `${CLOUD_URL}/${encodeURIComponent(castle)}${path}`);
     if (!opened) store.toast(`Open castle.dogs.red/${castle}${path} in a browser`);
     else if (app.sensitive && app.approved === false) store.toast(`${app.title || app.id} asks an admin at home to approve this device first.`);
   }

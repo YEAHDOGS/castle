@@ -1604,6 +1604,22 @@ export class HttpAdapter extends StorageAdapter {
     await this.post('/people/remove', { id });
   }
 
+  /**
+   * Through the public door: an address at castle.dogs.red that signs the device's browser in
+   * as this same person for one minute and goes on to `next` (/<castle>/apps/...), since the
+   * browser's own sign-in may have ended (castled/src/door.rs, POST /handoff). Null when this
+   * session cannot (at home, a cookie session, or a box from before hand-offs).
+   */
+  async handoff(next) {
+    if (!this.door || this.cookie) return null;
+    try {
+      const answer = await (await this.post('/handoff', { next })).json();
+      return typeof answer?.url === 'string' && answer.url.startsWith('https://') ? answer.url : null;
+    } catch {
+      return null;
+    }
+  }
+
   // ---- The public door: invites and join requests (castled/src/door.rs, kept at castle.dogs.red) ----
 
   /**
