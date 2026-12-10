@@ -4107,9 +4107,11 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
         let Some(old) = st.files.root() else {
             std::fs::create_dir_all(&new).map_err(|e| ApiError::conflict(&format!("that folder could not be made: {e}")))?;
             st.files.set_root(new.clone(), None).map_err(|why| ApiError::conflict(&why))?;
+            sync_host_roots(&st);
             if let Err(why) = st.files.ensure_all(&people) {
                 // Not kept: a root without everyone's folders would answer with errors.
                 let _ = st.files.clear_root();
+                sync_host_roots(&st);
                 return Err(ApiError::conflict(&why));
             }
             let moved = st.grants.move_to_shared().unwrap_or(0);
@@ -4177,6 +4179,7 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
             // can use it there: a mark that could not be carried keeps the old root in use.
             st.rules.carry_marks(&from, &to).map_err(|e| format!("the system marks could not be carried, so nothing was switched: {}", e.1))?;
             st.files.set_root(to.clone(), Some(from.clone()))?;
+            sync_host_roots(&st);
             // Switched: from here on the new copy is the one in use, and is never taken away.
             guard.done = true;
             let mut left = Vec::new();
@@ -4200,6 +4203,40 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
     .map(Json)
 }
 
+/// Whether the storage root is there to be used (storage.rs `ready`), and what changes when
+/// that changes: noted in the global log; a root back again gets everyone's folders made.
+fn watch_root(st: &AppState) {
+    let Some(root) = st.files.root() else { return };
+    if st.files.is_moving() {
+        return;
+    }
+    let there = root.is_dir() && storage::check_root(&root, &st.root, &st.rules).is_ok();
+    if there == st.files.is_ready() {
+        return;
+    }
+    st.files.set_ready(there);
+    if !there {
+        st.global.note("storage.root-gone", &format!("The drive everyone's files are on is not there: {}. Nothing is made on it until it is back.", disk_text(&root)));
+        return;
+    }
+    let people: Vec<(String, String)> = st.people.list().into_iter().map(|p| (p.id, p.name)).collect();
+    match st.files.ensure_all(&people) {
+        Ok(()) => {
+            let _ = st.grants.move_to_shared();
+            st.global.note("storage.root-back", &format!("The drive everyone's files are on is back: {}.", disk_text(&root)));
+        }
+        Err(why) => eprintln!("[castled] the storage root {} is not ready: {why}", root.display()),
+    }
+}
+
+/// Tells This computer (host.rs) where the storage root and the old roots are, so everyone's
+/// own folders there stay closed from it.
+fn sync_host_roots(st: &AppState) {
+    if let Some(host) = &st.host {
+        host.set_roots(st.files.root().into_iter().chain(st.files.old()).collect());
+    }
+}
+
 /// `POST /storage/root/forget`: the Owner no longer wants an old copy listed (they removed
 /// it, or keep it as their own). Nothing on the disk is touched.
 async fn storage_root_forget(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<RootBody>) -> ApiResult<Json<serde_json::Value>> {
@@ -4209,6 +4246,7 @@ async fn storage_root_forget(State(st): State<Shared>, Extension(who): Extension
     let path = PathBuf::from(b.path.trim());
     let kept = st.files.old().into_iter().find(|p| disk_text(p) == disk_text(&path)).ok_or_else(ApiError::not_found)?;
     st.files.forget_old(&kept).map_err(|why| ApiError::conflict(&why))?;
+    sync_host_roots(&st);
     Ok(Json(storage_root_view(&st, &who)))
 }
 
@@ -7148,6 +7186,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The storage root (storage.rs): shared/ and every person's folder, made where missing;
     // folder grants that named the vault's Shared now name the root's shared folder.
+    sync_host_roots(&state);
     if let Some(files_root) = state.files.root() {
         let people: Vec<(String, String)> = state.people.list().into_iter().map(|p| (p.id, p.name)).collect();
         let checked = storage::check_root(&files_root, &root, &state.rules).map(|_| ());
@@ -7160,44 +7199,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = state.grants.move_to_shared();
                 eprintln!("[castled] people's files live in {}", files_root.display());
             }
-            Err(why) => {
-                eprintln!("[castled] the storage root {} is not ready: {why}", files_root.display());
-                let st = state.clone();
-                tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                        let st2 = st.clone();
-                        let back = tokio::task::spawn_blocking(move || {
-                            let Some(files_root) = st2.files.root() else { return true };
-                            if st2.files.is_ready() {
-                                return true;
-                            }
-                            if storage::check_root(&files_root, &st2.root, &st2.rules).is_err() {
-                                return false;
-                            }
-                            st2.files.set_ready(true);
-                            let people: Vec<(String, String)> = st2.people.list().into_iter().map(|p| (p.id, p.name)).collect();
-                            match st2.files.ensure_all(&people) {
-                                Ok(()) => {
-                                    let _ = st2.grants.move_to_shared();
-                                    st2.global.note("storage.root-back", &format!("The drive everyone's files are on is back: {}.", disk_text(&files_root)));
-                                    true
-                                }
-                                Err(why) => {
-                                    eprintln!("[castled] the storage root {} is not ready: {why}", files_root.display());
-                                    false
-                                }
-                            }
-                        })
-                        .await
-                        .unwrap_or(false);
-                        if back {
-                            break;
-                        }
-                    }
-                });
-            }
+            Err(why) => eprintln!("[castled] the storage root {} is not ready: {why}", files_root.display()),
         }
+    }
+
+    // The storage root's drive, looked at every half minute: one that goes away is neither
+    // served nor made on until it is back; one that comes back gets its folders made.
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let st2 = st.clone();
+                let _ = tokio::task::spawn_blocking(move || watch_root(&st2)).await;
+            }
+        });
     }
 
     // Everyone's open folders on the chosen drives (homes.rs), made where missing.

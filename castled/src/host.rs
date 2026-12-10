@@ -165,6 +165,10 @@ pub struct Host {
     /// The box's storage layout, when it has one: every person's folder and the box's secrets
     /// stay closed from here too (layout.rs, `is_private`).
     layout: Option<crate::layout::Layout>,
+    /// The storage root and the old roots a move left (storage.rs), as the system resolves
+    /// them: everyone's `user/` folders and the root's trash open only from My Drive, where
+    /// the box knows who is asking, never from here; the root and `shared/` stay put.
+    roots: std::sync::RwLock<Vec<PathBuf>>,
 }
 
 /// A search looks through this many names at most; a drive with more is searched in part.
@@ -289,13 +293,23 @@ impl Host {
         let vault = vault.canonicalize().unwrap_or_else(|_| vault.to_path_buf());
         let keep_out = crate::plain_path(&vault.join(crate::META_DIR));
         let people = crate::plain_path(&vault.join("People"));
-        Self { keep_out, people, vault: crate::plain_path(&vault), names: Arc::default(), rules, layout: None }
+        Self { keep_out, people, vault: crate::plain_path(&vault), names: Arc::default(), rules, layout: None, roots: Default::default() }
     }
 
     /// Keeps the private folders of the box's storage layout closed from this view as well.
     pub fn with_layout(mut self, layout: Option<crate::layout::Layout>) -> Self {
         self.layout = layout;
         self
+    }
+
+    /// The storage root first, then the old roots a move left.
+    pub fn set_roots(&self, roots: Vec<PathBuf>) {
+        let roots = roots.iter().map(|r| crate::plain_path(&r.canonicalize().unwrap_or_else(|_| r.clone()))).collect();
+        *self.roots.write().unwrap_or_else(|e| e.into_inner()) = roots;
+    }
+
+    fn roots(&self) -> Vec<PathBuf> {
+        self.roots.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The vault's folder on this computer, so "../" from My Drive lands beside it.
@@ -337,6 +351,14 @@ impl Host {
         if self.layout.as_ref().is_some_and(|l| l.is_private(path)) {
             return Err(refused("People's own folders and the box's own secrets cannot be opened from here."));
         }
+        let real = Self::real(path);
+        for root in self.roots() {
+            for closed in [root.join(crate::storage::USER_DIR), root.join(crate::storage::TRASH_DIR)] {
+                if is_within(path, &closed) || is_within(&real, &closed) {
+                    return Err(refused("Everyone's own folders open only from My Drive, by the person whose they are."));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -348,6 +370,15 @@ impl Host {
         }
         if is_within(&self.vault, path) || is_within(&self.vault, &Self::real(path)) {
             return Err(refused("The Castle vault is in this folder, so it stays where it is."));
+        }
+        // The storage root in use, what holds it, and its shared folders stay where they are.
+        if let Some(root) = self.roots().into_iter().next() {
+            let real = Self::real(path);
+            let shared = root.join(crate::storage::SHARED_DIR);
+            let kept = |p: &Path| is_within(&root, p) || p == shared || (p.parent() == Some(shared.as_path()) && p.file_name().is_some_and(|n| crate::storage::FOLDERS.iter().any(|f| n == *f)));
+            if kept(path) || kept(&real) {
+                return Err(refused("Everyone's files live here, so it stays where it is."));
+            }
         }
         Ok(())
     }
@@ -826,6 +857,30 @@ mod tests {
         assert!(host.readable_file(&private.join("token")).is_err());
         assert!(host.mkdir(&private, "x").is_err());
         assert!(host.delete(&private).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn everyones_folders_under_the_storage_root_stay_out_of_reach() {
+        let dir = scratch();
+        let host = host_at(&dir);
+        let root = dir.join("big").join("Castle");
+        std::fs::create_dir_all(root.join("user/sam/Documents")).unwrap();
+        std::fs::create_dir_all(root.join("shared/Music")).unwrap();
+        std::fs::write(root.join("user/sam/Documents/a.txt"), b"sam's").unwrap();
+        let old = dir.join("old");
+        std::fs::create_dir_all(old.join("user/sam")).unwrap();
+        host.set_roots(vec![root.clone(), old.clone()]);
+        assert!(host.list(&root.join("user")).is_err());
+        assert!(host.list(&root.join("user/sam/Documents")).is_err());
+        assert!(host.readable_file(&root.join("user/sam/Documents/a.txt")).is_err());
+        assert!(host.list(&old.join("user/sam")).is_err(), "an old copy's folders too");
+        assert!(host.list(&root.join("shared/Music")).is_ok(), "shared opens as it does in My Drive");
+        assert!(host.delete(&root.join("shared/Music")).is_err());
+        assert!(host.delete(&root.join("shared")).is_err());
+        assert!(host.delete(&root).is_err());
+        assert!(host.delete(&dir.join("big")).is_err(), "what holds the root");
+        assert!(host.rename(&root, "elsewhere").is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

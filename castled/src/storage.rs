@@ -140,8 +140,10 @@ impl Files {
         let base = [folder_name(name), folder_name(person)].into_iter().find(|n| !n.is_empty()).unwrap_or_else(|| "person".into());
         let taken = |n: &str| kept.folders.values().any(|f| f.eq_ignore_ascii_case(n));
         let folder = if taken(&base) { (2..).map(|n| format!("{base}-{n}")).find(|n| !taken(n)).expect("a free name exists") } else { base };
-        kept.folders.insert(person.to_string(), folder.clone());
-        self.save(&kept)?;
+        let mut next = kept.clone();
+        next.folders.insert(person.to_string(), folder.clone());
+        self.save(&next)?;
+        *kept = next;
         Ok(folder)
     }
 
@@ -171,23 +173,30 @@ impl Files {
     /// Makes `root` the storage root. `old`, the root before it (after a move), is kept in
     /// the list of old copies.
     pub fn set_root(&self, root: PathBuf, old: Option<PathBuf>) -> Result<(), String> {
+        // Saved first: what is in use is never a root the vault does not keep.
         let mut kept = self.write();
-        kept.root = Some(root.clone());
-        self.set_ready(true);
-        kept.old.retain(|p| *p != root);
+        let mut next = kept.clone();
+        next.root = Some(root.clone());
+        next.old.retain(|p| *p != root);
         if let Some(old) = old.filter(|o| *o != root) {
-            if !kept.old.contains(&old) {
-                kept.old.push(old);
+            if !next.old.contains(&old) {
+                next.old.push(old);
             }
         }
-        self.save(&kept)
+        self.save(&next)?;
+        *kept = next;
+        self.set_ready(true);
+        Ok(())
     }
 
     /// Sets no root at all (a first root whose layout could not be made is not kept).
     pub fn clear_root(&self) -> Result<(), String> {
         let mut kept = self.write();
-        kept.root = None;
-        self.save(&kept)
+        let mut next = kept.clone();
+        next.root = None;
+        self.save(&next)?;
+        *kept = next;
+        Ok(())
     }
 
     /// Whether the root is there to be used (see `ready`).
@@ -206,11 +215,12 @@ impl Files {
     /// Forgets an old copy (the Owner removed it, or keeps it as their own).
     pub fn forget_old(&self, path: &Path) -> Result<bool, String> {
         let mut kept = self.write();
-        let before = kept.old.len();
-        kept.old.retain(|p| p != path);
-        let gone = kept.old.len() != before;
+        let mut next = kept.clone();
+        next.old.retain(|p| p != path);
+        let gone = next.old.len() != kept.old.len();
         if gone {
-            self.save(&kept)?;
+            self.save(&next)?;
+            *kept = next;
         }
         Ok(gone)
     }
@@ -234,15 +244,17 @@ impl Files {
         let Some(folder) = FOLDERS.into_iter().find(|f| *f == name) else { return Err("that is not one of the folders My Drive keeps".into()) };
         {
             let mut kept = self.write();
-            let list = kept.hidden.entry(person.to_string()).or_default();
+            let mut next = kept.clone();
+            let list = next.hidden.entry(person.to_string()).or_default();
             list.retain(|n| n != folder);
             if hide {
                 list.push(folder.to_string());
             }
             if list.is_empty() {
-                kept.hidden.remove(person);
+                next.hidden.remove(person);
             }
-            self.save(&kept)?;
+            self.save(&next)?;
+            *kept = next;
         }
         Ok(self.hidden_of(person))
     }
@@ -549,7 +561,13 @@ pub fn inventory(dir: &Path) -> io::Result<BTreeMap<String, Option<u64>>> {
 /// a hidden name, by its name: a folder that holds other things is not made a root. None for
 /// an empty folder, or one not there yet.
 pub fn stranger_in(dir: &Path) -> Option<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let list = match std::fs::read_dir(dir) {
+        Ok(list) => list,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        // A folder that cannot be read is never taken for an empty one.
+        Err(_) => return Some("things that could not be read".into()),
+    };
+    let mut names: Vec<String> = list.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     names.sort();
     names.into_iter().find(|n| !n.starts_with('.') && n != USER_DIR && n != SHARED_DIR)
 }
