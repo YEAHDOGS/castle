@@ -31,7 +31,8 @@
   let newMode = $state('read');
 
   const preset = $derived(presetOf(g));
-  const apps = $derived(door.registry);
+  // An owner-only app (Money24) is never given to anyone: the Owner has every app already.
+  const apps = $derived(door.registry.filter((a) => !a.ownerOnly));
   // Sections as the wheel names them; the Owner's own tools are no one else's.
   const offered = SECTIONS.filter((s) => s.id !== 'home' && s.id !== 'apps' && !s.adminOnly);
 

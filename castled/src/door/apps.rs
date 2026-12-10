@@ -6,16 +6,19 @@
 //! `apps.json` in the state folder.
 //!
 //! ```json
-//! { "money24": { "title": "Money24", "upstream": "http://127.0.0.1:8025", "sensitive": true } }
+//! { "money24": { "title": "Money24", "upstream": "http://127.0.0.1:8025", "sensitive": true, "ownerOnly": true } }
 //! ```
+//!
+//! The Owner opens every app, granted or not. An app marked `ownerOnly` opens for the Owner
+//! and nobody else, whatever their grants say (Money24, 2026-12-10).
 //!
 //! An id is `[a-z0-9-]{1,32}`; an upstream is `http://` to a loopback address and a port, and
 //! nothing else (no name, no path), so the door never forwards off this computer. A bad entry
 //! is left out and said in `GET /door/apps`. The file is read again when it changes.
 //!
 //! What the door does with a call under `/<castle>/apps/<app>/`:
-//! - it needs a door session (cookie or bearer) whose grants hold `app:<id>`: nobody has that
-//!   until an admin gives it;
+//! - it needs a door session (cookie or bearer) of the Owner, or whose grants hold `app:<id>`:
+//!   nobody else has that until an admin gives it, and nobody else ever has an owner-only app;
 //! - a cookie session's call that is not GET or HEAD must carry an `Origin` equal to
 //!   `https://castle.dogs.red` (an app cannot send the door's CSRF header);
 //! - for an app marked `sensitive`, the door session must be younger than 12 hours AND the
@@ -81,6 +84,19 @@ pub struct App {
     /// `http://<loopback address>:<port>`, nothing after it.
     pub upstream: String,
     pub sensitive: bool,
+    /// Opens for the Owner only.
+    pub owner_only: bool,
+}
+
+impl App {
+    /// Whether `who` may open this app: the Owner always; anyone else only when it is not
+    /// owner-only and their grants name it.
+    pub(crate) fn opens_for(&self, who: &Who) -> bool {
+        if who.person == crate::people::OWNER {
+            return true;
+        }
+        !self.owner_only && who.grants.as_ref().is_some_and(|g| g.has_app(&format!("app:{}", self.id)))
+    }
 }
 
 #[derive(Deserialize)]
@@ -91,6 +107,8 @@ struct Entry {
     upstream: String,
     #[serde(default)]
     sensitive: bool,
+    #[serde(default, rename = "ownerOnly")]
+    owner_only: bool,
 }
 
 /// `[a-z0-9-]{1,32}`.
@@ -130,7 +148,7 @@ pub fn parse(text: &str) -> (Vec<App>, Vec<String>) {
         };
         let title: String = entry.title.chars().filter(|c| !c.is_control()).take(MAX_TITLE_CHARS).collect();
         let title = if title.trim().is_empty() { id.clone() } else { title.trim().to_string() };
-        apps.push(App { id, title, upstream, sensitive: entry.sensitive });
+        apps.push(App { id, title, upstream, sensitive: entry.sensitive, owner_only: entry.owner_only });
     }
     (apps, problems)
 }
@@ -313,9 +331,14 @@ pub fn status(st: &crate::AppState, door: &Door) -> serde_json::Value {
         .iter()
         .map(|app| {
             let grant = format!("app:{}", app.id);
-            // Nobody has an app by default: only grants an admin set name one.
-            let granted: Vec<&str> = people.iter().filter(|p| st.grants.kept(&p.id).is_some_and(|g| g.has_app(&grant))).map(|p| p.id.as_str()).collect();
-            serde_json::json!({ "id": app.id, "title": app.title, "path": format!("/{}/apps/{}/", door.config.name, app.id), "upstream": app.upstream, "sensitive": app.sensitive, "granted": granted })
+            // The Owner has every app; anyone else only by grants an admin set, and never an
+            // owner-only one.
+            let granted: Vec<&str> = people
+                .iter()
+                .filter(|p| p.id == crate::people::OWNER || (!app.owner_only && st.grants.kept(&p.id).is_some_and(|g| g.has_app(&grant))))
+                .map(|p| p.id.as_str())
+                .collect();
+            serde_json::json!({ "id": app.id, "title": app.title, "path": format!("/{}/apps/{}/", door.config.name, app.id), "upstream": app.upstream, "sensitive": app.sensitive, "ownerOnly": app.owner_only, "granted": granted })
         })
         .collect();
     let waiting = door.asks.lock().map(|a| a.waiting.clone()).unwrap_or_default();
@@ -331,7 +354,7 @@ pub fn granted(st: &crate::AppState, who: &Who, session: &str) -> Vec<serde_json
     door.apps
         .list()
         .into_iter()
-        .filter(|app| (who.admin && !who.door) || who.grants.as_ref().is_some_and(|g| g.has_app(&format!("app:{}", app.id))))
+        .filter(|app| app.opens_for(who) || (who.admin && !who.door && !app.owner_only))
         .map(|app| {
             let approved = !app.sensitive || (who.door && st.sessions.fresh_for_sensitive(session) && door.device(st, session, &app.id) == Device::Approved);
             serde_json::json!({
@@ -339,6 +362,7 @@ pub fn granted(st: &crate::AppState, who: &Who, session: &str) -> Vec<serde_json
                 "title": app.title,
                 "path": format!("/{}/apps/{}/", door.config.name, app.id),
                 "sensitive": app.sensitive,
+                "ownerOnly": app.owner_only,
                 "approved": approved,
                 "url": format!("{}/{}/apps/{}/", door.config.cloud, door.config.name, app.id),
             })
@@ -350,8 +374,7 @@ pub fn granted(st: &crate::AppState, who: &Who, session: &str) -> Vec<serde_json
 /// yet; the waiting page asks this.
 pub async fn approval(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, UrlPath(app): UrlPath<String>) -> Response {
     let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
-    let granted = who.grants.as_ref().is_some_and(|g| g.has_app(&format!("app:{app}")));
-    let Some(found) = door.apps.get(&app).filter(|_| granted) else { return refuse(StatusCode::NOT_FOUND, "not found") };
+    let Some(found) = door.apps.get(&app).filter(|a| a.opens_for(&who)) else { return refuse(StatusCode::NOT_FOUND, "not found") };
     if found.sensitive && !st.sessions.fresh_for_sensitive(caller.session()) {
         return refuse(StatusCode::UNAUTHORIZED, "sign in again to open this app");
     }
@@ -419,8 +442,8 @@ pub async fn proxy(State(st): State<Shared>, req: Request) -> Response {
         let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
         return if get { signed_out(&door, &pq, &format!("Sign in to Castle to open {}.", app.title)) } else { refuse(StatusCode::UNAUTHORIZED, crate::SIGNED_OUT) };
     };
-    if !who.grants.as_ref().is_some_and(|g| g.has_app(&format!("app:{}", app.id))) {
-        let body = format!("<p>The Owner has not opened {} for you.</p>", super::page::escape(&app.title));
+    if !app.opens_for(&who) {
+        let body = if app.owner_only { format!("<p>{} is for the Owner of this castle only.</p>", super::page::escape(&app.title)) } else { format!("<p>The Owner has not opened {} for you.</p>", super::page::escape(&app.title)) };
         return if get { page(&door.config.name, StatusCode::FORBIDDEN, "Not opened for you", &body, None) } else { refuse(StatusCode::FORBIDDEN, crate::NOT_GRANTED) };
     }
     if by_cookie && !get {
@@ -640,6 +663,37 @@ pub fn cookie_for(raw: &str, castle: &str, app: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn who(person: &str, apps: &[&str]) -> Who {
+        let mut grants = crate::grants::Grants::door_default();
+        grants.apps = apps.iter().map(|a| a.to_string()).collect();
+        Who { person: person.into(), admin: false, sealed: false, space: None, first: false, spaces: Vec::new(), master: false, shut: None, grants: Some(grants), door: true, mode: crate::grants::Mode::Read }
+    }
+
+    #[test]
+    fn the_owner_opens_every_app_and_an_owner_only_app_opens_for_nobody_else() {
+        let (apps, problems) = parse(
+            r#"{
+                "money24": { "title": "Money24", "upstream": "http://127.0.0.1:8025", "sensitive": true, "ownerOnly": true },
+                "notes": { "upstream": "http://127.0.0.1:8026" }
+            }"#,
+        );
+        assert!(problems.is_empty());
+        let (money24, notes) = (&apps[0], &apps[1]);
+        assert!(money24.owner_only && !notes.owner_only);
+        // The Owner, with no grant naming either.
+        let owner = who(crate::people::OWNER, &[]);
+        assert!(money24.opens_for(&owner) && notes.opens_for(&owner));
+        // Someone granted both still never opens the owner-only one.
+        let sam = who("sam", &["app:money24", "app:notes"]);
+        assert!(!money24.opens_for(&sam));
+        assert!(notes.opens_for(&sam));
+        // Not granted: nothing.
+        assert!(!notes.opens_for(&who("alex", &[])));
+        // An admin who is not the Owner is no exception.
+        let admin = Who { admin: true, ..who("alex", &["app:money24"]) };
+        assert!(!money24.opens_for(&admin));
+    }
 
     #[test]
     fn registry_accepts_only_loopback_upstreams_and_plain_ids() {

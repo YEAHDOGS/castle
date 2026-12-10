@@ -23,8 +23,8 @@
   <section class="glass mb-4 p-5" aria-label="Apps on this castle">
     <h2 class="text-[15px] font-bold text-white">Apps on this castle</h2>
     <p class="mt-1 text-[13px] leading-relaxed text-text-dim">
-      Each opens at castle.dogs.red/{door.status?.name || 'your-castle'}/apps/&lt;app&gt;, for the people you give it to under Permissions. A
-      sensitive app also asks you here the first time each device opens it.
+      Each opens at castle.dogs.red/{door.status?.name || 'your-castle'}/apps/&lt;app&gt;, for you and the people you give it to under
+      Permissions; an owner-only app opens for you alone. A sensitive app also asks you here the first time each device opens it.
     </p>
     {#if door.registry.length}
       <ul class="mt-3 border border-hairline">
@@ -35,6 +35,7 @@
               <p class="truncate text-[14px] font-semibold text-white">{app.title || app.id}</p>
               <p class="micro truncate text-text-faint">/APPS/{app.id.toUpperCase()}/{grantedWords(app.granted) ? ` · ${grantedWords(app.granted).toUpperCase()}` : ''}</p>
             </div>
+            {#if app.ownerOnly}<span class="micro flex shrink-0 items-center gap-1 text-system" title="Opens for the Owner only, whatever anyone's permissions say">OWNER ONLY</span>{/if}
             {#if app.sensitive}<span class="micro flex shrink-0 items-center gap-1 text-chiral"><ShieldAlert size={12} /> SENSITIVE</span>{/if}
           </li>
         {/each}

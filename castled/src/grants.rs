@@ -218,6 +218,8 @@ const CALLS: &[(&str, Need)] = &[
     ("/jobs", Storage(Read)),
     ("/jobs/stop", Storage(Add)),
     ("/download", Storage(Read)),
+    // Only ever the asking session's own links (download.rs), from Storage or Theater.
+    ("/download-progress", Anyone),
     ("/spaces", Storage(Read)),
     ("/shares", Storage(Read)),
     ("/mkdir", Storage(Add)),
@@ -424,6 +426,10 @@ pub fn summarize(grants: &Grants, apps: &[crate::door::apps::App]) -> Vec<String
         }
         if let Some(app_id) = id.strip_prefix("app:") {
             if let Some(app) = apps.iter().find(|a| a.id == app_id) {
+                if app.owner_only {
+                    // Never theirs, whatever the grant says (door/apps.rs).
+                    continue;
+                }
                 if app.sensitive {
                     lines.push(format!("{} (needs approval of each device)", app.title));
                 } else {
@@ -634,8 +640,8 @@ mod tests {
         assert!(narrowed(&with_space, &less_folder));
 
         let registry = vec![
-            crate::door::apps::App { id: "money24".into(), title: "Money24".into(), upstream: "http://127.0.0.1:8025".into(), sensitive: true },
-            crate::door::apps::App { id: "notes".into(), title: "Notes".into(), upstream: "http://127.0.0.1:8026".into(), sensitive: false },
+            crate::door::apps::App { id: "money24".into(), title: "Money24".into(), upstream: "http://127.0.0.1:8025".into(), sensitive: true, owner_only: false },
+            crate::door::apps::App { id: "notes".into(), title: "Notes".into(), upstream: "http://127.0.0.1:8026".into(), sensitive: false, owner_only: false },
         ];
         let mut preset = Grants::door_default();
         preset.apps.push("app:money24".into());
