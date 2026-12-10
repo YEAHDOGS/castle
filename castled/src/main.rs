@@ -7538,6 +7538,23 @@ break"))] {
             .unwrap();
         let me: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(me.into_body(), 1 << 16).await.unwrap()).unwrap();
         assert_eq!(me["admin"], true);
+        // A signed-in person is never rate limited; a stranger is, after 600 calls a minute.
+        for i in 0..700 {
+            let res = door::router(st.clone())
+                .oneshot(edge_req(&key, "GET", "/home/api/v1/me").header(header::AUTHORIZATION, format!("Bearer {owner}")).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "signed-in call {i}");
+        }
+        let mut limited = false;
+        for _ in 0..700 {
+            let res = door::router(st.clone()).oneshot(edge_req(&key, "GET", "/home/api/v1/me").body(Body::empty()).unwrap()).await.unwrap();
+            if res.status() == StatusCode::TOO_MANY_REQUESTS {
+                limited = true;
+                break;
+            }
+        }
+        assert!(limited, "strangers are still limited");
         let _ = std::fs::remove_dir_all(root);
     }
 

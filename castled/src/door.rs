@@ -93,7 +93,10 @@ const MAX_NONCES: usize = 10_000;
 /// Calls per address per minute, and for everyone together.
 const PER_ADDRESS: u32 = 600;
 const ENTER_PER_ADDRESS: u32 = 20;
-const OVERALL: u32 = 6000;
+/// Media and download links (each carries its own permission) from one address per minute.
+const TICKET_PER_ADDRESS: u32 = 6000;
+/// Everyone not signed in, together.
+const OVERALL: u32 = 20_000;
 const LIMIT_WINDOW: Duration = Duration::from_secs(60);
 /// Small bodies everywhere but uploads.
 const MAX_BODY: usize = 64 * 1024;
@@ -1208,6 +1211,20 @@ fn refuse(status: StatusCode, msg: &str) -> Response {
     ApiError(status, msg.into()).into_response()
 }
 
+/// Over the limit: a page that tries again by itself for a browser opening a page, the usual
+/// JSON answer for the app's calls.
+fn busy(headers: &HeaderMap) -> Response {
+    let page = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("text/html"));
+    if !page {
+        return refuse(StatusCode::TOO_MANY_REQUESTS, "too many calls: wait a minute");
+    }
+    let html = "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><meta http-equiv=refresh content=10><title>One moment</title><body style=\"background:#111;color:#eee;font:16px system-ui;display:grid;place-items:center;height:100vh;margin:0\"><p>Busy for a moment. Trying again by itself.</p>";
+    let mut res = (StatusCode::TOO_MANY_REQUESTS, html).into_response();
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    res.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
+    res
+}
+
 /// Whether a call is under an app's path (`/<castle>/apps/...`): its answers are streamed and
 /// keep the app's own content policy.
 fn is_app_path(castle: &str, path: &str) -> bool {
@@ -1251,9 +1268,21 @@ async fn guard(State(st): State<Shared>, mut req: Request, next: Next) -> Respon
     let path = req.uri().path().to_string();
     let enter_browser = format!("/{}/enter", door.config.name);
     let enter_api = format!("/{}/api/v1/enter", door.config.name);
-    let limit = if path == enter_browser || path == enter_api { ENTER_PER_ADDRESS } else { PER_ADDRESS };
-    if !door.allow(&from, limit) {
-        return refuse(StatusCode::TOO_MANY_REQUESTS, "too many calls: wait a minute");
+    // The limit is for strangers. A signed-in person is never counted (video, photos and
+    // folders make hundreds of calls a minute), and media and download links carry their own
+    // permission, so they only count toward a much higher cap.
+    let enter = path == enter_browser || path == enter_api;
+    let signed_in = !enter && door_secret(req.headers()).is_some_and(|(secret, _)| st.sessions.is_live_door(&secret));
+    let ticketed = path.starts_with(&format!("/{}/api/v1/media/", door.config.name)) || path.starts_with(&format!("/{}/api/v1/download/", door.config.name));
+    let limit = if enter {
+        ENTER_PER_ADDRESS
+    } else if ticketed {
+        TICKET_PER_ADDRESS
+    } else {
+        PER_ADDRESS
+    };
+    if !signed_in && !door.allow(&from, limit) {
+        return busy(req.headers());
     }
     // Cloudflare takes at most 100 MB in one request: say so plainly before any of it is read.
     let too_big = req.method() == Method::PUT

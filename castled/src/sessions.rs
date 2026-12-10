@@ -241,6 +241,17 @@ impl Sessions {
         Some(id)
     }
 
+    /// Whether `secret` names a door session that is still good. Does not count as a use (the
+    /// door's rate limit asks before every call; the call itself is checked after).
+    pub fn is_live_door(&self, secret: &str) -> bool {
+        if secret.len() != SECRET_BYTES * 2 {
+            return false;
+        }
+        let hash = sha256_hex(secret);
+        let Ok(inner) = self.inner.lock() else { return false };
+        inner.by_hash.get(&hash).is_some_and(|s| s.door && alive(s, now_ms()))
+    }
+
     /// One session, as Security shows it.
     pub fn get(&self, id: &str) -> Option<SessionView> {
         let now = now_ms();
