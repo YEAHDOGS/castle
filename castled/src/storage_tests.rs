@@ -64,6 +64,7 @@ fn who(person: &str, admin: bool, master: bool, folder: Option<&str>) -> Who {
         door: false,
         mode: grants::Mode::Read,
         folder: folder.map(str::to_string),
+        on_root: folder.is_some(),
     }
 }
 
@@ -347,9 +348,14 @@ async fn the_owner_alone_sets_and_moves_the_root_and_bad_places_are_refused() {
     assert_eq!(plan["starred"], true);
     let view = call(&st, "GET", "/storage/root", OWNER_TOKEN, None).await;
     assert_eq!(view.body["old"].as_array().unwrap().len(), 1);
+    // Listed, the old copy's folders stay closed; so it is let go only once they are gone.
+    let early = call(&st, "POST", "/storage/root/forget", OWNER_TOKEN, Some(json!({ "path": view.body["old"][0] }))).await;
+    assert_eq!(early.status, StatusCode::CONFLICT, "{}", early.text);
+    assert_eq!(st.files.old().len(), 1);
+    std::fs::remove_dir_all(first.join("user")).unwrap();
     let forgot = call(&st, "POST", "/storage/root/forget", OWNER_TOKEN, Some(json!({ "path": view.body["old"][0] }))).await;
     assert_eq!(forgot.status, StatusCode::OK, "{}", forgot.text);
-    assert!(st.files.old().is_empty() && first.join("user/owner/Documents/plan.txt").exists(), "forgetting touches nothing on the disk");
+    assert!(st.files.old().is_empty() && first.join("shared").exists(), "forgetting touches nothing on the disk");
     let _ = std::fs::remove_dir_all(dir);
 }
 

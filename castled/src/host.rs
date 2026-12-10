@@ -363,7 +363,9 @@ impl Host {
     }
 
     /// For delete, rename and move: refuses a drive itself and the folders the vault is in.
-    fn guard_structure(&self, path: &Path) -> ApiResult<()> {
+    /// `forever`: a delete that leaves nothing behind (an old storage root may go that way, never
+    /// renamed, moved or sent to a bin, where everyone's folders in it would open to anyone).
+    fn guard_structure(&self, path: &Path, forever: bool) -> ApiResult<()> {
         self.guard(path)?;
         if is_top(path) {
             return Err(refused("A drive itself cannot be deleted, renamed or moved."));
@@ -378,6 +380,12 @@ impl Host {
             let kept = |p: &Path| is_within(&root, p) || p == shared || (p.parent() == Some(shared.as_path()) && p.file_name().is_some_and(|n| crate::storage::FOLDERS.iter().any(|f| n == *f)));
             if kept(path) || kept(&real) {
                 return Err(refused("Everyone's files live here, so it stays where it is."));
+            }
+        }
+        if !forever {
+            let real = Self::real(path);
+            if self.roots().iter().skip(1).any(|old| is_within(old, path) || is_within(old, &real)) {
+                return Err(refused("An old copy of everyone's files holds their own folders: it is only ever deleted forever, never moved, renamed or sent to a bin."));
             }
         }
         Ok(())
@@ -584,7 +592,7 @@ impl Host {
         if !valid_name(name) {
             return Err(ApiError::bad("invalid name"));
         }
-        self.guard_structure(path)?;
+        self.guard_structure(path, false)?;
         self.rules.may_change(path)?;
         std::fs::symlink_metadata(path)?;
         let parent = path.parent().ok_or_else(|| ApiError::bad("invalid path"))?;
@@ -605,7 +613,7 @@ impl Host {
 
     /// Moves an item into another folder, on the same drive or another one.
     pub fn move_to(&self, path: &Path, target: &Path) -> ApiResult<HostNode> {
-        self.guard_structure(path)?;
+        self.guard_structure(path, false)?;
         self.guard(target)?;
         self.rules.may_change(path)?;
         if !std::fs::metadata(target)?.is_dir() {
@@ -637,7 +645,7 @@ impl Host {
 
     /// To the Recycle Bin, from where it can be put back with the system's own tools.
     pub fn recycle(&self, path: &Path) -> ApiResult<()> {
-        self.guard_structure(path)?;
+        self.guard_structure(path, false)?;
         self.rules.may_change(path)?;
         std::fs::symlink_metadata(path)?;
         trash::delete(path).map_err(|e| {
@@ -647,7 +655,7 @@ impl Host {
     }
 
     pub fn delete(&self, path: &Path) -> ApiResult<()> {
-        self.guard_structure(path)?;
+        self.guard_structure(path, true)?;
         self.rules.may_change(path)?;
         remove(path)?;
         Ok(())
@@ -881,6 +889,12 @@ mod tests {
         assert!(host.delete(&root).is_err());
         assert!(host.delete(&dir.join("big")).is_err(), "what holds the root");
         assert!(host.rename(&root, "elsewhere").is_err());
+        // The old copy is never renamed, moved or sent to a bin; only deleted forever.
+        assert!(host.rename(&old, "elsewhere").is_err());
+        assert!(host.move_to(&old, &dir.join("vault")).is_err());
+        assert!(host.recycle(&old).is_err());
+        host.delete(&old).unwrap();
+        assert!(!old.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

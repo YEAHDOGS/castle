@@ -960,6 +960,12 @@ pub fn run_migrate(run: MigrateRun, args: impl Iterator<Item = String>) -> i32 {
         eprintln!("castled storage migrate-old: the storage root {} is not there (is its drive mounted?)", root.display());
         return 1;
     }
+    // The same checks as choosing it in Settings: above all, on a drive that is mounted, or the
+    // files would go onto the system disk under the folder the drive covers.
+    if let Err(why) = check_root(&root, vault, run.rules) {
+        eprintln!("castled storage migrate-old: the storage root {}: {why}", root.display());
+        return 1;
+    }
     // Held to the end: a daemon started meanwhile finds the vault taken and does not start.
     let lock = match vault_lock(vault) {
         Ok(lock) => lock,

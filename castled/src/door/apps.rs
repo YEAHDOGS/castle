@@ -667,7 +667,7 @@ mod tests {
     fn who(person: &str, apps: &[&str]) -> Who {
         let mut grants = crate::grants::Grants::door_default();
         grants.apps = apps.iter().map(|a| a.to_string()).collect();
-        Who { person: person.into(), admin: false, sealed: false, space: None, first: false, spaces: Vec::new(), master: false, shut: None, grants: Some(grants), door: true, mode: crate::grants::Mode::Read, folder: None }
+        Who { person: person.into(), admin: false, sealed: false, space: None, first: false, spaces: Vec::new(), master: false, shut: None, grants: Some(grants), door: true, mode: crate::grants::Mode::Read, folder: None, on_root: false }
     }
 
     #[test]

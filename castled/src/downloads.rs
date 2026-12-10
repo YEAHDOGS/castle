@@ -1049,6 +1049,13 @@ impl Downloads {
         }
     }
 
+    /// Whether a download not yet settled (queued, running, paused, finishing) writes under
+    /// `dir`: a move of the storage root waits for it.
+    pub fn unsettled_into(&self, dir: &Path) -> bool {
+        let jobs = self.jobs.lock().map(|j| j.clone()).unwrap_or_default();
+        jobs.iter().any(|j| !j.state.settled() && crate::drives::is_within(Path::new(&j.dest), dir))
+    }
+
     pub fn overview(&self, person: &str) -> Overview {
         let mut jobs = self.jobs.lock().map(|j| j.clone()).unwrap_or_default();
         jobs.retain(|job| job.person == person);

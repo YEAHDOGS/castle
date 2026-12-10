@@ -3686,6 +3686,12 @@ fn pin_allowed(st: &AppState, person: &people::Person, target: &Path) -> Result<
             || st.spaces.of(&person.id).iter().any(|s| within(&vault.join(SPACES_DIR).join(&s.id)));
         return if theirs { Ok(real) } else { Err("that is someone else's or the box's own".into()) };
     }
+    // An old copy a move left: everyone's own folders and its trash stay out, as in the root.
+    for old in st.files.old().iter().map(|r| canon(r)) {
+        if within(&old.join(storage::USER_DIR)) || within(&old.join(storage::TRASH_DIR)) {
+            return Err("that is in an old copy of everyone's own folders".into());
+        }
+    }
     // The storage root (storage.rs): their own folder and the shared folder, nothing else of
     // it, whatever drive it is on and whoever may have Master.
     if let Some(root) = st.files.root().map(|r| canon(&r)) {
@@ -4108,6 +4114,7 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
             std::fs::create_dir_all(&new).map_err(|e| ApiError::conflict(&format!("that folder could not be made: {e}")))?;
             st.files.set_root(new.clone(), None).map_err(|why| ApiError::conflict(&why))?;
             sync_host_roots(&st);
+            homes_changed(&st);
             if let Err(why) = st.files.ensure_all(&people) {
                 // Not kept: a root without everyone's folders would answer with errors.
                 let _ = st.files.clear_root();
@@ -4141,6 +4148,14 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
         if st.jobs.any_copying() {
             return Err(ApiError::conflict("a copy is still running: move everyone's files once it is done"));
         }
+        // So could a download that is not done yet, now or once it is resumed.
+        if st.downloader.unsettled_into(&old) {
+            return Err(ApiError::conflict("a download into everyone's folders is not done yet: finish or cancel it first"));
+        }
+        // Dot-names already in the new place would read as a difference after the copy.
+        if let Some(hidden) = std::fs::read_dir(&new).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).find(|n| n.starts_with('.')) {
+            return Err(ApiError::conflict(&format!("{} already holds {hidden}: pick an empty folder", disk_text(&new))));
+        }
         for name in [storage::USER_DIR, storage::SHARED_DIR, storage::TRASH_DIR] {
             if std::fs::symlink_metadata(new.join(name)).is_ok() {
                 return Err(ApiError::conflict(&format!("{} already has a {name} folder: pick an empty folder", disk_text(&new))));
@@ -4148,6 +4163,15 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
         }
         if !st.files.begin_move() {
             return Err(ApiError::conflict("a move is already running"));
+        }
+        // Changes that started before the move was marked finish first; new ones are refused.
+        let waited = std::time::Instant::now();
+        while CHANGING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            if waited.elapsed() > std::time::Duration::from_secs(30) {
+                st.files.end_move();
+                return Err(ApiError::conflict("changes to everyone's files are still running (an upload?): try the move again when they are done"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let made = jobs::Made::default();
         let guard = MoveGuard { st: st.clone(), made: made.clone(), done: false };
@@ -4180,6 +4204,8 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
             st.rules.carry_marks(&from, &to).map_err(|e| format!("the system marks could not be carried, so nothing was switched: {}", e.1))?;
             st.files.set_root(to.clone(), Some(from.clone()))?;
             sync_host_roots(&st);
+            // Everyone's /home links (Shared, Downloads) lead to the new place from now on.
+            homes_changed(&st);
             // Switched: from here on the new copy is the one in use, and is never taken away.
             guard.done = true;
             let mut left = Vec::new();
@@ -4223,6 +4249,7 @@ fn watch_root(st: &AppState) {
     match st.files.ensure_all(&people) {
         Ok(()) => {
             let _ = st.grants.move_to_shared();
+            sync_host_roots(st);
             st.global.note("storage.root-back", &format!("The drive everyone's files are on is back: {}.", disk_text(&root)));
         }
         Err(why) => eprintln!("[castled] the storage root {} is not ready: {why}", root.display()),
@@ -4245,6 +4272,11 @@ async fn storage_root_forget(State(st): State<Shared>, Extension(who): Extension
     }
     let path = PathBuf::from(b.path.trim());
     let kept = st.files.old().into_iter().find(|p| disk_text(p) == disk_text(&path)).ok_or_else(ApiError::not_found)?;
+    // Listed, everyone's folders in it stay closed to This computer and to pins: they are
+    // let go only once they are gone.
+    if std::fs::symlink_metadata(kept.join(storage::USER_DIR)).is_ok() {
+        return Err(ApiError::conflict(&format!("{} still holds everyone's own folders: delete it forever from This computer first", disk_text(&kept.join(storage::USER_DIR)))));
+    }
     st.files.forget_old(&kept).map_err(|why| ApiError::conflict(&why))?;
     sync_host_roots(&st);
     Ok(Json(storage_root_view(&st, &who)))
@@ -5035,6 +5067,9 @@ struct Who {
     /// Their folder's name under the storage root's `user/` (storage.rs): Some only while a
     /// storage root is set. `user/<folder>` opens for them alone.
     folder: Option<String>,
+    /// A storage root is set: `user/...` ids are the root's, whether or not this person's own
+    /// folder could be found (a `folder` of None then opens none of them).
+    on_root: bool,
 }
 
 const LOCKED: &str = "your private space is locked: sign in on this device with your name and password to open it";
@@ -5090,7 +5125,7 @@ fn may_open(who: &Who, id: &str) -> bool {
 /// The box's own rules for opening `id`, before any grant (see `may_open`).
 fn rules_open(who: &Who, id: &str) -> bool {
     let mut parts = id.split('/');
-    let on_root = who.folder.is_some();
+    let on_root = who.on_root;
     match (parts.next().unwrap_or(""), parts.next()) {
         ("", _) => true,
         // The storage root (storage.rs): `user/<folder>` is its person's alone, whoever else
@@ -5111,7 +5146,7 @@ fn rules_open(who: &Who, id: &str) -> bool {
 /// and Spaces show. In People a person sees their own folder; with Master on the others'
 /// folders are listed too (and still refuse to open).
 fn may_see(who: &Who, id: &str) -> bool {
-    let on_root = who.folder.is_some();
+    let on_root = who.on_root;
     let by_rules = match id.split_once('/') {
         None if on_root && (id == storage::USER_DIR || id == storage::SHARED_DIR) => true,
         None => who.master || id == PEOPLE_DIR || id == SHARED_DIR || id == SPACES_DIR,
@@ -5132,7 +5167,7 @@ fn granted(who: &Who, id: &str, mode: grants::Mode) -> bool {
 /// that does. Through the door the People and Spaces folders show only on such a way.
 fn grant_shows(who: &Who, id: &str) -> bool {
     let Some(g) = &who.grants else { return true };
-    let container = id == PEOPLE_DIR || id == SPACES_DIR || (who.folder.is_some() && id == storage::USER_DIR);
+    let container = id == PEOPLE_DIR || id == SPACES_DIR || (who.on_root && id == storage::USER_DIR);
     let folder = who.folder.as_deref();
     grants::on_the_way_for(g, &who.person, folder, id) || (!(who.door && container) && grants::allows_for(g, &who.person, folder, id, grants::Mode::Read, who.door))
 }
@@ -5170,13 +5205,34 @@ const MASTER_CALLS: [&str; 24] = [
     "/storage/places", "/storage/place", "/storage/layout", "/storage/root", "/storage/root/forget",
 ];
 
+/// File-changing calls running now (`changes_files`): a move of the storage root starts only
+/// when none is, so nothing lands in the old root after it was copied.
+static CHANGING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Counts one file-changing call for as long as it runs.
+struct Changing;
+
+impl Changing {
+    fn start() -> Self {
+        CHANGING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Changing
+    }
+}
+
+impl Drop for Changing {
+    fn drop(&mut self) {
+        CHANGING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The calls on This computer that change what is on a drive.
 const HOST_WRITES: [&str; 10] = ["/host/system-mark", "/host/rules", "/host/star", "/host/copy", "/host/mkdir", "/host/rename", "/host/move", "/host/trash", "/host/delete", "/host/upload"];
 
 /// Whether a call changes files: a storage call that adds or changes, or one on This
 /// computer that writes. What waits while the storage root moves.
 fn changes_files(path: &str, need: Option<grants::Need>, method: &Method) -> bool {
-    if method == Method::GET {
+    // Stopping a copy changes nothing (and is how a move is called off).
+    if method == Method::GET || path == "/jobs/stop" {
         return false;
     }
     matches!(need, Some(grants::Need::Storage(mode)) if mode != grants::Mode::Read) || HOST_WRITES.contains(&path)
@@ -5384,7 +5440,8 @@ async fn share_open(State(st): State<Shared>, UrlPath(token): UrlPath<String>, h
     // Their grants bind the link as they bind them: one taken back closes it too.
     let grants = (!person.is_admin()).then(|| st.grants.of(&person.id, door_member(&st, &person.id)));
     let folder = folder_for(&st, &person);
-    let who = Who { admin: person.is_admin(), sealed: person.sealed, first: false, space: None, spaces: st.spaces.of(&maker).into_iter().map(|s| s.id).collect(), master: person.master, shut: None, person: person.id, grants, door: false, mode: grants::Mode::Read, folder };
+    let on_root = st.files.root().is_some();
+    let who = Who { admin: person.is_admin(), sealed: person.sealed, first: false, space: None, spaces: st.spaces.of(&maker).into_iter().map(|s| s.id).collect(), master: person.master, shut: None, person: person.id, grants, door: false, mode: grants::Mode::Read, folder, on_root };
     if !may_open(&who, &id) || in_sealed_space(&who, &id) {
         return Err(ApiError::not_found());
     }
@@ -6133,7 +6190,8 @@ fn who_of(st: &AppState, caller: &Caller, space: Option<space::Key>, asked: bool
     let door = door_member(st, &person.id);
     let grants = (!admin).then(|| st.grants.of(&person.id, door));
     let folder = folder_for(st, &person);
-    Some(Who { admin, sealed: person.sealed, first: person.first_password, space, spaces, master, shut, person: person.id, grants, door, mode: grants::Mode::Read, folder })
+    let on_root = st.files.root().is_some();
+    Some(Who { admin, sealed: person.sealed, first: person.first_password, space, spaces, master, shut, person: person.id, grants, door, mode: grants::Mode::Read, folder, on_root })
 }
 
 /// `person`'s folder under the storage root, made the first time it is asked for; None
@@ -6266,9 +6324,12 @@ pub(crate) async fn run_checked(st: Shared, caller: Caller, mut who: Who, path: 
     }
     // While everyone's files are copied to a new storage root, nothing in them changes: a
     // change made in the old root after it was copied would be lost at the switch.
-    if st.files.is_moving() && changes_files(&path, need, req.method()) {
+    let changing = changes_files(&path, need, req.method());
+    if changing && st.files.is_moving() {
         return ApiError::conflict("everyone's files are being moved to their new place: changes wait until the move is done").into_response();
     }
+    // Held until the answer is made (an upload's whole body included).
+    let _changing = changing.then(Changing::start);
     let by = if who.person == people::OWNER { String::new() } else { format!(" by={}", who.person) };
     let admin = who.admin;
     req.extensions_mut().insert(caller);
@@ -7633,8 +7694,8 @@ mod tests {
         let st = crate::wallet::tests::test_box(&root);
         std::fs::create_dir_all(st.root.join("Shared/Trip")).unwrap();
         std::fs::write(st.root.join("Shared/Trip/beach.jpg"), b"x").unwrap();
-        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: vec![], master: true, shut: None, grants: None, door: false, mode: grants::Mode::Read, folder: None };
-        let sam = Who { person: "sam".into(), admin: false, sealed: false, space: None, first: false, spaces: vec![], master: false, shut: None, grants: Some(grants::Grants::home_default()), door: false, mode: grants::Mode::Read, folder: None };
+        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: vec![], master: true, shut: None, grants: None, door: false, mode: grants::Mode::Read, folder: None, on_root: false };
+        let sam = Who { person: "sam".into(), admin: false, sealed: false, space: None, first: false, spaces: vec![], master: false, shut: None, grants: Some(grants::Grants::home_default()), door: false, mode: grants::Mode::Read, folder: None, on_root: false };
         let listed = |who: &Who| {
             let (st, who) = (st.clone(), who.clone());
             async move { list(State(st), Extension(who), Query(PathQuery { path: "Shared/Trip".into() })).await.unwrap().0 }
@@ -7668,8 +7729,8 @@ mod tests {
     #[test]
     fn a_private_space_opens_for_its_person_alone_an_admin_included() {
         // The Owner with Master on: administrative storage opens, people's spaces still do not.
-        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: vec![], master: true, shut: None, grants: None, door: false, mode: grants::Mode::Read, folder: None };
-        let mom = Who { person: "mom".into(), admin: false, sealed: true, space: None, first: false, spaces: vec!["mom-and-me".into()], master: false, shut: None, grants: Some(grants::Grants::home_default()), door: false, mode: grants::Mode::Read, folder: None };
+        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: vec![], master: true, shut: None, grants: None, door: false, mode: grants::Mode::Read, folder: None, on_root: false };
+        let mom = Who { person: "mom".into(), admin: false, sealed: true, space: None, first: false, spaces: vec!["mom-and-me".into()], master: false, shut: None, grants: Some(grants::Grants::home_default()), door: false, mode: grants::Mode::Read, folder: None, on_root: false };
         // A shared space opens for its members alone; an admin who is not one is refused.
         assert!(may_open(&mom, "Spaces/mom-and-me/beach.jpg"));
         assert!(!may_open(&owner, "Spaces/mom-and-me/beach.jpg"));
