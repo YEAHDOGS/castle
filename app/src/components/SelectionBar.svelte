@@ -75,7 +75,7 @@
           {/each}
         </div>
         {#if store.browsing && !store.canChange}
-          <p class="micro px-2 pb-1.5 pt-0.5 text-center text-text-faint">{store.rule.rule === 'add' ? 'THIS FOLDER ONLY TAKES NEW FILES' : 'THIS FOLDER IS SEALED: VIEW, COPY OUT, STAR AND DOWNLOAD ONLY'}</p>
+          <p class="micro px-2 pb-1.5 pt-0.5 text-center text-text-faint">{store.rule.change && store.pickedKept ? `${store.pickedKept.name.toUpperCase()} STAYS WHERE IT IS: ${store.pickedKept.rule === 'system' ? 'SYSTEM FILES' : store.pickedKept.rule === 'add' ? 'ADD ONLY' : 'SEALED'}` : store.rule.rule === 'add' ? 'THIS FOLDER ONLY TAKES NEW FILES' : store.rule.rule === 'system' ? 'SYSTEM FILES: VIEW ONLY' : 'THIS FOLDER IS SEALED: VIEW, COPY OUT, STAR AND DOWNLOAD ONLY'}</p>
         {/if}
       </div>
     {/if}

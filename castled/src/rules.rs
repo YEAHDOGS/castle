@@ -1,6 +1,9 @@
 //! Folder types: what may be done inside each folder.
 //!
-//! Every folder Castle shows has one of three types:
+//! Every folder Castle shows has one of four types:
+//!   * system: a folder the drive or its system keeps (a recycle bin, System Volume
+//!     Information, found.000, LOST.DIR). View only, like sealed, and shown apart, grouped
+//!     as System files, so nobody mistakes it for their own.
 //!   * sealed: view only. Nothing in it can be added, changed, renamed, moved or removed.
 //!   * add: new files and folders may be put in. What is there cannot be changed or removed.
 //!   * open: everything is allowed.
@@ -23,6 +26,10 @@
 //! unless the file names it. A file that is named and cannot be read seals everything
 //! outside the vault, so a typing mistake never unseals anything.
 //!
+//! A folder that has a type of its own other than open (or holds one) cannot itself be renamed,
+//! moved or removed, even from an open folder: types follow paths, so a move would unseal it
+//! and a removal would take what it seals with it.
+//!
 //! A path is judged where it is written and where it really leads (through links), and the
 //! stricter of the two wins: a link inside an open folder does not open what it points at.
 
@@ -40,12 +47,15 @@ use crate::{ApiError, ApiResult, drives::is_within};
 /// How often the file is looked at again for a change.
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
 const SEALED_SAYS: &str = "This folder is sealed: it can be viewed, and nothing in it can be changed.";
+const SYSTEM_SAYS: &str = "These are system files the drive keeps: they can be viewed, and nothing in them can be changed.";
+const KEPT_SAYS: &str = "This folder is sealed: it cannot be renamed, moved or removed.";
 const ADD_ONLY_SAYS: &str = "This folder only takes new files: what is in it cannot be changed or removed.";
 
 /// Ordered from the strictest: of two answers, the smaller is the one that holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
+    System,
     Sealed,
     Add,
     Open,
@@ -54,6 +64,7 @@ pub enum Kind {
 impl Kind {
     pub fn name(self) -> &'static str {
         match self {
+            Self::System => "system",
             Self::Sealed => "sealed",
             Self::Add => "add",
             Self::Open => "open",
@@ -62,7 +73,7 @@ impl Kind {
 
     /// May something new be put in a folder of this type?
     pub fn adds(self) -> bool {
-        self != Self::Sealed
+        self == Self::Add || self == Self::Open
     }
 
     /// May what is in it be renamed, moved away or removed?
@@ -135,17 +146,41 @@ impl Rules {
 
     /// Refuses unless something new may be put in `folder`.
     pub fn may_add(&self, folder: &Path) -> ApiResult<()> {
-        if self.kind_of(folder).adds() { Ok(()) } else { Err(refused(SEALED_SAYS)) }
+        match self.kind_of(folder) {
+            kind if kind.adds() => Ok(()),
+            Kind::System => Err(refused(SYSTEM_SAYS)),
+            _ => Err(refused(SEALED_SAYS)),
+        }
     }
 
     /// Refuses unless `item` may be renamed, moved away or removed: that is up to the
     /// folder it is in.
     pub fn may_change(&self, item: &Path) -> ApiResult<()> {
         match self.kind_of(item.parent().unwrap_or(item)) {
-            Kind::Open => Ok(()),
-            Kind::Add => Err(refused(ADD_ONLY_SAYS)),
-            Kind::Sealed => Err(refused(SEALED_SAYS)),
+            Kind::Open => {}
+            Kind::Add => return Err(refused(ADD_ONLY_SAYS)),
+            Kind::Sealed => return Err(refused(SEALED_SAYS)),
+            Kind::System => return Err(refused(SYSTEM_SAYS)),
         }
+        match self.kept_in(item) {
+            Some(Kind::System) => Err(refused(SYSTEM_SAYS)),
+            Some(_) => Err(refused(KEPT_SAYS)),
+            None => Ok(()),
+        }
+    }
+
+    /// The strictest type given to `item` itself or to a folder inside it, when that is not
+    /// open: such a folder stays where it is.
+    fn kept_in(&self, item: &Path) -> Option<Kind> {
+        let loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        let real = crate::host::Host::real(item);
+        loaded
+            .table
+            .folders
+            .iter()
+            .filter(|(folder, kind)| *kind != Kind::Open && (is_within(folder, item) || is_within(folder, &real)))
+            .map(|(_, kind)| *kind)
+            .min()
     }
 }
 
@@ -261,6 +296,35 @@ mod tests {
         assert_eq!(rules.kind_of(&dir.join("elsewhere")), Kind::Open);
         assert_eq!(rules.kind_of(&dir.join("elsewhere/shortcut")), Kind::Sealed);
         assert!(rules.may_add(&dir.join("elsewhere/shortcut")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_open_drive_keeps_its_sealed_and_system_folders_where_they_are() {
+        let dir = scratch();
+        for sub in ["drive/Music/old", "drive/$RECYCLE.BIN", "drive/Loose", "drive/Holder/Sealed"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let drive = dir.join("drive");
+        let file = write(
+            &dir,
+            &serde_json::json!({ "default": "sealed", "folders": [
+                { "path": drive, "type": "open" },
+                { "path": drive.join("Music"), "type": "sealed" },
+                { "path": drive.join("Holder/Sealed"), "type": "sealed" },
+                { "path": drive.join("$RECYCLE.BIN"), "type": "system" },
+            ] }),
+        );
+        let rules = Rules::open(Some(file), &dir.join("vault"));
+        assert_eq!(rules.kind_of(&drive.join("$RECYCLE.BIN")).name(), "system");
+        assert!(rules.may_add(&drive).is_ok(), "the drive's top takes new folders");
+        assert!(rules.may_change(&drive.join("Loose")).is_ok(), "an open folder at the top can be moved");
+        assert!(rules.may_add(&drive.join("$RECYCLE.BIN")).is_err());
+        assert!(rules.may_change(&drive.join("$RECYCLE.BIN")).unwrap_err().1.contains("system files"));
+        assert!(rules.may_change(&drive.join("Music")).is_err(), "moving it would unseal it");
+        assert!(rules.may_change(&drive.join("Music/old")).is_err());
+        assert!(rules.may_change(&drive.join("Holder")).is_err(), "it holds a sealed folder");
+        assert!(rules.may_change(&drive).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -664,14 +664,10 @@ mod tests {
         std::fs::create_dir_all(dir.join("Sites").join("empty")).unwrap();
         std::fs::write(dir.join("Sites").join("outside.txt"), "planted outside").unwrap();
         let st = test_box(&dir);
-        // Naming a vault folder as a site takes Master, like opening the folder would: the
-        // Owner signs in and turns it on for this device.
+        // Naming a vault folder as a site takes Master, like opening the folder would; the
+        // Owner always has it.
         st.people.set_password(crate::people::OWNER, "", "owner-password-1").unwrap();
         let token = crate::wallet::tests::sign_in(&st, "owner", "owner-password-1").await;
-        let refused = call(&st, "POST", "/sites/save", &token, Some(json!({ "name": "x", "folder": "Sites/recipes" }))).await;
-        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
-        let on = call(&st, "POST", "/master", &token, Some(json!({ "on": true, "password": "owner-password-1" }))).await;
-        assert_eq!(on.status, StatusCode::OK, "{}", on.text);
         let port = free_port();
 
         // People's own folders and shared spaces, a file, the whole vault: never a site.

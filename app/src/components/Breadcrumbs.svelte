@@ -1,6 +1,6 @@
 <!-- Breadcrumbs: drill path. Backspace goes up; so does clicking. -->
 <script>
-  import { ChevronRight, LoaderCircle, Lock, FilePlus2 } from '@lucide/svelte';
+  import { ChevronRight, LoaderCircle, Lock, FilePlus2, ShieldCheck } from '@lucide/svelte';
   import { store } from '../lib/store.svelte.js';
 </script>
 
@@ -59,7 +59,10 @@
 <!-- The open folder's type, when it is not open to everything. -->
 {#if store.browsing && !store.query && !store.atComputerTop && store.rule.rule !== 'open'}
   <div class="flex shrink-0 items-center gap-2.5 border-b border-hairline-faint bg-white/[0.02] px-4 py-2 md:px-6" role="note">
-    {#if store.rule.rule === 'sealed'}
+    {#if store.rule.rule === 'system'}
+      <ShieldCheck class="h-3.5 w-3.5 shrink-0 text-system" strokeWidth={2} />
+      <span class="micro min-w-0 truncate text-system">SYSTEM FILES · KEPT BY THE DRIVE. VIEW ONLY, NOTHING HERE CAN BE CHANGED</span>
+    {:else if store.rule.rule === 'sealed'}
       <Lock class="h-3.5 w-3.5 shrink-0 text-text-dim" strokeWidth={2} />
       <span class="micro min-w-0 truncate text-text-dim">SEALED · VIEW ONLY. NOTHING HERE CAN BE CHANGED</span>
     {:else}

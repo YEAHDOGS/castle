@@ -12,6 +12,7 @@ import { uid } from './format.js';
 import { ask } from './ask.svelte.js';
 import { prefs as devicePrefs } from './prefs.svelte.js';
 import { HOST_ROOT, COMPUTER_NAME, isHostId, hostTrail, hostParent, hostPath, hostId } from './computer.js';
+import { SYSTEM_RULE, gatherSystem, groupParent, isSystemGroup, systemOnly } from './system-files.js';
 
 // How long before asking the box again while it reads a drive's names for a first search.
 const SEARCH_AGAIN_MS = 2000;
@@ -22,6 +23,7 @@ const OPEN_RULE = { rule: 'open', add: true, change: true };
 /** Asked before a copy leaves the person's encrypted private space (castled copy_items). */
 const UNSEAL_QUESTION = (n) =>
   `${n > 1 ? `These ${n} items leave` : 'This leaves'} your private space. The copy will not be encrypted: everyone who can open the folder it goes to can read it. Your own stays locked. Copy it out?`;
+const SYSTEM_SAYS = 'These are system files the drive keeps: they can be viewed, and nothing in them can be changed.';
 const SEALED_SAYS ='This folder is sealed: it can be viewed, and nothing in it can be changed.';
 const ADD_ONLY_SAYS = 'This folder only takes new files: what is in it cannot be changed or removed.';
 // How often a running copy is asked how far it is.
@@ -676,6 +678,8 @@ class DriveStore {
 
   compareNodes(a, b) {
     if (this.view === 'recent') return b.modified - a.modified;
+    // System files sits first at the top of its folder, apart from everything that is theirs.
+    if (!!a.group !== !!b.group) return a.group ? -1 : 1;
     // Starred things come first in their folder, whatever the sort.
     if (!!a.starred !== !!b.starred) return a.starred ? -1 : 1;
     const dir = this.sortDir;
@@ -768,6 +772,7 @@ class DriveStore {
 
   /** The open folder's type. A view that is not one folder (Recent, a search) leaves it to the box. */
   async readRule() {
+    if (this.view === 'computer' && isSystemGroup(this.cwd.id)) return SYSTEM_RULE;
     if (!this.browsing || this.query.trim() || typeof this.adapter.folderRule !== 'function') return this.heldTo(OPEN_RULE);
     try {
       return this.heldTo(await this.adapter.folderRule(this.cwd.id));
@@ -791,14 +796,24 @@ class DriveStore {
     return this.rule.add;
   }
 
-  /** What is in the open folder may be renamed, moved or removed. */
+  /**
+   * What is in the open folder may be renamed, moved or removed, and nothing picked is a
+   * folder with a type of its own (sealed, add only, system): those stay where they are.
+   */
   get canChange() {
-    return this.rule.change;
+    return this.rule.change && !this.pickedKept;
+  }
+
+  /** A picked folder that has a type of its own, so it cannot be renamed, moved or removed. */
+  get pickedKept() {
+    if (!this.selected.size) return null;
+    return this.items.find((n) => this.selected.has(n.id) && n.kind === 'folder' && n.rule && n.rule !== 'open') || null;
   }
 
   /** Why a change was not started, in the folder's own words. */
   whyNot() {
-    return this.rule.rule === 'add' ? ADD_ONLY_SAYS : SEALED_SAYS;
+    if (this.rule.change && this.pickedKept) return this.pickedKept.rule === 'system' ? SYSTEM_SAYS : `${this.pickedKept.name} is ${this.pickedKept.rule === 'add' ? 'add only' : 'sealed'}: it stays where it is.`;
+    return this.rule.rule === 'add' ? ADD_ONLY_SAYS : this.rule.rule === 'system' ? SYSTEM_SAYS : SEALED_SAYS;
   }
 
   async readView() {
@@ -838,8 +853,12 @@ class DriveStore {
     }
     if (asked && typeof this.adapter.hostSearch === 'function') return this.searchComputer(asked);
     this.searchNote = '';
-    let items = await this.adapter.listChildren(this.cwd.id);
-    if (!devicePrefs.get('storage.showHidden')) items = items.filter((n) => !n.hidden);
+    // System files is gathered from the real folder above it: list that, keep its system folders.
+    const inGroup = isSystemGroup(this.cwd.id);
+    let items = await this.adapter.listChildren(inGroup ? groupParent(this.cwd.id) : this.cwd.id);
+    if (inGroup) return systemOnly(items);
+    items = gatherSystem(items, this.cwd.id);
+    if (!devicePrefs.get('storage.showHidden')) items = items.filter((n) => n.group || !n.hidden);
     const q = asked.toLowerCase();
     return q ? items.filter((n) => n.name.toLowerCase().includes(q)) : items;
   }
@@ -1044,6 +1063,15 @@ class DriveStore {
     if (!node) return;
     // A folder found by a search can be many levels down: open it by its whole path, so the
     // trail above the files shows where it is.
+    if (node.kind === 'folder' && node.group) {
+      this.view = 'computer';
+      this.query = '';
+      this.slideDir = 1;
+      this.path = [...this.path, { id: node.id, name: node.name, group: true }];
+      this.clearSelection();
+      await this.refresh();
+      return;
+    }
     if (node.kind === 'folder' && isHostId(node.id) && this.query.trim()) {
       await this.openHost(hostPath(node.id));
       return;

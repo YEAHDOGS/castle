@@ -10,7 +10,7 @@
      A folder shows its type when it is not open to everything: a lock for sealed, a page
      with a plus for add only. -->
 <script>
-  import { Folder, File, FileText, Image as ImageIcon, Music, Film, Archive, Star, CloudOff, CornerLeftUp, Link2, Play, Lock, FilePlus2, Check } from '@lucide/svelte';
+  import { Folder, File, FileText, Image as ImageIcon, Music, Film, Archive, Star, CloudOff, CornerLeftUp, Link2, Play, Lock, FilePlus2, Check, FolderCog, ShieldCheck } from '@lucide/svelte';
   import { fly } from 'svelte/transition';
   import { flip } from 'svelte/animate';
   import { store } from '../lib/store.svelte.js';
@@ -38,6 +38,7 @@
   });
 
   function iconFor(node) {
+    if (node.group) return FolderCog;
     if (node.kind === 'folder') return Folder;
     const m = node.mime || '';
     if (m.startsWith('image/')) return ImageIcon;
@@ -234,7 +235,7 @@
                 {:else}
                   <div class="grid h-full w-full place-items-center">
                     <Icon
-                      class="expo t-hover h-10 w-10 transition-transform group-hover:scale-110 {node.kind === 'folder' ? 'text-chiral' : 'text-text-dim'}"
+                      class="expo t-hover h-10 w-10 transition-transform group-hover:scale-110 {node.rule === 'system' && node.kind === 'folder' ? 'text-system' : node.kind === 'folder' ? 'text-chiral' : 'text-text-dim'}"
                       strokeWidth={1.25}
                     />
                   </div>
@@ -245,7 +246,9 @@
                 {:else if node.starred}
                   <Star class="absolute right-2 top-2 h-3.5 w-3.5 fill-chiral text-chiral" />
                 {/if}
-                {#if node.kind === 'folder' && node.rule === 'sealed'}
+                {#if node.kind === 'folder' && node.rule === 'system'}
+                  <span class="micro absolute bottom-1.5 right-1.5 flex items-center gap-1 bg-black/70 px-1.5 py-0.5 text-system"><ShieldCheck class="h-3 w-3" />SYSTEM</span>
+                {:else if node.kind === 'folder' && node.rule === 'sealed'}
                   <span class="micro absolute bottom-1.5 right-1.5 flex items-center gap-1 bg-black/70 px-1.5 py-0.5 text-text-dim"><Lock class="h-3 w-3" />SEALED</span>
                 {:else if node.kind === 'folder' && node.rule === 'add'}
                   <span class="micro absolute bottom-1.5 right-1.5 flex items-center gap-1 bg-black/70 px-1.5 py-0.5 text-text-dim"><FilePlus2 class="h-3 w-3" />ADD ONLY</span>
@@ -277,7 +280,7 @@
                 {:else}
                   <p class="truncate text-[13px] font-medium text-white">{node.name}</p>
                   <p class="micro mt-1 text-text-faint">
-                    {node.kind === 'folder' ? 'FOLDER' : fmtSize(node.size)}{#if node.modified}{' · '}{fmtDate(node.modified)}{/if}
+                    {node.group ? `${node.count} SYSTEM FOLDER${node.count === 1 ? '' : 'S'} · VIEW ONLY` : node.kind === 'folder' ? 'FOLDER' : fmtSize(node.size)}{#if node.modified && !node.group}{' · '}{fmtDate(node.modified)}{/if}
                   </p>
                   <!-- a search result: the folder it was found in -->
                   {#if node.where}<p class="mt-1 truncate text-[11px] text-bridge" title={node.where}>{node.where}</p>{/if}
@@ -322,7 +325,7 @@
               {#if store.selecting}
                 <span class="grid h-5 w-5 shrink-0 place-items-center border {selected ? 'border-chiral bg-chiral text-black' : 'border-white/40'}">{#if selected}<Check class="h-3.5 w-3.5" strokeWidth={3} />{/if}</span>
               {/if}
-              <Icon class="h-[18px] w-[18px] shrink-0 {node.kind === 'folder' ? 'text-chiral' : 'text-text-dim'}" strokeWidth={1.75} />
+              <Icon class="h-[18px] w-[18px] shrink-0 {node.rule === 'system' && node.kind === 'folder' ? 'text-system' : node.kind === 'folder' ? 'text-chiral' : 'text-text-dim'}" strokeWidth={1.75} />
               <div class="min-w-0 flex-1">
                 {#if renaming}
                   <input
@@ -344,7 +347,7 @@
                   {#if node.where}<p class="truncate text-[11px] text-bridge" title={node.where}>{node.where}</p>{/if}
                 {/if}
               </div>
-              {#if node.kind === 'folder' && node.rule === 'sealed'}<Lock class="h-3.5 w-3.5 shrink-0 text-text-faint" aria-label="Sealed" />{:else if node.kind === 'folder' && node.rule === 'add'}<FilePlus2 class="h-3.5 w-3.5 shrink-0 text-text-faint" aria-label="Add only" />{/if}
+              {#if node.kind === 'folder' && node.rule === 'system'}<ShieldCheck class="h-3.5 w-3.5 shrink-0 text-system" aria-label="System files" />{:else if node.kind === 'folder' && node.rule === 'sealed'}<Lock class="h-3.5 w-3.5 shrink-0 text-text-faint" aria-label="Sealed" />{:else if node.kind === 'folder' && node.rule === 'add'}<FilePlus2 class="h-3.5 w-3.5 shrink-0 text-text-faint" aria-label="Add only" />{/if}
               {#if node.starred}<Star class="h-3.5 w-3.5 shrink-0 fill-chiral text-chiral" />{/if}
               <span class="micro hidden w-24 shrink-0 text-right text-text-faint sm:block">{node.modified ? fmtDate(node.modified) : '—'}</span>
               <span class="micro hidden w-20 shrink-0 text-right text-text-faint md:block">

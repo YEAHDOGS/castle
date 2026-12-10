@@ -15,6 +15,7 @@
   --color-chiral: #ff6a00;
   --color-chiral-dim: color-mix(in srgb, var(--color-chiral) 14%, transparent);
   --color-bridge: #00d7ff;
+  --color-system: #facc15; /* system files: folders a drive keeps for itself, shown apart in Storage (lib/system-files.js) */
   --color-bridge-dim: color-mix(in srgb, var(--color-bridge) 12%, transparent);
   --color-text-dim: rgba(255, 255, 255, 0.55);
   --color-text-faint: rgba(255, 255, 255, 0.38);
