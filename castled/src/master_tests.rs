@@ -93,8 +93,8 @@ fn a_home(root: &Path, with_host: bool) -> Shared {
     st
 }
 
-/// With Master off nobody reaches administrative storage, by any call: not the Owner on a
-/// signed-in device, not an admin, not whoever holds the box token.
+/// With Master off nobody reaches administrative storage, by any call: not an admin, not a
+/// member. The Owner (on any device, or with the box token) always has it.
 #[tokio::test(flavor = "multi_thread")]
 async fn with_master_off_everyone_has_only_their_own_and_what_is_shared() {
     let root = scratch();
@@ -104,7 +104,11 @@ async fn with_master_off_everyone_has_only_their_own_and_what_is_shared() {
     let mom = sign_in(&st, "mom", MOM_PASSWORD).await;
     let token = "t".repeat(64);
 
-    for (who, own) in [(&owner, "owner"), (&dad, "dad"), (&mom, "mom"), (&token, "owner")] {
+    for who in [&owner, &token] {
+        assert_eq!(get(&st, "/list?path=Projects", who).await.names(), ["plan.txt"], "the Owner always has full access");
+        assert_eq!(get(&st, "/host/drives", who).await.status, StatusCode::OK);
+    }
+    for (who, own) in [(&dad, "dad"), (&mom, "mom")] {
         // The top shows only the three shared-out places; People shows only their own folder.
         assert_eq!(get(&st, "/list?path=", who).await.names(), ["People", "Shared", "Spaces"], "{own}");
         assert_eq!(get(&st, "/list?path=People", who).await.names(), [own], "{own}");
@@ -170,7 +174,7 @@ async fn with_master_off_everyone_has_only_their_own_and_what_is_shared() {
         }
     }
     // Pointing another section at a folder is the same power, for the admins who have those sections.
-    for who in [&owner, &dad, &token] {
+    for who in [&dad] {
         let a = post(&st, "/theater/library/add", who, json!({ "path": root.join("Projects").to_string_lossy(), "kind": "films", "name": "Plans" })).await;
         assert!(a.master_off(), "{}", a.text);
         let a = post(&st, "/sites/save", who, json!({ "name": "Plans", "folder": "Projects" })).await;
@@ -188,11 +192,8 @@ async fn with_master_off_everyone_has_only_their_own_and_what_is_shared() {
     // Their own things and Shared work as ever.
     assert_eq!(get(&st, "/file?path=People%2Fowner%2Fown.txt", &owner).await.text, "the owner's own harbour note");
     assert_eq!(get(&st, "/file?path=Shared%2Flist.txt", &mom).await.text, "harbour shopping");
-    // The box token asks for Master call by call, with a header; without it, it has none.
-    let with = ask(&st, "GET", "/list?path=Projects", &token, None, &[(crate::master::HEADER, "on")]).await;
-    assert_eq!(with.names(), ["plan.txt"]);
     // The header is the box token's alone: a signed-in device cannot switch itself on with it.
-    for who in [&owner, &dad, &mom] {
+    for who in [&dad, &mom] {
         assert!(ask(&st, "GET", "/list?path=Projects", who, None, &[(crate::master::HEADER, "on")]).await.master_off());
     }
     std::fs::remove_dir_all(root).unwrap();
@@ -204,8 +205,11 @@ async fn with_master_off_everyone_has_only_their_own_and_what_is_shared() {
 async fn master_is_turned_on_with_a_password_for_one_device_and_keeps_vaults_apart() {
     let root = scratch();
     let st = a_home(&root, true);
-    let laptop = sign_in(&st, "owner", OWNER_PASSWORD).await;
-    let phone = sign_in(&st, "owner", OWNER_PASSWORD).await;
+    // Dad, an admin the Owner allowed (the Owner has it always, with no switch).
+    let owner = sign_in(&st, "owner", OWNER_PASSWORD).await;
+    assert_eq!(post(&st, "/people/master", &owner, json!({ "id": "dad", "on": true })).await.status, StatusCode::OK);
+    let laptop = sign_in(&st, "dad", DAD_PASSWORD).await;
+    let phone = sign_in(&st, "dad", DAD_PASSWORD).await;
     std::fs::write(root.join("People/mom/letter.txt"), "mom's letter").unwrap();
 
     let before = get(&st, "/session", &laptop).await;
@@ -218,7 +222,7 @@ async fn master_is_turned_on_with_a_password_for_one_device_and_keeps_vaults_apa
     // The box token has no device to switch.
     assert_eq!(master_on(&st, &"t".repeat(64), OWNER_PASSWORD).await.status, StatusCode::BAD_REQUEST);
 
-    let on = master_on(&st, &laptop, OWNER_PASSWORD).await;
+    let on = master_on(&st, &laptop, DAD_PASSWORD).await;
     assert_eq!(on.status, StatusCode::OK, "{}", on.text);
     assert_eq!(on.body["on"].as_bool(), Some(true));
     assert!(on.body["until"].as_u64().is_some());
@@ -232,7 +236,7 @@ async fn master_is_turned_on_with_a_password_for_one_device_and_keeps_vaults_apa
     let listed = get(&st, &format!("/host/list?path={here}"), &laptop).await;
     assert_eq!(listed.status, StatusCode::OK, "{}", listed.text);
     assert!(listed.text.contains("plan.txt"));
-    // The Owner's other device is as it was.
+    // His other device is as it was.
     assert!(get(&st, "/list?path=Projects", &phone).await.master_off());
     assert!(get(&st, "/host/drives", &phone).await.master_off());
     assert_eq!(get(&st, "/session", &phone).await.body["master"]["on"].as_bool(), Some(false));
@@ -264,8 +268,8 @@ async fn master_is_turned_on_with_a_password_for_one_device_and_keeps_vaults_apa
     assert_eq!(get(&st, &url, "").await.status, StatusCode::NOT_FOUND);
 
     // A new password asks for Master again.
-    assert_eq!(master_on(&st, &laptop, OWNER_PASSWORD).await.status, StatusCode::OK);
-    assert_eq!(post(&st, "/people/password", &laptop, json!({ "old": OWNER_PASSWORD, "new": "owner-password-2" })).await.status, StatusCode::OK);
+    assert_eq!(master_on(&st, &laptop, DAD_PASSWORD).await.status, StatusCode::OK);
+    assert_eq!(post(&st, "/people/password", &laptop, json!({ "old": DAD_PASSWORD, "new": "dad-password-2" })).await.status, StatusCode::OK);
     assert!(get(&st, "/list?path=Projects", &laptop).await.master_off());
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -392,10 +396,10 @@ async fn master_does_not_carry_over_to_another_account_on_the_device() {
     assert_eq!(master_on(&st, &mom, MOM_PASSWORD).await.status, StatusCode::FORBIDDEN);
     assert_eq!(master_on(&st, &mom, OWNER_PASSWORD).await.status, StatusCode::FORBIDDEN, "the Owner's password in her session turns nothing on");
 
-    // The Owner signs in again on that device: a new session, off until asked for again.
+    // The Owner signs in again on that device: the Owner always has it.
     let owner = sign_in(&st, "owner", OWNER_PASSWORD).await;
-    assert!(get(&st, "/list?path=Projects", &owner).await.master_off());
-    assert_eq!(get(&st, "/session", &owner).await.body["master"]["on"].as_bool(), Some(false));
+    assert_eq!(get(&st, "/list?path=Projects", &owner).await.status, StatusCode::OK);
+    assert_eq!(get(&st, "/session", &owner).await.body["master"]["on"].as_bool(), Some(true));
     assert!(get(&st, "/list?path=Projects", &mom).await.master_off(), "and Mom's session is still as it was");
 
     // Signed out from Security while it is on: the switch goes with the session.
@@ -403,7 +407,7 @@ async fn master_does_not_carry_over_to_another_account_on_the_device() {
     let other = sign_in(&st, "owner", OWNER_PASSWORD).await;
     assert_eq!(post(&st, "/sessions/end", &other, json!({ "others": true })).await.status, StatusCode::OK);
     assert_eq!(get(&st, "/list?path=Projects", &owner).await.status, StatusCode::UNAUTHORIZED);
-    assert!(get(&st, "/list?path=Projects", &other).await.master_off());
+    assert_eq!(get(&st, "/list?path=Projects", &other).await.status, StatusCode::OK, "the Owner's other session still has it");
 
     // Dad is allowed, turns it on, and is taken off the box. Someone added under his name
     // later starts with nothing.
@@ -439,7 +443,7 @@ async fn an_owner_without_a_password_turns_master_on_only_at_a_local_box() {
         async move { post(&st, "/session/start", &token, json!({ "device": "desk" })).await.body["session"].as_str().unwrap().to_string() }
     };
     let desk = session(&st).await;
-    assert!(get(&st, "/list?path=Projects", &desk).await.master_off());
+    assert_eq!(get(&st, "/list?path=Projects", &desk).await.status, StatusCode::OK, "the Owner always has it");
     assert_eq!(get(&st, "/session", &desk).await.body["master"]["needsPassword"].as_bool(), Some(false));
     assert_eq!(post(&st, "/master", &desk, json!({ "on": true })).await.status, StatusCode::OK);
     assert_eq!(get(&st, "/list?path=Projects", &desk).await.status, StatusCode::OK);
@@ -448,7 +452,7 @@ async fn an_owner_without_a_password_turns_master_on_only_at_a_local_box() {
     let away = session(&st).await;
     let a = post(&st, "/master", &away, json!({ "on": true })).await;
     assert_eq!(a.status, StatusCode::FORBIDDEN, "{}", a.text);
-    assert!(get(&st, "/list?path=Projects", &away).await.master_off());
+    assert_eq!(get(&st, "/list?path=Projects", &away).await.status, StatusCode::OK, "and has it anyway");
     std::fs::remove_dir_all(root).unwrap();
 }
 

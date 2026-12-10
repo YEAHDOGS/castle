@@ -56,7 +56,7 @@
         <PeopleList ondone={close} />
       </div>
 
-      {#if store.master?.may}
+      {#if store.master?.may && !store.master.always}
         <div class="border-t border-hairline px-3 py-3">
           <MasterSwitch />
         </div>

@@ -5,6 +5,7 @@
 
 import { svgThumb } from './adapter.js';
 import { cardsPage } from './theater-cards.js';
+import { searchTheater } from './theater-search.js';
 import { demoDeployments } from './demo-deployments.js';
 
 // The demo's posters, covers, stills and game art: public domain or freely licensed, built by
@@ -1717,6 +1718,11 @@ export class DemoTheater {
 
   async theaterItems(library = null) {
     return structuredClone(library ? this.items.filter((i) => i.library === library) : this.items);
+  }
+
+  /** A search, as the box's GET /theater/search answers it. */
+  async theaterSearch(query) {
+    return structuredClone(searchTheater(this.items, this.libraries, query));
   }
 
   /** One page of a kind's cards, as the box's GET /theater/cards answers it. */

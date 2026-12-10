@@ -11,7 +11,7 @@ import { SvelteSet } from 'svelte/reactivity';
 import { uid } from './format.js';
 import { ask } from './ask.svelte.js';
 import { prefs as devicePrefs } from './prefs.svelte.js';
-import { HOST_ROOT, COMPUTER_NAME, isHostId, hostTrail, hostParent, hostPath } from './computer.js';
+import { HOST_ROOT, COMPUTER_NAME, isHostId, hostTrail, hostParent, hostPath, hostId } from './computer.js';
 
 // How long before asking the box again while it reads a drive's names for a first search.
 const SEARCH_AGAIN_MS = 2000;
@@ -49,7 +49,7 @@ const BUCKET_DISCONNECT = 'Disconnect this bucket? Its files stay where they are
 const GUARDED_ACTIONS = [
   'newFolder', 'commitRename', 'trashSelection', 'restoreSelection', 'deleteForeverSelection',
   'toggleStar', 'moveSelection', 'uploadItems', 'setView', 'openNode', 'goUp', 'goToCrumb', 'setQuery', 'setSearchInside',
-  'climb', 'openHost', 'speedTest', 'copySelection', 'starSelection',
+  'climb', 'openHost', 'revealHost', 'speedTest', 'copySelection', 'starSelection',
 ];
 // The showcase (see showcase.js) refuses these before they start: no rename box opens, no
 // file picker appears, nothing is half done. The adapter refuses the same calls as well.
@@ -982,6 +982,17 @@ class DriveStore {
     this.path = hostTrail(path);
     this.clearSelection();
     await this.refresh();
+  }
+
+  /** Opens the folder a file on the computer is in, with the file picked and in view (Theater's Show in Storage). */
+  async revealHost(path) {
+    await this.openHost(hostParent(path));
+    const id = hostId(path);
+    if (!this.items.some((i) => i.id === id)) return this.toast('That file is not in its folder any more');
+    this.select(id);
+    this.selAnchor = id;
+    this.focusId = id;
+    this.ensureVisible(id);
   }
 
   /** Times a drive. `write` false reads only, for a drive that cannot be written. */

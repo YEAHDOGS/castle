@@ -42,7 +42,7 @@
   }
 </script>
 
-{#if master?.may}
+{#if master?.may && !master.always}
   <div>
     <div class="flex items-center gap-3">
       {#if master.on}

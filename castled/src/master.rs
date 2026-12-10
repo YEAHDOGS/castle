@@ -1,6 +1,9 @@
 //! Master: the switch that shows the box's administrative storage.
 //!
-//! By default everyone, the Owner included, sees only their own files and what was shared
+//! The Owner always has it, on every device, with no switch (owner's decision, 2026-12-09:
+//! "the owner needs full access to everything on the castle unit by default").
+//!
+//! By default everyone else sees only their own files and what was shared
 //! with them: their own space, Shared, the shared spaces they are in. The rest of the vault,
 //! the computer's drives, the cloud bucket and where the vault lives are administrative
 //! storage, and stay closed until Master is on.

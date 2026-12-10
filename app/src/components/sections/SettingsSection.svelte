@@ -420,7 +420,7 @@
           <PagePanel />
         {/if}
       {/if}
-      {#if store.master?.may}
+      {#if store.master?.may && !store.master.always}
         <section class="glass mb-4 p-5" aria-label="Master">
           <h2 class="text-[15px] font-bold text-white">Master</h2>
           <p class="mb-3 mt-1 text-[13px] leading-relaxed text-text-dim">

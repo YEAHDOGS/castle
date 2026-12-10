@@ -11,7 +11,7 @@
      page, a film its details) and A on Play plays it, B goes back a step, LB and RB change
      library. On a show's page LB and RB change season; in a card they move through the titles. -->
 <script>
-  import { Clapperboard, Search, Play, X, RefreshCw, FolderPlus, Library, Tag, Shield, Languages, ExternalLink, ChevronLeft, ChevronRight, ChevronUp, Folder, Trash2, LoaderCircle, PenLine, History, Info } from '@lucide/svelte';
+  import { Clapperboard, Search, Play, X, RefreshCw, FolderPlus, Library, Tag, Shield, Languages, ExternalLink, ChevronLeft, ChevronRight, ChevronUp, Folder, Trash2, LoaderCircle, PenLine, History, Info, Download, MicVocal, FolderOpen } from '@lucide/svelte';
   import { untrack } from 'svelte';
   import { scale, fade, fly } from 'svelte/transition';
   import { ask } from '../../lib/ask.svelte.js';
@@ -27,6 +27,7 @@
   import { groupings, GROUP_LABELS } from '../../lib/theater-cards.js';
   import { scrollRoot } from '../../lib/scroll-root.js';
   import { cardPager, everyCard, withItem } from '../../lib/theater-pager.js';
+  import { searcher } from '../../lib/theater-search.js';
   import { modalIn, itemIn, reducedMotion } from '../../lib/motion.js';
   import SectionFrame from '../SectionFrame.svelte';
   import Notice from '../Notice.svelte';
@@ -37,7 +38,8 @@
   const LIBRARIES = '@libraries';
   const CARDS_PER_PAGE = 60;
   const RECENT_PER_ROW = 12;
-  const SEARCH_PAUSE_MS = 250;
+  const SEARCH_PAUSE_MS = 120;
+  const SEARCH_PER_SHELF = 12;
   const ART_MARGIN = '400px';
   const STAGGER_CAP = 24;
   const SCAN_POLL_MS = 2500;
@@ -52,6 +54,7 @@
   let listed = $state.raw(null);
   let counts = $state({}); // kind -> how many cards it has
   let pager = null; // asks the box for a page (lib/theater-pager.js)
+  let finder = null; // asks the box for a search (lib/theater-search.js)
   let problem = $state('');
   let loading = $state(true);
   let view = $state(RECENT);
@@ -116,9 +119,10 @@
       overview = null;
       listed = null;
       latest = [];
-      found = null;
+      results = null;
       counts = {};
       pager = null;
+      finder = null;
       loading = false;
       return;
     }
@@ -126,6 +130,7 @@
       const next = await from.theater();
       if (from !== source) return;
       pager = cardPager(from);
+      finder = searcher(from);
       overview = next;
       if (view !== LIBRARIES && view !== RECENT && !next.libraries.some((l) => l.kind === view)) view = RECENT;
       // Recently added: the newest few of each kind, and how many each kind has for the rail.
@@ -149,8 +154,11 @@
 
   let fresh = $state(0); // goes up after every load, so the lists are asked for again
   let latest = $state.raw([]); // the newest of each kind, no search
-  let found = $state.raw(null); // { q, rows }: the newest of each kind matching the search
-  const recentRows = $derived(query.trim() && found?.q === query.trim() ? found.rows : latest);
+  const recentRows = $derived(latest);
+  // A search from Recently added looks through all of Theater; from Music, through music
+  // (artists, songs, albums). Any other kind narrows its own grid instead.
+  const searchMode = $derived(!!query.trim() && (view === RECENT || view === 'music'));
+  let results = $state.raw(null); // { q, kind, found } from lib/theater-search.js
   let asking = 0; // the newest list asked for; older answers are dropped
   let more = false; // the next page is on its way
 
@@ -159,7 +167,7 @@
   $effect(() => {
     const kind = view;
     const ask = { kind, q: query.trim(), sort, group: groupBy, role };
-    if (!fresh || kind.startsWith('@')) return;
+    if (!fresh || kind.startsWith('@') || (kind === 'music' && ask.q)) return; // music searches show the search's answer
     const ticket = ++asking;
     const timer = setTimeout(async () => {
       try {
@@ -172,22 +180,57 @@
     return () => clearTimeout(timer);
   });
 
-  // Recently added, narrowed by a search.
+  // The search, one answer for every shelf, after the shortest pause in the typing.
   let searching = 0;
   $effect(() => {
     const q = query.trim();
-    if (!fresh || view !== RECENT || !q) return;
+    const kind = view === 'music' ? 'music' : '';
+    const who = role;
+    if (!fresh || !searchMode) return;
     const ticket = ++searching;
     const timer = setTimeout(async () => {
       try {
-        const rows = await newest(q);
-        if (ticket === searching) found = { q, rows: rows.filter((r) => r.cards.length) };
+        const found = await finder({ q, kind, role: who, limit: SEARCH_PER_SHELF });
+        if (ticket === searching) results = { q, kind, found };
       } catch (err) {
-        if (ticket === searching) store.toast(err?.message || 'Theater could not be read');
+        if (ticket === searching) store.toast(err?.message || 'Theater could not be searched');
       }
     }, SEARCH_PAUSE_MS);
     return () => clearTimeout(timer);
   });
+  const shown = $derived(searchMode && results && results.q === query.trim() && results.kind === (view === 'music' ? 'music' : '') ? results.found : null);
+
+  /** A shelf's SEE ALL: that kind's grid, still searched. */
+  function seeAll(kind) {
+    view = kind;
+    page = null;
+  }
+
+  /** An artist: Music, searched for their name (their songs and albums). */
+  function openArtist(artist) {
+    view = 'music';
+    page = null;
+    query = artist.name;
+  }
+
+  /** Storage, at the file's folder on the box, with the file picked. */
+  async function showInStorage(item) {
+    closeItem();
+    shell.setSection('storage');
+    if (!store.computer) await store.loadComputer();
+    await store.revealHost(item.path);
+  }
+
+  /** Saves files to this device: one as it is, several as a zip. */
+  async function save(items, name = '') {
+    if (!source?.theaterDownload) return store.toast('Downloads come from a box, not the demo');
+    try {
+      await source.theaterDownload(items.map((i) => i.id), name);
+      store.toast(items.length > 1 ? `Saving ${items.length} files as a zip` : `Saving ${items[0].title}`);
+    } catch (err) {
+      store.toast(err?.message || 'That could not be downloaded');
+    }
+  }
 
   /** The next page of the open kind, as the end of the list comes into view. */
   async function fetchMore() {
@@ -302,7 +345,7 @@
   async function refreshPoster(item) {
     const url = await source.theaterArt(item.id, 'poster', String(Date.now()));
     if (!url) return;
-    const owner = [...cards, ...recentRows.flatMap((r) => r.cards)].find((c) => c.items.some((i) => i.id === item.id));
+    const owner = [...cards, ...recentRows.flatMap((r) => r.cards), ...(shown?.shelves.flatMap((r) => r.cards) || [])].find((c) => c.items.some((i) => i.id === item.id));
     if (owner) art.set(owner.key, url);
     art.set(`poster:${item.id}`, url);
   }
@@ -316,7 +359,7 @@
     if (key) focusSoon(`[data-nav-key="${CSS.escape(key)}"]`);
   }
 
-  function openCard(card) {
+  function openCard(card, among = cards) {
     const kind = kindOf.get(card.lead.library);
     if ((kind === 'shows' || kind === 'music') && card.items.length > 0) {
       page = card;
@@ -327,7 +370,7 @@
       return;
     }
     if (card.lead.kind === 'photo') {
-      play(cards.map((c) => c.lead), cards.indexOf(card));
+      play(among.map((c) => c.lead), among.indexOf(card));
       return;
     }
     show(card.lead);
@@ -363,7 +406,7 @@
   }
 
   /** The list the details card's arrows walk: the page's items, or the cards on screen. */
-  const walk = $derived(page ? pageItems : cards.map((c) => c.lead));
+  const walk = $derived(page ? pageItems : shown ? [...shown.songs, ...shown.shelves.flatMap((r) => r.cards.map((c) => c.lead))] : cards.map((c) => c.lead));
 
   function step(dir) {
     if (!openItem || !walk.length) return;
@@ -446,7 +489,7 @@
       // Every card that shows it, in the list, Recently added and an open show or album.
       if (listed) listed = { ...listed, cards: withItem(listed.cards, updated) };
       latest = latest.map((r) => ({ ...r, cards: withItem(r.cards, updated) }));
-      if (found) found = { ...found, rows: found.rows.map((r) => ({ ...r, cards: withItem(r.cards, updated) })) };
+      if (results) results = { ...results, found: { ...results.found, songs: results.found.songs.map((i) => (i.id === updated.id ? updated : i)), shelves: results.found.shelves.map((r) => ({ ...r, cards: withItem(r.cards, updated) })) } };
       if (page) page = withItem([page], updated)[0];
       openItem = updated;
       return updated;
@@ -583,11 +626,11 @@
 <!-- on the document, so Theater has the keys before the app's own navigation (on the window) -->
 <svelte:document onkeydown={onKey} />
 
-{#snippet card(c, i, shape)}
+{#snippet card(c, i, shape, among = cards)}
   {@const kind = kindById(kindOf.get(c.lead.library))}
   {@const Icon = kind.icon}
   <li in:fly={itemIn(Math.min(i, STAGGER_CAP))}>
-    <button class="nav-card expo t-hover group block w-full text-left" data-nav-key={c.key} onclick={() => openCard(c)} use:lazyArt={c}>
+    <button class="nav-card expo t-hover group block w-full text-left" data-nav-key={c.key} onclick={() => openCard(c, among)} use:lazyArt={c}>
       <div class="relative {SHAPES[shape].box} overflow-hidden border border-hairline bg-white/[0.03] transition-all group-hover:border-white/25">
         {#if art.get(c.key)}
           <img src={art.get(c.key)} alt="" class="expo t-ui h-full w-full object-cover transition-transform group-hover:scale-[1.04]" loading="lazy" draggable="false" />
@@ -614,17 +657,21 @@
   </li>
 {/snippet}
 
-{#snippet actions()}
-  <label class="relative hidden w-56 md:block">
+{#snippet searchBar(cls)}
+  <label class="relative {cls}">
     <Search class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-text-faint" />
     <input
       type="search"
       bind:value={query}
-      placeholder="SEARCH TITLES, PEOPLE, TAGS"
+      placeholder={view === 'music' ? 'SONGS, ARTISTS, ALBUMS' : view.startsWith('@') ? 'SEARCH ALL OF THEATER' : `SEARCH ${kindById(view).label.toUpperCase()}`}
       class="micro h-9 w-full border border-hairline bg-white/[0.03] pl-8 pr-2 text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none"
       aria-label="Search Theater"
     />
   </label>
+{/snippet}
+
+{#snippet actions()}
+  {@render searchBar('hidden w-64 md:block')}
   {#if source && overview && canManage}
     <button class="micro expo t-hover flex h-9 items-center gap-1.5 border border-hairline px-2.5 text-text-dim transition-colors hover:text-white disabled:opacity-50" onclick={() => scan()} disabled={overview.scanning} title="Look for new files in every library">
       <RefreshCw class="h-3.5 w-3.5 {overview.scanning ? 'animate-spin' : ''}" />
@@ -634,6 +681,10 @@
 {/snippet}
 
 <SectionFrame title="Theater" {subtitle} tag={source?.isDemo ? 'SAMPLE DATA' : ''} items={railItems} active={view} onselect={pickRail} {actions}>
+  {#if source && overview?.libraries.length && view !== LIBRARIES && !page}
+    <!-- on a phone the search sits at the top of the list, under the views -->
+    <div class="px-4 pt-3 md:hidden">{@render searchBar('block w-full')}</div>
+  {/if}
   {#if !source}
     <Notice icon={Clapperboard} title="NO BOX CONNECTED">Theater plays films, shows, music and photos from folders on your Castle box. Connect to a box to see them, or switch to Demo.</Notice>
   {:else if !overview && !problem}
@@ -773,6 +824,11 @@
             <button data-autofocus class="micro expo t-hover flex items-center gap-1.5 bg-chiral px-4 py-2.5 font-bold text-black hover:opacity-90" onclick={() => play(pageItems, 0)}>
               <Play class="h-4 w-4" />{lead.kind === 'track' ? 'PLAY ALBUM' : pageSeasons.length > 1 ? `PLAY SEASON ${season}` : 'PLAY FROM THE START'}
             </button>
+            {#if source?.theaterDownload}
+              <button class="micro expo t-hover flex items-center gap-1.5 border border-hairline px-3 py-2.5 text-text-dim hover:border-chiral/60 hover:text-white" onclick={() => save(pageItems, pageSeasons.length > 1 ? `${page.title}, season ${season}` : page.title)}>
+                <Download class="h-3.5 w-3.5" />{lead.kind === 'track' ? 'DOWNLOAD ALBUM' : pageSeasons.length > 1 ? `DOWNLOAD SEASON ${season}` : 'DOWNLOAD ALL'}
+              </button>
+            {/if}
           </div>
         </div>
       </div>
@@ -808,6 +864,71 @@
           </li>
         {/each}
       </ol>
+    </div>
+  {:else if searchMode}
+    <!-- ---------------- a search: artists, songs, then each kind ---------------- -->
+    <div class="space-y-8 px-4 py-5 md:px-6">
+      {#if !shown}
+        <div class="grid min-h-[30dvh] place-items-center"><LoaderCircle class="h-6 w-6 animate-spin text-text-faint" /></div>
+      {:else if !shown.artists.length && !shown.songs.length && !shown.shelves.length}
+        <Notice icon={Search} title="NOTHING MATCHES">Try fewer words.</Notice>
+      {:else}
+        {#if shown.artists.length}
+          <section aria-labelledby="found-artists">
+            <h2 id="found-artists" class="micro mb-3 text-chiral">ARTISTS{#if shown.artistsTotal > shown.artists.length} <span class="text-text-faint">{shown.artistsTotal}</span>{/if}</h2>
+            <ul class="flex gap-4 overflow-x-auto pb-1">
+              {#each shown.artists as a (a.name)}
+                <li class="w-24 shrink-0">
+                  <button class="nav-card expo t-hover group block w-full text-center" onclick={() => openArtist(a)} use:lazyThumb={a.lead}>
+                    <div class="mx-auto grid aspect-square w-full place-items-center overflow-hidden rounded-full border border-hairline bg-white/[0.03] group-hover:border-white/25">
+                      {#if art.get(`thumb:${a.lead.id}`)}<img src={art.get(`thumb:${a.lead.id}`)} alt="" class="h-full w-full object-cover" />{:else}<MicVocal class="h-7 w-7 text-text-faint" strokeWidth={1.25} />{/if}
+                    </div>
+                    <p class="mt-2 truncate text-[13px] font-medium text-white">{a.name}</p>
+                    <p class="micro truncate text-text-faint">{a.songs} {a.songs === 1 ? 'SONG' : 'SONGS'}</p>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          </section>
+        {/if}
+        {#if shown.songs.length}
+          <section aria-labelledby="found-songs">
+            <h2 id="found-songs" class="micro mb-3 text-chiral">SONGS{#if shown.songsTotal > shown.songs.length} <span class="text-text-faint">{shown.songs.length} OF {shown.songsTotal}</span>{/if}</h2>
+            <ol class="overflow-hidden border border-hairline">
+              {#each shown.songs as it, i (it.id)}
+                <li class="group flex items-center gap-3 border-b border-hairline-faint px-3 py-2 last:border-0 hover:bg-white/[0.03]">
+                  <button class="expo t-hover grid h-8 w-8 shrink-0 place-items-center border border-hairline text-text-dim hover:border-chiral/60 hover:text-chiral" onclick={() => play(shown.songs, i)} aria-label={`Play ${it.title}`}>
+                    <Play class="ml-0.5 h-3.5 w-3.5" />
+                  </button>
+                  <button class="min-w-0 flex-1 text-left" onclick={() => show(it)}>
+                    <p class="truncate text-[13px] {music.current?.id === it.id ? 'font-semibold text-chiral' : 'text-white'}">{it.title}</p>
+                    <p class="micro truncate text-text-faint">{[it.artist, it.album].filter(Boolean).join(' · ')}</p>
+                  </button>
+                  <button class="expo t-hover grid h-8 w-8 shrink-0 place-items-center text-text-faint hover:text-white" onclick={() => save([it])} aria-label={`Download ${it.title}`} title="Download">
+                    <Download class="h-3.5 w-3.5" />
+                  </button>
+                </li>
+              {/each}
+            </ol>
+          </section>
+        {/if}
+        {#each shown.shelves as shelf (shelf.kind)}
+          {@const k = kindById(shelf.kind)}
+          <section aria-labelledby={`found-${shelf.kind}`}>
+            <div class="mb-3 flex items-baseline justify-between">
+              <h2 id={`found-${shelf.kind}`} class="micro text-chiral">{shelf.kind === 'music' ? 'ALBUMS' : k.label.toUpperCase()} <span class="text-text-faint">{shelf.total}</span></h2>
+              {#if shelf.total > shelf.cards.length && shelf.kind !== 'music'}
+                <button class="micro expo t-hover text-text-faint hover:text-white" onclick={() => seeAll(shelf.kind)}>SEE ALL</button>
+              {/if}
+            </div>
+            <ul class="grid gap-3 {SHAPES[k.shape].grid}">
+              {#each shelf.cards as c, i (c.key)}
+                {@render card(c, i, k.shape, shelf.cards)}
+              {/each}
+            </ul>
+          </section>
+        {/each}
+      {/if}
     </div>
   {:else if view === RECENT}
     <!-- ---------------- recently added ---------------- -->
@@ -887,18 +1008,27 @@
   {@const loaded = answer && answer !== 'loading' ? answer : null}
   {@const d = loaded?.details}
   {@const probe = loaded?.probe}
-  <div class="fixed inset-0 z-50 grid place-items-center p-3 md:p-6" role="dialog" aria-modal="true" aria-label={it.title}>
+  <!-- On a phone: the whole screen, with back, next and close in a bar of their own along the
+       top. On a wide screen: a card, with arrows either side of it. -->
+  <div class="fixed inset-0 z-50 md:grid md:place-items-center md:p-6" role="dialog" aria-modal="true" aria-label={it.title}>
     <div class="absolute inset-0 bg-black/75" transition:fade={{ duration: reducedMotion() ? 0 : 180 }} onclick={closeItem} onkeydown={() => {}} role="presentation"></div>
-    <button class="nav-arrow expo t-hover absolute left-2 top-1/2 z-20 -translate-y-1/2 border border-white/15 bg-black/60 p-2.5 text-white hover:border-white/40 md:left-5" onclick={() => step(-1)} tabindex="-1" aria-label="Previous"><ChevronLeft class="h-5 w-5" /></button>
-    <button class="nav-arrow expo t-hover absolute right-2 top-1/2 z-20 -translate-y-1/2 border border-white/15 bg-black/60 p-2.5 text-white hover:border-white/40 md:right-5" onclick={() => step(1)} tabindex="-1" aria-label="Next"><ChevronRight class="h-5 w-5" /></button>
+    <button class="nav-arrow expo t-hover absolute left-5 top-1/2 z-20 hidden -translate-y-1/2 border border-white/15 bg-black/60 p-2.5 text-white hover:border-white/40 md:block" onclick={() => step(-1)} tabindex="-1" aria-label="Previous"><ChevronLeft class="h-5 w-5" /></button>
+    <button class="nav-arrow expo t-hover absolute right-5 top-1/2 z-20 hidden -translate-y-1/2 border border-white/15 bg-black/60 p-2.5 text-white hover:border-white/40 md:block" onclick={() => step(1)} tabindex="-1" aria-label="Next"><ChevronRight class="h-5 w-5" /></button>
     {#key it.id}
-      <div in:fly={{ x: 30 * cardDir, duration: reducedMotion() ? 0 : 220 }} class="hud-corners glass relative z-10 flex max-h-[90dvh] w-full max-w-4xl flex-col overflow-hidden md:flex-row">
+      <div in:fly={{ x: 30 * cardDir, duration: reducedMotion() ? 0 : 220 }} class="hud-corners glass relative z-10 flex h-[100dvh] w-full flex-col overflow-hidden bg-void md:h-auto md:max-h-[90dvh] md:max-w-4xl md:flex-row md:bg-transparent">
+        <div class="flex h-14 shrink-0 items-center gap-1 border-b border-hairline px-2 pt-[env(safe-area-inset-top)] md:hidden">
+          <button class="expo t-hover grid h-11 w-11 place-items-center text-text-dim hover:text-white" onclick={() => step(-1)} aria-label="Previous"><ChevronLeft class="h-5 w-5" /></button>
+          <button class="expo t-hover grid h-11 w-11 place-items-center text-text-dim hover:text-white" onclick={() => step(1)} aria-label="Next"><ChevronRight class="h-5 w-5" /></button>
+          <p class="micro min-w-0 flex-1 truncate text-center text-text-faint">{walk.length > 1 ? `${walk.findIndex((i) => i.id === it.id) + 1} OF ${walk.length}` : ''}</p>
+          <button class="expo t-hover grid h-11 w-11 place-items-center text-text-dim hover:text-white" onclick={closeItem} aria-label="Close"><X class="h-5 w-5" /></button>
+        </div>
+        <div class="min-h-0 flex-1 overflow-y-auto md:flex md:overflow-hidden">
         <div class="relative w-full shrink-0 bg-black/50 md:w-72">
-          <div class="{it.kind === 'movie' || it.kind === 'episode' ? 'aspect-[2/3]' : it.kind === 'track' ? 'aspect-square' : 'aspect-video'} max-h-[40dvh] w-full md:max-h-none">
-            {#if art.get(`poster:${it.id}`)}<img src={art.get(`poster:${it.id}`)} alt="" class="h-full w-full object-cover" />{/if}
+          <div class="{it.kind === 'movie' || it.kind === 'episode' ? 'aspect-[2/3]' : it.kind === 'track' ? 'aspect-square' : 'aspect-video'} mx-auto max-h-[34dvh] w-full md:max-h-none">
+            {#if art.get(`poster:${it.id}`)}<img src={art.get(`poster:${it.id}`)} alt="" class="h-full w-full object-contain md:object-cover" />{/if}
           </div>
         </div>
-        <div class="min-w-0 flex-1 overflow-y-auto px-5 py-5">
+        <div class="min-w-0 flex-1 px-5 py-5 pb-[calc(1.25rem+var(--music,0px))] md:overflow-y-auto md:pb-5">
           <div class="flex items-start gap-3">
             <div class="min-w-0 flex-1">
               {#if it.kind === 'episode'}<p class="micro text-chiral">{it.show.toUpperCase()} · {episodeCode(it)}</p>{/if}
@@ -908,13 +1038,23 @@
                 {[it.year || d?.year || '', fmtLength(probe?.seconds) || (d?.runtimeMinutes ? `${d.runtimeMinutes} min` : ''), resolution(probe), ...(d?.genres || []).slice(0, 3)].filter(Boolean).join(' · ').toUpperCase()}
               </p>
             </div>
-            <button class="expo t-hover p-1.5 text-text-dim hover:text-white" onclick={closeItem} aria-label="Close"><X class="h-5 w-5" /></button>
+            <button class="expo t-hover hidden p-1.5 text-text-dim hover:text-white md:block" onclick={closeItem} aria-label="Close"><X class="h-5 w-5" /></button>
           </div>
 
-          <div class="mt-4 flex flex-wrap gap-2" data-nav-row>
-            <button data-autofocus class="micro expo t-hover flex items-center gap-1.5 bg-chiral px-4 py-2.5 font-bold text-black hover:opacity-90" onclick={() => playFrom(it)}>
+          <div class="mt-4 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap" data-nav-row>
+            <button data-autofocus class="micro expo t-hover flex items-center justify-center gap-1.5 bg-chiral px-4 py-2.5 font-bold text-black hover:opacity-90" onclick={() => playFrom(it)}>
               <Play class="h-4 w-4" />{it.kind === 'photo' ? 'VIEW' : 'PLAY'}
             </button>
+            {#if source?.theaterDownload}
+              <button class="micro expo t-hover flex items-center justify-center gap-1.5 border border-hairline px-3 py-2.5 text-text-dim hover:border-chiral/60 hover:text-white" onclick={() => save([it])} title={`Save ${fmtSize(it.size)} to this device`}>
+                <Download class="h-3.5 w-3.5" />DOWNLOAD
+              </button>
+            {/if}
+            {#if canManage && source && !source.isDemo}
+              <button class="micro expo t-hover flex items-center justify-center gap-1.5 border border-hairline px-3 py-2.5 text-text-dim hover:border-chiral/60 hover:text-white" onclick={() => showInStorage(it)} title="Open its folder in Storage, with it picked">
+                <FolderOpen class="h-3.5 w-3.5" />SHOW IN STORAGE
+              </button>
+            {/if}
             {#if it.kind !== 'track' && it.kind !== 'photo'}
               <button class="micro expo t-hover flex items-center gap-1.5 border border-hairline px-3 py-2.5 text-text-dim hover:text-white disabled:opacity-50" onclick={findSubtitles} disabled={findingSubs} title="Ask OpenSubtitles for English subtitles">
                 {#if findingSubs}<LoaderCircle class="h-3.5 w-3.5 animate-spin" />{:else}<Languages class="h-3.5 w-3.5" />{/if}FIND SUBTITLES
@@ -993,6 +1133,7 @@
             {#if it.subtitles?.length}<dt>SUBTITLES</dt><dd class="text-text-dim">{it.subtitles.map((s) => s.label).join(', ').toUpperCase()}</dd>{/if}
             <dt>ADDED</dt><dd class="text-text-dim">{fmtStamp(it.added).toUpperCase()}</dd>
           </dl>
+        </div>
         </div>
       </div>
     {/key}

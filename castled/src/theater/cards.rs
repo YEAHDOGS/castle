@@ -284,6 +284,146 @@ pub fn page(items: Vec<Item>, libraries: &[Library], q: &CardsQuery) -> Page {
     Page { total, offset, cards, groups, sort, group, groupings: offered }
 }
 
+/// What a search asks: the words, the kind it is limited to ("" for all of Theater), who is
+/// looking, and how many of each shelf to send.
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct SearchQuery {
+    pub q: String,
+    pub kind: String,
+    pub role: String,
+    pub limit: usize,
+}
+
+/// An artist whose name matches, with how much of them there is.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Artist {
+    pub name: String,
+    pub songs: usize,
+    pub albums: usize,
+    /// A song of theirs, for a picture.
+    pub lead: Item,
+}
+
+/// One kind's cards that match (albums for music), best match first.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct Shelf {
+    pub kind: String,
+    pub total: usize,
+    pub cards: Vec<Card>,
+}
+
+/// Everything a search found, in one answer: artists and songs, then a shelf per kind.
+#[derive(Serialize, Clone, Debug, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Found {
+    pub q: String,
+    pub artists: Vec<Artist>,
+    pub artists_total: usize,
+    pub songs: Vec<Item>,
+    pub songs_total: usize,
+    pub shelves: Vec<Shelf>,
+}
+
+const KIND_ORDER: [&str; 5] = ["movies", "shows", "music", "photos", "videos"];
+const DEFAULT_SEARCH_LIMIT: usize = 12;
+const MAX_SEARCH_LIMIT: usize = 100;
+
+/// Every word is somewhere in `text`.
+fn has_words(text: &str, words: &[String]) -> bool {
+    let text = text.to_lowercase();
+    words.iter().all(|w| text.contains(w.as_str()))
+}
+
+/// How well a name answers the search: 0 is the whole search, 1 starts with it, 2 has it
+/// together, 3 has its words apart.
+fn rank(name: &str, q: &str) -> u8 {
+    let name = name.to_lowercase();
+    if name == q {
+        0
+    } else if name.starts_with(q) {
+        1
+    } else if name.contains(q) {
+        2
+    } else {
+        3
+    }
+}
+
+/// A search across Theater (or one kind of it): artists whose name matches, songs that
+/// match, and each kind's cards, the best matches first. One walk over the items.
+pub fn search(items: Vec<Item>, libraries: &[Library], q: &SearchQuery) -> Found {
+    let text = q.q.trim().to_lowercase();
+    let mut found = Found { q: q.q.trim().to_string(), ..Found::default() };
+    if text.is_empty() {
+        return found;
+    }
+    let words: Vec<String> = text.split_whitespace().map(str::to_string).collect();
+    let limit = if q.limit == 0 { DEFAULT_SEARCH_LIMIT } else { q.limit.min(MAX_SEARCH_LIMIT) };
+    let by_id: HashMap<&str, &Library> = libraries.iter().map(|l| (l.id.as_str(), l)).collect();
+    let mut by_kind: HashMap<&str, Vec<Item>> = HashMap::new();
+    // Artist name (lowercase) -> (name as written, songs, albums, a song)
+    let mut artists: HashMap<String, (String, usize, std::collections::HashSet<String>, Item)> = HashMap::new();
+    let mut album_items: Vec<Item> = Vec::new();
+    for item in items {
+        let Some(library) = by_id.get(item.library.as_str()) else { continue };
+        if !q.kind.is_empty() && library.kind != q.kind {
+            continue;
+        }
+        if !can_see_item(&q.role, &item, &by_id) || !matches(&item, &text) {
+            continue;
+        }
+        let kind = KIND_ORDER.iter().copied().find(|k| *k == library.kind).unwrap_or("");
+        if kind == "music" {
+            if !item.artist.trim().is_empty() && has_words(&item.artist, &words) {
+                let entry = artists.entry(item.artist.trim().to_lowercase()).or_insert_with(|| (item.artist.trim().to_string(), 0, Default::default(), item.clone()));
+                entry.1 += 1;
+                entry.2.insert(item.album.to_lowercase());
+            }
+            if has_words(&format!("{} {}", item.album, item.artist), &words) {
+                album_items.push(item.clone());
+            }
+        }
+        if !kind.is_empty() {
+            by_kind.entry(kind).or_default().push(item);
+        }
+    }
+
+    let mut artists: Vec<Artist> = artists.into_values().map(|(name, songs, albums, lead)| Artist { name, songs, albums: albums.len(), lead }).collect();
+    artists.sort_by(|a, b| rank(&a.name, &text).cmp(&rank(&b.name, &text)).then_with(|| b.songs.cmp(&a.songs)).then_with(|| natural(&a.name, &b.name)));
+    found.artists_total = artists.len();
+    artists.truncate(limit);
+    found.artists = artists;
+
+    for kind in KIND_ORDER {
+        let Some(items) = by_kind.remove(kind) else { continue };
+        if kind == "music" {
+            let mut songs = items;
+            songs.sort_by(|a, b| rank(&a.title, &text).cmp(&rank(&b.title, &text)).then_with(|| natural(&a.title, &b.title)));
+            found.songs_total = songs.len();
+            songs.truncate(limit);
+            found.songs = songs;
+            // Albums: the ones whose name or artist matches, every song of theirs that matched.
+            let mut cards = cards_for("music", std::mem::take(&mut album_items));
+            cards.sort_by(|a, b| rank(&a.title, &text).cmp(&rank(&b.title, &text)).then_with(|| natural(&a.title, &b.title)));
+            if !cards.is_empty() {
+                let total = cards.len();
+                cards.truncate(limit);
+                found.shelves.push(Shelf { kind: kind.into(), total, cards });
+            }
+            continue;
+        }
+        let mut cards = cards_for(kind, items);
+        cards.sort_by(|a, b| rank(&a.title, &text).cmp(&rank(&b.title, &text)).then_with(|| natural(&a.title, &b.title)));
+        let total = cards.len();
+        cards.truncate(limit);
+        found.shelves.push(Shelf { kind: kind.into(), total, cards });
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +506,27 @@ mod tests {
         let names: Vec<&str> = p.groups.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(names, vec!["2020", "1980", "No year"]);
         assert_eq!(p.cards.iter().map(|c| c.title.as_str()).collect::<Vec<_>>(), vec!["Also new", "New", "Old", "Undated"]);
+    }
+
+    #[test]
+    fn a_search_finds_artists_songs_albums_and_every_kind() {
+        let libraries = vec![lib("films", "movies", "everyone"), lib("tunes", "music", "everyone")];
+        let song = |id: &str, title: &str, artist: &str, album: &str| Item { id: id.into(), library: "tunes".into(), kind: "track".into(), title: title.into(), artist: artist.into(), album: album.into(), ..Item::default() };
+        let items = vec![
+            film("f1", "Blue Velvet", 1986, 1),
+            song("s1", "Blue Monday", "New Order", "Substance"),
+            song("s2", "Ceremony", "New Order", "Substance"),
+            song("s3", "Bluebird", "Paul McCartney", "Band on the Run"),
+        ];
+        let all = search(items.clone(), &libraries, &SearchQuery { q: "blue".into(), ..SearchQuery::default() });
+        assert_eq!(all.songs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["s1", "s3"], "songs by title, the closest first");
+        assert_eq!(all.shelves.iter().map(|s| s.kind.as_str()).collect::<Vec<_>>(), ["movies"], "no album is named blue");
+        let order = search(items.clone(), &libraries, &SearchQuery { q: "new order".into(), ..SearchQuery::default() });
+        assert_eq!(order.artists.len(), 1);
+        assert_eq!((order.artists[0].name.as_str(), order.artists[0].songs, order.artists[0].albums), ("New Order", 2, 1));
+        assert_eq!(order.shelves[0].cards[0].title, "Substance");
+        let only_music = search(items, &libraries, &SearchQuery { q: "blue".into(), kind: "music".into(), ..SearchQuery::default() });
+        assert!(only_music.shelves.iter().all(|s| s.kind == "music"));
+        assert_eq!(only_music.songs.len(), 2);
     }
 }

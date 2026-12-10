@@ -1996,6 +1996,39 @@ async fn theater_cards(State(st): State<Shared>, Query(q): Query<theater::cards:
     theater_call(st, move |st| Ok(st.theater.cards(&q))).await.map(Json)
 }
 
+async fn theater_search(State(st): State<Shared>, Query(q): Query<theater::cards::SearchQuery>) -> ApiResult<Json<theater::cards::Found>> {
+    theater_call(st, move |st| Ok(st.theater.search(&q))).await.map(Json)
+}
+
+#[derive(Deserialize)]
+struct TheaterDownloadBody {
+    ids: Vec<String>,
+    /// The name of the zip when there are several (an album, a show).
+    #[serde(default)]
+    name: String,
+}
+
+/// A link that saves Theater's files to this device: one file as it is, an album or a show
+/// as a zip. Whoever may play them may save them.
+async fn theater_download(State(st): State<Shared>, Extension(caller): Extension<Caller>, Json(b): Json<TheaterDownloadBody>) -> ApiResult<Json<serde_json::Value>> {
+    if b.ids.is_empty() || b.ids.len() > MAX_DOWNLOAD_ITEMS {
+        return Err(ApiError::bad("pick between one and a thousand things to download"));
+    }
+    let ids = b.ids.clone();
+    let paths = theater_call(st.clone(), move |st| st.theater.files(&ids)).await?;
+    let zip = paths.len() > 1;
+    let first = paths[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+    let name = if !zip {
+        first
+    } else {
+        let given: String = b.name.chars().filter(|c| !c.is_control() && !matches!(c, '/' | '\\')).take(120).collect();
+        format!("{}.zip", if given.trim().is_empty() { format!("Castle, {} files", paths.len()) } else { given.trim().to_string() })
+    };
+    let items = paths.into_iter().map(|path| download::Item { path, host: false, key: None }).collect();
+    let ticket = st.downloads.open(name.clone(), items, zip, false, caller.session()).ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "downloads are unavailable".into()))?;
+    Ok(Json(serde_json::json!({ "url": format!("/api/v1/download/{ticket}"), "name": name, "zip": zip })))
+}
+
 async fn theater_details(State(st): State<Shared>, Query(q): Query<DetailsQuery>) -> ApiResult<Json<theater::DetailsAnswer>> {
     theater_call(st, move |st| st.theater.details(&q.id, q.fetch)).await.map(Json)
 }
@@ -4897,7 +4930,8 @@ fn master_view(st: &AppState, caller: &Caller, who: &Who) -> serde_json::Value {
         "may": may,
         "on": who.master,
         "until": until,
-        "needsPassword": person.is_some_and(|p| p.has_password),
+        "needsPassword": person.as_ref().is_some_and(|p| p.has_password),
+        "always": person.is_some_and(|p| p.id == people::OWNER),
     })
 }
 
@@ -5492,7 +5526,9 @@ fn who_of(st: &AppState, caller: &Caller, space: Option<space::Key>, asked: bool
     };
     let person = st.people.get(&id)?;
     let spaces = st.spaces.of(&person.id).into_iter().map(|s| s.id).collect();
-    let master = person.master
+    // The Owner has full access everywhere, always (owner's decision, 2026-12-09): no switch.
+    let master = person.id == people::OWNER
+        || person.master
         && match caller {
             Caller::Owner => asked,
             Caller::Session(session) => st.master.until(session, &person.id).is_some(),
@@ -5983,6 +6019,8 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/theater/scan", post(theater_scan))
         .route("/theater/items", get(theater_items))
         .route("/theater/cards", get(theater_cards))
+        .route("/theater/search", get(theater_search))
+        .route("/theater/download", post(theater_download))
         .route("/theater/details", get(theater_details))
         .route("/theater/art", get(theater_art))
         .route("/theater/edit", post(theater_edit))

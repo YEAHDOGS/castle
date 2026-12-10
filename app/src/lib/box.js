@@ -2253,6 +2253,17 @@ export class HttpAdapter extends StorageAdapter {
     const query = new URLSearchParams({ kind, q, sort, group, role, offset: String(offset), limit: String(limit) });
     return (await this.call(`/theater/cards?${query}`)).json();
   }
+  /** Artists, songs and each kind's cards that match, in one answer (lib/theater-search.js). */
+  async theaterSearch({ q, kind = '', role = '', limit = 12 }) {
+    const query = new URLSearchParams({ q, kind, role, limit: String(limit) });
+    return (await this.call(`/theater/search?${query}`)).json();
+  }
+
+  /** Saves Theater's files to this device: one as it is, several (an album, a season) as a zip named `name`. */
+  async theaterDownload(ids, name = '') {
+    this.saveLink(await (await this.post('/theater/download', { ids, name })).json());
+  }
+
   async theaterItems(library = null) {
     return (await this.call(`/theater/items${library ? `?library=${encodeURIComponent(library)}` : ''}`)).json();
   }

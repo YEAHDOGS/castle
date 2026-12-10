@@ -621,6 +621,25 @@ impl Theater {
         cards::page(self.items(None), &libraries, query)
     }
 
+    /// A search across Theater, or one kind of it (cards.rs `search`).
+    pub fn search(&self, query: &cards::SearchQuery) -> cards::Found {
+        let libraries = self.index.lock().map(|i| i.libraries.clone()).unwrap_or_default();
+        cards::search(self.items(None), &libraries, query)
+    }
+
+    /// The files behind `ids`, for a download: each must still be in Theater and on its drive.
+    pub fn files(&self, ids: &[String]) -> TheaterResult<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        for id in ids {
+            let path = PathBuf::from(self.item(id)?.path);
+            if !path.is_file() {
+                return Err("That file is not there any more. Is its drive plugged in?".into());
+            }
+            out.push(path);
+        }
+        Ok(out)
+    }
+
     pub fn items(&self, library: Option<&str>) -> Vec<Item> {
         let items: Vec<Item> =
             self.index.lock().map(|i| i.items.iter().filter(|it| library.is_none_or(|l| it.library == l)).cloned().collect()).unwrap_or_default();
