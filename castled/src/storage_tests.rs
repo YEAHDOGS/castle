@@ -353,9 +353,43 @@ async fn the_owner_alone_sets_and_moves_the_root_and_bad_places_are_refused() {
     assert_eq!(early.status, StatusCode::CONFLICT, "{}", early.text);
     assert_eq!(st.files.old().len(), 1);
     std::fs::remove_dir_all(first.join("user")).unwrap();
+    // Its bin holds everyone's deleted files: still closed, still listed.
+    std::fs::create_dir_all(first.join(".castle-trash/sam")).unwrap();
+    let early = call(&st, "POST", "/storage/root/forget", OWNER_TOKEN, Some(json!({ "path": view.body["old"][0] }))).await;
+    assert_eq!(early.status, StatusCode::CONFLICT, "{}", early.text);
+    std::fs::remove_dir_all(first.join(".castle-trash")).unwrap();
     let forgot = call(&st, "POST", "/storage/root/forget", OWNER_TOKEN, Some(json!({ "path": view.body["old"][0] }))).await;
     assert_eq!(forgot.status, StatusCode::OK, "{}", forgot.text);
     assert!(st.files.old().is_empty() && first.join("shared").exists(), "forgetting touches nothing on the disk");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn while_a_move_runs_changes_wait_and_its_target_stays_closed_even_after_a_stop() {
+    let (dir, st, root, sam, _alex) = box_with_root().await;
+    // A move under way: a change waits (409), a read does not.
+    assert!(st.files.begin_move());
+    assert_eq!(upload(&st, &sam, "user/sam/Documents", "late.txt", b"late").await, StatusCode::CONFLICT);
+    let read = call(&st, "GET", "/tree", &sam, None).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.text);
+    // Its target is closed like a root from the moment it is noted.
+    let target = dir.join("target");
+    std::fs::create_dir_all(target.join("user/sam")).unwrap();
+    st.files.set_target(&target).unwrap();
+    assert!(st.files.closed_copies().contains(&target));
+    st.files.end_move();
+    assert_eq!(upload(&st, &sam, "user/sam/Documents", "late.txt", b"late").await, StatusCode::OK, "changes go on once it ends");
+    // The box stopped mid-move: at the next start the partial copy is an old copy, kept
+    // closed and listed for the Owner to delete.
+    let file = st.root.join(META_DIR).join(storage::STATE_FILE);
+    let again = storage::Files::open(file.clone(), None);
+    assert_eq!(again.old(), vec![target.clone()]);
+    assert_eq!(again.root(), Some(root.clone()));
+    // A move called off before it copied anything leaves no old copy behind.
+    again.set_target(&dir.join("nothing")).unwrap();
+    again.end_target(None).unwrap();
+    assert!(!again.closed_copies().contains(&dir.join("nothing")));
+    assert_eq!(storage::Files::open(file, None).old(), vec![target]);
     let _ = std::fs::remove_dir_all(dir);
 }
 

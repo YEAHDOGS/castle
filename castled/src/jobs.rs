@@ -373,6 +373,12 @@ impl Jobs {
         self.copy_with(items, target, owner, None, None, Some(then), Some(made))
     }
 
+    /// How many jobs are running, anyone's.
+    pub fn running_count(&self) -> usize {
+        let list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        list.iter().filter(|job| job.view.lock().is_ok_and(|v| v.state == RUNNING)).count()
+    }
+
     /// Whether a job is running, anyone's (a copy, a conversion).
     pub fn any_running(&self) -> bool {
         let list = self.list.lock().unwrap_or_else(|e| e.into_inner());

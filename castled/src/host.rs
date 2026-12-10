@@ -362,6 +362,18 @@ impl Host {
         Ok(())
     }
 
+    /// Whether `path` holds a folder `guard` keeps closed: copied whole, it would carry it
+    /// somewhere open.
+    fn holds_closed(&self, path: &Path) -> bool {
+        let real = Self::real(path);
+        let mut closed = vec![self.keep_out.clone(), self.people.clone()];
+        for root in self.roots() {
+            closed.push(root.join(crate::storage::USER_DIR));
+            closed.push(root.join(crate::storage::TRASH_DIR));
+        }
+        closed.iter().any(|c| is_within(c, path) || is_within(c, &real) || is_within(&Self::real(c), &real)) || self.layout.as_ref().is_some_and(|l| l.holds_private(path))
+    }
+
     /// For delete, rename and move: refuses a drive itself and the folders the vault is in.
     /// `forever`: a delete that leaves nothing behind (an old storage root may go that way, never
     /// renamed, moved or sent to a bin, where everyone's folders in it would open to anyone).
@@ -447,6 +459,9 @@ impl Host {
         }
         for item in items {
             self.guard(item)?;
+            if self.holds_closed(item) {
+                return Err(refused("This holds folders that stay closed here (everyone's own, or Castle's): copy what is inside it instead."));
+            }
             std::fs::symlink_metadata(item)?;
             if is_within(target, item) || is_within(&Self::real(target), &Self::real(item)) {
                 return Err(ApiError::bad("a folder cannot be copied into itself"));
@@ -893,6 +908,13 @@ mod tests {
         assert!(host.rename(&old, "elsewhere").is_err());
         assert!(host.move_to(&old, &dir.join("vault")).is_err());
         assert!(host.recycle(&old).is_err());
+        // Nor copied whole somewhere open: the root, an old copy, what holds them, the vault.
+        let open = dir.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        for whole in [root.clone(), old.clone(), dir.join("big"), dir.join("vault")] {
+            assert!(host.copy_plan(std::slice::from_ref(&whole), &open).is_err(), "{}", whole.display());
+        }
+        assert!(host.copy_plan(&[root.join("shared/Music")], &open).is_ok(), "what is inside shared copies");
         host.delete(&old).unwrap();
         assert!(!old.exists());
         let _ = std::fs::remove_dir_all(dir);

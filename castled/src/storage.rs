@@ -74,6 +74,11 @@ struct Kept {
     /// disk, as it is: hiding is only what the top shows.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     hidden: BTreeMap<String, Vec<String>>,
+    /// Where a move is copying to, until it switches or is called off. Everyone's folders in
+    /// it stay closed to This computer meanwhile; one left by a stop mid-move (power, a crash)
+    /// is kept as an old copy at the next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    moving_to: Option<PathBuf>,
 }
 
 /// The storage root and each person's folder in it.
@@ -95,7 +100,13 @@ impl Files {
         if kept.root.is_none() {
             kept.root = first.filter(|p| p.is_absolute());
         }
-        Self { file, kept: RwLock::new(kept), moving: Mutex::new(false), ready: AtomicBool::new(true) }
+        let left = kept.moving_to.take();
+        let files = Self { file, kept: RwLock::new(kept), moving: Mutex::new(false), ready: AtomicBool::new(true) };
+        if let Some(left) = left {
+            // A move was stopped before it switched: its partial copy is an old copy now.
+            let _ = files.end_target(std::fs::symlink_metadata(&left).is_ok().then_some(left));
+        }
+        files
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Kept> {
@@ -124,6 +135,40 @@ impl Files {
     /// Roots a move left behind.
     pub fn old(&self) -> Vec<PathBuf> {
         self.read().old.clone()
+    }
+
+    /// Every copy of everyone's folders that is not the root: the old ones, and where a move
+    /// is copying to. Closed like the root's own (host.rs, pins).
+    pub fn closed_copies(&self) -> Vec<PathBuf> {
+        let kept = self.read();
+        kept.old.iter().cloned().chain(kept.moving_to.clone()).collect()
+    }
+
+    /// Notes where a move copies to, before it copies anything.
+    pub fn set_target(&self, to: &Path) -> Result<(), String> {
+        let mut kept = self.write();
+        let mut next = kept.clone();
+        next.moving_to = Some(to.to_path_buf());
+        self.save(&next)?;
+        *kept = next;
+        Ok(())
+    }
+
+    /// A move that did not switch is over. `keep`: its target still holds some of what was
+    /// copied, so it is listed as an old copy (closed, and deleted forever only).
+    pub fn end_target(&self, keep: Option<PathBuf>) -> Result<(), String> {
+        let mut kept = self.write();
+        let mut next = kept.clone();
+        next.moving_to = None;
+        if let Some(keep) = keep.filter(|k| next.root.as_ref() != Some(k) && !next.old.contains(k)) {
+            next.old.push(keep);
+        }
+        if next == *kept {
+            return Ok(());
+        }
+        self.save(&next)?;
+        *kept = next;
+        Ok(())
     }
 
     /// Gives `person` a folder name, once: their Castle name lowercased and made safe for any
@@ -177,6 +222,7 @@ impl Files {
         let mut kept = self.write();
         let mut next = kept.clone();
         next.root = Some(root.clone());
+        next.moving_to = None;
         next.old.retain(|p| *p != root);
         if let Some(old) = old.filter(|o| *o != root) {
             if !next.old.contains(&old) {
@@ -772,8 +818,9 @@ impl Migration<'_> {
     /// The plan for the old vault's top. Hidden names (`.castle` above all) are never looked
     /// at. `People/`: everyone's Private space stays in the vault, untouched. `Shared/`: into
     /// the storage root's `shared/`, so what was everyone's stays everyone's (folder grants
-    /// on it were renamed to `shared/` already, grants.rs `moved_to_shared`). `Spaces/<id>`:
-    /// a shared space with data goes into the Owner's dated folder. A folder named like one
+    /// on it were renamed to `shared/` already, grants.rs `moved_to_shared`). `Spaces/`:
+    /// stays in the vault, where its members alone open it (moved under someone's folder,
+    /// it would open to them instead). A folder named like one
     /// of the eight (`Backups`) goes into the Owner's own of that name; anything else
     /// (a notes file, `Converted`) into the dated folder. Whatever holds no data is removed.
     pub fn plan(&self) -> Vec<Step> {
@@ -796,14 +843,7 @@ impl Migration<'_> {
             } else if name == crate::SHARED_DIR && is_dir {
                 self.merge(path, self.root.join(SHARED_DIR), &mut steps);
             } else if name == crate::SPACES_DIR && is_dir {
-                let mut spaces: Vec<_> = std::fs::read_dir(&path).into_iter().flatten().flatten().collect();
-                spaces.sort_by_key(|e| e.file_name());
-                for space in spaces {
-                    let id = space.file_name().to_string_lossy().into_owned();
-                    if !id.starts_with('.') {
-                        self.one(space.path(), self.dated_dir().join(crate::SPACES_DIR).join(&id), &mut steps);
-                    }
-                }
+                steps.push(Step::Keep(path, "a shared space stays with its members, in the vault".into()));
             } else if let Some(folder) = FOLDERS.iter().find(|f| f.eq_ignore_ascii_case(&name)).filter(|_| is_dir) {
                 self.merge(path, self.owner_home().join(folder), &mut steps);
             } else {
@@ -1219,8 +1259,7 @@ mod tests {
         let keeps = |p: PathBuf| plan.iter().any(|s| matches!(s, Step::Keep(k, _) if *k == p));
         assert!(keeps(vault.join("People")), "everyone's Private space stays: {lines:#?}");
         assert!(keeps(vault.join("Archive")), "a sealed folder stays: {lines:#?}");
-        assert!(plan.contains(&Step::Move { from: vault.join("Spaces/trip"), to: dated.join("Spaces/trip"), files: 1, bytes: 3 }), "{lines:#?}");
-        assert!(plan.contains(&Step::Remove(vault.join("Spaces/gone"))), "{lines:#?}");
+        assert!(keeps(vault.join("Spaces")), "a shared space stays with its members: {lines:#?}");
         assert!(plan.contains(&Step::Move { from: vault.join("Backups/phone"), to: root.join("user/owner/Backups/phone"), files: 1, bytes: 3 }), "Backups goes into the Owner's own: {lines:#?}");
         assert!(plan.contains(&Step::Move { from: vault.join("nightmare notes.txt"), to: dated.join("nightmare notes.txt"), files: 1, bytes: 12 }), "{lines:#?}");
         assert!(plan.contains(&Step::Remove(vault.join("empty notes.txt"))), "{lines:#?}");
@@ -1246,9 +1285,9 @@ mod tests {
         assert_eq!(std::fs::read(root.join("shared/notes (2).txt")).unwrap(), b"old notes");
         assert_eq!(std::fs::read(root.join("shared/notes.txt")).unwrap(), b"already there");
         assert_eq!(std::fs::read(root.join("user/owner/Backups/phone/phone.zip")).unwrap(), b"zip");
-        assert_eq!(std::fs::read(dated.join("Spaces/trip/a.jpg")).unwrap(), b"jpg");
+        assert_eq!(std::fs::read(vault.join("Spaces/trip/a.jpg")).unwrap(), b"jpg");
         assert_eq!(std::fs::read(dated.join("nightmare notes.txt")).unwrap(), b"a long night");
-        for gone in ["Shared", "Backups", "Spaces/trip", "Spaces/gone", "nightmare notes.txt", "empty notes.txt"] {
+        for gone in ["Shared", "Backups", "nightmare notes.txt", "empty notes.txt"] {
             assert!(!vault.join(gone).exists(), "{gone}");
         }
         assert_eq!(std::fs::read(vault.join("People/owner/Documents/plan.txt")).unwrap(), b"plan");
@@ -1259,7 +1298,7 @@ mod tests {
             "shared/Photos/beach.jpg",
             "shared",
             "user/owner/Backups/phone/phone.zip",
-            "user/owner/Documents/Old vault 2026-12-10/Spaces/trip",
+            "Spaces/trip",
             "user/owner/Documents/Old vault 2026-12-10/nightmare notes.txt",
             "People/sam/n.txt",
             "Archive/old.txt",

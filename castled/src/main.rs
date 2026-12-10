@@ -3687,7 +3687,7 @@ fn pin_allowed(st: &AppState, person: &people::Person, target: &Path) -> Result<
         return if theirs { Ok(real) } else { Err("that is someone else's or the box's own".into()) };
     }
     // An old copy a move left: everyone's own folders and its trash stay out, as in the root.
-    for old in st.files.old().iter().map(|r| canon(r)) {
+    for old in st.files.closed_copies().iter().map(|r| canon(r)) {
         if within(&old.join(storage::USER_DIR)) || within(&old.join(storage::TRASH_DIR)) {
             return Err("that is in an old copy of everyone's own folders".into());
         }
@@ -4074,6 +4074,8 @@ struct RootBody {
 /// next move.
 struct MoveGuard {
     st: Shared,
+    /// The new root, closed to This computer while the copy runs (`set_target`).
+    to: PathBuf,
     /// What the copy made in the new root, each item once it was whole (jobs.rs): never
     /// anything that was there before.
     made: jobs::Made,
@@ -4083,9 +4085,16 @@ struct MoveGuard {
 impl Drop for MoveGuard {
     fn drop(&mut self) {
         if !self.done {
-            for path in self.made.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+            for path in made.iter() {
                 let _ = storage::remove_any(path);
             }
+            // What could not be taken away keeps the new place closed, as an old copy.
+            let left = made.iter().any(|p| std::fs::symlink_metadata(p).is_ok());
+            if let Err(why) = self.st.files.end_target(left.then(|| self.to.clone())) {
+                eprintln!("[castled] storage move: {why}");
+            }
+            sync_host_roots(&self.st);
         }
         self.st.files.end_move();
     }
@@ -4174,8 +4183,21 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        // Asked again now that no new copy or conversion can start: one that started just
+        // before the move was marked could still write into the old root.
+        if st.jobs.any_running() {
+            st.files.end_move();
+            return Err(ApiError::conflict("a copy or a conversion is still running: move everyone's files once it is done"));
+        }
+        // Everyone's folders in the new place are closed to This computer from before the
+        // first is copied there.
+        if let Err(why) = st.files.set_target(&new) {
+            st.files.end_move();
+            return Err(ApiError::conflict(&why));
+        }
         let made = jobs::Made::default();
-        let guard = MoveGuard { st: st.clone(), made: made.clone(), done: false };
+        let guard = MoveGuard { st: st.clone(), to: new.clone(), made: made.clone(), done: false };
+        sync_host_roots(&st);
         std::fs::create_dir_all(&new).map_err(|e| ApiError::conflict(&format!("that folder could not be made: {e}")))?;
         let mut items = Vec::new();
         for entry in std::fs::read_dir(&old)?.flatten() {
@@ -4207,6 +4229,10 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
             // the old root (it took its folder when it started): what it lands would be lost.
             if st.downloader.unsettled_into(&from) {
                 return Err("a download into everyone's files is still running: nothing was switched. Try again when it is done.".into());
+            }
+            // No job but this move: none can start while it runs, and none was running when it began.
+            if st.jobs.running_count() > 1 {
+                return Err("another copy or conversion is running: nothing was switched. Try again when it is done.".into());
             }
             st.parts.sweep(parts::IDLE);
             if st.parts.any_open() {
@@ -4272,7 +4298,7 @@ fn watch_root(st: &AppState) {
 /// own folders there stay closed from it.
 fn sync_host_roots(st: &AppState) {
     if let Some(host) = &st.host {
-        host.set_roots(st.files.root().into_iter().chain(st.files.old()).collect());
+        host.set_roots(st.files.root().into_iter().chain(st.files.closed_copies()).collect());
     }
 }
 
@@ -4286,8 +4312,10 @@ async fn storage_root_forget(State(st): State<Shared>, Extension(who): Extension
     let kept = st.files.old().into_iter().find(|p| disk_text(p) == disk_text(&path)).ok_or_else(ApiError::not_found)?;
     // Listed, everyone's folders in it stay closed to This computer and to pins: they are
     // let go only once they are gone.
-    if std::fs::symlink_metadata(kept.join(storage::USER_DIR)).is_ok() {
-        return Err(ApiError::conflict(&format!("{} still holds everyone's own folders: delete it forever from This computer first", disk_text(&kept.join(storage::USER_DIR)))));
+    for name in [storage::USER_DIR, storage::TRASH_DIR] {
+        if std::fs::symlink_metadata(kept.join(name)).is_ok() {
+            return Err(ApiError::conflict(&format!("{} still holds everyone's own files: delete it forever from This computer first", disk_text(&kept.join(name)))));
+        }
     }
     st.files.forget_old(&kept).map_err(|why| ApiError::conflict(&why))?;
     sync_host_roots(&st);
