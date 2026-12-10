@@ -35,6 +35,7 @@
   import DropZone from './components/DropZone.svelte';
   import TransfersPanel from './components/TransfersPanel.svelte';
   import MusicBar from './components/MusicBar.svelte';
+  import DownloadBar from './components/DownloadBar.svelte';
   import AskDialog from './components/AskDialog.svelte';
   import PadHints from './components/PadHints.svelte';
   import TvStrip from './components/TvStrip.svelte';
@@ -139,6 +140,7 @@
   <ContextMenu />
   <PreviewModal />
   <MusicBar />
+  <DownloadBar />
   <ConnectModal />
   <AskDialog />
   <Toasts />

@@ -22,6 +22,7 @@ import { isBucketId, bucketKey, bucketId } from './bucket.js';
 import { SHOWCASE, readOnly } from './showcase.js';
 import { foundLine, parentOf } from './inside-search.js';
 import { sendInPieces, isNoPieces, PIECE_BYTES } from './upload-pieces.js';
+import { downloadWatch } from './download-watch.svelte.js';
 
 const BOX_KEY = 'castle-box-v1';
 const API_BASE = '/api/v1';
@@ -876,7 +877,10 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.post('/download', { ids: vault, host, zip, pack })).json();
   }
 
-  /** Opens a download link: the browser saves it by itself, never through this page. */
+  /**
+   * Opens a download link: the browser saves it by itself, never through this page. The box
+   * says how far it got, for the download bar (lib/download-watch.svelte.js).
+   */
   saveLink(link) {
     const a = document.createElement('a');
     a.href = this.href(link.url);
@@ -885,6 +889,7 @@ export class HttpAdapter extends StorageAdapter {
     document.body.appendChild(a);
     a.click();
     a.remove();
+    downloadWatch.watch(this, link);
   }
 
   /**

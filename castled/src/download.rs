@@ -9,18 +9,27 @@
 //! Several things, or any folder, come as one zip, written as it is sent: nothing is put
 //! together on the box first. Zipped files are stored as they are by default (photos and
 //! films do not get smaller); `pack` compresses them.
+//!
+//! Each link keeps how far its download has got (`Progress`): bytes sent, the full size, and
+//! whether it finished, so the app can show a bar with the speed while the browser saves it.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
+use futures_util::StreamExt;
+use serde::Serialize;
 
 /// A link works this long after it was made.
 pub const LINK_LIFE: Duration = Duration::from_secs(15 * 60);
 const MAX_LINKS: usize = 200;
+/// How long a finished download's progress can still be asked for.
+const SEEN_AFTER: Duration = Duration::from_secs(10 * 60);
+/// The most links one progress call asks about.
+pub const MAX_ASKED: usize = 50;
 /// What the zip is filled in, as it is sent.
 const CHUNK: usize = 256 * 1024;
 const CHUNKS_AHEAD: usize = 8;
@@ -45,6 +54,151 @@ pub struct Link {
     /// The session that asked (empty for the box token).
     pub owner: String,
     made: Instant,
+    progress: Arc<Progress>,
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// How far a link's download has got, as the app shows it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Seen {
+    /// waiting (not opened yet), sending, done, failed or stopped (the connection went).
+    pub state: &'static str,
+    /// Bytes sent, counted from the start of the file (a resumed download starts part way).
+    pub sent: u64,
+    /// The full size, when it is known.
+    pub size: Option<u64>,
+    /// Whether `size` is the exact size, or about it (a zip being written as it is sent).
+    pub exact: bool,
+    /// When it started and ended, in ms since 1970 (0 while not).
+    pub started: u64,
+    pub ended: u64,
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        Seen { state: "waiting", sent: 0, size: None, exact: false, started: 0, ended: 0 }
+    }
+}
+
+/// A link's progress, written by the body as it is sent.
+#[derive(Default)]
+pub struct Progress {
+    seen: Mutex<Seen>,
+    /// When it ended, for how long it is kept.
+    ended_at: Mutex<Option<Instant>>,
+}
+
+impl Progress {
+    /// Sending starts (again, for a download started over): from byte `from`, of `size`.
+    pub fn begin(&self, from: u64, size: Option<u64>, exact: bool) {
+        if let Ok(mut s) = self.seen.lock() {
+            *s = Seen { state: "sending", sent: from, size, exact, started: now_ms(), ended: 0 };
+        }
+        if let Ok(mut e) = self.ended_at.lock() {
+            *e = None;
+        }
+    }
+
+    fn add(&self, n: u64) {
+        if let Ok(mut s) = self.seen.lock() {
+            s.sent += n;
+        }
+    }
+
+    fn end(&self, state: &'static str) {
+        if let Ok(mut s) = self.seen.lock() {
+            s.state = state;
+            s.ended = now_ms();
+            // A zip's size was a guess: once it is all sent, what was sent is its size.
+            if state == "done" {
+                s.size = Some(s.sent);
+                s.exact = true;
+            }
+        }
+        if let Ok(mut e) = self.ended_at.lock() {
+            *e = Some(Instant::now());
+        }
+    }
+
+    pub fn seen(&self) -> Seen {
+        self.seen.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Sending, or ended a short while ago: worth keeping for the app to ask about.
+    fn wanted(&self) -> bool {
+        match self.ended_at.lock().ok().and_then(|e| *e) {
+            Some(at) => at.elapsed() < SEEN_AFTER,
+            None => self.seen().state == "sending",
+        }
+    }
+}
+
+/// `body`, counted into `progress` as it goes: done when it all went, failed on an error,
+/// stopped when the connection closed before the end.
+pub fn counted(body: Body, progress: Arc<Progress>) -> Body {
+    struct Watch {
+        progress: Arc<Progress>,
+        ended: bool,
+    }
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            if !self.ended {
+                self.progress.end("stopped");
+            }
+        }
+    }
+    let stream = body.into_data_stream();
+    let watch = Watch { progress, ended: false };
+    Body::from_stream(futures_util::stream::unfold((stream, watch), |(mut stream, mut watch)| async move {
+        if watch.ended {
+            return None;
+        }
+        match stream.next().await {
+            Some(Ok(bytes)) => {
+                watch.progress.add(bytes.len() as u64);
+                Some((Ok(bytes), (stream, watch)))
+            }
+            Some(Err(e)) => {
+                watch.progress.end("failed");
+                watch.ended = true;
+                Some((Err(e), (stream, watch)))
+            }
+            None => {
+                watch.progress.end("done");
+                watch.ended = true;
+                None
+            }
+        }
+    }))
+}
+
+/// Where a `Range: bytes=N-` asks to start, when it does.
+pub fn range_start(range: &str) -> Option<u64> {
+    range.trim().strip_prefix("bytes=")?.split('-').next()?.trim().parse().ok()
+}
+
+/// About how big the zip of `files` is: what is in them, and what the zip adds around each.
+/// Exact for files stored as they are; compressed ones end up smaller. Reads the start of
+/// each file in an encrypted space, so call it off the async threads.
+pub fn zip_size(files: &[(String, PathBuf, u64, Option<crate::space::Key>)]) -> u64 {
+    let mut total = 22u64; // the end of the central directory
+    let mut big = false;
+    for (name, path, size, key) in files {
+        // The zip says a file is large by its size on the disk, as write_zip does.
+        let large = *size >= u32::MAX as u64;
+        big |= large;
+        let inside = if key.is_some() && crate::space::is_sealed_file(path) { crate::space::plain_len(*size) } else { *size };
+        let name = name.len() as u64;
+        // local header, data descriptor, central directory entry
+        total += inside + 30 + name + if large { 20 } else { 0 } + if large { 24 } else { 16 } + 46 + name + if large { 28 } else { 0 };
+    }
+    if big || files.len() >= u16::MAX as usize {
+        total += 56 + 20; // the zip64 end records
+    }
+    total
 }
 
 #[derive(Default)]
@@ -57,21 +211,32 @@ impl Downloads {
     pub fn open(&self, name: String, items: Vec<Item>, zip: bool, pack: bool, owner: &str) -> Option<String> {
         let ticket = crate::random_hex(16);
         let mut links = self.links.lock().ok()?;
-        links.retain(|_, l| l.made.elapsed() < LINK_LIFE);
+        links.retain(|_, l| l.made.elapsed() < LINK_LIFE || l.progress.wanted());
         while links.len() >= MAX_LINKS {
             let oldest = links.iter().min_by_key(|(_, l)| l.made).map(|(k, _)| k.clone())?;
             links.remove(&oldest);
         }
-        links.insert(ticket.clone(), Link { name, items, zip, pack, owner: owner.to_string(), made: Instant::now() });
+        links.insert(ticket.clone(), Link { name, items, zip, pack, owner: owner.to_string(), made: Instant::now(), progress: Arc::default() });
         Some(ticket)
     }
 
     /// What a ticket opens, if it is still good. The link stays good until it runs out, so a
     /// download that broke off can be started again.
-    pub fn get(&self, ticket: &str) -> Option<(String, Vec<Item>, bool, bool, String)> {
+    pub fn get(&self, ticket: &str) -> Option<Opened> {
         let links = self.links.lock().ok()?;
         let l = links.get(ticket).filter(|l| l.made.elapsed() < LINK_LIFE)?;
-        Some((l.name.clone(), l.items.clone(), l.zip, l.pack, l.owner.clone()))
+        Some(Opened { name: l.name.clone(), items: l.items.clone(), zip: l.zip, pack: l.pack, owner: l.owner.clone(), progress: l.progress.clone() })
+    }
+
+    /// How far the links `tickets` have got, for the session `owner` that asked for them:
+    /// another session's links, and ones long gone, are left out.
+    pub fn progress(&self, tickets: &[String], owner: &str) -> Vec<(String, Seen)> {
+        let Ok(links) = self.links.lock() else { return Vec::new() };
+        tickets
+            .iter()
+            .take(MAX_ASKED)
+            .filter_map(|t| links.get(t).filter(|l| l.owner == owner).map(|l| (t.clone(), l.progress.seen())))
+            .collect()
     }
 
     /// Ends every link a signed-out session asked for.
@@ -80,6 +245,16 @@ impl Downloads {
             links.retain(|_, l| l.owner != owner);
         }
     }
+}
+
+/// What a link opens.
+pub struct Opened {
+    pub name: String,
+    pub items: Vec<Item>,
+    pub zip: bool,
+    pub pack: bool,
+    pub owner: String,
+    pub progress: Arc<Progress>,
 }
 
 /// Every file to put in the zip, with its name inside it: each item under its own name, a
@@ -223,6 +398,53 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("castled-download-{}", crate::random_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_stored_zips_size_is_known_before_it_is_written() {
+        let dir = scratch();
+        std::fs::write(dir.join("a.jpg"), vec![7u8; 1000]).unwrap();
+        std::fs::write(dir.join("día 2.txt"), b"hello").unwrap();
+        std::fs::write(dir.join("empty"), b"").unwrap();
+        let items = vec![Item { path: dir.join("a.jpg"), host: false, key: None }, Item { path: dir.join("día 2.txt"), host: false, key: None }, Item { path: dir.join("empty"), host: false, key: None }];
+        let files = files_of(&items, ".castle", &|_| true);
+        let mut out = Vec::new();
+        write_zip(&mut out, &files, false).unwrap();
+        assert_eq!(zip_size(&files), out.len() as u64);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_download_counts_what_it_sent_and_how_it_ended() {
+        let progress = Arc::new(Progress::default());
+        assert_eq!(progress.seen().state, "waiting");
+        progress.begin(0, Some(10), true);
+        let body = counted(Body::from("0123456789"), progress.clone());
+        let got = axum::body::to_bytes(body, 100).await.unwrap();
+        assert_eq!(got.len(), 10);
+        let seen = progress.seen();
+        assert_eq!((seen.state, seen.sent, seen.size, seen.exact), ("done", 10, Some(10), true));
+        assert!(seen.ended >= seen.started && seen.started > 0);
+
+        // Dropped part way: the connection went.
+        let cut = Arc::new(Progress::default());
+        cut.begin(4, Some(10), true);
+        drop(counted(Body::from("456"), cut.clone()));
+        assert_eq!(cut.seen().state, "stopped");
+        assert_eq!(cut.seen().sent, 4);
+    }
+
+    #[test]
+    fn only_the_session_that_asked_sees_how_its_download_goes() {
+        let downloads = Downloads::default();
+        let mine = downloads.open("a.jpg".into(), Vec::new(), false, false, "s1").unwrap();
+        let theirs = downloads.open("b.jpg".into(), Vec::new(), false, false, "s2").unwrap();
+        let seen = downloads.progress(&[mine.clone(), theirs, "nope".into()], "s1");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, mine);
+        assert_eq!(seen[0].1.state, "waiting");
+        assert_eq!(range_start("bytes=500-"), Some(500));
+        assert_eq!(range_start("bytes=-500"), None);
     }
 
     #[test]

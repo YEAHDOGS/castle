@@ -1492,12 +1492,26 @@ async fn download_link(State(st): State<Shared>, Extension(caller): Extension<Ca
     Ok(Json(serde_json::json!({ "url": format!("/api/v1/download/{ticket}"), "name": name, "zip": zip })))
 }
 
+#[derive(Deserialize)]
+struct DownloadProgressBody {
+    tickets: Vec<String>,
+}
+
+/// How far this session's download links have got: bytes sent, the full size, how it ended.
+async fn download_progress(State(st): State<Shared>, Extension(caller): Extension<Caller>, Json(b): Json<DownloadProgressBody>) -> ApiResult<Json<serde_json::Value>> {
+    if b.tickets.len() > download::MAX_ASKED {
+        return Err(ApiError::bad("ask about fewer downloads at once"));
+    }
+    let seen: serde_json::Map<String, serde_json::Value> = st.downloads.progress(&b.tickets, caller.session()).into_iter().filter_map(|(t, s)| Some((t, serde_json::to_value(s).ok()?))).collect();
+    Ok(Json(serde_json::json!({ "now": download::now_ms(), "links": seen })))
+}
+
 /// What a download link saves: the file, or a zip written as it is sent.
 async fn download_get(State(st): State<Shared>, UrlPath(ticket): UrlPath<String>, headers: HeaderMap) -> ApiResult<Response> {
     if !valid_ticket(&ticket) {
         return Err(ApiError::not_found());
     }
-    let (name, items, zip, pack, owner) = st.downloads.get(&ticket).ok_or_else(ApiError::not_found)?;
+    let download::Opened { name, items, zip, pack, owner, progress } = st.downloads.get(&ticket).ok_or_else(ApiError::not_found)?;
     if !owner.is_empty() && !st.sessions.alive_id(&owner) {
         return Err(ApiError::not_found());
     }
@@ -1533,24 +1547,31 @@ async fn download_get(State(st): State<Shared>, UrlPath(ticket): UrlPath<String>
     let res = if !zip {
         let path = items[0].path.clone();
         let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
-        match items[0].key.filter(|_| space::is_sealed_file(&path)) {
+        let res = match items[0].key.filter(|_| space::is_sealed_file(&path)) {
             Some(key) => stream::sealed(&path, key, headers.get(header::RANGE), &mime, stream::Offer::Download).await?,
             None => stream::file(&path, headers.get(header::RANGE), &mime, stream::Offer::Download).await?,
-        }
+        };
+        let from = if res.status() == StatusCode::PARTIAL_CONTENT { headers.get(header::RANGE).and_then(|r| r.to_str().ok()).and_then(download::range_start).unwrap_or(0) } else { 0 };
+        let sealed = items[0].key.is_some() && space::is_sealed_file(&path);
+        progress.begin(from, std::fs::metadata(&path).ok().map(|m| if sealed { space::plain_len(m.len()) } else { m.len() }), true);
+        res
     } else {
         let st2 = st.clone();
-        let files = tokio::task::spawn_blocking(move || {
+        let (files, size) = tokio::task::spawn_blocking(move || {
             let allowed = |item: &download::Item| !item.host || st2.host.as_ref().is_some_and(|h| h.readable_file(&item.path).is_ok());
-            download::files_of(&items, META_DIR, &allowed)
+            let files = download::files_of(&items, META_DIR, &allowed);
+            let size = download::zip_size(&files);
+            (files, size)
         })
         .await
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
+        progress.begin(0, Some(size), !pack);
         let mut res = Response::new(download::zip_body(files, pack));
         res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
         res
     };
     let (parts, body) = res.into_parts();
-    let mut res = Response::from_parts(parts, sent_body(body, sending));
+    let mut res = Response::from_parts(parts, sent_body(download::counted(body, progress), sending));
     res.headers_mut().insert(header::CONTENT_DISPOSITION, disposition(&name));
     private_answer(res.headers_mut());
     Ok(res)
@@ -6214,6 +6235,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/shares", get(shares_list))
         .route("/share/end", post(share_end))
         .route("/download", post(download_link))
+        .route("/download-progress", post(download_progress))
         .route("/convert", post(convert_start))
         .route("/changes", get(changes_overview))
         .route("/changes/check", post(changes_check))
