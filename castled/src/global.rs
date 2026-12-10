@@ -89,6 +89,7 @@ pub fn level(action: &str) -> &'static str {
         "box.castle-changed" | "box.drive-mount" | "files.marked-system" | "files.unmarked-system" => "notice",
         "box.started" | "castle.started" | "network.back" => "notice",
         "download.finished" | "door.join-request" => "notice",
+        "storage.root-set" | "storage.root-moved" => "notice",
         "update.failed" | "update.rolled-back" | "network.reconnect" | "network.bounce" | "network.tailscale" | "download.failed" => "warn",
         a if a.ends_with(".refused") => "warn",
         _ => "info",

@@ -62,7 +62,13 @@ struct Job {
     from_key: Option<crate::space::Key>,
     /// The space key to keep the copies under, when the folder is in an encrypted space.
     to_key: Option<crate::space::Key>,
+    /// What runs once every item is copied (a move of the storage root checks the copy and
+    /// switches over): its error fails the job.
+    then: Mutex<Option<Then>>,
 }
+
+/// Work done after a copy, before the job is called done.
+pub type Then = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
 #[derive(Default)]
 pub struct Jobs {
@@ -186,6 +192,15 @@ impl Job {
                 };
                 break;
             }
+        }
+        // Taken whatever happened: a copy that did not finish lets go of it now.
+        let then = self.then.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if ended.0 == DONE {
+            if let Some(Err(why)) = then.map(|then| then()) {
+                ended = (FAILED, why);
+            }
+        } else {
+            drop(then);
         }
         self.update(|v| {
             v.state = ended.0;
@@ -321,6 +336,16 @@ impl Jobs {
     /// A copy out of or into an encrypted space: `from_key` opens the items, `to_key` seals
     /// the copies.
     pub fn copy_between(&self, items: Vec<PathBuf>, target: PathBuf, owner: &str, from_key: Option<crate::space::Key>, to_key: Option<crate::space::Key>) -> JobView {
+        self.copy_with(items, target, owner, from_key, to_key, None)
+    }
+
+    /// A copy whose `then` runs once every item is copied; its error fails the job. A
+    /// stopped or failed copy never runs it.
+    pub fn copy_then(&self, items: Vec<PathBuf>, target: PathBuf, owner: &str, then: Then) -> JobView {
+        self.copy_with(items, target, owner, None, None, Some(then))
+    }
+
+    fn copy_with(&self, items: Vec<PathBuf>, target: PathBuf, owner: &str, from_key: Option<crate::space::Key>, to_key: Option<crate::space::Key>, then: Option<Then>) -> JobView {
         let name = match items.as_slice() {
             [one] => one.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
             many => format!("{} items", many.len()),
@@ -340,7 +365,7 @@ impl Jobs {
             ended: 0,
             owner: owner.to_string(),
         };
-        let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false), from_key, to_key });
+        let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false), from_key, to_key, then: Mutex::new(then) });
         {
             let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
             prune(&mut list);
@@ -368,7 +393,7 @@ impl Jobs {
             ended: 0,
             owner: owner.to_string(),
         };
-        let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false), from_key: None, to_key: None });
+        let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false), from_key: None, to_key: None, then: Mutex::new(None) });
         {
             let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
             prune(&mut list);

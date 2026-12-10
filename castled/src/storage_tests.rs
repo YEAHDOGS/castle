@@ -1,0 +1,337 @@
+//! The storage root through the box's own calls (storage.rs): where ids lead, who may open
+//! what, the trash on the root's own drive, and setting and moving the root.
+
+use std::path::{Path, PathBuf};
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use serde_json::json;
+use tower::ServiceExt;
+
+use crate::wallet::tests::{call, scratch, sign_in, test_box};
+use crate::*;
+
+const OWNER_TOKEN: &str = "tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt";
+
+/// A box whose storage root is `<scratch>/files`, with Sam and Alex as members who chose
+/// their own passwords. Answers the box, the root, and Sam's and Alex's sessions.
+async fn box_with_root() -> (PathBuf, Shared, PathBuf, String, String) {
+    let dir = scratch();
+    let st = test_box(&dir.join("vault"));
+    let root = dir.join("files");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    for (name, id) in [("Sam", "sam"), ("Alex", "alex")] {
+        st.people.add(name, "first-password-1", people::MEMBER).unwrap();
+        std::fs::create_dir_all(st.root.join(PEOPLE_DIR).join(id)).unwrap();
+        st.people.set_password(id, "first-password-1", &format!("{id}-password-1")).unwrap();
+    }
+    st.files.set_root(root.clone(), None).unwrap();
+    let people: Vec<(String, String)> = st.people.list().into_iter().map(|p| (p.id, p.name)).collect();
+    st.files.ensure_all(&people).unwrap();
+    let sam = sign_in(&st, "sam", "sam-password-1").await;
+    let alex = sign_in(&st, "alex", "alex-password-1").await;
+    (dir, st, root, sam, alex)
+}
+
+async fn upload(st: &Shared, bearer: &str, parent: &str, name: &str, body: &'static [u8]) -> StatusCode {
+    let parent = parent.replace('/', "%2F");
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("/api/v1/upload?parent={parent}&name={name}"))
+        .header(header::HOST, "127.0.0.1")
+        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+        .body(Body::from(body))
+        .unwrap();
+    crate::router(st.clone(), None).oneshot(req).await.unwrap().status()
+}
+
+fn ids(body: &serde_json::Value) -> Vec<String> {
+    body.as_array().map(|a| a.iter().filter_map(|n| n["id"].as_str().map(str::to_string)).collect()).unwrap_or_default()
+}
+
+fn who(person: &str, admin: bool, master: bool, folder: Option<&str>) -> Who {
+    Who {
+        person: person.into(),
+        admin,
+        sealed: false,
+        space: None,
+        first: false,
+        spaces: vec![],
+        master,
+        shut: None,
+        grants: (!admin).then(grants::Grants::home_default),
+        door: false,
+        mode: grants::Mode::Read,
+        folder: folder.map(str::to_string),
+    }
+}
+
+#[test]
+fn ids_under_user_and_shared_lead_to_the_root_and_the_rest_to_the_vault() {
+    let dir = scratch();
+    let st = test_box(&dir.join("vault"));
+    // No root: everything is the vault, as before.
+    assert_eq!(resolve_id(&st, "user/sam/Documents").unwrap(), st.root.join("user/sam/Documents"));
+    assert_eq!(resolve_id(&st, "Shared/a.jpg").unwrap(), st.root.join("Shared/a.jpg"));
+    let root = dir.join("files");
+    std::fs::create_dir_all(&root).unwrap();
+    st.files.set_root(root.clone(), None).unwrap();
+    assert_eq!(resolve_id(&st, "user/sam/Documents/a.txt").unwrap(), root.join("user/sam/Documents/a.txt"));
+    assert_eq!(resolve_id(&st, "shared").unwrap(), root.join("shared"));
+    assert_eq!(resolve_id(&st, "shared/Music/song.mp3").unwrap(), root.join("shared/Music/song.mp3"));
+    // The vault keeps its own: the Private spaces, the old Shared, anything else.
+    assert_eq!(resolve_id(&st, "People/sam/letter.txt").unwrap(), st.root.join("People/sam/letter.txt"));
+    assert_eq!(resolve_id(&st, "Shared/a.jpg").unwrap(), st.root.join("Shared/a.jpg"));
+    assert_eq!(resolve_id(&st, "users/x").unwrap(), st.root.join("users/x"));
+    // The root's own trash is never reachable by id, nor anything hidden.
+    assert!(resolve_id(&st, ".castle-trash/x").is_err() && resolve_id(&st, "shared/.castle-trash").is_err());
+    assert!(resolve_id(&st, "user/../.castle/token").is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_persons_folder_opens_for_them_alone_an_admin_with_master_included() {
+    let sam = who("sam", false, false, Some("sam"));
+    let owner = who("owner", true, true, Some("owner"));
+    let admin_on = who("alex", true, true, Some("alex"));
+    for id in ["user/sam", "user/sam/Documents", "user/sam/Documents/a.txt"] {
+        assert!(may_open(&sam, id), "{id}");
+        assert!(!may_open(&owner, id) && !may_open(&admin_on, id), "{id} is Sam's alone");
+    }
+    // Nobody else's folder is even listed, Master or not.
+    assert!(may_see(&sam, "user/sam") && !may_see(&owner, "user/sam") && !may_see(&admin_on, "user/sam"));
+    assert!(may_see(&sam, "user") && may_see(&sam, "shared"));
+    // A folder named like another person's, in other letters, is not theirs either.
+    assert!(!may_open(&sam, "user/SAM/x") && !may_open(&sam, "user/alex/x"));
+    // The shared folder is everyone's, as Shared is; writing follows the grants.
+    assert!(may_open(&sam, "shared/Music/a.mp3") && may_open(&owner, "shared"));
+    let mut looking = who("sam", false, false, Some("sam"));
+    looking.grants = Some(grants::Grants { storage: grants::StorageGrant { shared: grants::Level::Read, home: grants::Level::Write, folders: vec![] }, apps: vec!["storage".into()] });
+    assert!(granted(&looking, "shared/Music/a.mp3", grants::Mode::Read) && !granted(&looking, "shared/Music/a.mp3", grants::Mode::Add));
+    assert!(granted(&looking, "user/sam/Documents/a.txt", grants::Mode::Change));
+    assert!(!granted(&looking, "user", grants::Mode::Add), "user/ itself is listed, never written");
+    // Without a root nothing of this applies: `user` is administrative storage.
+    let no_root = who("sam", false, false, None);
+    assert!(!may_open(&no_root, "user/sam/x") && !may_see(&no_root, "user"));
+}
+
+#[test]
+fn folder_grants_on_the_vaults_shared_move_to_the_roots_shared() {
+    let g = grants::Grants {
+        storage: grants::StorageGrant { shared: grants::Level::None, home: grants::Level::None, folders: vec![grants::Folder { path: "Shared/Photos".into(), mode: grants::Level::Read }, grants::Folder { path: "Spaces/trip".into(), mode: grants::Level::Write }, grants::Folder { path: "SharedX".into(), mode: grants::Level::Read }] },
+        apps: vec![],
+    };
+    let moved = grants::moved_to_shared(&g).unwrap();
+    let paths: Vec<&str> = moved.storage.folders.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["shared/Photos", "Spaces/trip", "SharedX"]);
+    assert!(grants::moved_to_shared(&moved).is_none(), "once is enough");
+    assert!(grants::allows_for(&moved, "sam", Some("sam"), "shared/Photos/a.jpg", grants::Mode::Read, true));
+    assert!(grants::on_the_way_for(&moved, "sam", Some("sam"), "shared"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn my_drive_shows_the_eight_folders_and_shared_with_where_they_live() {
+    let (dir, st, root, sam, alex) = box_with_root().await;
+    let top = call(&st, "GET", "/list?path=", &sam, None).await;
+    assert_eq!(top.status, StatusCode::OK, "{}", top.text);
+    let listed = ids(&top.body);
+    let mut want: Vec<String> = storage::FOLDERS.iter().map(|f| format!("user/sam/{f}")).collect();
+    want.push("shared".into());
+    assert_eq!(listed, want);
+    let tiles = top.body.as_array().unwrap();
+    assert_eq!(tiles[7]["tile"], "backups");
+    assert_eq!(tiles[8]["tile"], "shared");
+    assert_eq!(tiles[8]["name"], "Shared");
+    assert_eq!(tiles[0]["place"].as_str().unwrap(), disk_text(&root.join("user/sam/Documents")));
+    // No old vault folder shows at the top any more.
+    assert!(!listed.iter().any(|id| id == "People" || id == "Spaces" || id == "Shared"));
+    // Alex sees Alex's, never Sam's.
+    let theirs = ids(&call(&st, "GET", "/list?path=", &alex, None).await.body);
+    assert!(theirs.contains(&"user/alex/Music".to_string()) && !theirs.iter().any(|id| id.starts_with("user/sam")));
+    // The Owner, with Master always on, is refused Sam's folder and sees only their own.
+    let owner_top = ids(&call(&st, "GET", "/list?path=", OWNER_TOKEN, None).await.body);
+    assert!(owner_top.contains(&"user/owner/Documents".to_string()) && !owner_top.iter().any(|id| id.starts_with("user/sam")));
+    for path in ["/list?path=user%2Fsam%2FDocuments", "/list?path=user%2Fsam", "/stat?path=user%2Fsam%2FDocuments"] {
+        let refused = call(&st, "GET", path, OWNER_TOKEN, None).await;
+        assert_ne!(refused.status, StatusCode::OK, "{path}: {}", refused.text);
+        assert_ne!(call(&st, "GET", path, &alex, None).await.status, StatusCode::OK, "{path}");
+    }
+    // Listing user/ shows only your own folder.
+    assert_eq!(ids(&call(&st, "GET", "/list?path=user", &alex, None).await.body), ["user/alex"]);
+    // /me says where the person's own folder and the shared folder are.
+    let me = call(&st, "GET", "/me", &sam, None).await;
+    assert_eq!(me.body["files"]["home"], "user/sam");
+    assert_eq!(me.body["files"]["shared"], "shared");
+    assert_eq!(me.body["files"]["private"], "People/sam");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_go_into_the_root_and_nothing_is_made_at_the_top() {
+    let (dir, st, root, sam, alex) = box_with_root().await;
+    assert_eq!(upload(&st, &sam, "user/sam/Documents", "plan.txt", b"the plan").await, StatusCode::OK);
+    assert_eq!(std::fs::read(root.join("user/sam/Documents/plan.txt")).unwrap(), b"the plan");
+    assert!(!st.root.join("user").exists(), "nothing of it lands in the vault");
+    // Alex cannot put anything in Sam's folder, nor read it.
+    assert_eq!(upload(&st, &alex, "user/sam/Documents", "x.txt", b"x").await, StatusCode::FORBIDDEN);
+    assert_eq!(call(&st, "GET", "/file?path=user%2Fsam%2FDocuments%2Fplan.txt", &alex, None).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(call(&st, "GET", "/file?path=user%2Fsam%2FDocuments%2Fplan.txt", OWNER_TOKEN, None).await.status, StatusCode::FORBIDDEN);
+    // Nothing is made at My Drive's top, in user/ or beside the eight, even by the Owner.
+    for parent in ["", "user", "user/sam"] {
+        let made = call(&st, "POST", "/mkdir", &sam, Some(json!({ "parent": parent, "name": "Mine" }))).await;
+        assert_eq!(made.status, StatusCode::FORBIDDEN, "{parent}: {}", made.text);
+    }
+    assert_eq!(call(&st, "POST", "/mkdir", OWNER_TOKEN, Some(json!({ "parent": "", "name": "Mine" }))).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(upload(&st, &sam, "user/sam", "loose.txt", b"x").await, StatusCode::FORBIDDEN);
+    // The eight folders and shared/ stay where they are.
+    for id in ["user/sam/Documents", "shared", "shared/Music", "user/sam"] {
+        let trash = call(&st, "POST", "/trash", &sam, Some(json!({ "id": id }))).await;
+        assert_ne!(trash.status, StatusCode::NO_CONTENT, "{id}");
+        let renamed = call(&st, "POST", "/rename", &sam, Some(json!({ "id": id, "name": "Elsewhere" }))).await;
+        assert_ne!(renamed.status, StatusCode::OK, "{id}");
+    }
+    // Shared is everyone's: Alex adds, Sam reads.
+    assert_eq!(upload(&st, &alex, "shared/Pictures", "beach.jpg", b"jpg").await, StatusCode::OK);
+    assert_eq!(call(&st, "GET", "/file?path=shared%2FPictures%2Fbeach.jpg", &sam, None).await.text, "jpg");
+    // Out of an encrypted Private space a file is copied, never moved (it is opened on the way).
+    std::fs::write(st.root.join("People/sam/old.txt"), b"old").unwrap();
+    let moved = call(&st, "POST", "/move", &sam, Some(json!({ "id": "People/sam/old.txt", "target": "user/sam/Documents" }))).await;
+    assert_eq!(moved.status, StatusCode::CONFLICT, "{}", moved.text);
+    // From a space kept as it is, a move from the vault into the root (a rename here; across
+    // drives a copy, then the original goes: storage.rs).
+    std::fs::create_dir_all(st.root.join("People/owner")).unwrap();
+    std::fs::write(st.root.join("People/owner/old.txt"), b"old").unwrap();
+    let moved = call(&st, "POST", "/move", OWNER_TOKEN, Some(json!({ "id": "People/owner/old.txt", "target": "user/owner/Documents" }))).await;
+    assert_eq!(moved.status, StatusCode::OK, "{}", moved.text);
+    assert_eq!(std::fs::read(root.join("user/owner/Documents/old.txt")).unwrap(), b"old");
+    assert!(!st.root.join("People/owner/old.txt").exists());
+    // A search from the top finds root files and the Private space both.
+    let tree = ids(&call(&st, "GET", "/tree", &sam, None).await.body);
+    assert!(tree.contains(&"user/sam/Documents/plan.txt".to_string()) && tree.contains(&"shared/Pictures/beach.jpg".to_string()), "{tree:?}");
+    assert!(!tree.iter().any(|id| id.starts_with("user/alex")));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_trash_on_the_root_is_kept_on_its_own_drive() {
+    let (dir, st, root, sam, alex) = box_with_root().await;
+    assert_eq!(upload(&st, &sam, "user/sam/Music", "song.mp3", b"la la").await, StatusCode::OK);
+    assert_eq!(call(&st, "POST", "/trash", &sam, Some(json!({ "id": "user/sam/Music/song.mp3" }))).await.status, StatusCode::NO_CONTENT);
+    assert!(!root.join("user/sam/Music/song.mp3").exists());
+    // The item is on the root's drive; the record in the vault's .castle.
+    let kept: Vec<PathBuf> = std::fs::read_dir(root.join(storage::TRASH_DIR)).unwrap().flatten().map(|e| e.path()).collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(std::fs::read(kept[0].join("song.mp3")).unwrap(), b"la la");
+    let key = kept[0].file_name().unwrap().to_string_lossy().to_string();
+    assert!(st.root.join(META_DIR).join("trash").join(format!("{key}.json")).is_file());
+    // The trash folder is never listed.
+    let top = call(&st, "GET", "/list?path=", &sam, None).await;
+    assert!(!top.text.contains(".castle-trash"));
+    // In Sam's trash, not Alex's.
+    let in_trash = |body: &serde_json::Value| body.as_array().unwrap().iter().filter(|n| n["trashed"] == true).count();
+    assert_eq!(in_trash(&call(&st, "GET", "/tree", &sam, None).await.body), 1);
+    assert_eq!(in_trash(&call(&st, "GET", "/tree", &alex, None).await.body), 0);
+    let id = format!("trash:{key}");
+    assert_eq!(call(&st, "POST", "/restore", &alex, Some(json!({ "id": id }))).await.status, StatusCode::FORBIDDEN);
+    let back = call(&st, "POST", "/restore", &sam, Some(json!({ "id": id }))).await;
+    assert_eq!(back.status, StatusCode::OK, "{}", back.text);
+    assert_eq!(std::fs::read(root.join("user/sam/Music/song.mp3")).unwrap(), b"la la");
+    assert!(!root.join(storage::TRASH_DIR).join(&key).exists());
+    // Deleted for good from the trash.
+    assert_eq!(call(&st, "POST", "/trash", &sam, Some(json!({ "id": "user/sam/Music/song.mp3" }))).await.status, StatusCode::NO_CONTENT);
+    let key = std::fs::read_dir(root.join(storage::TRASH_DIR)).unwrap().flatten().next().unwrap().file_name().to_string_lossy().to_string();
+    assert_eq!(call(&st, "POST", "/delete", &sam, Some(json!({ "id": format!("trash:{key}") }))).await.status, StatusCode::NO_CONTENT);
+    assert!(!root.join(storage::TRASH_DIR).join(&key).exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_person_gets_the_eight_folders_at_once() {
+    let (dir, st, root, _sam, _alex) = box_with_root().await;
+    let added = call(&st, "POST", "/people/add", OWNER_TOKEN, Some(json!({ "name": "Ana María", "password": "first-password-1" }))).await;
+    assert_eq!(added.status, StatusCode::OK, "{}", added.text);
+    let id = added.body["person"]["id"].as_str().unwrap().to_string();
+    let folder = st.files.folder_of(&id).unwrap();
+    assert_eq!(folder, "ana-maria");
+    for name in storage::FOLDERS {
+        assert!(root.join("user").join(&folder).join(name).is_dir(), "{name}");
+        assert!(root.join("shared").join(name).is_dir(), "shared/{name}");
+    }
+    // A rename keeps the folder.
+    st.people.rename(&id, "Ana").unwrap();
+    assert_eq!(st.files.folder_of(&id).as_deref(), Some("ana-maria"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Waits for the Owner's last job to end; answers it.
+async fn job_ended(st: &Shared) -> jobs::JobView {
+    for _ in 0..200 {
+        let jobs = st.jobs.list(people::OWNER);
+        if let Some(job) = jobs.first().filter(|j| j.state != "running") {
+            return job.clone();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the move did not end");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_alone_sets_and_moves_the_root_and_bad_places_are_refused() {
+    let dir = scratch();
+    let st = test_box(&dir.join("vault"));
+    st.people.add("Sam", "first-password-1", people::ADMIN).unwrap();
+    st.people.set_password("sam", "first-password-1", "sam-password-1").unwrap();
+    let sam = sign_in(&st, "sam", "sam-password-1").await;
+    let first = dir.join("first");
+    let text = |p: &Path| p.to_string_lossy().to_string();
+    // An admin who is not the Owner may not.
+    let refused = call(&st, "POST", "/storage/root", &sam, Some(json!({ "path": text(&first) }))).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
+    // Inside the vault's own folder, the vault itself, or a place that is not there.
+    for bad in [st.root.join(META_DIR).join("files"), st.root.clone(), dir.join("not/there/at/all"), PathBuf::from("relative")] {
+        let answer = call(&st, "POST", "/storage/root", OWNER_TOKEN, Some(json!({ "path": text(&bad) }))).await;
+        assert_eq!(answer.status, StatusCode::CONFLICT, "{}: {}", bad.display(), answer.text);
+    }
+    assert!(st.files.root().is_none());
+    // Set: the layout is made, grants naming Shared now name shared, and it is recorded.
+    st.grants.set("sam", grants::Grants { storage: grants::StorageGrant { shared: grants::Level::Read, home: grants::Level::Write, folders: vec![grants::Folder { path: "Shared/Photos".into(), mode: grants::Level::Write }] }, apps: vec![] }).unwrap();
+    let set = call(&st, "POST", "/storage/root", OWNER_TOKEN, Some(json!({ "path": text(&first) }))).await;
+    assert_eq!(set.status, StatusCode::OK, "{}", set.text);
+    let first = first.canonicalize().unwrap();
+    assert_eq!(st.files.root().map(|r| r.canonicalize().unwrap()), Some(first.clone()));
+    assert!(first.join("user/owner/Backups").is_dir() && first.join("user/sam/Documents").is_dir() && first.join("shared/Games").is_dir());
+    assert_eq!(st.grants.kept("sam").unwrap().storage.folders[0].path, "shared/Photos");
+    assert!(st.global.entries(50, None).iter().any(|e| e.action == "storage.root-set"));
+    std::fs::write(first.join("user/owner/Documents/plan.txt"), b"plan").unwrap();
+    // A second root without moving the files is refused: they are in the first.
+    let second = dir.join("second");
+    let answer = call(&st, "POST", "/storage/root", OWNER_TOKEN, Some(json!({ "path": text(&second) }))).await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text);
+    // A place that already has Castle's folders in it is refused for a move.
+    std::fs::create_dir_all(second.join("shared")).unwrap();
+    let answer = call(&st, "POST", "/storage/root", OWNER_TOKEN, Some(json!({ "path": text(&second), "move": true }))).await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text);
+    std::fs::remove_dir_all(second.join("shared")).unwrap();
+    // Inside the first root is refused too.
+    let answer = call(&st, "POST", "/storage/root", OWNER_TOKEN, Some(json!({ "path": text(&first.join("user/owner/Documents/new")), "move": true }))).await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text);
+    // Moved: copied, read back, switched; the old copy stays and is listed.
+    let moving = call(&st, "POST", "/storage/root", OWNER_TOKEN, Some(json!({ "path": text(&second), "move": true }))).await;
+    assert_eq!(moving.status, StatusCode::OK, "{}", moving.text);
+    let job = job_ended(&st).await;
+    assert_eq!(job.state, "done", "{}", job.error);
+    let second = second.canonicalize().unwrap();
+    assert_eq!(st.files.root().map(|r| r.canonicalize().unwrap()), Some(second.clone()));
+    assert_eq!(std::fs::read(second.join("user/owner/Documents/plan.txt")).unwrap(), b"plan");
+    assert_eq!(std::fs::read(first.join("user/owner/Documents/plan.txt")).unwrap(), b"plan", "the old copy stays");
+    assert!(st.files.old().iter().any(|p| p.canonicalize().ok() == Some(first.clone())));
+    assert!(!st.files.is_moving());
+    assert!(st.global.entries(50, None).iter().any(|e| e.action == "storage.root-moved"));
+    let view = call(&st, "GET", "/storage/root", OWNER_TOKEN, None).await;
+    assert_eq!(view.body["old"].as_array().unwrap().len(), 1);
+    let forgot = call(&st, "POST", "/storage/root/forget", OWNER_TOKEN, Some(json!({ "path": view.body["old"][0] }))).await;
+    assert_eq!(forgot.status, StatusCode::OK, "{}", forgot.text);
+    assert!(st.files.old().is_empty() && first.join("user/owner/Documents/plan.txt").exists(), "forgetting touches nothing on the disk");
+    let _ = std::fs::remove_dir_all(dir);
+}

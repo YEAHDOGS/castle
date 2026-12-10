@@ -1074,6 +1074,7 @@ fn add_member(st: &crate::AppState, name: &str) -> Result<String, String> {
     let password = random_hex(32);
     let person = tries.iter().find_map(|n| st.people.add(n, &password, people::MEMBER).ok()).ok_or("no free name was left for the new member")?;
     std::fs::create_dir_all(st.root.join(crate::PEOPLE_DIR).join(&person.id)).map_err(|_| "their folder could not be made".to_string())?;
+    st.files.ensure_person(&person.id, &person.name)?;
     crate::homes::ensure(&person.id, &crate::people_drives(st));
     if let Some(layout) = &st.layout {
         for (path, why) in layout.provision_person(&person.id).problems {

@@ -52,6 +52,8 @@ mod lookup;
 mod master;
 #[cfg(test)]
 mod master_tests;
+#[cfg(test)]
+mod storage_tests;
 mod mcp;
 mod media_tags;
 mod network;
@@ -72,6 +74,7 @@ mod sites;
 mod space;
 mod spaces;
 mod steam;
+mod storage;
 mod stream;
 mod system;
 mod tailnet;
@@ -144,7 +147,12 @@ const WINDOWS_RESERVED: [&str; 22] = [
 ];
 
 struct AppState {
+    /// The vault: Castle's own state (`.castle`) and each person's Private space. Files
+    /// people keep live under the storage root (`files`) once one is set.
     root: PathBuf,
+    /// The storage root and each person's folder in it (storage.rs). None set: files live in
+    /// the vault, as before.
+    files: storage::Files,
     /// Replaced when the token is rotated from the Security screen.
     token: RwLock<String>,
     security: security::Security,
@@ -443,6 +451,12 @@ struct Node {
     shared: bool,
     /// A folder's type: sealed, add or open (rules.rs). On a file, the type of its folder.
     rule: &'static str,
+    /// Where a tile at My Drive's top really is on the disk (storage.rs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    place: Option<String>,
+    /// A tile at My Drive's top: "folder", "backups" or "shared".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tile: Option<&'static str>,
 }
 
 fn millis(t: SystemTime) -> u64 {
@@ -453,7 +467,7 @@ fn node_from(st: &AppState, id: &str, meta: &std::fs::Metadata) -> Node {
     let is_dir = meta.is_dir();
     // A vault path has no links in it (`resolve` refuses them), so where it is written is
     // where it is.
-    let folder = st.root.join(if is_dir { id } else { parent_of(id) });
+    let folder = base_of(st, id).join(if is_dir { id } else { parent_of(id) });
     Node {
         rule: st.rules.kind_of(&folder).name(),
         id: id.to_string(),
@@ -471,12 +485,87 @@ fn node_from(st: &AppState, id: &str, meta: &std::fs::Metadata) -> Node {
         starred: false,
         trashed: false,
         shared: false,
+        place: None,
+        tile: None,
     }
 }
 
 fn stat_node(st: &AppState, id: &str) -> ApiResult<Node> {
-    let meta = std::fs::symlink_metadata(resolve(&st.root, id)?)?;
+    let meta = std::fs::symlink_metadata(resolve_id(st, id)?)?;
     Ok(node_from(st, id, &meta))
+}
+
+/// The storage root, when one is set and `id` lives under it (`user/...`, `shared/...`).
+fn root_of(st: &AppState, id: &str) -> Option<PathBuf> {
+    let top = id.split('/').next().unwrap_or("");
+    if top == storage::USER_DIR || top == storage::SHARED_DIR { st.files.root() } else { None }
+}
+
+/// Where the id `id` is resolved from: the storage root for its folders, the vault for
+/// everything else.
+fn base_of(st: &AppState, id: &str) -> PathBuf {
+    root_of(st, id).unwrap_or_else(|| st.root.clone())
+}
+
+/// `resolve` against wherever `id` lives (see storage.rs).
+fn resolve_id(st: &AppState, id: &str) -> ApiResult<PathBuf> {
+    resolve(&base_of(st, id), id)
+}
+
+/// Whether nothing new may be made in `parent`, or moved into it: My Drive's top, `user/`
+/// and a person's own folder once there is a storage root (only the eight folders are
+/// shown); the vault's top and People without Master before.
+fn closed_parent(st: &AppState, who: &Who, parent: &str) -> ApiResult<()> {
+    if st.files.root().is_some() && storage::is_closed_parent(parent) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "open one of the folders first: things are kept inside them".into()));
+    }
+    if (parent.is_empty() || parent == PEOPLE_DIR) && !who.master {
+        return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
+    }
+    Ok(())
+}
+
+/// Folders that stay where they are: People, Shared and Spaces and the folders in People and
+/// Spaces, and with a storage root `user/`, each person's folder, `shared/` and their eight.
+fn stays_put(st: &AppState, id: &str) -> bool {
+    id.is_empty()
+        || [PEOPLE_DIR, SHARED_DIR, SPACES_DIR].contains(&id)
+        || parent_of(id) == PEOPLE_DIR
+        || parent_of(id) == SPACES_DIR
+        || (st.files.root().is_some() && storage::is_kept_folder(id))
+}
+
+/// My Drive's top once there is a storage root: the person's eight folders and the shared
+/// folder, each with where it really is. Nothing else of the vault shows there; a person's
+/// Private space (`People/<id>`) is opened from its own place in the app.
+fn root_tiles(st: &AppState, who: &Who, root: &Path) -> ApiResult<Vec<Node>> {
+    let mut out = Vec::new();
+    let tile = |id: String, name: &str, kind: &'static str, out: &mut Vec<Node>| -> ApiResult<()> {
+        if !may_see(who, &id) {
+            return Ok(());
+        }
+        let path = resolve(root, &id)?;
+        if !path.is_dir() {
+            // Made when missing: every person always has all of them.
+            let _ = std::fs::create_dir_all(&path);
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { return Ok(()) };
+        let mut node = node_from(st, &id, &meta);
+        node.name = name.to_string();
+        node.parent_id = String::new();
+        node.place = Some(disk_text(&path));
+        node.tile = Some(kind);
+        out.push(node);
+        Ok(())
+    };
+    if let Some(folder) = &who.folder {
+        for name in storage::visible_folders(&who.person) {
+            let kind = if name == storage::BACKUPS { "backups" } else { "folder" };
+            tile(format!("{}/{folder}/{name}", storage::USER_DIR), name, kind, &mut out)?;
+        }
+    }
+    tile(storage::SHARED_DIR.to_string(), "Shared", "shared", &mut out)?;
+    Ok(out)
 }
 
 /// Children of one folder. Hidden names (the daemon's own folder included) and symlinks
@@ -485,7 +574,12 @@ fn list_dir(st: &AppState, who: &Who, id: &str) -> ApiResult<Vec<Node>> {
     if !may_list(who, id) {
         return Err(ApiError(StatusCode::FORBIDDEN, not_open_reason(id).into()));
     }
-    let dir = resolve(&st.root, id)?;
+    if id.is_empty() {
+        if let Some(root) = st.files.root() {
+            return root_tiles(st, who, &root);
+        }
+    }
+    let dir = resolve_id(st, id)?;
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
@@ -538,8 +632,19 @@ struct TrashRecord {
     deleted: u64,
 }
 
+/// Where trash records are kept (always the vault's `.castle`), and what was deleted from
+/// the vault.
 fn trash_dir(st: &AppState) -> PathBuf {
     st.root.join(META_DIR).join("trash")
+}
+
+/// The folder a trashed item `id` is kept in, under its key: on the drive it came from, so
+/// putting it there is a rename (the storage root keeps its own, `.castle-trash`).
+fn trash_slot(st: &AppState, key: &str, id: &str) -> PathBuf {
+    match root_of(st, id) {
+        Some(root) => root.join(storage::TRASH_DIR).join(key),
+        None => trash_dir(st).join(key),
+    }
 }
 
 /// A trash key is the random hex this daemon generated; anything else is refused before it
@@ -563,15 +668,16 @@ fn list_trash(st: &AppState, who: &Who) -> ApiResult<Vec<Node>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(&dir)? {
         let entry = entry?;
-        if !entry.metadata()?.is_dir() {
+        // One record per trashed item; the item itself is kept where `trash_slot` says.
+        let Some(key) = entry.file_name().to_str().and_then(|n| n.strip_suffix(".json")).map(str::to_string) else { continue };
+        if trash_key(&format!("{TRASH_PREFIX}{key}")).is_err() {
             continue;
         }
-        let Some(key) = entry.file_name().to_str().map(str::to_string) else { continue };
         let Ok(record) = read_trash_record(st, &key) else { continue };
         if !may_open(who, &record.path) {
             continue;
         }
-        let Ok(meta) = std::fs::symlink_metadata(entry.path().join(name_of(&record.path))) else {
+        let Ok(meta) = std::fs::symlink_metadata(trash_slot(st, &key, &record.path).join(name_of(&record.path))) else {
             continue;
         };
         let mut node = node_from(st, &record.path, &meta);
@@ -721,7 +827,7 @@ async fn find_text(State(st): State<Shared>, Extension(who): Extension<Who>, Que
     }
     let answer = tokio::task::spawn_blocking(move || -> ApiResult<inside::Answer> {
         let mut nodes = Vec::new();
-        walk(&st, &who, &q.path, &mut nodes)?;
+        walk_all(&st, &who, &q.path, &mut nodes)?;
         // The walk stops at MAX_TREE_NODES: the files past it were never looked at.
         let cut = nodes.len() >= MAX_TREE_NODES;
         let candidates = nodes.into_iter().filter(|n| n.kind == "file").map(|n| inside::Candidate { path: n.id, name: n.name, size: n.size, modified: n.modified });
@@ -741,11 +847,24 @@ async fn find_text(State(st): State<Shared>, Extension(who): Extension<Who>, Que
     Ok(Json(answer))
 }
 
+/// Everything below `id` that `who` may open, as `walk`; from My Drive's top with a storage
+/// root, the person's Private space in the vault too, which the top does not list.
+fn walk_all(st: &AppState, who: &Who, id: &str, out: &mut Vec<Node>) -> ApiResult<()> {
+    walk(st, who, id, out)?;
+    if id.is_empty() && st.files.root().is_some() {
+        let private = format!("{PEOPLE_DIR}/{}", who.person);
+        if may_list(who, &private) && resolve_id(st, &private).is_ok_and(|p| p.is_dir()) {
+            walk(st, who, &private, out)?;
+        }
+    }
+    Ok(())
+}
+
 /// Every item in the vault plus the trash, for search and the Recent / Starred / Trash views.
 async fn tree(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiResult<Json<Vec<Node>>> {
     let nodes = tokio::task::spawn_blocking(move || -> ApiResult<Vec<Node>> {
         let mut out = Vec::new();
-        walk(&st, &who, "", &mut out)?;
+        walk_all(&st, &who, "", &mut out)?;
         out.extend(list_trash(&st, &who)?);
         mark_stars(&st, &who, &mut out);
         Ok(out)
@@ -767,10 +886,8 @@ async fn mkdir(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b)
         return Err(ApiError::bad("invalid name"));
     }
     // A folder made at the top or in People would be administrative storage or someone's
-    // own space.
-    if (b.parent.is_empty() || b.parent == PEOPLE_DIR) && !who.master {
-        return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
-    }
+    // own space; with a storage root, the top shows only the folders Castle keeps.
+    closed_parent(&st, &who, &b.parent)?;
     if b.parent == SPACES_DIR {
         return Err(ApiError(StatusCode::FORBIDDEN, "a shared space is made from Settings > People, with its members".into()));
     }
@@ -797,9 +914,13 @@ fn relocate(st: &AppState, who: &Who, from: &str, to: &str) -> ApiResult<Node> {
     }
     let src = resolve_for(st, who, from)?;
     let dst = resolve_for(st, who, to)?;
-    // A person's own folder, People and Shared themselves stay where they are.
-    if [PEOPLE_DIR, SHARED_DIR, SPACES_DIR].contains(&from) || parent_of(from) == PEOPLE_DIR || parent_of(from) == SPACES_DIR {
+    // A person's own folder, People and Shared themselves stay where they are, and so do the
+    // folders Castle keeps under the storage root.
+    if stays_put(st, from) {
         return Err(ApiError(StatusCode::FORBIDDEN, "that folder stays where it is".into()));
+    }
+    if parent_of(from) != parent_of(to) && st.files.root().is_some() && storage::is_closed_parent(parent_of(to)) {
+        closed_parent(st, who, parent_of(to))?;
     }
     // Into or out of an encrypted space, a file must be sealed or opened on the way: a copy
     // does that. A move would leave it the wrong way.
@@ -814,7 +935,9 @@ fn relocate(st: &AppState, who: &Who, from: &str, to: &str) -> ApiResult<Node> {
     if dst.exists() {
         return Err(ApiError::conflict("that name is already taken"));
     }
-    std::fs::rename(src, dst)?;
+    // Between the vault and the storage root this crosses drives: a copy, then the original
+    // goes (storage.rs).
+    storage::move_path(&src, &dst)?;
     retarget_stars(st, from, Some(to))?;
     stat_node(st, to)
 }
@@ -843,27 +966,33 @@ async fn star(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b):
 }
 
 async fn trash(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<IdBody>) -> ApiResult<StatusCode> {
-    if b.id.is_empty() || [PEOPLE_DIR, SHARED_DIR, SPACES_DIR].contains(&b.id.as_str()) || parent_of(&b.id) == PEOPLE_DIR || parent_of(&b.id) == SPACES_DIR {
+    if stays_put(&st, &b.id) {
         return Err(ApiError::bad("that folder stays where it is"));
     }
     let src = resolve_for(&st, &who, &b.id)?;
     st.rules.may_change(&src)?;
     std::fs::symlink_metadata(&src)?;
     let key = random_hex(16);
-    let slot = trash_dir(&st).join(&key);
+    let slot = trash_slot(&st, &key, &b.id);
     std::fs::create_dir_all(&slot)?;
     let record = TrashRecord { path: b.id.clone(), deleted: millis(SystemTime::now()) };
     std::fs::write(
         trash_dir(&st).join(format!("{key}.json")),
         serde_json::to_vec(&record).unwrap_or_default(),
     )?;
-    std::fs::rename(src, slot.join(name_of(&b.id)))?;
+    if let Err(e) = storage::move_path(&src, &slot.join(name_of(&b.id))) {
+        forget_trash(&st, &key);
+        return Err(e.into());
+    }
     retarget_stars(&st, &b.id, None)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 fn forget_trash(st: &AppState, key: &str) {
     let _ = std::fs::remove_dir_all(trash_dir(st).join(key));
+    if let Some(root) = st.files.root() {
+        let _ = std::fs::remove_dir_all(root.join(storage::TRASH_DIR).join(key));
+    }
     let _ = std::fs::remove_file(trash_dir(st).join(format!("{key}.json")));
 }
 
@@ -878,13 +1007,19 @@ async fn restore(State(st): State<Shared>, Extension(who): Extension<Who>, Json(
     let name = name_of(&record.path);
     let mut parent = parent_of(&record.path).to_string();
     if !resolve_for(&st, &who, &parent)?.is_dir() {
-        // Its folder is gone: back to the top of the person's own space, or the vault's.
-        parent = if who.master { String::new() } else { format!("{PEOPLE_DIR}/{}", who.person) };
+        // Its folder is gone: back to the top of the person's own space, or the vault's; with
+        // a storage root, into their Documents.
+        parent = match &who.folder {
+            Some(folder) => format!("{}/{folder}/Documents", storage::USER_DIR),
+            None if who.master => String::new(),
+            None => format!("{PEOPLE_DIR}/{}", who.person),
+        };
     }
     let dir = resolve_for(&st, &who, &parent)?;
+    std::fs::create_dir_all(&dir)?;
     st.rules.may_add(&dir)?;
     let final_name = free_name(&dir, name);
-    std::fs::rename(trash_dir(&st).join(key).join(name), dir.join(&final_name))?;
+    storage::move_path(&trash_slot(&st, key, &record.path).join(name), &dir.join(&final_name))?;
     forget_trash(&st, key);
     Ok(Json(stat_node(&st, &join_id(&parent, &final_name))?))
 }
@@ -900,7 +1035,7 @@ async fn delete(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b
         forget_trash(&st, key);
         return Ok(StatusCode::NO_CONTENT);
     }
-    if b.id.is_empty() || [PEOPLE_DIR, SHARED_DIR, SPACES_DIR].contains(&b.id.as_str()) || parent_of(&b.id) == PEOPLE_DIR || parent_of(&b.id) == SPACES_DIR {
+    if stays_put(&st, &b.id) {
         return Err(ApiError::bad("that folder stays where it is"));
     }
     let path = resolve_for(&st, &who, &b.id)?;
@@ -1001,9 +1136,7 @@ fn vault_upload_ready(st: &AppState, caller: &Caller, who: &Who, q: &UploadQuery
     if !valid_name(&q.name) {
         return Err(ApiError::bad("invalid name"));
     }
-    if (q.parent.is_empty() || q.parent == PEOPLE_DIR) && !who.master {
-        return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
-    }
+    closed_parent(st, who, &q.parent)?;
     let dir = resolve_for(st, who, &q.parent)?;
     if !dir.is_dir() {
         return Err(ApiError::not_found());
@@ -1185,9 +1318,7 @@ const UNSEAL_ASK: &str = "this copy leaves your private space: it will not be en
 /// (a share link cannot carry the key), so it is done only with `unseal`, once the person
 /// has said yes. Without it the box answers 409 with `"unseal": true` and copies nothing.
 async fn copy_items(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<CopyBody>) -> ApiResult<Response> {
-    if (b.target.is_empty() || b.target == PEOPLE_DIR) && !who.master {
-        return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
-    }
+    closed_parent(&st, &who, &b.target)?;
     let target = resolve_for(&st, &who, &b.target)?;
     if !target.is_dir() {
         return Err(ApiError::not_found());
@@ -1217,6 +1348,18 @@ async fn copy_items(State(st): State<Shared>, Extension(who): Extension<Who>, Js
         return Ok((StatusCode::CONFLICT, Json(serde_json::json!({ "error": UNSEAL_ASK, "unseal": true }))).into_response());
     }
     Ok(Json(st.jobs.copy_between(items, target, &who.person, from_key, to_key)).into_response())
+}
+
+/// The id of a path inside the storage root or the vault, if it is in one.
+fn id_of_path(st: &AppState, path: &Path) -> Option<String> {
+    let text = |rel: &Path| rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
+    if let Some(rel) = st.files.root().and_then(|root| path.strip_prefix(&root).ok().map(Path::to_path_buf)) {
+        let id = text(&rel);
+        if root_of(st, &id).is_some() {
+            return Some(id);
+        }
+    }
+    path.strip_prefix(&st.root).ok().map(text)
 }
 
 /// Copies that are running or ended a short while ago.
@@ -1274,14 +1417,18 @@ async fn convert_start(State(st): State<Shared>, Extension(who): Extension<Who>,
             if !b.host.is_empty() {
                 st2.host.as_ref().is_some_and(|h| h.folder_for_new(dir, &name).is_ok())
             } else {
-                st2.rules.may_add(dir).is_ok() && dir.strip_prefix(&st2.root).is_ok_and(|rel| may_open(&who, &rel.to_string_lossy().replace('\\', "/")))
+                st2.rules.may_add(dir).is_ok() && id_of_path(&st2, dir).is_some_and(|id| may_open(&who, &id))
             }
         });
         let dir = match beside.filter(|_| may_add_beside) {
             Some(dir) => dir,
             None => {
                 // With Master on copies go to the vault's Converted folder, otherwise to the person's own.
-                let dir = if who.master { st2.root.join(CONVERTED_FOLDER) } else { st2.root.join(PEOPLE_DIR).join(&who.person).join(CONVERTED_FOLDER) };
+                let dir = match (&who.folder, st2.files.root()) {
+                    (Some(folder), Some(root)) => root.join(storage::USER_DIR).join(folder).join("Videos").join(CONVERTED_FOLDER),
+                    _ if who.master => st2.root.join(CONVERTED_FOLDER),
+                    _ => st2.root.join(PEOPLE_DIR).join(&who.person).join(CONVERTED_FOLDER),
+                };
                 std::fs::create_dir_all(&dir).map_err(|_| ApiError(StatusCode::CONFLICT, "the Converted folder could not be made".into()))?;
                 dir
             }
@@ -1304,10 +1451,11 @@ async fn jobs_stop(State(st): State<Shared>, Extension(who): Extension<Who>, Jso
 }
 
 async fn stats(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiResult<Json<serde_json::Value>> {
-    let root = st.root.clone();
+    // The drive the files are on: the storage root's, once there is one.
+    let root = st.files.root().filter(|r| r.is_dir()).unwrap_or_else(|| st.root.clone());
     let used = tokio::task::spawn_blocking(move || -> ApiResult<u64> {
         let mut out = Vec::new();
-        walk(&st, &who, "", &mut out)?;
+        walk_all(&st, &who, "", &mut out)?;
         Ok(out.iter().map(|n| n.size).sum())
     })
     .await
@@ -3520,6 +3668,14 @@ fn pin_allowed(st: &AppState, person: &people::Person, target: &Path) -> Result<
             || st.spaces.of(&person.id).iter().any(|s| within(&vault.join(SPACES_DIR).join(&s.id)));
         return if theirs { Ok(real) } else { Err("that is someone else's or the box's own".into()) };
     }
+    // The storage root (storage.rs): their own folder and the shared folder, nothing else of
+    // it, whatever drive it is on and whoever may have Master.
+    if let Some(root) = st.files.root().map(|r| canon(&r)) {
+        if within(&root) {
+            let own = st.files.folder_of(&person.id).is_some_and(|f| within(&root.join(storage::USER_DIR).join(f)));
+            return if own || within(&root.join(storage::SHARED_DIR)) { Ok(real) } else { Err("that is someone else's or the box's own".into()) };
+        }
+    }
     // The storage layout: their own vault and the shared tree; the public trees with Master allowed.
     if let Some(layout) = &st.layout {
         if layout.vault(&castle_name(st, &person.id)).is_some_and(|v| within(&canon(&v))) || within(&canon(&layout.shared())) {
@@ -3579,11 +3735,19 @@ fn home_plan(st: &AppState, person: &people::Person, pins: Option<&home::Pins>) 
             Err(why) => refused.push((name.clone(), why)),
         }
     }
+    // With a storage root, Shared and Downloads are the ones there (storage.rs).
+    let on_root = st.files.root().zip(st.files.folder_of(&person.id));
     let plan = home::Plan {
         private: Some(st.root.join(PEOPLE_DIR).join(&person.id)),
-        shared: Some(st.root.join(SHARED_DIR)),
+        shared: Some(match &on_root {
+            Some((root, _)) => root.join(storage::SHARED_DIR),
+            None => st.root.join(SHARED_DIR),
+        }),
         spaces: st.spaces.of(&person.id).into_iter().map(|s| (s.id.clone(), st.root.join(SPACES_DIR).join(&s.id))).collect(),
-        downloads: drives.first().map(|d| d.join(homes::PEOPLE).join(&person.id).join(homes::DOWNLOADS)),
+        downloads: match &on_root {
+            Some((root, folder)) => Some(root.join(storage::USER_DIR).join(folder).join(storage::DOWNLOADS)),
+            None => drives.first().map(|d| d.join(homes::PEOPLE).join(&person.id).join(homes::DOWNLOADS)),
+        },
         drives: devices,
         public: st.layout.as_ref().filter(|_| person.master).map(|l| l.sites()),
         inboxes: st.layout.as_ref().filter(|_| person.master).map(|l| l.inboxes()),
@@ -3850,6 +4014,144 @@ async fn storage_layout(State(st): State<Shared>) -> ApiResult<Json<serde_json::
     .await
     .map(Json)
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))
+}
+
+/// `GET /storage/root`: where people's files live (storage.rs), whether a move is running,
+/// the old copies a move left, and whether this person may change it (the Owner alone).
+async fn storage_root(State(st): State<Shared>, Extension(who): Extension<Who>) -> Json<serde_json::Value> {
+    Json(storage_root_view(&st, &who))
+}
+
+fn storage_root_view(st: &AppState, who: &Who) -> serde_json::Value {
+    let root = st.files.root();
+    serde_json::json!({
+        "root": root.as_deref().map(disk_text),
+        "vault": disk_text(&st.root),
+        "there": root.as_deref().is_some_and(Path::is_dir),
+        "folders": storage::FOLDERS,
+        "user": root.as_deref().map(|r| disk_text(&r.join(storage::USER_DIR))),
+        "shared": root.as_deref().map(|r| disk_text(&r.join(storage::SHARED_DIR))),
+        "moving": st.files.is_moving(),
+        "old": st.files.old().iter().map(|p| disk_text(p)).collect::<Vec<_>>(),
+        "canSet": who.person == people::OWNER,
+    })
+}
+
+#[derive(Deserialize)]
+struct RootBody {
+    path: String,
+    /// Copy everything from the root there is now into the new one, then switch.
+    #[serde(default, rename = "move")]
+    move_files: bool,
+}
+
+/// Lets go of a move's guard: until it is told the move is done, dropping it takes away
+/// what the move had copied (it was all new: the new root had none of it) and frees the
+/// next move.
+struct MoveGuard {
+    st: Shared,
+    made: Vec<PathBuf>,
+    done: bool,
+}
+
+impl Drop for MoveGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            for path in &self.made {
+                let _ = storage::remove_any(path);
+            }
+        }
+        self.st.files.end_move();
+    }
+}
+
+/// `POST /storage/root`: the Owner sets the storage root, or moves it. Setting the first one
+/// makes the layout there. A move copies everything in the root there is now into the new
+/// one as a background copy (jobs.rs), checks that every file is there with its size, and
+/// only then switches; the old copy is kept until the Owner removes it.
+async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<RootBody>) -> ApiResult<Json<serde_json::Value>> {
+    if who.person != people::OWNER {
+        return Err(ApiError(StatusCode::FORBIDDEN, "only the Owner chooses where everyone's files live".into()));
+    }
+    let wanted = PathBuf::from(b.path.trim());
+    let st2 = st.clone();
+    tokio::task::spawn_blocking(move || -> ApiResult<serde_json::Value> {
+        let st = st2;
+        let new = storage::check_root(&wanted, &st.root, &st.rules).map_err(|why| ApiError::conflict(&why))?;
+        let people: Vec<(String, String)> = st.people.list().into_iter().map(|p| (p.id, p.name)).collect();
+        let Some(old) = st.files.root() else {
+            std::fs::create_dir_all(&new).map_err(|e| ApiError::conflict(&format!("that folder could not be made: {e}")))?;
+            st.files.set_root(new.clone(), None).map_err(|why| ApiError::conflict(&why))?;
+            st.files.ensure_all(&people).map_err(|why| ApiError::conflict(&why))?;
+            let moved = st.grants.move_to_shared().unwrap_or(0);
+            st.global.note("storage.root-set", &format!("Everyone's files now live in {} ({moved} people's folder grants now name its shared folder).", disk_text(&new)));
+            return Ok(serde_json::json!({ "root": storage_root_view(&st, &who) }));
+        };
+        if drives::is_within(&new, &old) && drives::is_within(&old, &new) {
+            return Ok(serde_json::json!({ "root": storage_root_view(&st, &who) }));
+        }
+        if !b.move_files {
+            return Err(ApiError::conflict(&format!("everyone's files are in {} now: move them there", disk_text(&old))));
+        }
+        if drives::is_within(&new, &old) || drives::is_within(&old, &new) {
+            return Err(ApiError::conflict("the new place cannot be inside the old one, or hold it"));
+        }
+        for name in [storage::USER_DIR, storage::SHARED_DIR, storage::TRASH_DIR] {
+            if std::fs::symlink_metadata(new.join(name)).is_ok() {
+                return Err(ApiError::conflict(&format!("{} already has a {name} folder: pick an empty folder", disk_text(&new))));
+            }
+        }
+        if !st.files.begin_move() {
+            return Err(ApiError::conflict("a move is already running"));
+        }
+        let mut guard = MoveGuard { st: st.clone(), made: Vec::new(), done: false };
+        std::fs::create_dir_all(&new).map_err(|e| ApiError::conflict(&format!("that folder could not be made: {e}")))?;
+        let mut items = Vec::new();
+        for entry in std::fs::read_dir(&old)?.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+                continue;
+            }
+            if std::fs::symlink_metadata(new.join(entry.file_name())).is_ok() {
+                return Err(ApiError::conflict(&format!("{} already has {}: pick an empty folder", disk_text(&new), entry.file_name().to_string_lossy())));
+            }
+            guard.made.push(new.join(entry.file_name()));
+            items.push(entry.path());
+        }
+        let job_state = st.clone();
+        let (from, to) = (old.clone(), new.clone());
+        let then: jobs::Then = Box::new(move || {
+            let mut guard = guard;
+            let st = job_state;
+            // Read back: every folder and file of the old root is in the new one, the same size.
+            let before = storage::inventory(&from).map_err(|e| format!("the old place could not be read: {e}"))?;
+            let after = storage::inventory(&to).map_err(|e| format!("the copy could not be read back: {e}"))?;
+            if let Some((missing, _)) = before.iter().find(|(path, size)| after.get(*path) != Some(*size)) {
+                return Err(format!("the copy is not complete ({missing} differs): nothing was switched. Try again when nobody is adding files."));
+            }
+            st.files.set_root(to.clone(), Some(from.clone()))?;
+            st.files.ensure_all(&people)?;
+            guard.done = true;
+            st.global.note("storage.root-moved", &format!("Everyone's files moved from {} to {}. The old copy stays until the Owner removes it.", disk_text(&from), disk_text(&to)));
+            Ok(())
+        });
+        let job = st.jobs.copy_then(items, new.clone(), &who.person, then);
+        Ok(serde_json::json!({ "root": storage_root_view(&st, &who), "job": job }))
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
+    .map(Json)
+}
+
+/// `POST /storage/root/forget`: the Owner no longer wants an old copy listed (they removed
+/// it, or keep it as their own). Nothing on the disk is touched.
+async fn storage_root_forget(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<RootBody>) -> ApiResult<Json<serde_json::Value>> {
+    if who.person != people::OWNER {
+        return Err(ApiError(StatusCode::FORBIDDEN, "only the Owner chooses where everyone's files live".into()));
+    }
+    let path = PathBuf::from(b.path.trim());
+    let kept = st.files.old().into_iter().find(|p| disk_text(p) == disk_text(&path)).ok_or_else(ApiError::not_found)?;
+    st.files.forget_old(&kept).map_err(|why| ApiError::conflict(&why))?;
+    Ok(Json(storage_root_view(&st, &who)))
 }
 
 async fn box_info(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
@@ -4148,8 +4450,12 @@ async fn transfers_verify(State(st): State<Shared>) -> ApiResult<Json<transfers:
 async fn downloads_overview(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiResult<Json<downloads::Overview>> {
     run_blocking(st, move |st| {
         let mut overview = st.downloader.overview(&who.person);
-        // Where this person's downloads go unless they choose: their own open Downloads folder.
-        overview.default_dest = homes::downloads(&who.person, &people_drives(st)).map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+        // Where this person's downloads go unless they choose: their own Downloads folder, under
+        // the storage root once there is one.
+        overview.default_dest = root_downloads(st, &who)
+            .or_else(|| homes::downloads(&who.person, &people_drives(st)))
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
         Ok(overview)
     })
     .await
@@ -4224,7 +4530,21 @@ async fn downloads_check(State(st): State<Shared>, Json(b): Json<CheckBody>) -> 
     run_blocking(st, move |st| Ok(st.downloader.check(&b.url, b.route))).await
 }
 
-fn personal_download_destination(st: &AppState, person: &str, path: &Path) -> bool {
+/// `user/<folder>/Downloads` under the storage root, made when missing.
+fn root_downloads(st: &AppState, who: &Who) -> Option<PathBuf> {
+    let dir = st.files.root()?.join(storage::USER_DIR).join(who.folder.as_ref()?).join(storage::DOWNLOADS);
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+fn personal_download_destination(st: &AppState, who: &Who, path: &Path) -> bool {
+    // Their Downloads under the storage root, where it really is (no link leading elsewhere).
+    if let Some(dir) = root_downloads(st, who) {
+        if path == dir && dir.canonicalize().is_ok_and(|real| st.files.root().and_then(|r| r.canonicalize().ok()).is_some_and(|r| real.starts_with(r))) {
+            return true;
+        }
+    }
+    let person = who.person.as_str();
     people_drives(st).iter().any(|drive| {
         let expected = drive.join(homes::PEOPLE).join(person).join(homes::DOWNLOADS);
         if path != expected {
@@ -4239,10 +4559,10 @@ fn personal_download_destination(st: &AppState, person: &str, path: &Path) -> bo
 async fn downloads_start(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Json(mut ask): Json<downloads::Ask>) -> ApiResult<Json<downloads::Job>> {
     // The folder must take new files, by its type (sealed, add only, open).
     let wanted = ask.dest.clone();
-    let person = who.person.clone();
+    let asker = who.clone();
     let dir = host_call(st.clone(), move |st, host| {
         let path = host::parse(&wanted)?;
-        if !who.master && !personal_download_destination(st, &person, &path) {
+        if !asker.master && !personal_download_destination(st, &asker, &path) {
             return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
         }
         host.folder_for_new(&path, "download")
@@ -4269,7 +4589,7 @@ struct ActBody {
 async fn downloads_act(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<ActBody>) -> ApiResult<Json<serde_json::Value>> {
     tokio::task::spawn_blocking(move || {
         let job = st.downloader.overview(&who.person).jobs.into_iter().find(|job| job.id == b.job).ok_or_else(ApiError::not_found)?;
-        if !who.master && !personal_download_destination(&st, &who.person, Path::new(&job.dest)) {
+        if !who.master && !personal_download_destination(&st, &who, Path::new(&job.dest)) {
             return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
         }
         st.downloader.act(&b.job, &b.item, &b.action, &b.to).map_err(|message| ApiError::bad(&message))?;
@@ -4600,6 +4920,9 @@ struct Who {
     door: bool,
     /// What this call does with the vault paths it touches, as grants.rs maps the call.
     mode: grants::Mode,
+    /// Their folder's name under the storage root's `user/` (storage.rs): Some only while a
+    /// storage root is set. `user/<folder>` opens for them alone.
+    folder: Option<String>,
 }
 
 const LOCKED: &str = "your private space is locked: sign in on this device with your name and password to open it";
@@ -4655,8 +4978,14 @@ fn may_open(who: &Who, id: &str) -> bool {
 /// The box's own rules for opening `id`, before any grant (see `may_open`).
 fn rules_open(who: &Who, id: &str) -> bool {
     let mut parts = id.split('/');
+    let on_root = who.folder.is_some();
     match (parts.next().unwrap_or(""), parts.next()) {
         ("", _) => true,
+        // The storage root (storage.rs): `user/<folder>` is its person's alone, whoever else
+        // asks, an admin with Master included; `shared/` is everyone's, as Shared is.
+        (storage::USER_DIR, None) if on_root => true,
+        (storage::USER_DIR, Some(folder)) if on_root => who.folder.as_deref() == Some(folder),
+        (storage::SHARED_DIR, _) if on_root => true,
         (PEOPLE_DIR, None) => true,
         (PEOPLE_DIR, Some(person)) => person.eq_ignore_ascii_case(&who.person),
         (SHARED_DIR, _) => true,
@@ -4670,8 +4999,12 @@ fn rules_open(who: &Who, id: &str) -> bool {
 /// and Spaces show. In People a person sees their own folder; with Master on the others'
 /// folders are listed too (and still refuse to open).
 fn may_see(who: &Who, id: &str) -> bool {
+    let on_root = who.folder.is_some();
     let by_rules = match id.split_once('/') {
+        None if on_root && (id == storage::USER_DIR || id == storage::SHARED_DIR) => true,
         None => who.master || id == PEOPLE_DIR || id == SHARED_DIR || id == SPACES_DIR,
+        // Nobody else's folder is even listed, with Master or without.
+        Some((storage::USER_DIR, rest)) if on_root && !rest.contains('/') => who.folder.as_deref() == Some(rest),
         Some((PEOPLE_DIR, rest)) if !rest.contains('/') => who.master || rest.eq_ignore_ascii_case(&who.person),
         _ => rules_open(who, id),
     };
@@ -4680,21 +5013,22 @@ fn may_see(who: &Who, id: &str) -> bool {
 
 /// Whether the grants (grants.rs) let `who` do `mode` to `id`. No grants: an admin at home.
 fn granted(who: &Who, id: &str, mode: grants::Mode) -> bool {
-    who.grants.as_ref().is_none_or(|g| grants::allows(g, &who.person, id, mode, who.door))
+    who.grants.as_ref().is_none_or(|g| grants::allows_for(g, &who.person, who.folder.as_deref(), id, mode, who.door))
 }
 
 /// Whether the grants show `id` in a listing: it opens, or it is on the way to a folder
 /// that does. Through the door the People and Spaces folders show only on such a way.
 fn grant_shows(who: &Who, id: &str) -> bool {
     let Some(g) = &who.grants else { return true };
-    let container = id == PEOPLE_DIR || id == SPACES_DIR;
-    grants::on_the_way(g, &who.person, id) || (!(who.door && container) && grants::allows(g, &who.person, id, grants::Mode::Read, who.door))
+    let container = id == PEOPLE_DIR || id == SPACES_DIR || (who.folder.is_some() && id == storage::USER_DIR);
+    let folder = who.folder.as_deref();
+    grants::on_the_way_for(g, &who.person, folder, id) || (!(who.door && container) && grants::allows_for(g, &who.person, folder, id, grants::Mode::Read, who.door))
 }
 
 /// Whether `who` may list the folder `id`: they may open it, or it is on the way to a folder
 /// their grants open (and then the listing shows only that way, through `may_see`).
 fn may_list(who: &Who, id: &str) -> bool {
-    rules_open(who, id) && (granted(who, id, grants::Mode::Read) || who.grants.as_ref().is_some_and(|g| grants::on_the_way(g, &who.person, id)))
+    rules_open(who, id) && (granted(who, id, grants::Mode::Read) || who.grants.as_ref().is_some_and(|g| grants::on_the_way_for(g, &who.person, who.folder.as_deref(), id)))
 }
 
 /// A vault item's path, if `who` may open it.
@@ -4702,15 +5036,15 @@ fn resolve_for(st: &AppState, who: &Who, id: &str) -> ApiResult<PathBuf> {
     if !may_open(who, id) {
         return Err(ApiError(StatusCode::FORBIDDEN, not_open_reason(id).into()));
     }
-    resolve(&st.root, id)
+    resolve_id(st, id)
 }
 
 /// Why an item the asker may not open is closed: someone's own space, or administrative
 /// storage with Master off.
 fn not_open_reason(id: &str) -> &'static str {
     match id.split('/').next() {
-        Some(SHARED_DIR) => NOT_GRANTED,
-        Some(PEOPLE_DIR) | Some(SPACES_DIR) => NOT_YOURS,
+        Some(SHARED_DIR) | Some(storage::SHARED_DIR) => NOT_GRANTED,
+        Some(PEOPLE_DIR) | Some(SPACES_DIR) | Some(storage::USER_DIR) => NOT_YOURS,
         _ => MASTER_OFF,
     }
 }
@@ -4718,10 +5052,10 @@ fn not_open_reason(id: &str) -> &'static str {
 /// Calls that reach administrative storage whatever they are given: the computer's drives
 /// and folders, the cloud bucket, and where the vault lives. Each needs Master on, from
 /// anyone, and with it on anyone who may have Master may make them (master.rs).
-const MASTER_CALLS: [&str; 22] = [
+const MASTER_CALLS: [&str; 24] = [
     "/host/system-mark", "/host/drives", "/host/list", "/host/stat", "/host/search", "/host/find/text", "/host/file", "/host/play", "/host/thumb", "/host/rules",
     "/host/star", "/host/copy", "/host/mkdir", "/host/rename", "/host/move", "/host/trash", "/host/delete", "/host/upload", "/host/speedtest",
-    "/storage/places", "/storage/place", "/storage/layout",
+    "/storage/places", "/storage/place", "/storage/layout", "/storage/root", "/storage/root/forget",
 ];
 
 fn is_master_call(path: &str) -> bool {
@@ -4925,11 +5259,12 @@ async fn share_open(State(st): State<Shared>, UrlPath(token): UrlPath<String>, h
     // while its maker may still have Master, whichever device they are on now.
     // Their grants bind the link as they bind them: one taken back closes it too.
     let grants = (!person.is_admin()).then(|| st.grants.of(&person.id, door_member(&st, &person.id)));
-    let who = Who { admin: person.is_admin(), sealed: person.sealed, first: false, space: None, spaces: st.spaces.of(&maker).into_iter().map(|s| s.id).collect(), master: person.master, shut: None, person: person.id, grants, door: false, mode: grants::Mode::Read };
+    let folder = folder_for(&st, &person);
+    let who = Who { admin: person.is_admin(), sealed: person.sealed, first: false, space: None, spaces: st.spaces.of(&maker).into_iter().map(|s| s.id).collect(), master: person.master, shut: None, person: person.id, grants, door: false, mode: grants::Mode::Read, folder };
     if !may_open(&who, &id) || in_sealed_space(&who, &id) {
         return Err(ApiError::not_found());
     }
-    let path = resolve(&st.root, &id).map_err(|_| ApiError::not_found())?;
+    let path = resolve_id(&st, &id).map_err(|_| ApiError::not_found())?;
     if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) || space::is_sealed_file(&path) {
         return Err(ApiError::not_found());
     }
@@ -5160,6 +5495,8 @@ async fn people_add(State(st): State<Shared>, Extension(who): Extension<Who>, Js
         let role = if b.role.is_empty() { people::MEMBER } else { b.role.as_str() };
         let person = st.people.add(&b.name, &b.password, role)?;
         std::fs::create_dir_all(st.root.join(PEOPLE_DIR).join(&person.id)).map_err(|_| "their folder could not be made".to_string())?;
+        // Their folder under the storage root, with its eight folders (storage.rs).
+        st.files.ensure_person(&person.id, &person.name)?;
         // Their open folder on the owner's chosen drives, ready before they first sign in.
         homes::ensure(&person.id, &people_drives(st));
         // Their vault in the storage layout, when the box has one (layout.rs).
@@ -5284,6 +5621,13 @@ fn me_answer(st: &AppState, who: &Who, session: &str) -> serde_json::Value {
         "grants": who.grants,
         "apps": door::apps::granted(st, who, session),
         "castle": st.door.as_ref().map(|d| d.config.name.clone()),
+        // With a storage root (storage.rs): the person's own folder and the shared folder, by
+        // their ids. Null on a box without one: files are in the vault, as before.
+        "files": who.folder.as_ref().map(|folder| serde_json::json!({
+            "home": format!("{}/{folder}", storage::USER_DIR),
+            "shared": storage::SHARED_DIR,
+            "private": format!("{PEOPLE_DIR}/{}", who.person),
+        })),
     })
 }
 
@@ -5663,7 +6007,15 @@ fn who_of(st: &AppState, caller: &Caller, space: Option<space::Key>, asked: bool
     let admin = person.is_admin();
     let door = door_member(st, &person.id);
     let grants = (!admin).then(|| st.grants.of(&person.id, door));
-    Some(Who { admin, sealed: person.sealed, first: person.first_password, space, spaces, master, shut, person: person.id, grants, door, mode: grants::Mode::Read })
+    let folder = folder_for(st, &person);
+    Some(Who { admin, sealed: person.sealed, first: person.first_password, space, spaces, master, shut, person: person.id, grants, door, mode: grants::Mode::Read, folder })
+}
+
+/// `person`'s folder under the storage root, made the first time it is asked for; None
+/// while no root is set.
+fn folder_for(st: &AppState, person: &people::Person) -> Option<String> {
+    st.files.root()?;
+    st.files.folder_of(&person.id).or_else(|| st.files.ensure_person(&person.id, &person.name).ok().flatten())
 }
 
 /// Whether the public door let this person in (door.json): their grants then default to the
@@ -5960,12 +6312,15 @@ struct Config {
     var: Option<PathBuf>,
     /// Where people's homes of links are (home.rs), e.g. /home.
     homes: Option<PathBuf>,
+    /// The storage root for a first start (storage.rs): once one is kept in the vault
+    /// (Settings > Storage), that one wins.
+    files: Option<PathBuf>,
 }
 
 fn usage() -> ! {
     eprintln!(
         "castled -- the Castle box daemon\n\n\
-         usage: castled [--data DIR] [--bind ADDR:PORT] [--web DIR] [--clonewars DIR] [--arcade DIR] [--host-files]\n                [--steam-cache ADDR:PORT] [--steam-cache-dir DIR] [--dns ADDR:PORT]\n                [--places DIR --state DIR] [--folder-types FILE] [--layout DIR [--var DIR]]\n       castled layout [--castle DIR] [--var DIR] [--opt DIR] [--data VAULT] [--person ID]... [--check]: makes the\n                storage layout's folders (or with --check says what is missing); never moves or deletes\n       castled owner-password [the same --data, --bind, --places, --state]: the Owner's first password,\n                one line on stdin, set at the box without the token in hand\n\n\
+         usage: castled [--data DIR] [--bind ADDR:PORT] [--web DIR] [--clonewars DIR] [--arcade DIR] [--host-files]\n                [--steam-cache ADDR:PORT] [--steam-cache-dir DIR] [--dns ADDR:PORT]\n                [--places DIR --state DIR] [--folder-types FILE] [--layout DIR [--var DIR]]\n       castled layout [--castle DIR] [--var DIR] [--opt DIR] [--data VAULT] [--person ID]... [--check]: makes the\n                storage layout's folders (or with --check says what is missing); never moves or deletes\n       castled owner-password [the same --data, --bind, --places, --state]: the Owner's first password,\n                one line on stdin, set at the box without the token in hand\n       castled storage migrate-old [--data VAULT] [--files ROOT] [--apply]: once, after a storage root is set, moves\n                what the old vault's My Drive holds into people's folders there (a dry run without --apply)\n\n\
          --data  the vault directory            (default {DEFAULT_DATA_DIR}, or CASTLE_DATA_DIR)\n\
          --bind  address to listen on           (default {DEFAULT_BIND}, or CASTLE_BIND)\n\
          --web   built Castle app to serve at / (optional, or CASTLE_WEB_DIR)
@@ -5980,7 +6335,9 @@ fn usage() -> ! {
          --names            other names the box answers to, comma separated: the address a tunnel publishes it at (or CASTLE_NAMES)
          --folder-types     a file saying which folders are sealed, add only or open; without it all are open (or CASTLE_FOLDER_TYPES)
          --layout           the top of the storage layout, e.g. /castle: its folders are made, sites live in its sites folder (or CASTLE_LAYOUT_ROOT)
-         --var              what the box keeps for itself in that layout (default /var/lib/castle, or CASTLE_VAR_DIR)"
+         --var              what the box keeps for itself in that layout (default /var/lib/castle, or CASTLE_VAR_DIR)
+         --files            the storage root for a first start: people's folders (user/<name>) and shared/ live there;
+                            Castle's own state stays in the vault. After that Settings > Storage keeps it (or CASTLE_FILES_DIR)"
     );
     std::process::exit(2)
 }
@@ -6018,6 +6375,7 @@ fn config(args: impl Iterator<Item = String>) -> Config {
         layout: std::env::var("CASTLE_LAYOUT_ROOT").ok().filter(|v| !v.is_empty()).map(PathBuf::from),
         var: std::env::var("CASTLE_VAR_DIR").ok().filter(|v| !v.is_empty()).map(PathBuf::from),
         homes: std::env::var("CASTLE_HOMES").ok().filter(|v| !v.is_empty()).map(PathBuf::from),
+        files: std::env::var(storage::ENV).ok().filter(|v| !v.is_empty()).map(PathBuf::from),
     };
     let mut args = args;
     while let Some(flag) = args.next() {
@@ -6042,6 +6400,7 @@ fn config(args: impl Iterator<Item = String>) -> Config {
             "--layout" => cfg.layout = Some(value.into()),
             "--var" => cfg.var = Some(value.into()),
             "--homes" => cfg.homes = Some(value.into()),
+            "--files" => cfg.files = Some(value.into()),
             _ => usage(),
         }
     }
@@ -6262,6 +6621,8 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/storage/places", get(storage_places))
         .route("/storage/place", post(storage_place))
         .route("/storage/layout", get(storage_layout))
+        .route("/storage/root", get(storage_root).post(storage_root_set))
+        .route("/storage/root/forget", post(storage_root_forget))
         .route("/box", get(box_info))
         .route("/box/stop", post(box_stop))
         .route("/system", get(system_vitals))
@@ -6467,6 +6828,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         std::process::exit(layout::run(std::env::args().skip(2)));
     }
+    // `castled storage migrate-old`: the one-time move of the old vault's files into the
+    // storage root (storage.rs). Prints what it would do; does it only with --apply.
+    if std::env::args().nth(1).as_deref() == Some("storage") {
+        if std::env::args().nth(2).as_deref() != Some("migrate-old") {
+            eprintln!("usage: castled storage migrate-old [--data VAULT] [--files ROOT] [--apply]");
+            std::process::exit(2);
+        }
+        let rest: Vec<String> = std::env::args().skip(3).collect();
+        // The vault the daemon would use: --data or its environment, and the drive chosen for it.
+        let data_flag = rest.iter().position(|a| a == "--data").and_then(|i| rest.get(i + 1)).cloned();
+        let mut cfg = config(data_flag.map(|d| vec!["--data".to_string(), d]).unwrap_or_default().into_iter());
+        if let Err(e) = chosen_vault(&mut cfg) {
+            eprintln!("castled storage migrate-old: {e}");
+            std::process::exit(1);
+        }
+        let vault = cfg.data.canonicalize().unwrap_or(cfg.data.clone());
+        std::process::exit(storage::run_migrate(&vault, rest.into_iter()));
+    }
     // `castled owner-password`: the Owner's first password, set at the box without the token
     // in hand (see owner.rs). Takes the same --data, --bind, --places and --state as the box.
     if std::env::args().nth(1).as_deref() == Some("owner-password") {
@@ -6559,6 +6938,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let state = Arc::new(AppState {
         root: root.clone(),
+        files: storage::Files::open(root.join(META_DIR).join(storage::STATE_FILE), cfg.files.clone()),
         rules: folder_rules.clone(),
         jobs: jobs::Jobs::default(),
         token: RwLock::new(token.clone()),
@@ -6634,6 +7014,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
         if cfg!(target_os = "linux") || std::env::var("CASTLE_TORRENT_WEBUI").is_ok() {
             state.torrents.start();
+        }
+    }
+
+    // The storage root (storage.rs): shared/ and every person's folder, made where missing;
+    // folder grants that named the vault's Shared now name the root's shared folder.
+    if let Some(files_root) = state.files.root() {
+        let people: Vec<(String, String)> = state.people.list().into_iter().map(|p| (p.id, p.name)).collect();
+        let checked = storage::check_root(&files_root, &root, &state.rules).map(|_| ());
+        match checked.and_then(|_| state.files.ensure_all(&people)) {
+            Ok(()) => {
+                let _ = state.grants.move_to_shared();
+                eprintln!("[castled] people's files live in {}", files_root.display());
+            }
+            Err(why) => eprintln!("[castled] the storage root {} is not ready: {why}", files_root.display()),
         }
     }
 
@@ -7089,8 +7483,8 @@ mod tests {
     #[test]
     fn a_private_space_opens_for_its_person_alone_an_admin_included() {
         // The Owner with Master on: administrative storage opens, people's spaces still do not.
-        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: vec![], master: true, shut: None, grants: None, door: false, mode: grants::Mode::Read };
-        let mom = Who { person: "mom".into(), admin: false, sealed: true, space: None, first: false, spaces: vec!["mom-and-me".into()], master: false, shut: None, grants: Some(grants::Grants::home_default()), door: false, mode: grants::Mode::Read };
+        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: vec![], master: true, shut: None, grants: None, door: false, mode: grants::Mode::Read, folder: None };
+        let mom = Who { person: "mom".into(), admin: false, sealed: true, space: None, first: false, spaces: vec!["mom-and-me".into()], master: false, shut: None, grants: Some(grants::Grants::home_default()), door: false, mode: grants::Mode::Read, folder: None };
         // A shared space opens for its members alone; an admin who is not one is refused.
         assert!(may_open(&mom, "Spaces/mom-and-me/beach.jpg"));
         assert!(!may_open(&owner, "Spaces/mom-and-me/beach.jpg"));

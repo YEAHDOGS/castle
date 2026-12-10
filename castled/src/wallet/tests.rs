@@ -184,6 +184,7 @@ pub(crate) fn test_box(root: &Path) -> Shared {
     let transfers = crate::transfers::Transfers::open(meta.join("security")).unwrap();
     Arc::new(AppState {
         root: root.clone(),
+        files: crate::storage::Files::open(meta.join(crate::storage::STATE_FILE), None),
         rules,
         jobs: crate::jobs::Jobs::default(),
         token: RwLock::new("t".repeat(64)),
