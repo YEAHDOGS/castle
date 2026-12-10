@@ -22,7 +22,8 @@
 //! - a cookie session's call that is not GET or HEAD must carry an `Origin` equal to
 //!   `https://castle.dogs.red` (an app cannot send the door's CSRF header);
 //! - for an app marked `sensitive`, the door session must be younger than 12 hours AND the
-//!   device must have been approved by an admin signed in at home: until then the visitor sees
+//!   device must have been approved by an admin signed in at home (not for the Owner, who
+//!   would only be asking themselves): until then the visitor sees
 //!   a page that waits, and the admin sees "New device wants to open <app>: <person>, <device>,
 //!   <address>" in the Global log and the alert stream. An approval lasts as long as that
 //!   session, and an admin can end it any time (`POST /door/apps/decide`). So a ticket, all the
@@ -96,6 +97,13 @@ impl App {
             return true;
         }
         !self.owner_only && who.grants.as_ref().is_some_and(|g| g.has_app(&format!("app:{}", self.id)))
+    }
+
+    /// Whether `who` needs this device approved by an admin before the app opens: anyone but
+    /// the Owner, for a sensitive app. The Owner is the only one who could approve, so asking
+    /// them would only lock them out (2026-12-10); a fresh session is still required.
+    pub(crate) fn needs_device_ok(&self, who: &Who) -> bool {
+        self.sensitive && who.person != crate::people::OWNER
     }
 }
 
@@ -356,7 +364,7 @@ pub fn granted(st: &crate::AppState, who: &Who, session: &str) -> Vec<serde_json
         .into_iter()
         .filter(|app| app.opens_for(who) || (who.admin && !who.door && !app.owner_only))
         .map(|app| {
-            let approved = !app.sensitive || (who.door && st.sessions.fresh_for_sensitive(session) && door.device(st, session, &app.id) == Device::Approved);
+            let approved = !app.sensitive || (who.door && st.sessions.fresh_for_sensitive(session) && (!app.needs_device_ok(who) || door.device(st, session, &app.id) == Device::Approved));
             serde_json::json!({
                 "id": app.id,
                 "title": app.title,
@@ -378,7 +386,7 @@ pub async fn approval(State(st): State<Shared>, Extension(caller): Extension<Cal
     if found.sensitive && !st.sessions.fresh_for_sensitive(caller.session()) {
         return refuse(StatusCode::UNAUTHORIZED, "sign in again to open this app");
     }
-    let state = if found.sensitive { door.device(&st, caller.session(), &app) } else { Device::Approved };
+    let state = if found.needs_device_ok(&who) { door.device(&st, caller.session(), &app) } else { Device::Approved };
     Json(serde_json::json!({ "app": app, "approved": state == Device::Approved, "refused": state == Device::Refused, "waiting": state == Device::Waiting })).into_response()
 }
 
@@ -464,7 +472,7 @@ pub async fn proxy(State(st): State<Shared>, req: Request) -> Response {
                 refuse(StatusCode::UNAUTHORIZED, "sign in again to open this app: sessions older than 12 hours cannot open sensitive apps")
             };
         }
-        match door.device(&st, caller.session(), &app.id) {
+        match if app.needs_device_ok(&who) { door.device(&st, caller.session(), &app.id) } else { Device::Approved } {
             Device::Approved => {}
             Device::Refused => {
                 let body = format!("<p>An admin did not let this device open {}.</p>", super::page::escape(&app.title));
@@ -693,6 +701,16 @@ mod tests {
         // An admin who is not the Owner is no exception.
         let admin = Who { admin: true, ..who("alex", &["app:money24"]) };
         assert!(!money24.opens_for(&admin));
+    }
+
+    #[test]
+    fn only_people_other_than_the_owner_wait_for_a_device_approval() {
+        let (apps, _) = parse(r#"{ "money24": { "upstream": "http://127.0.0.1:8025", "sensitive": true }, "notes": { "upstream": "http://127.0.0.1:8026" } }"#);
+        let (money24, notes) = (&apps[0], &apps[1]);
+        assert!(!money24.needs_device_ok(&who(crate::people::OWNER, &[])));
+        assert!(money24.needs_device_ok(&who("sam", &["app:money24"])));
+        assert!(money24.needs_device_ok(&Who { admin: true, ..who("alex", &["app:money24"]) }));
+        assert!(!notes.needs_device_ok(&who("sam", &["app:notes"])));
     }
 
     #[test]
