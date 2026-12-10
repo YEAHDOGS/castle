@@ -6,7 +6,7 @@
 // What it does: play and pause, seek, back and forward ten seconds, previous and next,
 // shuffle, repeat (the whole list, or one song), speed, and a picture of the sound for the
 // visualizer. The phone's lock screen and a headset's buttons work through the browser's
-// Media Session.
+// Media Session, and in the Android app through its own media notification (phone-media.js).
 //
 // The sound is one <audio> element made here, never drawn on the page. Its picture of the
 // sound (the analyser) needs the box to say the page may read the audio; when it does not,
@@ -14,6 +14,7 @@
 
 import { store } from './store.svelte.js';
 import { prefs } from './prefs.svelte.js';
+import { PhoneMedia } from './phone-media.js';
 
 const SAVED_KEY = 'castle-music-v1';
 export const SPEEDS = [0.5, 1, 2];
@@ -76,6 +77,7 @@ class Music {
   dead = 0;
   // The box did not let the page read the audio: play it plainly, with no visualizer.
   plain = false;
+  phone = new PhoneMedia(this);
 
   constructor() {
     const saved = readSaved();
@@ -122,10 +124,25 @@ class Music {
     const audio = new Audio();
     audio.preload = 'auto';
     if (!this.plain) audio.crossOrigin = 'anonymous';
-    audio.addEventListener('play', () => (this.playing = true));
-    audio.addEventListener('pause', () => (this.playing = false));
+    audio.addEventListener('play', () => {
+      this.playing = true;
+      this.phone.tell();
+    });
+    audio.addEventListener('pause', () => {
+      this.playing = false;
+      this.phone.tell();
+    });
     audio.addEventListener('timeupdate', () => (this.time = audio.currentTime));
-    audio.addEventListener('durationchange', () => (this.duration = Number.isFinite(audio.duration) ? audio.duration : 0));
+    audio.addEventListener('durationchange', () => {
+      this.duration = Number.isFinite(audio.duration) ? audio.duration : 0;
+      this.phone.tell();
+    });
+    // The phone's notification counts the time on by itself: it hears only of a jump.
+    audio.addEventListener('seeked', () => {
+      this.time = audio.currentTime;
+      this.phone.tell();
+    });
+    audio.addEventListener('ratechange', () => this.phone.tell());
     audio.addEventListener('ended', () => this.ended());
     audio.addEventListener('error', () => this.failed());
     audio.addEventListener('playing', () => {
@@ -318,10 +335,12 @@ class Music {
     this.time = 0;
     this.duration = 0;
     if ('mediaSession' in navigator) navigator.mediaSession.metadata = null;
+    this.phone.stop();
   }
 
   /** Tells the phone's lock screen and a headset what is playing and what their buttons do. */
   describe() {
+    this.phone.tell();
     if (!('mediaSession' in navigator) || !this.current || typeof MediaMetadata === 'undefined') return;
     const song = this.current;
     navigator.mediaSession.metadata = new MediaMetadata({
