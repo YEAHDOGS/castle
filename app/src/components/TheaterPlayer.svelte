@@ -216,6 +216,14 @@
   // moment on a move or a tap.
   const CHROME_MS = 2500;
   let chrome = $state(true);
+  // A tap on a photo puts everything else away (the bar, the arrows, the properties) so the
+  // picture has the whole screen; another tap brings it back. Swipes still move and close.
+  let bare = $state(false);
+  const shown = $derived(chrome && !bare);
+  function tapPicture(e) {
+    if (mode !== 'photo' || e.target?.closest?.('button, a, [data-no-swipe]')) return;
+    bare = !bare;
+  }
   let chromeTimer = 0;
   let windowWasFull = false;
 
@@ -285,7 +293,8 @@
     const prev = k === PAD.PREV || k === 'MediaTrackPrevious' || (e.shiftKey && k === 'P') || (mode === 'photo' && k === 'ArrowLeft');
     const next = k === PAD.NEXT || k === 'MediaTrackNext' || (e.shiftKey && k === 'N') || (mode === 'photo' && k === 'ArrowRight');
     if (k === 'Escape') {
-      if (isFull) leaveFull();
+      if (bare) bare = false;
+      else if (isFull) leaveFull();
       else onclose();
     } else if (prev) step(-1);
     else if (next) step(1);
@@ -338,8 +347,8 @@
 
 {#if mode === 'video' || mode === 'photo'}
   <!-- Above the section wheel's corner button (z-70), so nothing covers Close. -->
-  <div bind:this={root} tabindex="-1" class="fixed inset-0 z-[80] flex flex-col bg-black {isFull && !chrome ? 'cursor-none' : ''}" role="dialog" aria-modal="true" aria-label={title} transition:fade={{ duration: reducedMotion() ? 0 : 180 }} onpointermove={poke} onpointerdown={poke}>
-    <div class="z-20 flex shrink-0 items-center gap-3 border-b border-white/10 bg-black/80 px-4 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))] transition-opacity duration-300 {isFull ? 'absolute inset-x-0 top-0' : ''} {isFull && !chrome ? 'pointer-events-none opacity-0' : ''}">
+  <div bind:this={root} tabindex="-1" class="fixed inset-0 z-[80] flex flex-col bg-black {(isFull && !chrome) || bare ? 'cursor-none' : ''}" role="dialog" aria-modal="true" aria-label={title} transition:fade={{ duration: reducedMotion() ? 0 : 180 }} onpointermove={poke} onpointerdown={poke}>
+    <div class="z-20 flex shrink-0 items-center gap-3 border-b border-white/10 bg-black/80 px-4 py-2.5 pt-[max(0.625rem,env(safe-area-inset-top))] transition-[opacity,transform] duration-300 ease-out {isFull || mode === 'photo' ? 'absolute inset-x-0 top-0' : ''} {shown ? '' : 'pointer-events-none -translate-y-full opacity-0'}">
       <p class="min-w-0 flex-1 truncate text-[14px] font-semibold text-white">{title}</p>
       {#if mode === 'video' && link}
         {#if inside}<span class="micro hidden shrink-0 text-text-faint sm:inline">{inside}</span>{/if}
@@ -368,7 +377,7 @@
     </div>
     <!-- The picture fills what is left and always fits it whole (object-contain): a tall phone
          video is as high as the space, a wide one as wide, never cut off. -->
-    <div class="relative grid min-h-0 flex-1 place-items-center overflow-hidden" ontouchstart={touchStart} ontouchend={touchEnd} role="presentation">
+    <div class="relative grid min-h-0 flex-1 place-items-center overflow-hidden" ontouchstart={touchStart} ontouchend={touchEnd} onclick={tapPicture} role="presentation">
       {#if loading}
         <LoaderCircle class="h-8 w-8 animate-spin text-text-faint" />
       {:else if mode === 'video' && link}
@@ -392,10 +401,10 @@
           {/if}
         {/key}
         {#if queue.length > 1}
-          <button class="nav-arrow expo t-hover absolute left-3 top-1/2 -translate-y-1/2 border border-white/15 bg-black/60 p-3 text-white hover:border-white/40 disabled:opacity-20" onclick={() => step(-1)} disabled={at === 0} aria-label="Previous photo">
+          <button class="nav-arrow expo t-hover absolute left-3 top-1/2 -translate-y-1/2 border border-white/15 bg-black/60 p-3 text-white transition-opacity duration-300 hover:border-white/40 disabled:opacity-20 {shown ? '' : 'pointer-events-none !opacity-0'}" tabindex={shown ? 0 : -1} onclick={() => step(-1)} disabled={at === 0} aria-label="Previous photo">
             <ChevronLeft class="h-6 w-6" />
           </button>
-          <button data-autofocus class="nav-arrow expo t-hover absolute right-3 top-1/2 -translate-y-1/2 border border-white/15 bg-black/60 p-3 text-white hover:border-white/40 disabled:opacity-20" onclick={() => step(1)} disabled={at >= queue.length - 1} aria-label="Next photo">
+          <button data-autofocus class="nav-arrow expo t-hover absolute right-3 top-1/2 -translate-y-1/2 border border-white/15 bg-black/60 p-3 text-white transition-opacity duration-300 hover:border-white/40 disabled:opacity-20 {shown ? '' : 'pointer-events-none !opacity-0'}" tabindex={shown ? 0 : -1} onclick={() => step(1)} disabled={at >= queue.length - 1} aria-label="Next photo">
             <ChevronRight class="h-6 w-6" />
           </button>
         {/if}
@@ -403,9 +412,9 @@
       {#if flash}
         <p class="micro pointer-events-none absolute left-1/2 top-6 -translate-x-1/2 bg-black/75 px-3 py-2 text-white" role="status">{flash}</p>
       {/if}
-      {#if infoOpen}
+      {#if infoOpen && shown}
         <!-- the file's properties, over the corner of the picture -->
-        <dl data-no-swipe class="glass absolute right-3 top-3 z-10 max-h-[70%] w-[min(22rem,calc(100%-1.5rem))] overflow-y-auto border-hairline p-4">
+        <dl data-no-swipe transition:fade={{ duration: reducedMotion() ? 0 : 200 }} class="glass absolute right-3 {mode === 'photo' || isFull ? 'top-[calc(4rem+env(safe-area-inset-top))]' : 'top-3'} z-10 max-h-[70%] w-[min(22rem,calc(100%-1.5rem))] overflow-y-auto border-hairline p-4">
           {#each facts as [label, value] (label + value)}
             <dt class="micro text-text-faint">{label}</dt>
             <dd class="mb-2.5 break-words text-[13px] text-white last:mb-0">{value}</dd>
