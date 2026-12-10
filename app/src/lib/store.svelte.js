@@ -271,9 +271,6 @@ class DriveStore {
         /* not answering now: the next start tries again */
       }
     }
-    // In a castle through its public door, what may be listed is not known until the box has
-    // said what this person may open (shell.loadPeople reads the first folder then).
-    if (this.adapter.door) return;
     this.loadComputer();
     this.loadBucket();
     try {
@@ -584,7 +581,7 @@ class DriveStore {
   /** Asks the box about Master on this device, then shows or hides what goes with it. */
   async loadMaster() {
     const adapter = this.adapter;
-    if (adapter.door || typeof adapter.master !== 'function') {
+    if (typeof adapter.master !== 'function') {
       this.takeMaster(null);
       return;
     }
@@ -778,7 +775,7 @@ class DriveStore {
    */
   heldTo(rule) {
     if (!this.places || this.view !== 'drive') return rule;
-    return ruleInPlace(rule, this.places, this.path[0]?.id, !!this.adapter.door);
+    return ruleInPlace(rule, this.places, this.path[0]?.id);
   }
 
   /** New things may be put in the open folder. */

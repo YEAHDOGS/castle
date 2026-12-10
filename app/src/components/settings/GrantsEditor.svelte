@@ -7,7 +7,7 @@
   import { onMount, untrack } from 'svelte';
   import { LoaderCircle, Plus, X, ShieldAlert } from '@lucide/svelte';
   import { SECTIONS } from '../../lib/sections.js';
-  import { cleanGrants, presetOf, presetGrants, PRESETS, withApp, appKey, isHomeOnly } from '../../lib/grants.js';
+  import { cleanGrants, presetOf, presetGrants, PRESETS, withApp, appKey } from '../../lib/grants.js';
   import { door } from '../../lib/door.svelte.js';
   import { store } from '../../lib/store.svelte.js';
 
@@ -142,7 +142,6 @@
         <label class="flex items-center gap-2 text-[13px] text-white">
           <input type="checkbox" checked={g.apps.includes(section.id)} onchange={() => toggle(section.id)} class="accent-[var(--color-chiral)]" />
           <span class="truncate">{section.label}</span>
-          {#if isHomeOnly(section.id)}<span class="micro text-text-faint" title="Only on the castle's own network, never through the public door">HOME</span>{/if}
         </label>
       {/each}
     </div>

@@ -123,8 +123,8 @@
           <div class="max-w-sm">
             <p class="text-[17px] font-semibold">{sectionById(shell.refused).label} is not part of your access</p>
             <p class="mt-2 text-[13px] leading-relaxed text-text-dim">The castle's owner chooses what each person can open. Ask them if you need it.</p>
-            {#if shell.sections.some((s) => !s.app && !s.homeOnly)}
-              <button class="micro expo t-hover mt-5 h-10 bg-chiral px-5 font-bold text-black" onclick={() => shell.setSection(shell.sections.find((s) => !s.app && !s.homeOnly).id)}>OPEN {shell.sections.find((s) => !s.app && !s.homeOnly).label.toUpperCase()}</button>
+            {#if shell.sections.some((s) => !s.app)}
+              <button class="micro expo t-hover mt-5 h-10 bg-chiral px-5 font-bold text-black" onclick={() => shell.setSection(shell.sections.find((s) => !s.app).id)}>OPEN {shell.sections.find((s) => !s.app).label.toUpperCase()}</button>
             {/if}
           </div>
         </main>

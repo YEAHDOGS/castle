@@ -9,9 +9,8 @@
 //     apps: ['storage', 'theater', …, 'app:money24'] }
 //
 // `apps` holds section ids as lib/sections.js names them, and "app:<id>" for an app on the
-// box (its registry; Money24 is the first). An admin signed in at home is held to none of
-// this. Everyone else is, and so is every session that came through the public door, the
-// Owner's included.
+// box (its registry; Money24 is the first). An admin is held to none of this, at home or
+// through castle.dogs.red alike: the castle is the same everywhere. Everyone else is.
 
 const MODES = ['none', 'read', 'write'];
 const FOLDER_MODES = ['read', 'write'];
@@ -22,17 +21,6 @@ const APP_ID = /^[a-z0-9-]{1,32}$/;
 const SECTION_ID = /^[a-z]{1,24}$/;
 export const SHARED_PATH = 'Shared';
 const PEOPLE_PATH = 'People';
-
-/**
- * The sections that work away from home, through a castle's public door. Everything else
- * needs the castle's own network: the box's screen and terminal, its drives, the machines it
- * runs, the home network. The box's door decides in the end (it offers only these); this
- * list is why a section says AT HOME ONLY instead of failing when opened.
- */
-export const AWAY_SECTIONS = ['storage', 'theater', 'comms', 'contacts', 'calendar', 'links', 'wallet'];
-
-/** True for a section that only works on the castle's own network. Apps on the box all work away. */
-export const isHomeOnly = (id) => !String(id).startsWith(APP_PREFIX) && !AWAY_SECTIONS.includes(id);
 
 /** What someone approved through the public door gets when nothing else is chosen. */
 export const DEFAULT_GRANTS = Object.freeze({ storage: { shared: 'write', home: 'none', folders: [] }, apps: ['storage'] });
@@ -111,29 +99,26 @@ export function withApp(grants, key, on) {
 
 /**
  * Whether this session is held to its grants. `access` is what GET /me answered
- * ({ admin, door, grants }), or null on a box too old to say.
+ * ({ admin, door, grants }), or null on a box too old to say. Where the session connects
+ * from does not matter: an admin is an admin on the web, the phone and the desktop alike.
  */
-export const isHeld = (access) => !!access && (!access.admin || !!access.door);
+export const isHeld = (access) => !!access && !access.admin;
 
 /**
  * The sections this session shows, in wheel order. A held session gets only what is in
- * `grants.apps`; through the public door, the ones that need the home network are still
- * listed, marked `homeOnly`, so the person knows they are theirs at home.
+ * `grants.apps`, and each works wherever it is opened from.
  * @param {{ id: string }[]} sections lib/sections.js SECTIONS
- * @param {{ admin?: boolean, door?: boolean, grants?: object } | null} access
+ * @param {{ admin?: boolean, grants?: object } | null} access
  */
 export function visibleSections(sections, access) {
   if (!isHeld(access)) return sections;
   const granted = grantedSections(access.grants);
-  return sections
-    .filter((s) => !s.adminOnly && granted.includes(s.id))
-    .map((s) => (access.door && isHomeOnly(s.id) ? { ...s, homeOnly: true } : s));
+  return sections.filter((s) => !s.adminOnly && granted.includes(s.id));
 }
 
 /** Whether a section may be opened by this session, right now. */
 export function mayOpen(sections, access, id) {
-  const found = visibleSections(sections, access).find((s) => s.id === id);
-  return !!found && !found.homeOnly;
+  return visibleSections(sections, access).some((s) => s.id === id);
 }
 
 /**
@@ -155,21 +140,18 @@ export function storagePlaces(grants, personId = '') {
 
 /**
  * A folder's own rule ({ rule, add, change }), narrowed to what the person was given in the
- * place it is under. Read: nothing may be added or changed. Write through the public door:
- * new things may be added (upload, new folder); renaming, moving and removing stay at home.
- * Write at home: the folder's own rule. `held` says which narrowing applied, for the words.
+ * place it is under. Read: nothing may be added or changed. Write: the folder's own rule,
+ * deleting included, wherever it is opened from. `held` says which narrowing applied.
  */
-export function ruleInPlace(rule, places, topId, door) {
+export function ruleInPlace(rule, places, topId) {
   const place = (places || []).find((p) => p.id === topId);
   if (!place) return rule;
   if (place.mode === 'read') return { ...rule, add: false, change: false, held: 'read' };
-  if (door) return { ...rule, change: false, held: 'add' };
   return rule;
 }
 
 export const HELD_WORDS = {
   read: 'You can look here. Adding and changing are not part of your access.',
-  add: 'Away from home you can add here. Renaming, moving and removing are done at home.',
 };
 
 /** A line for a list of people: "Shared: add · own folder · Theater, Calendar · Money24". */

@@ -4401,8 +4401,9 @@ struct Who {
     shut: Option<String>,
     /// What binds them (grants.rs): None only for an admin at home.
     grants: Option<grants::Grants>,
-    /// This call came on a door session (door.rs): no admin powers, no Master, and "write"
-    /// in the grants is add only.
+    /// The person came in through the public door (an invite, door.json): their grants reach
+    /// Shared, their own space and their folder grants, nothing else. Where this call came
+    /// from does not matter: the web is the same Castle as the apps (owner, 2026-12-09).
     door: bool,
     /// What this call does with the vault paths it touches, as grants.rs maps the call.
     mode: grants::Mode,
@@ -5459,11 +5460,13 @@ fn who_of(st: &AppState, caller: &Caller, space: Option<space::Key>, asked: bool
         (Caller::Session(session), Some(key)) => st.fscrypt.hold(&person.id, key, || st.sessions.alive_id(session)).err(),
         _ => None,
     };
-    // A door session never has an admin's powers or Master, whoever it is (door.rs), and is
-    // bound by grants like anyone who is not an admin at home.
-    let admin = person.is_admin() && !door;
-    let master = master && !door;
-    let grants = (!admin).then(|| st.grants.of(&person.id, door || door_member(st, &person.id)));
+    // The same powers wherever the call comes from: an admin is an admin on castle.dogs.red
+    // too, and everyone else is bound by their grants (owner's decision, 2026-12-09). Which
+    // router a session opens is still decided by where it started (`checked_call`, door.rs).
+    let _ = door;
+    let admin = person.is_admin();
+    let door = door_member(st, &person.id);
+    let grants = (!admin).then(|| st.grants.of(&person.id, door));
     Some(Who { admin, sealed: person.sealed, first: person.first_password, space, spaces, master, shut, person: person.id, grants, door, mode: grants::Mode::Read })
 }
 
@@ -5546,7 +5549,7 @@ fn caller_of(st: &AppState, given: &str) -> Option<(Caller, Option<space::Key>)>
     if owner { Some((Caller::Owner, None)) } else { st.sessions.check(given).map(|(id, _, key)| (Caller::Session(id), key)) }
 }
 
-async fn checked_call(st: Shared, mut req: Request, next: Next) -> Response {
+async fn checked_call(st: Shared, req: Request, next: Next) -> Response {
     let given = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -5560,21 +5563,32 @@ async fn checked_call(st: Shared, mut req: Request, next: Next) -> Response {
         return ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()).into_response();
     };
     let asked = req.headers().get(master::HEADER).and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("on"));
-    let Some(mut who) = who_of(&st, &caller, space_key, asked) else {
+    let Some(who) = who_of(&st, &caller, space_key, asked) else {
         // The account behind the session is gone.
         return ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()).into_response();
     };
     // A session started at the public door opens the door's router alone (door.rs).
-    if who.door {
-        st.security.note_denied(&path);
-        return ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()).into_response();
+    if let Caller::Session(session) = &caller {
+        if st.sessions.get(session).is_some_and(|s| s.door) {
+            st.security.note_denied(&path);
+            return ApiError(StatusCode::UNAUTHORIZED, SIGNED_OUT.into()).into_response();
+        }
     }
+    let via = if matches!(caller, Caller::Owner) { "token" } else { "session" };
+    run_checked(st, caller, who, path, via, req, next).await
+}
+
+/// What both routers do once they know who is calling: one map says what each call needs
+/// (grants.rs; a call it does not know is an admin's), then the call runs and, unless it only
+/// reads, is recorded. `path` is the call's path under `/api/v1`; `via` names how the caller
+/// came in, for the access log.
+pub(crate) async fn run_checked(st: Shared, caller: Caller, mut who: Who, path: String, via: &'static str, mut req: Request, next: Next) -> Response {
     if let Some(note) = req.extensions().get::<access::Note>() {
         let device = st.sessions.get(caller.session()).map(|s| s.device).unwrap_or_default();
-        note.set(if matches!(caller, Caller::Owner) { "token" } else { "session" }, caller.session(), &device, &who.person, !who.admin);
+        note.set(via, caller.session(), &device, &who.person, !who.admin);
     }
-    // One map says what each call needs (grants.rs); a call it does not know is an admin's.
-    if let Err(refused) = needs_met(&mut who, grants::need_of(&path)) {
+    let need = if via == "door" { grants::door_need_of(&path).or_else(|| grants::need_of(&path)) } else { grants::need_of(&path) };
+    if let Err(refused) = needs_met(&mut who, need) {
         return refused.into_response();
     }
     let by = if who.person == people::OWNER { String::new() } else { format!(" by={}", who.person) };
@@ -5867,8 +5881,9 @@ impl Calls {
     }
 }
 
-/// The private router's calls (under /api/v1), before the sign-in check.
-fn calls(state: &Shared) -> Calls {
+/// The private router's calls (under /api/v1), before the sign-in check. The public door
+/// serves the very same calls (door.rs `router`).
+pub(crate) fn calls(state: &Shared) -> Calls {
     Calls::new()
         .route("/list", get(list))
         .route("/tree", get(tree))
@@ -7391,6 +7406,60 @@ break"))] {
         assert_eq!(after_narrow.status(), StatusCode::UNAUTHORIZED, "narrowing grants ends door sessions immediately");
         assert!(st.sessions.check(&home_sess.secret).is_some(), "home sessions survive");
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn the_door_serves_the_same_castle_owner_controls_included() {
+        use tower::ServiceExt;
+        let root = std::env::temp_dir().join(format!("castled-door-same-{}", random_hex(6)));
+        std::fs::create_dir_all(root.join(SHARED_DIR)).unwrap();
+        let (st, key) = test_box_with_door(&root, "https://castle.dogs.red", None);
+        st.people.add("Sam", "sam-password-1", people::MEMBER).unwrap();
+        let door = st.door.as_ref().unwrap();
+        door.remember("cloud-owner", Some("owner")).unwrap();
+        door.remember("cloud-sam", Some("sam")).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let enter = |cloud: &'static str, nonce: &'static str| {
+            let st = st.clone();
+            let key = key.clone();
+            async move {
+                let t = door::mint_test_ticket(&key, "home", cloud, nonce, now + 60, true);
+                let res = door::router(st)
+                    .oneshot(
+                        edge_req(&key, "POST", "/home/api/v1/enter")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(serde_json::json!({ "t": t }).to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), StatusCode::OK, "{cloud} enters");
+                let body: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 16).await.unwrap()).unwrap();
+                body["session"].as_str().unwrap().to_string()
+            }
+        };
+        let owner = enter("cloud-owner", "ownerticketnonce").await;
+        let sam = enter("cloud-sam", "samticketnonce01").await;
+        let people = |bearer: String| {
+            let st = st.clone();
+            let key = key.clone();
+            async move {
+                door::router(st)
+                    .oneshot(edge_req(&key, "GET", "/home/api/v1/people/sam/grants").header(header::AUTHORIZATION, format!("Bearer {bearer}")).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        assert_eq!(people(owner.clone()).await, StatusCode::OK, "the owner has owner controls on the web too");
+        assert_eq!(people(sam).await, StatusCode::FORBIDDEN, "a member still does not");
+        let me = door::router(st.clone())
+            .oneshot(edge_req(&key, "GET", "/home/api/v1/me").header(header::AUTHORIZATION, format!("Bearer {owner}")).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let me: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(me.into_body(), 1 << 16).await.unwrap()).unwrap();
+        assert_eq!(me["admin"], true);
         let _ = std::fs::remove_dir_all(root);
     }
 

@@ -4,7 +4,7 @@
 // tests hold the app to showing no more than they allow.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanGrants, sameGrants, presetOf, presetGrants, PRESETS, DEFAULT_GRANTS, isHeld, visibleSections, mayOpen, storagePlaces, ruleInPlace, withApp, grantedApps, grantedSections, grantsLine, isHomeOnly, appKey } from './grants.js';
+import { cleanGrants, sameGrants, presetOf, presetGrants, PRESETS, DEFAULT_GRANTS, isHeld, visibleSections, mayOpen, storagePlaces, ruleInPlace, withApp, grantedApps, grantedSections, grantsLine, appKey } from './grants.js';
 
 // The ids as lib/sections.js names them (that file pulls in icons, so the list is copied here).
 const SECTIONS = [
@@ -40,23 +40,20 @@ test('who is held: members, and every door session, the Owner included', () => {
   assert.equal(isHeld(null), false); // a box too old to say: as before
   assert.equal(isHeld({ admin: true, door: false }), false);
   assert.equal(isHeld({ admin: false, door: false }), true);
-  assert.equal(isHeld({ admin: true, door: true }), true);
+  assert.equal(isHeld({ admin: true, door: true }), false); // an admin is an admin on the web too
 });
 
-test('sections: only those granted, and away from home the home-only ones say so', () => {
+test('sections: only those granted, the same wherever they are opened from', () => {
   assert.deepEqual(ids(visibleSections(SECTIONS, { admin: true, door: false })), ids(SECTIONS));
   const member = { admin: false, door: false, grants: { apps: ['storage', 'theater', 'settings', 'security', 'invites', 'app:money24'] } };
   assert.deepEqual(ids(visibleSections(SECTIONS, member)), ['storage', 'theater', 'security', 'settings']);
-  assert.ok(visibleSections(SECTIONS, member).every((s) => !s.homeOnly));
-  const away = { admin: true, door: true, grants: { apps: ['storage', 'network', 'calendar', 'invites'] } };
-  const shown = visibleSections(SECTIONS, away);
-  assert.deepEqual(ids(shown), ['storage', 'network', 'calendar']);
-  assert.deepEqual(shown.filter((s) => s.homeOnly).map((s) => s.id), ['network']);
-  assert.equal(mayOpen(SECTIONS, away, 'storage'), true);
-  assert.equal(mayOpen(SECTIONS, away, 'network'), false);
-  assert.equal(mayOpen(SECTIONS, away, 'settings'), false);
+  assert.deepEqual(ids(visibleSections(SECTIONS, { admin: true, door: true })), ids(SECTIONS));
+  const invited = { admin: false, door: true, grants: { apps: ['storage', 'network', 'calendar', 'invites'] } };
+  assert.deepEqual(ids(visibleSections(SECTIONS, invited)), ['storage', 'network', 'calendar']);
+  assert.equal(mayOpen(SECTIONS, invited, 'storage'), true);
+  assert.equal(mayOpen(SECTIONS, invited, 'network'), true);
+  assert.equal(mayOpen(SECTIONS, invited, 'settings'), false);
   assert.deepEqual(ids(visibleSections(SECTIONS, { admin: false, door: true, grants: null })), []);
-  assert.equal(isHomeOnly('app:money24'), false);
 });
 
 test('Storage: the places granted, in order, each with its mode', () => {
@@ -74,10 +71,9 @@ test('Storage: the places granted, in order, each with its mode', () => {
 test('the folder rule is narrowed by the place it is in', () => {
   const rule = { rule: 'open', add: true, change: true };
   const places = storagePlaces({ storage: { shared: 'read', home: 'write' } }, 'ada');
-  assert.deepEqual(ruleInPlace(rule, places, 'Shared', false), { rule: 'open', add: false, change: false, held: 'read' });
-  assert.deepEqual(ruleInPlace(rule, places, 'People/ada', false), rule);
-  assert.deepEqual(ruleInPlace(rule, places, 'People/ada', true), { rule: 'open', add: true, change: false, held: 'add' });
-  assert.deepEqual(ruleInPlace(rule, places, 'Elsewhere', true), rule);
+  assert.deepEqual(ruleInPlace(rule, places, 'Shared'), { rule: 'open', add: false, change: false, held: 'read' });
+  assert.deepEqual(ruleInPlace(rule, places, 'People/ada'), rule); // write means write, deleting included
+  assert.deepEqual(ruleInPlace(rule, places, 'Elsewhere'), rule);
 });
 
 test('apps on the box: switched on and off, and named in a line', () => {

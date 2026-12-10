@@ -6,9 +6,9 @@
 //!   "apps": [ "storage", "calendar", "app:money24" ] }
 //! ```
 //!
-//! Who they bind: every person who is not an admin, on both routers, and every door session
-//! whoever it is (door.rs), the Owner's included. An admin signed in at home has no grants:
-//! they are the ones who give them.
+//! Who they bind: every person who is not an admin, on both routers. An admin has no grants
+//! wherever they connect from (the castle.dogs.red door included, owner's decision
+//! 2026-12-09: the web is the same Castle as the apps): they are the ones who give them.
 //!
 //! Enforcement is central and deny-by-default. `need_of` is the one map from every call to
 //! what it needs; a call it does not know is refused to everyone but an admin at home, and a
@@ -21,15 +21,13 @@
 //! opens for its person alone, administrative storage only with Master on, a shared space for
 //! its members), never instead of them: a folder grant cannot open what those rules keep shut.
 //!
-//! **What "write" allows.** At home (the private router), "write" is everything a person may
-//! do with files: add, rename, move, copy, trash, restore and delete. Through the public door
-//! "write" means **add only**: upload a new file and make a new folder. An upload never
-//! replaces a file (a name already taken gets a free one, main.rs `free_name`). Renaming,
-//! moving, trashing, deleting and making share links are never done through the door,
-//! whatever the grant says: those stay at-home powers.
+//! **What "write" allows.** Everything a person may do with files: add, rename, move, copy,
+//! trash, restore and delete, the same on every router. What differs for a person let in
+//! through the door (an invite) is *where* their grants reach: Shared, their own space and
+//! their folder grants, nothing else.
 //!
 //! Defaults, for a person with nothing kept here:
-//! - through the door (a door session, or a person the door let in): Shared write, home none,
+//! - a person the door let in (an invite): Shared write, home none,
 //!   no folders, apps `["storage"]`, which is what the door gave before grants existed;
 //! - at home (a member an admin added): what a member could do before grants existed: Shared
 //!   and their own space write, and the sections a member has (storage, calendar, wallet,
@@ -287,18 +285,13 @@ pub fn need_of(path: &str) -> Option<Need> {
 /// door's own router. The door's other paths (the page, /enter, /apps/...) check for
 /// themselves.
 const DOOR_CALLS: &[(&str, Need)] = &[
-    ("/me", Anyone),
     ("/signout", Anyone),
-    ("/list", Storage(Read)),
-    ("/stat", Storage(Read)),
-    ("/file", Storage(Read)),
-    ("/thumb", Storage(Read)),
-    ("/upload", Storage(Add)),
-    ("/mkdir", Storage(Add)),
     ("/apps/{app}/approval", Anyone),
 ];
 
-/// What a call on the public door needs. None: the door does not offer it.
+/// What one of the door's own calls needs (sign out, an app's device approval). Every other
+/// call on the door is the private router's own and needs what `need_of` says: the web is
+/// the same Castle as the apps (owner's decision, 2026-12-09).
 pub fn door_need_of(path: &str) -> Option<Need> {
     DOOR_CALLS.iter().find(|(pattern, _)| matches(pattern, path)).map(|(_, need)| *need)
 }
@@ -331,16 +324,14 @@ fn covers(folder: &str, id: &str) -> bool {
     id == folder || id.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Whether grants `g` let `person` do `mode` to vault item `id`. `door`: the call came
-/// through the public door, where "write" is add only and nothing outside Shared, their own
-/// space and their folder grants is reached.
+/// Whether grants `g` let `person` do `mode` to vault item `id`. `door`: the person came in
+/// through the public door (an invite), so nothing outside Shared, their own space and their
+/// folder grants is reached; "write" there means write, deleting included, wherever they
+/// connect from.
 ///
 /// At home, a shared space (`Spaces/<id>`) and administrative storage are left to the box's
 /// own rules (space membership, Master), which are themselves an admin's grant.
 pub fn allows(g: &Grants, person: &str, id: &str, mode: Mode, door: bool) -> bool {
-    if door && mode == Mode::Change {
-        return false;
-    }
     let id = id.trim_matches('/');
     let mut parts = id.split('/');
     let top = parts.next().unwrap_or("");
@@ -541,12 +532,16 @@ mod tests {
     }
 
     #[test]
-    fn write_through_the_door_is_add_only() {
+    fn write_means_write_for_a_person_let_in_through_the_door_too() {
         let full = g(Level::Write, Level::Write, &[("Shared/Trip", Level::Write)]);
         for id in ["Shared/x", "People/sam/x", "Shared/Trip/a.jpg"] {
             assert!(allows(&full, "sam", id, Mode::Add, true), "{id}");
-            assert!(!allows(&full, "sam", id, Mode::Change, true), "{id}");
+            assert!(allows(&full, "sam", id, Mode::Change, true), "{id}");
         }
+        // Read stays read, and nothing outside their grants is reached.
+        let read = g(Level::Read, Level::None, &[]);
+        assert!(!allows(&read, "sam", "Shared/x", Mode::Change, true));
+        assert!(!allows(&full, "sam", "People/alex/x", Mode::Change, true));
     }
 
     #[test]
@@ -600,9 +595,10 @@ mod tests {
         assert_eq!(need_of("/door/apps/decide"), Some(Admin));
         assert_eq!(need_of("/doorway"), None);
         assert_eq!(need_of("/nothing"), None);
-        assert_eq!(door_need_of("/upload"), Some(Storage(Add)));
+        // The door's own calls; every other call on the door is mapped by need_of.
+        assert_eq!(door_need_of("/signout"), Some(Anyone));
         assert_eq!(door_need_of("/apps/money24/approval"), Some(Anyone));
-        assert_eq!(door_need_of("/delete"), None);
+        assert_eq!(door_need_of("/upload"), None);
     }
 
     #[test]

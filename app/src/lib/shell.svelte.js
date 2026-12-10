@@ -115,14 +115,13 @@ class Shell {
   }
 
   /**
-   * An admin signed in at home sees every section. Nobody is an admin through the public
-   * door, the Owner included. On a box from before permissions: a member has Home, Storage,
-   * Transfers, Calendar, Wallet and Settings.
+   * An admin sees every section, at home and through castle.dogs.red alike. On a box from
+   * before permissions: a member has Home, Storage, Transfers, Calendar, Wallet and Settings.
    */
   get isAdmin() {
     if (store.isDemo || !store.boxUrl) return true;
     if (!this.peopleKnown) return false;
-    if (this.access) return !!this.access.admin && !this.access.door;
+    if (this.access) return !!this.access.admin;
     if (this.viaDoor) return false;
     return !this.me || this.me.role === 'admin'; // no me: a box from before accounts, all the owner's
   }
@@ -204,17 +203,17 @@ class Shell {
       return;
     }
     // What this session may open (the box decides; an older box has no such call), and who
-    // is on the box. Through the public door the list of people is not offered: only "me".
+    // is on the box.
     const [access, listed] = await Promise.all([
       typeof adapter.me === 'function' ? adapter.me().catch(() => undefined) : null,
-      adapter.door ? null : adapter.people().catch(() => null),
+      adapter.people().catch(() => null),
     ]);
     if (adapter !== store.adapter) return; // switched box while asking
     this.people = listed?.people || [];
     this.me = listed?.me || null;
     if (access && typeof access === 'object') {
       const person = access.person || (access.id ? { id: access.id, name: access.name, ...(access.handle ? { handle: access.handle } : {}) } : null);
-      this.access = { admin: !!access.admin, door: !!access.door || !!adapter.door, grants: cleanGrants(access.grants), apps: Array.isArray(access.apps) ? access.apps : [], castle: typeof access.castle === 'string' ? access.castle : '', person };
+      this.access = { admin: !!access.admin, door: !!access.door, grants: cleanGrants(access.grants), apps: Array.isArray(access.apps) ? access.apps : [], castle: typeof access.castle === 'string' ? access.castle : '', person };
       if (!this.me && person?.id) this.me = { id: person.id, name: person.name || '', role: access.admin ? 'admin' : 'member' };
     } else if (adapter.door) {
       // The door did not say (not answering just now): nothing is offered until it does.
@@ -260,7 +259,7 @@ class Shell {
       this.refused = this.section;
       return;
     }
-    const first = open.find((s) => !s.homeOnly) || open[0];
+    const first = open[0];
     if (first) this.setSection(first.id);
   }
 
@@ -269,11 +268,6 @@ class Shell {
     if (!found) return;
     if (found.app) {
       this.openApp(found.app);
-      return;
-    }
-    if (found.homeOnly) {
-      // Theirs, but it needs the castle's own network: the public door does not offer it.
-      store.toast(`${found.label} opens at home, on the castle's own network.`);
       return;
     }
     this.refused = null;

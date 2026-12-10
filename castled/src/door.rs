@@ -56,9 +56,8 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{any, get, post, put},
+    routing::{any, get, post},
 };
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use subtle::ConstantTimeEq;
@@ -578,9 +577,9 @@ fn door_of(st: &Shared) -> ApiResult<Arc<Door>> {
 }
 
 /// Every Owner call checks this itself too, on top of grants.rs mapping it to admins: none of
-/// them is ever a member's, and none is on the door's router.
+/// them is ever a member's. An admin may make them from castle.dogs.red too (2026-12-09).
 fn owner_only(who: &crate::Who) -> ApiResult<()> {
-    if who.admin && !who.door { Ok(()) } else { Err(ApiError(StatusCode::FORBIDDEN, crate::ADMINS_ONLY.into())) }
+    if who.admin { Ok(()) } else { Err(ApiError(StatusCode::FORBIDDEN, crate::ADMINS_ONLY.into())) }
 }
 
 fn cloud_error(msg: String) -> ApiError {
@@ -1256,10 +1255,24 @@ async fn guard(State(st): State<Shared>, mut req: Request, next: Next) -> Respon
     if !door.allow(&from, limit) {
         return refuse(StatusCode::TOO_MANY_REQUESTS, "too many calls: wait a minute");
     }
+    // Cloudflare takes at most 100 MB in one request: say so plainly before any of it is read.
+    let too_big = req.method() == Method::PUT
+        && req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).is_some_and(|n| n > MAX_DOOR_UPLOAD);
+    if too_big {
+        return refuse(StatusCode::PAYLOAD_TOO_LARGE, "uploads through castle.dogs.red are limited to 100 MB per request");
+    }
     let app = is_app_path(&door.config.name, &path);
     let file_prefix = format!("/{}/api/v1/file", door.config.name);
     let upload_prefix = format!("/{}/api/v1/upload", door.config.name);
-    let streamed = app || path.starts_with(&file_prefix) || path.starts_with(&upload_prefix);
+    let media_prefix = format!("/{}/api/v1/media/", door.config.name);
+    let download_prefix = format!("/{}/api/v1/download/", door.config.name);
+    // Uploads and imports (PUT) read their whole body before answering: no call timeout.
+    let streamed = app
+        || req.method() == Method::PUT
+        || path.starts_with(&file_prefix)
+        || path.starts_with(&upload_prefix)
+        || path.starts_with(&media_prefix)
+        || path.starts_with(&download_prefix);
     let mut res = if streamed {
         next.run(req).await
     } else {
@@ -1307,12 +1320,14 @@ fn door_secret(headers: &HeaderMap) -> Option<(String, bool)> {
 /// box token), and the person behind it, with no admin powers and bound by their grants.
 pub(crate) fn door_caller(st: &crate::AppState, headers: &HeaderMap) -> Option<(Caller, crate::Who, bool)> {
     let (secret, by_cookie) = door_secret(headers)?;
-    let (session, _, _) = st.sessions.check(&secret)?;
-    let caller = Caller::Session(session);
-    let who = crate::who_of(st, &caller, None, false)?;
-    if !who.door || who.admin || who.master || who.grants.is_none() {
+    let (session, _, key) = st.sessions.check(&secret)?;
+    // Only a session the door itself started: a home session never opens the door's router.
+    if !st.sessions.get(&session).is_some_and(|s| s.door) {
         return None;
     }
+    let caller = Caller::Session(session);
+    let asked = headers.get(crate::master::HEADER).and_then(|v| v.to_str().ok()).is_some_and(|v| v.eq_ignore_ascii_case("on"));
+    let who = crate::who_of(st, &caller, key, asked)?;
     Some((caller, who, by_cookie))
 }
 
@@ -1337,14 +1352,14 @@ fn app_origin(origin: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
 }
 
-/// The door's API calls (grants.rs `door_need_of`): a door session, by bearer or by cookie;
-/// a cookie must come with the page's own header (and matching Origin when sent) on anything
-/// that changes something; and the call must be one the person's grants open.
-async fn member(State(st): State<Shared>, mut req: Request, next: Next) -> Response {
+/// The door's API calls: a door session, by bearer or by cookie; a cookie must come with the
+/// page's own header (and matching Origin when sent) on anything that changes something. Then
+/// the very same check as at home (main.rs `run_checked`): the web is the same Castle as the
+/// apps, limited only by who the person is (admin, or their grants).
+async fn member(State(st): State<Shared>, req: Request, next: Next) -> Response {
     let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
     let path = req.uri().path().to_string();
-    let Some(need) = grants::door_need_of(&path) else { return refuse(StatusCode::NOT_FOUND, "not found") };
-    let Some((caller, mut who, by_cookie)) = door_caller(&st, req.headers()) else { return refuse(StatusCode::UNAUTHORIZED, crate::SIGNED_OUT) };
+    let Some((caller, who, by_cookie)) = door_caller(&st, req.headers()) else { return refuse(StatusCode::UNAUTHORIZED, crate::SIGNED_OUT) };
     if by_cookie && req.method() != Method::GET && req.method() != Method::HEAD {
         if req.headers().get(CSRF_HEADER).is_none() {
             return refuse(StatusCode::FORBIDDEN, "refused");
@@ -1355,58 +1370,9 @@ async fn member(State(st): State<Shared>, mut req: Request, next: Next) -> Respo
             }
         }
     }
-    if let Err(refused) = crate::needs_met(&mut who, Some(need)) {
-        return refused.into_response();
-    }
-    if let Some(note) = req.extensions().get::<crate::access::Note>() {
-        let device = st.sessions.get(caller.session()).map(|s| s.device).unwrap_or_default();
-        note.set("door", caller.session(), &device, &who.person, true);
-    }
-    req.extensions_mut().insert(caller);
-    req.extensions_mut().insert(who);
-    next.run(req).await
+    crate::run_checked(st, caller, who, path, "door", req, next).await
 }
 
-/// Door upload handler: enforces Cloudflare's 100 MB request cap with a clear 413 error before
-/// delegating to the vault upload pipeline.
-async fn door_upload(
-    State(st): State<Shared>,
-    Extension(caller): Extension<Caller>,
-    Extension(who): Extension<crate::Who>,
-    headers: HeaderMap,
-    Query(q): Query<crate::UploadQuery>,
-    body: Body,
-) -> ApiResult<Json<crate::Node>> {
-    const TOO_LARGE: &str = "uploads through the public door are limited to 100 MB per request";
-    if let Some(len) = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) {
-        if len > MAX_DOOR_UPLOAD {
-            return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, TOO_LARGE.into()));
-        }
-    }
-    if q.size.is_some_and(|s| s > MAX_DOOR_UPLOAD) {
-        return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, TOO_LARGE.into()));
-    }
-    let exceeded = Arc::new(AtomicBool::new(false));
-    let flag = exceeded.clone();
-    let mut seen = 0u64;
-    let limited = Body::from_stream(body.into_data_stream().map(move |chunk| match chunk {
-        Ok(bytes) => {
-            seen = seen.saturating_add(bytes.len() as u64);
-            if seen > MAX_DOOR_UPLOAD {
-                flag.store(true, Ordering::Relaxed);
-                Err(std::io::Error::other(TOO_LARGE))
-            } else {
-                Ok(bytes)
-            }
-        }
-        Err(e) => Err(std::io::Error::other(e)),
-    }));
-    match crate::upload(State(st), Extension(caller), Extension(who), Query(q), limited).await {
-        Ok(node) => Ok(node),
-        Err(_) if exceeded.load(Ordering::Relaxed) => Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, TOO_LARGE.into())),
-        Err(e) => Err(e),
-    }
-}
 
 #[derive(Deserialize)]
 struct EnterQuery {
@@ -1666,39 +1632,40 @@ async fn me(State(st): State<Shared>, headers: HeaderMap) -> Response {
     }
 }
 
-/// `GET /<castle>/api/v1/me`: as on the private router (main.rs `me_answer`), for a door session.
-async fn api_me(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<crate::Who>) -> Json<serde_json::Value> {
-    Json(crate::me_answer(&st, &who, caller.session()))
-}
 
 fn asset(kind: &'static str, body: &'static str) -> Response {
     ([(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, "no-cache")], body).into_response()
 }
 
-/// The door's API calls, each written down for the test that checks grants.rs maps them all.
+/// The door's own API calls, on top of every call of the private router (main.rs `calls`),
+/// each written down for the test that checks grants.rs maps them all.
 pub(crate) fn door_calls() -> crate::Calls {
-    crate::Calls::new()
-        .route("/me", get(api_me))
-        .route("/signout", post(api_sign_out))
-        .route("/list", get(crate::list))
-        .route("/stat", get(crate::stat))
-        .route("/file", get(crate::file))
-        .route("/thumb", get(crate::thumb_file))
-        .route("/mkdir", post(crate::mkdir))
-        .route("/upload", put(door_upload).layer(DefaultBodyLimit::disable()))
-        .route("/apps/{app}/approval", get(apps::approval))
+    crate::Calls::new().route("/signout", post(api_sign_out)).route("/apps/{app}/approval", get(apps::approval))
 }
 
 /// The door's own router: everything lives under `/<castle>/` (404 outside it).
 pub fn router(st: Shared) -> Router {
     let name = st.door.as_ref().map(|d| d.config.name.clone()).unwrap_or_default();
-    let calls = door_calls().router.route_layer(middleware::from_fn_with_state(st.clone(), member));
+    let calls = crate::calls(&st).merge(door_calls()).router.route_layer(middleware::from_fn_with_state(st.clone(), member));
     let cors = tower_http::cors::CorsLayer::new()
         .allow_origin(tower_http::cors::AllowOrigin::predicate(|origin, _| origin.to_str().is_ok_and(app_origin)))
         .allow_methods([Method::GET, Method::POST, Method::PUT])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE])
         .expose_headers([header::CONTENT_RANGE, header::ACCEPT_RANGES, header::CONTENT_LENGTH]);
-    let api = Router::new().route("/enter", post(enter_app)).merge(calls).layer(cors);
+    // Media and download links carry their own short-lived permission (theater.rs, main.rs),
+    // as on the private router.
+    let api = Router::new()
+        .route("/enter", post(enter_app))
+        .route("/download/{ticket}", get(crate::download_get))
+        .merge(
+            Router::new()
+                .route("/media/{ticket}", get(crate::media))
+                .route("/media/{ticket}/sub/{n}", get(crate::media_subtitle))
+                .route("/media/{ticket}/captions", get(crate::media_captions))
+                .route_layer(middleware::from_fn_with_state(st.clone(), crate::media_guard)),
+        )
+        .merge(calls)
+        .layer(cors);
     let access = middleware::from_fn_with_state(st.access.clone(), crate::access::watch);
     let mut r = Router::new();
     if !name.is_empty() {
