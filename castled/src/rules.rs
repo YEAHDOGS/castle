@@ -176,10 +176,32 @@ impl Rules {
             }
             marks.retain(|m| *m != folder);
         }
-        let text = serde_json::to_vec_pretty(&MarksShape { system: marks.clone() }).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let tmp = file.with_extension("json.tmp");
-        std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, file)).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("the folder marks could not be kept: {e}")))?;
-        Ok(())
+        save_marks(file, &marks)
+    }
+
+    /// After a move of the storage root from `from` to `to`: every mark inside `from` is made
+    /// at the same place inside `to` too. The old marks stay (a mark only ever makes a folder
+    /// stricter, and the old copy is kept). Answers how many were carried.
+    pub fn carry_marks(&self, from: &Path, to: &Path) -> ApiResult<usize> {
+        let Some(file) = self.marks_file.as_ref() else { return Ok(0) };
+        let (from, to) = (crate::plain_path(from), crate::plain_path(to));
+        let mut marks = self.marks.lock().unwrap_or_else(|e| e.into_inner());
+        let carried: Vec<PathBuf> = marks.iter().filter_map(|m| m.strip_prefix(&from).ok().map(|rest| to.join(rest))).filter(|m| !marks.contains(m)).collect();
+        if carried.is_empty() {
+            return Ok(0);
+        }
+        marks.extend(carried.iter().cloned());
+        save_marks(file, &marks)?;
+        Ok(carried.len())
+    }
+
+    /// A folder at or inside `path` that the box's own folder types give a type other than
+    /// open. Castle cannot carry such a type anywhere (the file is the administrator's), so
+    /// what it covers is not moved by Castle.
+    pub fn typed_by_the_box_within(&self, path: &Path) -> Option<PathBuf> {
+        let path = crate::plain_path(path);
+        let loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        loaded.table.folders.iter().find(|(folder, kind)| *kind != Kind::Open && is_within(folder, &path)).map(|(folder, _)| folder.clone())
     }
 
     /// The type of the folder at `path`: what may be done inside it.
@@ -245,6 +267,12 @@ impl Rules {
             .map(|(_, kind)| *kind)
             .min()
     }
+}
+
+fn save_marks(file: &Path, marks: &[PathBuf]) -> ApiResult<()> {
+    let text = serde_json::to_vec_pretty(&MarksShape { system: marks.to_vec() }).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let tmp = file.with_extension("json.tmp");
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, file)).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("the folder marks could not be kept: {e}")))
 }
 
 fn refused(msg: &str) -> ApiError {
@@ -388,6 +416,22 @@ mod tests {
         assert!(rules.may_change(&drive.join("Music/old")).is_err());
         assert!(rules.may_change(&drive.join("Holder")).is_err(), "it holds a sealed folder");
         assert!(rules.may_change(&drive).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn marks_follow_a_moved_root_and_the_boxs_own_types_are_found_inside_a_folder() {
+        let dir = scratch();
+        let file = write(&dir, &serde_json::json!({ "default": "open", "folders": [{ "path": dir.join("archive/photos"), "type": "sealed" }] }));
+        let rules = Rules::open(Some(file), &dir.join("vault")).with_marks(dir.join("folder-marks.json"));
+        rules.mark_system(&dir.join("archive/open-part"), true).unwrap();
+        assert_eq!(rules.carry_marks(&dir.join("archive"), &dir.join("elsewhere")).unwrap(), 1);
+        assert_eq!(rules.kind_of(&dir.join("elsewhere/open-part/deep")), Kind::System);
+        assert_eq!(rules.kind_of(&dir.join("archive/open-part")), Kind::System, "the old mark stays");
+        assert_eq!(rules.carry_marks(&dir.join("archive"), &dir.join("elsewhere")).unwrap(), 0, "once");
+        assert_eq!(rules.kind_of(&dir.join("inbox")), Kind::Open);
+        assert_eq!(rules.typed_by_the_box_within(&dir.join("archive")), Some(dir.join("archive/photos")));
+        assert_eq!(rules.typed_by_the_box_within(&dir.join("inbox")), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

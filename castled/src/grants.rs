@@ -193,6 +193,7 @@ const CALLS: &[(&str, Need)] = &[
     // Their own account and session.
     ("/hello", Anyone),
     ("/me", Anyone),
+    ("/me/folders", Anyone),
     ("/session", Anyone),
     ("/session/end", Anyone),
     ("/people", Anyone),

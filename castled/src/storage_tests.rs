@@ -304,6 +304,15 @@ async fn the_owner_alone_sets_and_moves_the_root_and_bad_places_are_refused() {
     assert_eq!(st.grants.kept("sam").unwrap().storage.folders[0].path, "shared/Photos");
     assert!(st.global.entries(50, None).iter().any(|e| e.action == "storage.root-set"));
     std::fs::write(first.join("user/owner/Documents/plan.txt"), b"plan").unwrap();
+    // Stars: the Owner's on My Drive's item, and on the same folder through This computer.
+    st.stars.toggle("owner", stars::Place::Vault, "user/owner/Documents/plan.txt").unwrap();
+    st.stars.toggle("owner", stars::Place::Host, &host::text_of(&first.join("user/owner/Documents"))).unwrap();
+    // A folder that already holds other things is not made the root.
+    let crowded = dir.join("crowded");
+    std::fs::create_dir_all(crowded.join("Films")).unwrap();
+    let answer = call(&st, "POST", "/storage/root", OWNER_TOKEN, Some(json!({ "path": text(&crowded), "move": true }))).await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text);
+    assert!(answer.text.contains("Films"), "{}", answer.text);
     // A second root without moving the files is refused: they are in the first.
     let second = dir.join("second");
     let answer = call(&st, "POST", "/storage/root", OWNER_TOKEN, Some(json!({ "path": text(&second) }))).await;
@@ -328,10 +337,41 @@ async fn the_owner_alone_sets_and_moves_the_root_and_bad_places_are_refused() {
     assert!(st.files.old().iter().any(|p| p.canonicalize().ok() == Some(first.clone())));
     assert!(!st.files.is_moving());
     assert!(st.global.entries(50, None).iter().any(|e| e.action == "storage.root-moved"));
+    // Every star is where its item is now: My Drive's ids are the root's own, and the star
+    // through This computer followed the folder to the new place.
+    let mine = st.stars.mine("owner");
+    assert!(mine.vault.contains("user/owner/Documents/plan.txt"));
+    assert!(mine.host.contains(&host::text_of(&second.join("user/owner/Documents"))), "{:?}", mine.host);
+    let tree = call(&st, "GET", "/tree", OWNER_TOKEN, None).await;
+    let plan = tree.body.as_array().unwrap().iter().find(|n| n["id"] == "user/owner/Documents/plan.txt").cloned().unwrap();
+    assert_eq!(plan["starred"], true);
     let view = call(&st, "GET", "/storage/root", OWNER_TOKEN, None).await;
     assert_eq!(view.body["old"].as_array().unwrap().len(), 1);
     let forgot = call(&st, "POST", "/storage/root/forget", OWNER_TOKEN, Some(json!({ "path": view.body["old"][0] }))).await;
     assert_eq!(forgot.status, StatusCode::OK, "{}", forgot.text);
     assert!(st.files.old().is_empty() && first.join("user/owner/Documents/plan.txt").exists(), "forgetting touches nothing on the disk");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_hides_the_folders_they_do_not_use_and_search_still_finds_them() {
+    let (dir, st, root, sam, alex) = box_with_root().await;
+    assert_eq!(upload(&st, &sam, "user/sam/Games", "save.dat", b"level 9").await, StatusCode::OK);
+    let hid = call(&st, "POST", "/me/folders", &sam, Some(json!({ "name": "Games", "hidden": true }))).await;
+    assert_eq!(hid.status, StatusCode::OK, "{}", hid.text);
+    assert_eq!(hid.body["hidden"], json!(["Games"]));
+    assert_eq!(call(&st, "POST", "/me/folders", &sam, Some(json!({ "name": "Shared", "hidden": true }))).await.status, StatusCode::BAD_REQUEST);
+    let top = ids(&call(&st, "GET", "/list?path=", &sam, None).await.body);
+    assert!(!top.contains(&"user/sam/Games".to_string()) && top.contains(&"user/sam/Music".to_string()), "{top:?}");
+    // Still there, still opens, and a search finds what is in it.
+    assert!(root.join("user/sam/Games/save.dat").is_file());
+    assert_eq!(call(&st, "GET", "/list?path=user%2Fsam%2FGames", &sam, None).await.status, StatusCode::OK);
+    assert!(ids(&call(&st, "GET", "/tree", &sam, None).await.body).contains(&"user/sam/Games/save.dat".to_string()));
+    // Sam's alone: Alex still sees all eight.
+    assert_eq!(ids(&call(&st, "GET", "/list?path=", &alex, None).await.body).len(), 9);
+    assert_eq!(call(&st, "GET", "/me", &sam, None).await.body["files"]["hidden"], json!(["Games"]));
+    let shown = call(&st, "POST", "/me/folders", &sam, Some(json!({ "name": "Games", "hidden": false }))).await;
+    assert_eq!(shown.body["hidden"], json!([]));
+    assert!(ids(&call(&st, "GET", "/list?path=", &sam, None).await.body).contains(&"user/sam/Games".to_string()));
     let _ = std::fs::remove_dir_all(dir);
 }

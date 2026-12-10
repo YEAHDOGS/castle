@@ -1,6 +1,7 @@
 <!-- ContextMenu: right-click actions. Pops at the cursor, expo-out. -->
 <script>
-  import { FolderOpen, PenLine, Star, StarOff, Download, FileArchive, Trash2, RotateCcw, XOctagon, Link2, FolderInput, Copy, CheckCheck, Clapperboard, ShieldCheck, ShieldOff } from '@lucide/svelte';
+  import { FolderOpen, PenLine, Star, StarOff, Download, FileArchive, Trash2, RotateCcw, XOctagon, Link2, FolderInput, Copy, CheckCheck, Clapperboard, ShieldCheck, ShieldOff, EyeOff } from '@lucide/svelte';
+  import { canHide } from '../lib/storage-root.js';
   import { scale, fade } from 'svelte/transition';
   import { store } from '../lib/store.svelte.js';
   import { shell } from '../lib/shell.svelte.js';
@@ -87,6 +88,10 @@
       rows.push(node.rule === 'system'
         ? { label: 'Unmark system folder', icon: ShieldOff, fn: () => store.markSystem(node, false) }
         : { label: 'Mark as system folder', icon: ShieldCheck, fn: () => store.markSystem(node, true) });
+    }
+    // One of the eight at My Drive's top: a person hides the ones they do not use.
+    if (canHide(node) && store.files && typeof store.adapter.hideFolder === 'function') {
+      rows.push({ label: 'Hide from My Drive', icon: EyeOff, fn: () => store.setFolderHidden(node.name, true) });
     }
     if (!canChange) return rows;
     // A file on the computer goes to the system's bin; one in My Drive to Castle's Trash.

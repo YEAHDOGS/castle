@@ -53,6 +53,9 @@
     return node.rule === 'system' && node.kind === 'folder' ? 'text-system' : node.kind === 'folder' ? 'text-chiral' : 'text-text-dim';
   }
 
+  // My Drive's top: the folders of the eight this person hid, each a tap from coming back.
+  const hiddenHere = $derived(store.view === 'drive' && store.path.length === 1 && !store.query && typeof store.adapter.hideFolder === 'function' ? store.files?.hidden || [] : []);
+
   function iconFor(node) {
     const tile = tileOf(node);
     if (tile === 'shared') return Users;
@@ -379,6 +382,19 @@
                 {node.kind === 'folder' ? '—' : fmtSize(node.size)}
               </span>
             </div>
+          {/each}
+        </div>
+      {/if}
+      {#if hiddenHere.length}
+        <div class="mt-4 flex flex-wrap items-center gap-2" role="presentation" onclick={(e) => e.stopPropagation()}>
+          <span class="micro text-text-faint">HIDDEN</span>
+          {#each hiddenHere as name (name)}
+            <button
+              type="button"
+              class="expo t-hover micro border border-hairline px-2 py-1 text-text-dim transition-colors hover:border-white/30 hover:text-white"
+              title={`Show ${name} in My Drive again`}
+              onclick={() => store.setFolderHidden(name, false)}
+            >{name.toUpperCase()} · SHOW</button>
           {/each}
         </div>
       {/if}

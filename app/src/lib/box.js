@@ -1325,6 +1325,14 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.post('/storage/root', { path, move })).json();
   }
 
+  /**
+   * Hides one of the eight folders from this person's My Drive top, or shows it again (each
+   * person's own; nothing on the disk changes). Answers { hidden: [name] }.
+   */
+  async hideFolder(name, hidden) {
+    return (await this.post('/me/folders', { name, hidden })).json();
+  }
+
   /** Stops listing an old copy a move left behind. Nothing on the disk is touched. */
   async storageRootForget(path) {
     return (await this.post('/storage/root/forget', { path })).json();

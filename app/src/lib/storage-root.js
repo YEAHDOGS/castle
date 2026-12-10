@@ -18,15 +18,27 @@ export const TILE_WORDS = { folder: 'FOLDER', backups: 'BACKUPS', shared: 'SHARE
 
 /**
  * `files` as the box sent it (or did not), made safe: ids are plain text or null, and
- * without a shared folder there is no storage root to speak of.
- * @returns {{ home: string|null, shared: string, private: string|null } | null}
+ * without a shared folder there is no storage root to speak of. `hidden` is the folders of
+ * the eight this person hid from My Drive's top, in the usual order.
+ * @returns {{ home: string|null, shared: string, private: string|null, hidden: string[] } | null}
  */
 export function cleanFiles(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const id = (v) => (typeof v === 'string' && v.length > 0 && v.length <= 512 ? v : null);
   const shared = id(raw.shared);
   if (!shared) return null;
-  return { home: id(raw.home), shared, private: id(raw.private) };
+  return { home: id(raw.home), shared, private: id(raw.private), hidden: cleanHidden(raw.hidden) };
+}
+
+/** The hidden folders as the box sent them: only names of the eight, each once, in order. */
+export function cleanHidden(raw) {
+  return Array.isArray(raw) ? FOLDERS.filter((f) => raw.includes(f)) : [];
+}
+
+/** Whether a tile may be hidden from My Drive's top: one of the eight, never Shared. */
+export function canHide(node) {
+  const tile = tileOf(node);
+  return (tile === 'folder' || tile === 'backups') && FOLDERS.includes(node.name);
 }
 
 /** The kind of tile a node is at My Drive's top ('folder', 'backups', 'shared'), or null. */

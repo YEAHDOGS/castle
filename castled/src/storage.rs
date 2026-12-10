@@ -67,6 +67,10 @@ struct Kept {
     /// Roots a move copied from: kept until the Owner removes them.
     #[serde(default)]
     old: Vec<PathBuf>,
+    /// Person id -> the folders of the eight they hid from My Drive's top. Each stays on the
+    /// disk, as it is: hiding is only what the top shows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    hidden: BTreeMap<String, Vec<String>>,
 }
 
 /// The storage root and each person's folder in it.
@@ -182,6 +186,38 @@ impl Files {
         Ok(gone)
     }
 
+    /// The folders of the eight `person` hid from My Drive's top, in the usual order.
+    pub fn hidden_of(&self, person: &str) -> Vec<&'static str> {
+        let kept = self.read();
+        let hid = kept.hidden.get(person);
+        FOLDERS.into_iter().filter(|f| hid.is_some_and(|h| h.iter().any(|n| n == f))).collect()
+    }
+
+    /// Which of the eight folders `person` sees at My Drive's top.
+    pub fn visible_folders(&self, person: &str) -> Vec<&'static str> {
+        let hidden = self.hidden_of(person);
+        FOLDERS.into_iter().filter(|f| !hidden.contains(f)).collect()
+    }
+
+    /// Hides one of the eight from `person`'s My Drive top, or shows it again. Nothing on the
+    /// disk changes. Answers what is hidden now.
+    pub fn set_hidden(&self, person: &str, name: &str, hide: bool) -> Result<Vec<&'static str>, String> {
+        let Some(folder) = FOLDERS.into_iter().find(|f| *f == name) else { return Err("that is not one of the folders My Drive keeps".into()) };
+        {
+            let mut kept = self.write();
+            let list = kept.hidden.entry(person.to_string()).or_default();
+            list.retain(|n| n != folder);
+            if hide {
+                list.push(folder.to_string());
+            }
+            if list.is_empty() {
+                kept.hidden.remove(person);
+            }
+            self.save(&kept)?;
+        }
+        Ok(self.hidden_of(person))
+    }
+
     /// Marks a move as running; false when one already is.
     pub fn begin_move(&self) -> bool {
         let mut moving = self.moving.lock().unwrap_or_else(|e| e.into_inner());
@@ -209,11 +245,6 @@ pub fn folder_name(name: &str) -> String {
     }
 }
 
-/// Which of the eight folders `person` sees at My Drive's top. All of them, for now: hiding
-/// one per person is the place to add that.
-pub fn visible_folders(_person: &str) -> Vec<&'static str> {
-    FOLDERS.to_vec()
-}
 
 /// Whether `id` is the top of the storage root's tree or one of the folders Castle keeps
 /// there (`user`, `user/<name>`, `user/<name>/Documents`, `shared`, `shared/Music`): they
@@ -276,7 +307,12 @@ pub fn move_path_with(from: &Path, to: &Path, rename: impl Fn(&Path, &Path) -> i
     match rename(from, to) {
         Ok(()) => Ok(()),
         Err(e) if crate::is_other_drive(&e) => {
-            if let Err(e) = copy_tree(from, to) {
+            // A copy leaves links out: what holds one is not moved, or the link would be lost.
+            if contents(from)?.links > 0 {
+                return Err(io::Error::other("it holds links, which cannot be carried to another drive"));
+            }
+            let copied = copy_tree(from, to).and_then(|()| same_tree(from, to));
+            if let Err(e) = copied {
                 let _ = remove_any(to);
                 return Err(e);
             }
@@ -284,6 +320,82 @@ pub fn move_path_with(from: &Path, to: &Path, rename: impl Fn(&Path, &Path) -> i
         }
         Err(e) => Err(e),
     }
+}
+
+/// Fails unless `to` holds every folder and file `from` does, each file the same size: a
+/// copy is read back before its original goes.
+fn same_tree(from: &Path, to: &Path) -> io::Result<()> {
+    let (a, b) = (std::fs::symlink_metadata(from)?, std::fs::symlink_metadata(to)?);
+    let same = if a.is_dir() { b.is_dir() && inventory(from)? == inventory(to)? } else { b.is_file() && a.len() == b.len() };
+    if same { Ok(()) } else { Err(io::Error::other("the copy did not read back the same, so the original was kept")) }
+}
+
+/// What is under a path: files, the bytes in them, and links (never followed).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Contents {
+    pub files: u64,
+    pub bytes: u64,
+    pub links: u64,
+}
+
+/// Counts what is under `path`. Anything that cannot be read is an error, never taken for
+/// empty.
+pub fn contents(path: &Path) -> io::Result<Contents> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(Contents { links: 1, ..Contents::default() });
+    }
+    if !meta.is_dir() {
+        return Ok(Contents { files: 1, bytes: meta.len(), links: 0 });
+    }
+    let mut sum = Contents::default();
+    for entry in std::fs::read_dir(path)? {
+        let c = contents(&entry?.path())?;
+        sum.files += c.files;
+        sum.bytes += c.bytes;
+        sum.links += c.links;
+    }
+    Ok(sum)
+}
+
+/// Whether nothing under `path` holds data: no file with a byte in it and no link, and all
+/// of it could be read.
+pub fn is_empty_tree(path: &Path) -> bool {
+    contents(path).is_ok_and(|c| c.bytes == 0 && c.links == 0)
+}
+
+/// Removes `path` only when nothing in it holds data (`is_empty_tree`): its empty files and
+/// folders, from the bottom up, each folder only once it is empty. Anything that held data
+/// by then makes it stop with an error, having removed nothing that held any.
+pub fn remove_if_empty(path: &Path) -> io::Result<()> {
+    if !is_empty_tree(path) {
+        return Err(io::Error::other("it is not empty, so it was kept"));
+    }
+    fn down(path: &Path) -> io::Result<()> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::other("it holds a link, so it was kept"));
+        }
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                down(&entry?.path())?;
+            }
+            // Fails, rather than removing anything, if something was put in it meanwhile.
+            return std::fs::remove_dir(path);
+        }
+        if meta.len() > 0 {
+            return Err(io::Error::other("something was written in it meanwhile, so it was kept"));
+        }
+        std::fs::remove_file(path)
+    }
+    down(path)
+}
+
+/// The id of `path` under `base` (the vault, or the storage root): its parts joined by `/`.
+pub fn id_in(base: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(base).ok()?;
+    let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 /// Copies a file or a folder and everything in it. Links are not followed and not copied.
@@ -344,6 +456,15 @@ pub fn inventory(dir: &Path) -> io::Result<BTreeMap<String, Option<u64>>> {
     let mut out = BTreeMap::new();
     walk(dir, dir, &mut out)?;
     Ok(out)
+}
+
+/// The first thing in `dir` that is not Castle's own layout (`user`, `shared`, the trash) or
+/// a hidden name, by its name: a folder that holds other things is not made a root. None for
+/// an empty folder, or one not there yet.
+pub fn stranger_in(dir: &Path) -> Option<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names.into_iter().find(|n| !n.starts_with('.') && n != USER_DIR && n != SHARED_DIR)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -440,113 +561,166 @@ fn unescape(field: &str) -> String {
 // The one-time move of the old vault's files (castled storage migrate-old)
 // ---------------------------------------------------------------------------------------
 
-/// What `migrate-old` does with one item at the vault's top (or in a person's folder).
+/// What `migrate-old` does with one item of the old vault.
 #[derive(Debug, PartialEq)]
 pub enum Step {
-    /// Nothing in it but empty folders and empty files: removed.
+    /// Nothing in it holds data (no file with a byte in it, no link): removed, and only
+    /// while that is still so (`remove_if_empty`).
     Remove(PathBuf),
-    /// Has data: moved, under a dated folder, into a person's own folder.
+    /// Has data: moved (across drives a copy, read back, then the original goes).
     Move { from: PathBuf, to: PathBuf, files: u64, bytes: u64 },
+    /// A folder whose items were moved into `into` one by one: removed once nothing with
+    /// data is left in it; a star on it follows it to `into`.
+    Tidy { from: PathBuf, into: PathBuf },
     /// Left where it is, and why.
     Keep(PathBuf, String),
 }
 
-/// The Owner, for the migration: their folder's name under `user/`.
-pub struct Owner<'a> {
-    pub folder: &'a str,
+/// Where the old vault's things go: the vault, the storage root, the Owner's folder name
+/// under `user/`, the dated folder for what has no place of its own, and the box's folder
+/// types (a folder with a type of its own, or holding one, stays where it is).
+pub struct Migration<'a> {
+    pub vault: &'a Path,
+    pub root: &'a Path,
+    pub owner: &'a str,
+    pub dated: &'a str,
+    pub rules: &'a crate::rules::Rules,
 }
 
-/// Files and bytes under `path` (links not followed).
-fn measure(path: &Path) -> (u64, u64) {
-    let Ok(meta) = std::fs::symlink_metadata(path) else { return (0, 0) };
-    if meta.file_type().is_symlink() {
-        return (0, 0);
+impl Migration<'_> {
+    fn owner_home(&self) -> PathBuf {
+        self.root.join(USER_DIR).join(self.owner)
     }
-    if !meta.is_dir() {
-        return (1, meta.len());
-    }
-    let (mut files, mut bytes) = (0, 0);
-    for entry in std::fs::read_dir(path).into_iter().flatten().flatten() {
-        let (f, b) = measure(&entry.path());
-        files += f;
-        bytes += b;
-    }
-    (files, bytes)
-}
 
-/// The plan for the old vault's top. Hidden names (`.castle` above all) and links are never
-/// looked at. `People/<id>`: a person whose Private space is encrypted keeps all of it there;
-/// anyone else's plain files go into *their own* `user/<name>/<dated>` (never someone else's),
-/// and an encrypted file found there stays. Everything else with data goes into the Owner's
-/// `user/<owner>/<dated>/`, except a shared space the Owner is not a member of, which stays.
-pub fn migration_plan(vault: &Path, root: &Path, dated: &str, owner: &Owner, people: &[(String, String, bool)], spaces_of_owner: &[String]) -> Vec<Step> {
-    let mut steps = Vec::new();
-    let into = |folder: &str| root.join(USER_DIR).join(folder).join(dated);
-    let place = |from: PathBuf, to: PathBuf, steps: &mut Vec<Step>| {
-        let (files, bytes) = measure(&from);
-        if bytes == 0 {
+    /// Where what has no place of its own goes: a dated folder in the Owner's Documents (the
+    /// top of their folder shows only the eight).
+    fn dated_dir(&self) -> PathBuf {
+        self.owner_home().join("Documents").join(self.dated)
+    }
+
+    /// One item: kept when its type, links or encrypted files hold it, removed when nothing
+    /// in it holds data, otherwise moved to `to`.
+    fn one(&self, from: PathBuf, to: PathBuf, steps: &mut Vec<Step>) {
+        if self.rules.may_change(&from).is_err() {
+            steps.push(Step::Keep(from, "its folder type keeps it where it is".into()));
+            return;
+        }
+        let found = match contents(&from) {
+            Ok(found) => found,
+            Err(e) => {
+                steps.push(Step::Keep(from, format!("it could not be read all through ({e}), so it is not touched")));
+                return;
+            }
+        };
+        if found.links > 0 {
+            steps.push(Step::Keep(from, "it holds links, which a move to another drive cannot carry".into()));
+        } else if found.bytes == 0 {
             steps.push(Step::Remove(from));
+        } else if holds_sealed(&from) {
+            steps.push(Step::Keep(from, "it holds encrypted files, which only open where they are".into()));
         } else {
-            steps.push(Step::Move { from, to, files, bytes });
+            steps.push(Step::Move { from, to, files: found.files, bytes: found.bytes });
         }
-    };
-    let mut entries: Vec<_> = std::fs::read_dir(vault).into_iter().flatten().flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        if name.starts_with('.') || name == "lost+found" || std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-            continue;
-        }
-        if name == crate::PEOPLE_DIR && path.is_dir() {
-            let mut homes: Vec<_> = std::fs::read_dir(&path).into_iter().flatten().flatten().collect();
-            homes.sort_by_key(|e| e.file_name());
-            for home in homes {
-                let id = home.file_name().to_string_lossy().into_owned();
-                let person = people.iter().find(|(pid, _, _)| *pid == id);
-                let Some((_, folder, sealed)) = person else {
-                    steps.push(Step::Keep(home.path(), "no one on the box has this folder".into()));
-                    continue;
-                };
-                if *sealed {
-                    steps.push(Step::Keep(home.path(), "an encrypted Private space: it stays on the vault".into()));
-                    continue;
-                }
-                let mut items: Vec<_> = std::fs::read_dir(home.path()).into_iter().flatten().flatten().collect();
-                items.sort_by_key(|e| e.file_name());
-                for item in items {
-                    let item_name = item.file_name().to_string_lossy().into_owned();
-                    if item_name.starts_with('.') || std::fs::symlink_metadata(item.path()).is_ok_and(|m| m.file_type().is_symlink()) {
-                        continue;
-                    }
-                    if holds_sealed(&item.path()) {
-                        steps.push(Step::Keep(item.path(), "holds encrypted files: it stays in the Private space".into()));
-                        continue;
-                    }
-                    place(item.path(), into(folder).join(&item_name), &mut steps);
-                }
-            }
-            continue;
-        }
-        if name == crate::SPACES_DIR && path.is_dir() {
-            let mut spaces: Vec<_> = std::fs::read_dir(&path).into_iter().flatten().flatten().collect();
-            spaces.sort_by_key(|e| e.file_name());
-            for space in spaces {
-                let id = space.file_name().to_string_lossy().into_owned();
-                if id.starts_with('.') {
-                    continue;
-                }
-                if measure(&space.path()).1 > 0 && !spaces_of_owner.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
-                    steps.push(Step::Keep(space.path(), "a shared space the Owner is not in: it stays for its members".into()));
-                    continue;
-                }
-                place(space.path(), into(owner.folder).join(crate::SPACES_DIR).join(&id), &mut steps);
-            }
-            continue;
-        }
-        place(path, into(owner.folder).join(&name), &mut steps);
     }
-    steps
+
+    /// The folder `from` into the folder `into`: where `into` is there, item by item (a
+    /// folder there already is merged the same way, a file whose name is taken gets a free
+    /// name), and then `from` is tidied away; otherwise the whole folder at once.
+    fn merge(&self, from: PathBuf, into: PathBuf, steps: &mut Vec<Step>) {
+        match std::fs::symlink_metadata(&into) {
+            Err(_) => return self.one(from, into, steps),
+            Ok(meta) if !meta.is_dir() => {
+                let free = free_name(into.parent().unwrap_or(self.root), &name_text(&into));
+                return self.one(from, into.with_file_name(free), steps);
+            }
+            Ok(_) => {}
+        }
+        if self.rules.may_change(&from).is_err() {
+            steps.push(Step::Keep(from, "its folder type keeps it where it is".into()));
+            return;
+        }
+        let mut items: Vec<_> = match std::fs::read_dir(&from) {
+            Ok(list) => list.flatten().collect(),
+            Err(e) => {
+                steps.push(Step::Keep(from, format!("it could not be read ({e}), so it is not touched")));
+                return;
+            }
+        };
+        items.sort_by_key(|e| e.file_name());
+        for item in items {
+            let name = item.file_name().to_string_lossy().into_owned();
+            let target = into.join(&name);
+            let both_folders = item.file_type().is_ok_and(|t| t.is_dir()) && target.is_dir() && !target.is_symlink();
+            if both_folders {
+                self.merge(item.path(), target, steps);
+            } else if std::fs::symlink_metadata(&target).is_ok() {
+                self.one(item.path(), into.join(free_name(&into, &name)), steps);
+            } else {
+                self.one(item.path(), target, steps);
+            }
+        }
+        steps.push(Step::Tidy { from, into });
+    }
+
+    /// The plan for the old vault's top. Hidden names (`.castle` above all) are never looked
+    /// at. `People/`: everyone's Private space stays in the vault, untouched. `Shared/`: into
+    /// the storage root's `shared/`, so what was everyone's stays everyone's (folder grants
+    /// on it were renamed to `shared/` already, grants.rs `moved_to_shared`). `Spaces/<id>`:
+    /// a shared space with data goes into the Owner's dated folder. A folder named like one
+    /// of the eight (`Backups`) goes into the Owner's own of that name; anything else
+    /// (a notes file, `Converted`) into the dated folder. Whatever holds no data is removed.
+    pub fn plan(&self) -> Vec<Step> {
+        let mut steps = Vec::new();
+        let mut entries: Vec<_> = std::fs::read_dir(self.vault).into_iter().flatten().flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            if name.starts_with('.') || name == "lost+found" {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|t| t.is_symlink()) {
+                steps.push(Step::Keep(path, "a link: left as it is".into()));
+                continue;
+            }
+            let is_dir = path.is_dir();
+            if name == crate::PEOPLE_DIR && is_dir {
+                steps.push(Step::Keep(path, "everyone's Private space stays in the vault".into()));
+            } else if name == crate::SHARED_DIR && is_dir {
+                self.merge(path, self.root.join(SHARED_DIR), &mut steps);
+            } else if name == crate::SPACES_DIR && is_dir {
+                let mut spaces: Vec<_> = std::fs::read_dir(&path).into_iter().flatten().flatten().collect();
+                spaces.sort_by_key(|e| e.file_name());
+                for space in spaces {
+                    let id = space.file_name().to_string_lossy().into_owned();
+                    if !id.starts_with('.') {
+                        self.one(space.path(), self.dated_dir().join(crate::SPACES_DIR).join(&id), &mut steps);
+                    }
+                }
+            } else if let Some(folder) = FOLDERS.iter().find(|f| f.eq_ignore_ascii_case(&name)).filter(|_| is_dir) {
+                self.merge(path, self.owner_home().join(folder), &mut steps);
+            } else {
+                self.one(path, self.dated_dir().join(&name), &mut steps);
+            }
+        }
+        steps
+    }
+}
+
+fn name_text(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// `name`, or "name (2).ext" and so on: one not taken in `dir`.
+fn free_name(dir: &Path, name: &str) -> String {
+    if std::fs::symlink_metadata(dir.join(name)).is_err() {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, format!(".{e}")),
+        _ => (name, String::new()),
+    };
+    (2..).map(|n| format!("{stem} ({n}){ext}")).find(|c| std::fs::symlink_metadata(dir.join(c)).is_err()).expect("a free name exists")
 }
 
 /// Whether a file under `path` is one a Private space encrypted (space.rs).
@@ -576,31 +750,59 @@ fn plain_size(bytes: u64) -> String {
 /// One line of the plan, as the dry run prints it.
 pub fn describe(step: &Step) -> String {
     match step {
-        Step::Remove(p) => format!("remove  {}  (empty)", p.display()),
+        Step::Remove(p) => format!("remove  {}  (nothing in it holds data)", p.display()),
         Step::Move { from, to, files, bytes } => format!("move    {}  ->  {}  ({files} files, {})", from.display(), to.display(), plain_size(*bytes)),
+        Step::Tidy { from, .. } => format!("remove  {}  (once what is in it has moved, if nothing with data is left)", from.display()),
         Step::Keep(p, why) => format!("keep    {}  ({why})", p.display()),
     }
 }
 
-/// Carries out the plan. Every step is tried; answers the lines that failed.
-pub fn apply(steps: &[Step]) -> Vec<String> {
-    let mut failed = Vec::new();
+/// Carries out the plan, every step tried in order, and carries everyone's stars along
+/// (stars.rs): a moved item's to its new id under the storage root, a removed one's away;
+/// the same for stars on its place on the computer (This computer, BIGSHIP). Answers each
+/// step's outcome.
+pub fn apply(m: &Migration, steps: &[Step], stars: &crate::stars::Stars) -> Vec<Result<(), String>> {
+    use crate::stars::Place;
+    let carry = |from: &Path, to: Option<&Path>| -> Result<(), String> {
+        let why = |e: io::Error| format!("done, but its stars could not be carried: {e}");
+        if let Some(old) = id_in(m.vault, from) {
+            stars.moved(Place::Vault, &old, to.and_then(|to| id_in(m.root, to)).as_deref()).map_err(why)?;
+        }
+        stars.moved(Place::Host, &crate::host::text_of(from), to.map(crate::host::text_of).as_deref()).map_err(why)
+    };
+    let mut out = Vec::new();
     for step in steps {
         let done = match step {
-            Step::Remove(p) => remove_any(p),
-            Step::Move { from, to, .. } => to.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| move_path(from, to)),
-            Step::Keep(..) => Ok(()),
+            Step::Remove(p) => remove_if_empty(p).map_err(|e| e.to_string()).and_then(|()| carry(p, None)),
+            Step::Move { from, to, .. } => to
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| move_path(from, to))
+                .map_err(|e| e.to_string())
+                .and_then(|()| carry(from, Some(to))),
+            // Everything in it has moved or was empty (each carried its own stars): one left on
+            // the folder itself follows it.
+            Step::Tidy { from, into } if from.exists() => remove_if_empty(from).map_err(|e| format!("{e}: what could not be moved is still in it")).and_then(|()| carry(from, Some(into))),
+            Step::Tidy { .. } | Step::Keep(..) => Ok(()),
         };
-        if let Err(e) = done {
-            failed.push(format!("{}: {e}", describe(step)));
-        }
+        out.push(done);
     }
-    failed
+    out
+}
+
+/// What `migrate-old` is given: the vault, the box's folder types, and whether the daemon
+/// answers on its address now (it keeps the stars in memory and would write them back over
+/// the carried ones, so nothing is moved while it runs).
+pub struct MigrateRun<'a> {
+    pub vault: &'a Path,
+    pub rules: &'a crate::rules::Rules,
+    pub running: bool,
 }
 
 /// `castled storage migrate-old [--data VAULT] [--files ROOT] [--apply]`: the plan, printed;
 /// carried out only with `--apply`. Answers the exit code.
-pub fn run_migrate(vault: &Path, args: impl Iterator<Item = String>) -> i32 {
+pub fn run_migrate(run: MigrateRun, args: impl Iterator<Item = String>) -> i32 {
+    let vault = run.vault;
     let mut apply_it = false;
     let mut files_flag: Option<PathBuf> = None;
     let mut args = args;
@@ -608,8 +810,8 @@ pub fn run_migrate(vault: &Path, args: impl Iterator<Item = String>) -> i32 {
         match arg.as_str() {
             "--apply" => apply_it = true,
             "--files" => files_flag = args.next().map(PathBuf::from),
-            // --data is the daemon's own, read by `config` before this.
-            "--data" => {
+            // The daemon's own, read by `config` before this.
+            "--data" | "--bind" | "--folder-types" => {
                 args.next();
             }
             _ => {
@@ -629,37 +831,41 @@ pub fn run_migrate(vault: &Path, args: impl Iterator<Item = String>) -> i32 {
         eprintln!("castled storage migrate-old: no storage root is set (Settings > Storage, or --files)");
         return 1;
     };
+    let root = crate::plain_path(&root.canonicalize().unwrap_or(root));
     if crate::drives::is_within(&root, vault) || crate::drives::is_within(vault, &root) {
         eprintln!("castled storage migrate-old: the storage root and the vault must not be inside each other");
         return 1;
     }
-    let book = crate::people::People::open(meta.join("people.json"));
-    let spaces = crate::spaces::Spaces::open(meta.join("spaces.json"));
-    let mut people = Vec::new();
-    for person in book.list() {
-        let folder = match files.assign(&person.id, &person.name) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("castled storage migrate-old: {e}");
-                return 1;
-            }
-        };
-        people.push((person.id.clone(), folder, person.sealed));
+    if !root.is_dir() {
+        eprintln!("castled storage migrate-old: the storage root {} is not there (is its drive mounted?)", root.display());
+        return 1;
     }
+    if apply_it && run.running {
+        eprintln!("castled storage migrate-old: castled is running. Stop it first (it would write its stars back over the moved ones), then run this again.");
+        return 1;
+    }
+    let book = crate::people::People::open(meta.join("people.json"));
     let owner_id = crate::people::OWNER;
-    let owner_folder = match files.assign(owner_id, &book.get(owner_id).map(|p| p.name).unwrap_or_else(|| owner_id.into())) {
-        Ok(f) => f,
-        Err(e) => {
+    let owner_name = book.get(owner_id).map(|p| p.name).unwrap_or_else(|| owner_id.into());
+    let owner = if apply_it {
+        // The layout is made first, so what goes into the eight folders merges into them.
+        let people: Vec<(String, String)> = book.list().into_iter().map(|p| (p.id, p.name)).collect();
+        if let Err(e) = files.ensure_all(&people).and_then(|()| files.ensure_person(owner_id, &owner_name)) {
             eprintln!("castled storage migrate-old: {e}");
             return 1;
         }
+        files.folder_of(owner_id)
+    } else {
+        // A dry run keeps nothing: the folder the Owner has, or would be given.
+        Some(files.folder_of(owner_id).unwrap_or_else(|| [folder_name(&owner_name), folder_name(owner_id)].into_iter().find(|n| !n.is_empty()).unwrap_or_else(|| "person".into())))
     };
-    if !people.iter().any(|(id, ..)| id == owner_id) {
-        people.push((owner_id.to_string(), owner_folder.clone(), false));
-    }
-    let owner_spaces: Vec<String> = spaces.of(owner_id).into_iter().map(|s| s.id).collect();
+    let Some(owner) = owner else {
+        eprintln!("castled storage migrate-old: the Owner has no folder under the storage root");
+        return 1;
+    };
     let dated = format!("Old vault {}", chrono::Local::now().format("%Y-%m-%d"));
-    let steps = migration_plan(vault, &root, &dated, &Owner { folder: &owner_folder }, &people, &owner_spaces);
+    let m = Migration { vault, root: &root, owner: &owner, dated: &dated, rules: run.rules };
+    let steps = m.plan();
     println!("{} the old vault at {} into the storage root at {}:", if apply_it { "Moving" } else { "Dry run: what would move from" }, vault.display(), root.display());
     for step in &steps {
         println!("  {}", describe(step));
@@ -668,17 +874,28 @@ pub fn run_migrate(vault: &Path, args: impl Iterator<Item = String>) -> i32 {
         println!("  nothing to do");
     }
     if !apply_it {
+        if run.running {
+            println!("castled is running: stop it before running this again with --apply.");
+        }
         println!("Nothing was changed. Run again with --apply to do it.");
         return 0;
     }
-    let failed = apply(&steps);
-    for line in &failed {
-        eprintln!("  failed: {line}");
+    // Read as the daemon reads them (an old box's single list becomes the Owner's).
+    let old_host: std::collections::BTreeSet<String> = std::fs::read(meta.join("host-stars.json")).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+    let stars = crate::stars::Stars::open(meta.join("stars.json"), old_host, owner_id);
+    let outcomes = apply(&m, &steps, &stars);
+    let mut failed = 0;
+    for (step, outcome) in steps.iter().zip(&outcomes) {
+        if let Err(why) = outcome {
+            failed += 1;
+            eprintln!("  not done: {}: {why}", describe(step));
+        }
     }
-    if failed.is_empty() {
+    if failed == 0 {
         println!("Done.");
         0
     } else {
+        eprintln!("{failed} steps were not done; nothing with data was removed. Run it again once the cause is fixed.");
         1
     }
 }
@@ -727,6 +944,24 @@ mod tests {
         }
         // The first start's root is kept from now on.
         assert_eq!(Files::open(dir.join(STATE_FILE), None).root(), Some(root));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_person_hides_folders_they_do_not_use_and_nothing_on_the_disk_changes() {
+        let dir = scratch("hidden");
+        let root = dir.join("root");
+        let files = Files::open(dir.join(STATE_FILE), Some(root.clone()));
+        files.ensure_all(&[("sam".into(), "Sam".into()), ("alex".into(), "Alex".into())]).unwrap();
+        assert_eq!(files.set_hidden("sam", "Games", true).unwrap(), ["Games"]);
+        assert_eq!(files.set_hidden("sam", "Projects", true).unwrap(), ["Games", "Projects"]);
+        assert!(files.set_hidden("sam", "Shared", true).is_err() && files.set_hidden("sam", "games", true).is_err());
+        assert_eq!(files.visible_folders("sam"), ["Documents", "Music", "Videos", "Pictures", "Downloads", "Backups"]);
+        assert_eq!(files.visible_folders("alex").len(), 8, "each person's own");
+        assert!(root.join("user/sam/Games").is_dir(), "a hidden folder stays on the disk");
+        let again = Files::open(dir.join(STATE_FILE), None);
+        assert_eq!(again.hidden_of("sam"), ["Games", "Projects"]);
+        assert_eq!(again.set_hidden("sam", "Games", false).unwrap(), ["Projects"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -816,48 +1051,122 @@ mod tests {
     }
 
     #[test]
-    fn migrate_old_prints_a_plan_and_acts_only_when_asked() {
+    fn migrate_old_moves_what_holds_data_removes_only_what_is_empty_and_carries_stars() {
         let dir = scratch("migrate");
         let vault = dir.join("vault");
         let root = dir.join("root");
-        for d in [".castle/trash", "People/owner/Documents", "People/sam/Notes", "People/mom", "Shared/Empty/Deeper", "Spaces/trip", "Spaces/theirs", "Backups"] {
+        for d in [".castle/trash", "People/owner/Documents", "People/sam", "Shared/Photos", "Shared/Music", "Shared/Empty/Deeper", "Spaces/trip", "Spaces/gone/Deeper", "Backups/phone", "Archive"] {
             std::fs::create_dir_all(vault.join(d)).unwrap();
         }
-        std::fs::create_dir_all(&root).unwrap();
+        make_shared(&root).unwrap();
+        make_person(&root, "owner").unwrap();
+        std::fs::write(root.join("shared/notes.txt"), b"already there").unwrap();
         std::fs::write(vault.join(".castle/token"), b"secret").unwrap();
         std::fs::write(vault.join("People/owner/Documents/plan.txt"), b"plan").unwrap();
-        std::fs::write(vault.join("People/sam/Notes/n.txt"), b"note").unwrap();
-        std::fs::write(vault.join("People/mom/letter.txt"), b"sealed bytes").unwrap();
+        std::fs::write(vault.join("People/sam/n.txt"), b"note").unwrap();
+        std::fs::write(vault.join("Shared/Photos/beach.jpg"), b"jpg").unwrap();
+        std::fs::write(vault.join("Shared/notes.txt"), b"old notes").unwrap();
         std::fs::write(vault.join("Shared/Empty/blank.txt"), b"").unwrap();
         std::fs::write(vault.join("Spaces/trip/a.jpg"), b"jpg").unwrap();
-        std::fs::write(vault.join("Spaces/theirs/b.jpg"), b"jpg").unwrap();
-        std::fs::write(vault.join("Backups/phone.zip"), b"zip").unwrap();
-        std::fs::write(vault.join("loose.txt"), b"").unwrap();
-        let people = vec![("owner".to_string(), "owner".to_string(), false), ("sam".to_string(), "sam".to_string(), false), ("mom".to_string(), "mom".to_string(), true)];
-        let owner = Owner { folder: "owner" };
-        let plan = migration_plan(&vault, &root, "Old vault 2026-12-10", &owner, &people, &["trip".to_string()]);
+        std::fs::write(vault.join("Backups/phone/phone.zip"), b"zip").unwrap();
+        std::fs::write(vault.join("nightmare notes.txt"), b"a long night").unwrap();
+        std::fs::write(vault.join("empty notes.txt"), b"").unwrap();
+        std::fs::write(vault.join("Archive/old.txt"), b"old").unwrap();
+        // The box's folder types seal Archive: it stays where it is.
+        let types = dir.join("folders.json");
+        std::fs::write(&types, serde_json::json!({ "default": "open", "folders": [{ "path": crate::plain_path(&vault).join("Archive"), "type": "sealed" }] }).to_string()).unwrap();
+        let rules = crate::rules::Rules::open(Some(types), &vault);
+        let m = Migration { vault: &vault, root: &root, owner: "owner", dated: "Old vault 2026-12-10", rules: &rules };
+        let plan = m.plan();
         let lines: Vec<String> = plan.iter().map(describe).collect();
-        let dated = root.join("user/owner/Old vault 2026-12-10");
-        assert!(plan.contains(&Step::Move { from: vault.join("Backups"), to: dated.join("Backups"), files: 1, bytes: 3 }), "{lines:#?}");
-        assert!(plan.contains(&Step::Remove(vault.join("Shared"))), "{lines:#?}");
-        assert!(plan.contains(&Step::Remove(vault.join("loose.txt"))), "{lines:#?}");
-        assert!(plan.iter().any(|s| matches!(s, Step::Keep(p, _) if *p == vault.join("People/mom"))), "an encrypted space stays: {lines:#?}");
-        assert!(plan.iter().any(|s| matches!(s, Step::Keep(p, _) if *p == vault.join("Spaces/theirs"))), "{lines:#?}");
-        // Sam's own plain files go to Sam's own folder, never the Owner's.
-        assert!(plan.iter().any(|s| matches!(s, Step::Move { from, to, .. } if *from == vault.join("People/sam/Notes") && to.starts_with(root.join("user/sam")))), "{lines:#?}");
+        let dated = root.join("user/owner/Documents/Old vault 2026-12-10");
+        let keeps = |p: PathBuf| plan.iter().any(|s| matches!(s, Step::Keep(k, _) if *k == p));
+        assert!(keeps(vault.join("People")), "everyone's Private space stays: {lines:#?}");
+        assert!(keeps(vault.join("Archive")), "a sealed folder stays: {lines:#?}");
+        assert!(plan.contains(&Step::Move { from: vault.join("Spaces/trip"), to: dated.join("Spaces/trip"), files: 1, bytes: 3 }), "{lines:#?}");
+        assert!(plan.contains(&Step::Remove(vault.join("Spaces/gone"))), "{lines:#?}");
+        assert!(plan.contains(&Step::Move { from: vault.join("Backups/phone"), to: root.join("user/owner/Backups/phone"), files: 1, bytes: 3 }), "Backups goes into the Owner's own: {lines:#?}");
+        assert!(plan.contains(&Step::Move { from: vault.join("nightmare notes.txt"), to: dated.join("nightmare notes.txt"), files: 1, bytes: 12 }), "{lines:#?}");
+        assert!(plan.contains(&Step::Remove(vault.join("empty notes.txt"))), "{lines:#?}");
+        assert!(plan.contains(&Step::Move { from: vault.join("Shared/Photos"), to: root.join("shared/Photos"), files: 1, bytes: 3 }), "{lines:#?}");
+        assert!(plan.contains(&Step::Move { from: vault.join("Shared/notes.txt"), to: root.join("shared/notes (2).txt"), files: 1, bytes: 9 }), "a taken name gets a free one: {lines:#?}");
+        assert!(plan.contains(&Step::Remove(vault.join("Shared/Empty"))), "{lines:#?}");
+        assert!(plan.contains(&Step::Tidy { from: vault.join("Shared"), into: root.join("shared") }), "{lines:#?}");
         assert!(!lines.iter().any(|l| l.contains(".castle")), "the box's own folder is never in the plan");
-        // A dry run changes nothing.
-        assert!(vault.join("Backups/phone.zip").exists() && !dated.exists());
-        // Carried out.
-        assert!(apply(&plan).is_empty());
-        assert_eq!(std::fs::read(dated.join("Backups/phone.zip")).unwrap(), b"zip");
+        // A plan changes nothing.
+        assert!(vault.join("Backups/phone/phone.zip").exists() && !dated.exists());
+        // Carried out, with the stars.
+        // Stars, each person's own (stars.rs): the Owner's on the vault and on the computer, Sam's.
+        let stars = crate::stars::Stars::open(dir.join("stars.json"), Default::default(), crate::people::OWNER);
+        for id in ["Shared/Photos/beach.jpg", "Shared", "Shared/Empty", "Backups/phone/phone.zip", "Spaces/trip", "nightmare notes.txt", "People/sam/n.txt", "Archive/old.txt"] {
+            stars.toggle("owner", crate::stars::Place::Vault, id).unwrap();
+        }
+        stars.toggle("sam", crate::stars::Place::Vault, "Shared/Photos").unwrap();
+        let on_disk = crate::host::text_of(&vault.join("Backups/phone"));
+        stars.toggle("owner", crate::stars::Place::Host, &on_disk).unwrap();
+        let outcomes = apply(&m, &plan, &stars);
+        assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+        assert_eq!(std::fs::read(root.join("shared/Photos/beach.jpg")).unwrap(), b"jpg");
+        assert_eq!(std::fs::read(root.join("shared/notes (2).txt")).unwrap(), b"old notes");
+        assert_eq!(std::fs::read(root.join("shared/notes.txt")).unwrap(), b"already there");
+        assert_eq!(std::fs::read(root.join("user/owner/Backups/phone/phone.zip")).unwrap(), b"zip");
         assert_eq!(std::fs::read(dated.join("Spaces/trip/a.jpg")).unwrap(), b"jpg");
-        assert_eq!(std::fs::read(root.join("user/owner/Old vault 2026-12-10/Documents/plan.txt")).unwrap(), b"plan");
-        assert_eq!(std::fs::read(root.join("user/sam/Old vault 2026-12-10/Notes/n.txt")).unwrap(), b"note");
-        assert!(!vault.join("Shared").exists() && !vault.join("loose.txt").exists() && !vault.join("Backups").exists());
-        assert_eq!(std::fs::read(vault.join("People/mom/letter.txt")).unwrap(), b"sealed bytes");
-        assert_eq!(std::fs::read(vault.join("Spaces/theirs/b.jpg")).unwrap(), b"jpg");
+        assert_eq!(std::fs::read(dated.join("nightmare notes.txt")).unwrap(), b"a long night");
+        for gone in ["Shared", "Backups", "Spaces/trip", "Spaces/gone", "nightmare notes.txt", "empty notes.txt"] {
+            assert!(!vault.join(gone).exists(), "{gone}");
+        }
+        assert_eq!(std::fs::read(vault.join("People/owner/Documents/plan.txt")).unwrap(), b"plan");
+        assert_eq!(std::fs::read(vault.join("People/sam/n.txt")).unwrap(), b"note");
+        assert_eq!(std::fs::read(vault.join("Archive/old.txt")).unwrap(), b"old");
         assert_eq!(std::fs::read(vault.join(".castle/token")).unwrap(), b"secret");
+        let want: std::collections::BTreeSet<String> = [
+            "shared/Photos/beach.jpg",
+            "shared",
+            "user/owner/Backups/phone/phone.zip",
+            "user/owner/Documents/Old vault 2026-12-10/Spaces/trip",
+            "user/owner/Documents/Old vault 2026-12-10/nightmare notes.txt",
+            "People/sam/n.txt",
+            "Archive/old.txt",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(stars.mine("owner").vault, want, "every star follows its item; the removed empty folder's goes");
+        assert!(stars.mine("sam").vault.contains("shared/Photos"), "everyone's stars follow");
+        assert!(stars.mine("owner").host.contains(&crate::host::text_of(&root.join("user/owner/Backups/phone"))), "a star on its place on the computer too");
+        // Run again: nothing is left to move, and nothing kept is touched.
+        let again = m.plan();
+        assert!(again.iter().all(|s| matches!(s, Step::Keep(..))), "{:#?}", again.iter().map(describe).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_what_holds_no_data_is_ever_removed() {
+        let dir = scratch("empty");
+        std::fs::create_dir_all(dir.join("a/b/c")).unwrap();
+        std::fs::write(dir.join("a/b/blank.txt"), b"").unwrap();
+        std::fs::create_dir_all(dir.join("d/e")).unwrap();
+        std::fs::write(dir.join("d/blank.txt"), b"").unwrap();
+        std::fs::write(dir.join("d/e/data.txt"), b"x").unwrap();
+        assert!(is_empty_tree(&dir.join("a")) && !is_empty_tree(&dir.join("d")));
+        remove_if_empty(&dir.join("a")).unwrap();
+        assert!(!dir.join("a").exists());
+        assert!(remove_if_empty(&dir.join("d")).is_err());
+        assert!(dir.join("d/blank.txt").exists() && dir.join("d/e/data.txt").exists(), "nothing of a folder with data is removed");
+        assert!(remove_if_empty(&dir.join("not-there")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_move_across_drives_keeps_what_holds_a_link() {
+        let dir = scratch("links");
+        std::fs::create_dir_all(dir.join("from")).unwrap();
+        std::fs::write(dir.join("from/a.txt"), b"a").unwrap();
+        std::os::unix::fs::symlink(dir.join("from/a.txt"), dir.join("from/link")).unwrap();
+        let other_drive = |_: &Path, _: &Path| -> io::Result<()> { Err(io::Error::from_raw_os_error(18)) };
+        assert!(move_path_with(&dir.join("from"), &dir.join("to"), other_drive).is_err());
+        assert!(dir.join("from/link").symlink_metadata().is_ok() && !dir.join("to").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

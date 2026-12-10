@@ -33,7 +33,7 @@ import { addTransfers, updateTransfer, clearEnded } from './transfers.js';
 import { fromPicked, planFolders, folderOf, batchName } from './dropped.js';
 import { SHOWCASE, REFUSED, onRefused, refused } from './showcase.js';
 import { insideNote } from './inside-search.js';
-import { tileRank } from './storage-root.js';
+import { tileRank, cleanHidden } from './storage-root.js';
 
 export const VIEWS = ['drive', 'computer', 'bucket', 'shared', 'recent', 'starred', 'trash'];
 export const SORT_KEYS = ['name', 'size', 'modified'];
@@ -1027,6 +1027,19 @@ class DriveStore {
   }
 
   /** The Owner marks a folder as a system folder for everyone (view only, under System files), or unmarks it. */
+  /** Hides one of the eight folders from My Drive's top, or shows it again (storage-root.js). */
+  async setFolderHidden(name, hidden) {
+    if (!this.files || typeof this.adapter.hideFolder !== 'function') return;
+    try {
+      const got = await this.adapter.hideFolder(name, hidden);
+      this.files = { ...this.files, hidden: cleanHidden(got?.hidden) };
+      this.toast(hidden ? `${name} is hidden from My Drive. It is still there, and search still finds it` : `${name} is back in My Drive`);
+    } catch (e) {
+      this.toast(e?.message || 'That could not be changed');
+    }
+    await this.refresh();
+  }
+
   async markSystem(node, on) {
     if (!isHostId(node?.id) || typeof this.adapter.hostSystemMark !== 'function') return;
     try {
