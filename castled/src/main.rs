@@ -4189,6 +4189,11 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
             st.files.end_move();
             return Err(ApiError::conflict("a copy or a conversion is still running: move everyone's files once it is done"));
         }
+        st.parts.sweep(parts::IDLE);
+        if st.parts.any_open() {
+            st.files.end_move();
+            return Err(ApiError::conflict("an upload is still under way: move everyone's files once it is done"));
+        }
         // Everyone's folders in the new place are closed to This computer from before the
         // first is copied there.
         if let Err(why) = st.files.set_target(&new) {
@@ -4215,16 +4220,7 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
             if let Some(typed) = st.rules.typed_by_the_box_within(&from) {
                 return Err(format!("the box's folder types now give {} a type of its own: nothing was switched", disk_text(&typed)));
             }
-            // Read back: the new root holds every folder and file of the old one, each with
-            // the same bytes, and nothing else.
-            match storage::first_difference(&from, &to) {
-                Ok(None) => {}
-                Ok(Some(differs)) => return Err(format!("the copy is not the same ({differs} differs): nothing was switched. Try again.")),
-                Err(e) => return Err(format!("the copy could not be read back: {e}")),
-            }
-            // The Owner's system marks inside the old root hold in the new one before anyone
-            // can use it there: a mark that could not be carried keeps the old root in use.
-            st.rules.carry_marks(&from, &to).map_err(|e| format!("the system marks could not be carried, so nothing was switched: {}", e.1))?;
+            // Asked before the read-back, so nothing lands in the old root after it.
             // A download or an upload in pieces that began before the move still writes into
             // the old root (it took its folder when it started): what it lands would be lost.
             if st.downloader.unsettled_into(&from) {
@@ -4238,6 +4234,16 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
             if st.parts.any_open() {
                 return Err("an upload is still under way: nothing was switched. Try again when it is done.".into());
             }
+            // Read back: the new root holds every folder and file of the old one, each with
+            // the same bytes, and nothing else.
+            match storage::first_difference(&from, &to) {
+                Ok(None) => {}
+                Ok(Some(differs)) => return Err(format!("the copy is not the same ({differs} differs): nothing was switched. Try again.")),
+                Err(e) => return Err(format!("the copy could not be read back: {e}")),
+            }
+            // The Owner's system marks inside the old root hold in the new one before anyone
+            // can use it there: a mark that could not be carried keeps the old root in use.
+            st.rules.carry_marks(&from, &to).map_err(|e| format!("the system marks could not be carried, so nothing was switched: {}", e.1))?;
             st.files.set_root(to.clone(), Some(from.clone()))?;
             // Switched: from here on the new copy is the one in use, and is never taken away.
             guard.done = true;
@@ -4245,8 +4251,17 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
             // Everyone's /home links (Shared, Downloads) lead to the new place from now on.
             // Called here, not through homes_changed: a job runs on a plain thread, outside
             // the async runtime.
-            refresh_homes(&st, true);
             let mut left = Vec::new();
+            // Pins and downloads that named a place in the old root name the same place in the
+            // new one: a pin keeps working, and a retried download lands where it is seen.
+            if let Err(e) = carry_pins(&st, &from, &to) {
+                left.push(format!("the pins could not be carried: {e}"));
+            }
+            st.downloader.moved(&|p: &Path| moved_under(p, &from, &to));
+            // People added since the move began (none can be while it runs, but one listed
+            // just before) get their folders in the new root too.
+            let people: Vec<(String, String)> = st.people.list().into_iter().map(|p| (p.id, p.name)).collect();
+            refresh_homes(&st, true);
             // Stars on My Drive's items keep their ids (they are the root's own); stars on the
             // same folders through This computer follow them to the new place.
             if let Err(e) = st.stars.moved(stars::Place::Host, &host::text_of(&from), Some(&host::text_of(&to))) {
@@ -4296,6 +4311,32 @@ fn watch_root(st: &AppState) {
 
 /// Tells This computer (host.rs) where the storage root and the old roots are, so everyone's
 /// own folders there stay closed from it.
+/// `path` under `from` (as kept, or where it leads), as the same place under `to`; None when
+/// it is not under `from`.
+fn moved_under(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let led = from.canonicalize().unwrap_or_else(|_| from.to_path_buf());
+    let rest = path.strip_prefix(from).or_else(|_| path.strip_prefix(&led)).ok()?;
+    Some(if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) })
+}
+
+/// Every person's pins into `from` lead to the same place under `to` (the root moved).
+fn carry_pins(st: &AppState, from: &Path, to: &Path) -> Result<(), String> {
+    let _writing = st.settings.lock().map_err(|_| "the box is busy".to_string())?;
+    let file = st.root.join(META_DIR).join(home::PINS_FILE);
+    let mut all = home::read_pins(&file);
+    let mut changed = false;
+    for target in all.values_mut().flat_map(|p| p.links.values_mut()) {
+        if let Some(moved) = moved_under(Path::new(target.as_str()), from, to) {
+            *target = moved.to_string_lossy().into_owned();
+            changed = true;
+        }
+    }
+    if changed {
+        home::write_pins(&file, &all).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn sync_host_roots(st: &AppState) {
     if let Some(host) = &st.host {
         host.set_roots(st.files.root().into_iter().chain(st.files.closed_copies()).collect());
@@ -5200,7 +5241,7 @@ fn may_see(who: &Who, id: &str) -> bool {
 
 /// Whether the grants (grants.rs) let `who` do `mode` to `id`. No grants: an admin at home.
 fn granted(who: &Who, id: &str, mode: grants::Mode) -> bool {
-    who.grants.as_ref().is_none_or(|g| grants::allows_for(g, &who.person, who.folder.as_deref(), id, mode, who.door))
+    who.grants.as_ref().is_none_or(|g| grants::allows_for(g, &who.person, who.on_root, who.folder.as_deref(), id, mode, who.door))
 }
 
 /// Whether the grants show `id` in a listing: it opens, or it is on the way to a folder
@@ -5209,13 +5250,13 @@ fn grant_shows(who: &Who, id: &str) -> bool {
     let Some(g) = &who.grants else { return true };
     let container = id == PEOPLE_DIR || id == SPACES_DIR || (who.on_root && id == storage::USER_DIR);
     let folder = who.folder.as_deref();
-    grants::on_the_way_for(g, &who.person, folder, id) || (!(who.door && container) && grants::allows_for(g, &who.person, folder, id, grants::Mode::Read, who.door))
+    grants::on_the_way_for(g, &who.person, who.on_root, folder, id) || (!(who.door && container) && grants::allows_for(g, &who.person, who.on_root, folder, id, grants::Mode::Read, who.door))
 }
 
 /// Whether `who` may list the folder `id`: they may open it, or it is on the way to a folder
 /// their grants open (and then the listing shows only that way, through `may_see`).
 fn may_list(who: &Who, id: &str) -> bool {
-    rules_open(who, id) && (granted(who, id, grants::Mode::Read) || who.grants.as_ref().is_some_and(|g| grants::on_the_way_for(g, &who.person, who.folder.as_deref(), id)))
+    rules_open(who, id) && (granted(who, id, grants::Mode::Read) || who.grants.as_ref().is_some_and(|g| grants::on_the_way_for(g, &who.person, who.on_root, who.folder.as_deref(), id)))
 }
 
 /// A vault item's path, if `who` may open it.
@@ -5249,11 +5290,14 @@ const MASTER_CALLS: [&str; 24] = [
 /// when none is, so nothing lands in the old root after it was copied.
 static CHANGING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// What a change answers while the storage root moves.
+pub(crate) const MOVING: &str = "everyone's files are being moved to their new place: changes wait until the move is done";
+
 /// Counts one file-changing call for as long as it runs.
-struct Changing;
+pub(crate) struct Changing;
 
 impl Changing {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         CHANGING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Changing
     }
@@ -5716,6 +5760,11 @@ async fn people_add(State(st): State<Shared>, Extension(who): Extension<Who>, Js
     }
     let done = st.clone();
     let answer = security_call(st, move |st| {
+        // Their folders are made in the root: not while it moves (counted, as a change is).
+        let _changing = Changing::start();
+        if st.files.is_moving() {
+            return Err(MOVING.into());
+        }
         let role = if b.role.is_empty() { people::MEMBER } else { b.role.as_str() };
         let person = st.people.add(&b.name, &b.password, role)?;
         std::fs::create_dir_all(st.root.join(PEOPLE_DIR).join(&person.id)).map_err(|_| "their folder could not be made".to_string())?;
@@ -6372,7 +6421,7 @@ pub(crate) async fn run_checked(st: Shared, caller: Caller, mut who: Who, path: 
     let changing = changes_files(&path, need, req.method());
     let _changing = changing.then(Changing::start);
     if changing && st.files.is_moving() {
-        return ApiError::conflict("everyone's files are being moved to their new place: changes wait until the move is done").into_response();
+        return ApiError::conflict(MOVING).into_response();
     }
     let by = if who.person == people::OWNER { String::new() } else { format!(" by={}", who.person) };
     let admin = who.admin;

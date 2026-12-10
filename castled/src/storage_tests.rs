@@ -127,8 +127,8 @@ fn folder_grants_on_the_vaults_shared_move_to_the_roots_shared() {
     let paths: Vec<&str> = moved.storage.folders.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(paths, ["shared/Photos", "Spaces/trip", "SharedX"]);
     assert!(grants::moved_to_shared(&moved).is_none(), "once is enough");
-    assert!(grants::allows_for(&moved, "sam", Some("sam"), "shared/Photos/a.jpg", grants::Mode::Read, true));
-    assert!(grants::on_the_way_for(&moved, "sam", Some("sam"), "shared"));
+    assert!(grants::allows_for(&moved, "sam", true, Some("sam"), "shared/Photos/a.jpg", grants::Mode::Read, true));
+    assert!(grants::on_the_way_for(&moved, "sam", true, Some("sam"), "shared"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -326,6 +326,19 @@ async fn the_owner_alone_sets_and_moves_the_root_and_bad_places_are_refused() {
     // Inside the first root is refused too.
     let answer = call(&st, "POST", "/storage/root", OWNER_TOKEN, Some(json!({ "path": text(&first.join("user/owner/Documents/new")), "move": true }))).await;
     assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text);
+    // A pin into the root, and a failed download into it (retried after the move).
+    let pins = st.root.join(META_DIR).join(home::PINS_FILE);
+    let pinned = text(&first.join("user/owner/Documents"));
+    std::fs::write(&pins, json!({ "owner": { "links": { "docs": pinned } } }).to_string()).unwrap();
+    let failed = downloads::Job {
+        id: "j1".into(),
+        person: "owner".into(),
+        dest: text(&first.join("user/owner/Downloads")),
+        state: downloads::State::Failed,
+        items: vec![downloads::Item { id: "i1".into(), state: downloads::State::Failed, path: text(&first.join("user/owner/Downloads/a.iso")), ..Default::default() }],
+        ..Default::default()
+    };
+    st.downloader.keep_for_test(failed);
     // Moved: copied, read back, switched; the old copy stays and is listed.
     let moving = call(&st, "POST", "/storage/root", OWNER_TOKEN, Some(json!({ "path": text(&second), "move": true }))).await;
     assert_eq!(moving.status, StatusCode::OK, "{}", moving.text);
@@ -338,6 +351,11 @@ async fn the_owner_alone_sets_and_moves_the_root_and_bad_places_are_refused() {
     assert!(st.files.old().iter().any(|p| p.canonicalize().ok() == Some(first.clone())));
     assert!(!st.files.is_moving());
     assert!(st.global.entries(50, None).iter().any(|e| e.action == "storage.root-moved"));
+    // The pin and the download name the same places in the new root.
+    assert_eq!(PathBuf::from(&home::read_pins(&pins)["owner"].links["docs"]), plain_path(&second).join("user/owner/Documents"));
+    let kept = st.downloader.overview("owner").jobs;
+    assert_eq!(PathBuf::from(&kept[0].dest), plain_path(&second).join("user/owner/Downloads"));
+    assert_eq!(PathBuf::from(&kept[0].items[0].path), plain_path(&second).join("user/owner/Downloads/a.iso"));
     // Every star is where its item is now: My Drive's ids are the root's own, and the star
     // through This computer followed the folder to the new place.
     let mine = st.stars.mine("owner");

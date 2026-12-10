@@ -342,19 +342,20 @@ fn covers(folder: &str, id: &str) -> bool {
 /// own rules (space membership, Master), which are themselves an admin's grant.
 #[cfg(test)]
 pub fn allows(g: &Grants, person: &str, id: &str, mode: Mode, door: bool) -> bool {
-    allows_for(g, person, None, id, mode, door)
+    allows_for(g, person, false, None, id, mode, door)
 }
 
-/// `allows`, on a box with a storage root (storage.rs): `folder` is the person's folder
-/// under it, so `user/<folder>` is their own folder as `People/<id>` is ("home"), and
-/// `shared/` is the castle's shared folder as `Shared/` is.
-pub fn allows_for(g: &Grants, person: &str, folder: Option<&str>, id: &str, mode: Mode, door: bool) -> bool {
+/// `allows`, on a box with a storage root (storage.rs, `on_root`): `folder` is the person's
+/// folder under it, so `user/<folder>` is their own folder as `People/<id>` is ("home"), and
+/// `shared/` is the castle's shared folder as `Shared/` is, whether or not the person has a
+/// folder yet.
+pub fn allows_for(g: &Grants, person: &str, on_root: bool, folder: Option<&str>, id: &str, mode: Mode, door: bool) -> bool {
     let id = id.trim_matches('/');
     let mut parts = id.split('/');
     let top = parts.next().unwrap_or("");
     let second = parts.next();
-    let user_top = folder.is_some() && top == crate::storage::USER_DIR;
-    let shared_top = top == crate::SHARED_DIR || (folder.is_some() && top == crate::storage::SHARED_DIR);
+    let user_top = on_root && top == crate::storage::USER_DIR;
+    let shared_top = top == crate::SHARED_DIR || (on_root && top == crate::storage::SHARED_DIR);
     // The vault's top and the People and Spaces folders themselves (and `user/`): listed,
     // never written.
     if id.is_empty() || (second.is_none() && (top == crate::PEOPLE_DIR || top == crate::SPACES_DIR || user_top)) {
@@ -377,19 +378,19 @@ pub fn allows_for(g: &Grants, person: &str, folder: Option<&str>, id: &str, mode
 /// `Shared/Photos` is granted): it may be listed, showing only that way, and nothing more.
 #[cfg(test)]
 pub fn on_the_way(g: &Grants, person: &str, id: &str) -> bool {
-    on_the_way_for(g, person, None, id)
+    on_the_way_for(g, person, false, None, id)
 }
 
 /// `on_the_way`, on a box with a storage root: the person's own folder is `user/<folder>`
 /// as well, and the shared folder `shared` as well.
-pub fn on_the_way_for(g: &Grants, person: &str, folder: Option<&str>, id: &str) -> bool {
+pub fn on_the_way_for(g: &Grants, person: &str, on_root: bool, folder: Option<&str>, id: &str) -> bool {
     let id = id.trim_matches('/');
     let home = format!("{}/{person}", crate::PEOPLE_DIR);
     let user_home = folder.map(|f| format!("{}/{f}", crate::storage::USER_DIR));
     let mut opened: Vec<&str> = g.storage.folders.iter().filter(|f| f.mode >= Level::Read).map(|f| f.path.as_str()).collect();
     if g.storage.shared >= Level::Read {
         opened.push(crate::SHARED_DIR);
-        if folder.is_some() {
+        if on_root {
             opened.push(crate::storage::SHARED_DIR);
         }
     }

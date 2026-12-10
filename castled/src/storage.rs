@@ -100,11 +100,20 @@ impl Files {
         if kept.root.is_none() {
             kept.root = first.filter(|p| p.is_absolute());
         }
-        let left = kept.moving_to.take();
+        // A move was stopped before it switched: its partial copy is an old copy now (closed
+        // in this run even when that cannot be saved).
+        let left = kept.moving_to.clone();
         let files = Self { file, kept: RwLock::new(kept), moving: Mutex::new(false), ready: AtomicBool::new(true) };
         if let Some(left) = left {
-            // A move was stopped before it switched: its partial copy is an old copy now.
-            let _ = files.end_target(std::fs::symlink_metadata(&left).is_ok().then_some(left));
+            let there = std::fs::symlink_metadata(&left).is_ok().then_some(left);
+            if let Err(why) = files.end_target(there.clone()) {
+                eprintln!("[castled] storage: {why}");
+                let mut kept = files.write();
+                kept.moving_to = None;
+                if let Some(there) = there.filter(|t| !kept.old.contains(t)) {
+                    kept.old.push(there);
+                }
+            }
         }
         files
     }

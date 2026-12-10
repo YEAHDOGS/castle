@@ -1056,6 +1056,34 @@ impl Downloads {
         jobs.iter().any(|j| !j.state.settled() && crate::drives::is_within(Path::new(&j.dest), dir))
     }
 
+    /// The storage root moved: every download's folder and files under the old root are named
+    /// under the new one (`moved` answers a path's new place, None when it did not move), so
+    /// a retry, a resume or what is done after lands in the root in use.
+    pub fn moved(&self, moved: &dyn Fn(&Path) -> Option<PathBuf>) {
+        let swap = |text: &mut String| {
+            if let Some(new) = moved(Path::new(text.as_str())) {
+                *text = new.to_string_lossy().into_owned();
+            }
+        };
+        if let Ok(mut jobs) = self.jobs.lock() {
+            for job in jobs.iter_mut() {
+                swap(&mut job.dest);
+                for item in &mut job.items {
+                    swap(&mut item.path);
+                    item.made.iter_mut().for_each(swap);
+                }
+            }
+        }
+        self.save();
+        self.bump();
+    }
+
+    /// A download as it was kept, for a test.
+    #[cfg(test)]
+    pub fn keep_for_test(&self, job: Job) {
+        self.jobs.lock().unwrap().push(job);
+    }
+
     pub fn overview(&self, person: &str) -> Overview {
         let mut jobs = self.jobs.lock().map(|j| j.clone()).unwrap_or_default();
         jobs.retain(|job| job.person == person);

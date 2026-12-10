@@ -1071,6 +1071,11 @@ fn add_member(st: &crate::AppState, name: &str) -> Result<String, String> {
     let mut tries: Vec<String> = [name.to_string(), first_word].into_iter().filter(|n| !n.trim().is_empty()).collect();
     tries.push(GUEST.to_string());
     tries.extend((2..=MAX_GUESTS).map(|n| format!("{GUEST} {n}")));
+    // Their folders are made in the root: not while it moves (counted, as a change is).
+    let _changing = crate::Changing::start();
+    if st.files.is_moving() {
+        return Err(crate::MOVING.into());
+    }
     let password = random_hex(32);
     let person = tries.iter().find_map(|n| st.people.add(n, &password, people::MEMBER).ok()).ok_or("no free name was left for the new member")?;
     std::fs::create_dir_all(st.root.join(crate::PEOPLE_DIR).join(&person.id)).map_err(|_| "their folder could not be made".to_string())?;
