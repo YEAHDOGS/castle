@@ -411,6 +411,9 @@ fn page(castle: &str, status: StatusCode, title: &str, body: &str, app: Option<&
     let base = format!("/{castle}");
     let script = if app.is_some() { format!("<script src=\"{base}/door-wait.js\" defer></script>") } else { String::new() };
     let data = app.map(|a| format!(" data-app=\"{}\"", super::page::escape(a))).unwrap_or_default();
+    // Never a dead end: every page but the sign-in one (which has its own button) leads back.
+    let back = if status == StatusCode::UNAUTHORIZED { String::new() } else { format!("<p><a class=\"btn\" href=\"{base}\">Back to Castle</a></p>") };
+    let body = format!("{body}{back}");
     let html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex, nofollow\"><meta name=\"referrer\" content=\"no-referrer\"><title>{} · Castle</title><link rel=\"stylesheet\" href=\"{base}/door.css\">{script}</head><body data-base=\"{base}\"{data}><section class=\"gone\"><h1>{}</h1>{body}</section></body></html>",
         super::page::escape(title),
