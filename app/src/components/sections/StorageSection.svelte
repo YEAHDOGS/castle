@@ -3,7 +3,8 @@
      all of them, with the box, layout and sort controls beside it. -->
 <script>
   import { onMount } from 'svelte';
-  import { HardDrive, Users, History, Star, Trash2, Monitor, Usb, Disc3, MemoryStick, Cloud, ChevronDown, Folder, FolderLock } from '@lucide/svelte';
+  import { HardDrive, Users, History, Star, Trash2, Monitor, Usb, Disc3, MemoryStick, Cloud, ChevronDown, Folder, FolderLock, Lock } from '@lucide/svelte';
+  import { railFor } from '../../lib/storage-root.js';
   import { attachShortcuts } from '../../lib/keys.js';
   import { store } from '../../lib/store.svelte.js';
   import { fmtSize } from '../../lib/format.js';
@@ -38,8 +39,16 @@
 
   const driveIcon = (drive) => (drive.kind === 'optical' ? Disc3 : drive.bus === 'SD' || drive.bus === 'MMC' ? MemoryStick : Usb);
 
+  // With a storage root (lib/storage-root.js) the Private space has its own row under My
+  // Drive, and Shared opens the castle's shared folder.
+  const PRIVATE_VIEW = { id: 'private', label: 'Private', short: 'Private', icon: Lock, indent: true };
   // This computer and Bucket appear only on a backend that has them (a box, not the demo).
-  const offered = $derived(VIEWS.filter((v) => (v.id !== 'computer' || store.computer) && (v.id !== 'bucket' || store.bucket)));
+  const offered = $derived.by(() => {
+    const list = VIEWS.filter((v) => (v.id !== 'computer' || store.computer) && (v.id !== 'bucket' || store.bucket));
+    if (!store.files?.private) return list;
+    const at = list.findIndex((v) => v.id === 'drive');
+    return [...list.slice(0, at + 1), PRIVATE_VIEW, ...list.slice(at + 1)];
+  });
   const inBucket = $derived(store.view === 'bucket' && !!store.bucket?.connected);
 
   // Someone held to what they were given (a member with permissions, anyone through the
@@ -67,6 +76,7 @@
   // Inside a plugged-in drive, its own row is the one lit.
   const active = $derived.by(() => {
     if (held && store.view === 'drive') return PLACE_ITEM + (store.path[0]?.id || '');
+    if (store.view === 'drive') return railFor(store.files, store.path);
     if (store.view !== 'computer') return store.view;
     const top = store.path[1]?.id;
     const drive = store.computer?.drives.find((d) => d.removable && hostId(d.path) === top);
@@ -77,6 +87,8 @@
     viewsOpen = false;
     if (id.startsWith(PLACE_ITEM)) store.openPlace(id.slice(PLACE_ITEM.length));
     else if (id.startsWith(DRIVE_ITEM)) store.openHost(id.slice(DRIVE_ITEM.length));
+    else if (id === 'private' && store.files?.private) store.openBeside(store.files.private, 'Private');
+    else if (id === 'shared' && store.files) store.openBeside(store.files.shared, 'Shared');
     else store.setView(id);
   }
 

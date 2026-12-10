@@ -1302,6 +1302,34 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.post('/storage/place', { id })).json();
   }
 
+  /**
+   * The storage root (castled storage.rs): where everyone's files live.
+   * { root, vault, there, folders, user, shared, moving, old: [path], canSet }. null on a box
+   * that has none to offer (older, or Master is off).
+   */
+  async storageRoot() {
+    try {
+      return await (await this.call('/storage/root')).json();
+    } catch (err) {
+      if (err?.status === 404 || err?.status === 405 || err?.status === 403) return null;
+      throw err;
+    }
+  }
+
+  /**
+   * The Owner sets the storage root (`move: false`, the first time) or moves it to another
+   * folder (`move: true`: a background copy, read back, then the switch; the old copy stays).
+   * Answers { root, job? }.
+   */
+  async storageRootSet(path, move = false) {
+    return (await this.post('/storage/root', { path, move })).json();
+  }
+
+  /** Stops listing an old copy a move left behind. Nothing on the disk is touched. */
+  async storageRootForget(path) {
+    return (await this.post('/storage/root/forget', { path })).json();
+  }
+
   /** Processor, memory, disk and uptime of the machine the box runs on. */
   async system() {
     return (await this.call('/system', { within: QUICK_MS })).json();

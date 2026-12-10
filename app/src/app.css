@@ -20,6 +20,8 @@
   --color-text-dim: rgba(255, 255, 255, 0.55);
   --color-text-faint: rgba(255, 255, 255, 0.38);
   --color-violet: #a78bfa; /* third person tone in the people menu */
+  --color-shared: #a78bfa; /* the castle's shared folder: its tile at My Drive's top and its row (lib/storage-root.js) */
+  --color-backups: #2dd4bf; /* Backups: its tile at My Drive's top, the way into the Backups section later (lib/storage-root.js) */
   --color-live: #4ade80; /* running / healthy state dots in Clones and AI */
   --color-down: #ff3b4e; /* a box that stopped answering: the outage clock, its beacon and its button on Home (components/home/OutageView.svelte) */
   --color-tour: #ff4fa8; /* the tutorial's own colour: its pop-up, arrows, ring and Skip button (components/tour). Nothing else uses it, so the tutorial reads as a layer apart */

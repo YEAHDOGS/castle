@@ -10,7 +10,8 @@
      A folder shows its type when it is not open to everything: a lock for sealed, a page
      with a plus for add only. -->
 <script>
-  import { Folder, File, FileText, Image as ImageIcon, Music, Film, Archive, Star, CloudOff, CornerLeftUp, Link2, Play, Lock, FilePlus2, Check, FolderCog, ShieldCheck } from '@lucide/svelte';
+  import { Folder, File, FileText, Image as ImageIcon, Music, Film, Archive, Star, CloudOff, CornerLeftUp, Link2, Play, Lock, FilePlus2, Check, FolderCog, ShieldCheck, Users, DatabaseBackup, Gamepad2, Download, FolderKanban } from '@lucide/svelte';
+  import { tileOf, placeOf, TILE_WORDS } from '../lib/storage-root.js';
   import { fly } from 'svelte/transition';
   import { flip } from 'svelte/animate';
   import { store } from '../lib/store.svelte.js';
@@ -38,7 +39,25 @@
     }
   });
 
+  // My Drive's top with a storage root (lib/storage-root.js): each of the eight folders has its
+  // own picture, Backups and Shared their own colour.
+  const TILE_ICONS = { Documents: FileText, Music, Videos: Film, Pictures: ImageIcon, Games: Gamepad2, Projects: FolderKanban, Downloads: Download };
+  const TILE_TEXT = { shared: 'text-shared', backups: 'text-backups', folder: 'text-chiral' };
+  const TILE_PLACE = { shared: 'text-shared/80', backups: 'text-backups/80', folder: 'text-text-faint' };
+  const TILE_BORDER = { shared: 'border-shared/40', backups: 'border-backups/40' };
+
+  /** The colour of a folder's icon: a tile's own, yellow for system files, orange for the rest. */
+  function folderTone(node) {
+    const tile = tileOf(node);
+    if (tile) return TILE_TEXT[tile];
+    return node.rule === 'system' && node.kind === 'folder' ? 'text-system' : node.kind === 'folder' ? 'text-chiral' : 'text-text-dim';
+  }
+
   function iconFor(node) {
+    const tile = tileOf(node);
+    if (tile === 'shared') return Users;
+    if (tile === 'backups') return DatabaseBackup;
+    if (tile && TILE_ICONS[node.name]) return TILE_ICONS[node.name];
     if (node.group) return FolderCog;
     if (node.kind === 'folder') return Folder;
     const m = node.mime || '';
@@ -221,7 +240,7 @@
               ondblclick={() => { if (!byTouch && !store.selecting) store.openNode(node); }}
               oncontextmenu={(e) => menuFor(e, node)}
               class="expo t-hover group relative cursor-pointer border bg-white/[0.02] transition-all
-                {selected ? 'border-chiral/70 bg-chiral-dim/40' : 'border-hairline hover:border-white/20 hover:bg-white/[0.04]'}
+                {selected ? 'border-chiral/70 bg-chiral-dim/40' : `${TILE_BORDER[tileOf(node)] || 'border-hairline'} hover:border-white/20 hover:bg-white/[0.04]`}
                 {focused ? 'hud-focus' : ''} {node.hidden ? 'opacity-55' : ''}"
               style={selected ? 'box-shadow: 0 0 18px color-mix(in srgb, var(--color-chiral) 18%, transparent)' : ''}
             >
@@ -236,7 +255,7 @@
                 {:else}
                   <div class="grid h-full w-full place-items-center">
                     <Icon
-                      class="expo t-hover h-10 w-10 transition-transform group-hover:scale-110 {node.rule === 'system' && node.kind === 'folder' ? 'text-system' : node.kind === 'folder' ? 'text-chiral' : 'text-text-dim'}"
+                      class="expo t-hover h-10 w-10 transition-transform group-hover:scale-110 {folderTone(node)}"
                       strokeWidth={1.25}
                     />
                   </div>
@@ -281,12 +300,14 @@
                 {:else}
                   <p class="truncate text-[13px] font-medium text-white">{node.name}</p>
                   <p class="micro mt-1 text-text-faint">
-                    {node.group ? `${node.count} SYSTEM FOLDER${node.count === 1 ? '' : 'S'} · VIEW ONLY` : node.kind === 'folder' ? 'FOLDER' : fmtSize(node.size)}{#if node.modified && !node.group}{' · '}{fmtDate(node.modified)}{/if}
+                    {node.group ? `${node.count} SYSTEM FOLDER${node.count === 1 ? '' : 'S'} · VIEW ONLY` : tileOf(node) ? TILE_WORDS[tileOf(node)] : node.kind === 'folder' ? 'FOLDER' : fmtSize(node.size)}{#if node.modified && !node.group && !tileOf(node)}{' · '}{fmtDate(node.modified)}{/if}
                   </p>
                   <!-- a search result: the folder it was found in -->
                   {#if node.where}<p class="mt-1 truncate text-[11px] text-bridge" title={node.where}>{node.where}</p>{/if}
                   <!-- a system folder is shown apart from where it is: say where it really lives on the disk -->
                   {#if node.rule === 'system' && !node.group && isHostId(node.id)}<p class="mt-1 truncate font-mono text-[10.5px] text-system/80" title={hostPath(node.id)} dir="rtl"><bdi>{hostPath(node.id)}</bdi></p>{/if}
+                  <!-- a tile at My Drive's top: where that folder really lives on the disk -->
+                  {#if placeOf(node)}<p class="mt-1 truncate font-mono text-[10.5px] {TILE_PLACE[tileOf(node)] || 'text-text-faint'}" title={placeOf(node)} dir="rtl"><bdi>{placeOf(node)}</bdi></p>{/if}
                 {/if}
               </div>
             </div>
@@ -328,7 +349,7 @@
               {#if store.selecting}
                 <span class="grid h-5 w-5 shrink-0 place-items-center border {selected ? 'border-chiral bg-chiral text-black' : 'border-white/40'}">{#if selected}<Check class="h-3.5 w-3.5" strokeWidth={3} />{/if}</span>
               {/if}
-              <Icon class="h-[18px] w-[18px] shrink-0 {node.rule === 'system' && node.kind === 'folder' ? 'text-system' : node.kind === 'folder' ? 'text-chiral' : 'text-text-dim'}" strokeWidth={1.75} />
+              <Icon class="h-[18px] w-[18px] shrink-0 {folderTone(node)}" strokeWidth={1.75} />
               <div class="min-w-0 flex-1">
                 {#if renaming}
                   <input
@@ -348,6 +369,7 @@
                 {:else}
                   <p class="truncate text-[13px] text-white">{node.name}</p>
                   {#if node.where}<p class="truncate text-[11px] text-bridge" title={node.where}>{node.where}</p>{/if}
+                  {#if placeOf(node)}<p class="truncate font-mono text-[10.5px] {TILE_PLACE[tileOf(node)] || 'text-text-faint'}" title={placeOf(node)} dir="rtl"><bdi>{placeOf(node)}</bdi></p>{/if}
                 {/if}
               </div>
               {#if node.kind === 'folder' && node.rule === 'system'}<ShieldCheck class="h-3.5 w-3.5 shrink-0 text-system" aria-label="System files" />{:else if node.kind === 'folder' && node.rule === 'sealed'}<Lock class="h-3.5 w-3.5 shrink-0 text-text-faint" aria-label="Sealed" />{:else if node.kind === 'folder' && node.rule === 'add'}<FilePlus2 class="h-3.5 w-3.5 shrink-0 text-text-faint" aria-label="Add only" />{/if}

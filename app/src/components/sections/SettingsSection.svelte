@@ -18,6 +18,7 @@
   import PagePanel from '../settings/PagePanel.svelte';
   import AppsPanel from '../settings/AppsPanel.svelte';
   import GrantsEditor from '../settings/GrantsEditor.svelte';
+  import StorageRootPanel from '../settings/StorageRootPanel.svelte';
   import { door } from '../../lib/door.svelte.js';
   import MasterSwitch from '../MasterSwitch.svelte';
   import { tour } from '../tour/tour.svelte.js';
@@ -623,7 +624,9 @@
           These are chosen when the box starts, not from this screen: a web page should not be able to point the box at a new folder of programs to run.
         </p>
       </section>
-    {:else if group === 'storage' && storage}
+    {:else if group === 'storage'}
+      <StorageRootPanel from={source} />
+      {#if storage}
       <section class="glass mb-4 p-5">
         <h2 class="flex items-center gap-2 text-[15px] font-bold text-white"><HardDrive class="h-4 w-4 text-chiral" />Where Castle keeps everything</h2>
         <p class="mt-1 break-all font-mono text-[12px] text-bridge">{storage.current}</p>
@@ -658,6 +661,7 @@
           </p>
         {/if}
       </section>
+      {/if}
     {:else if group === 'look'}
       {@const theme = currentTheme()}
       {@const colors = themeColors()}

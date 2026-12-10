@@ -1047,6 +1047,36 @@ export class DemoBox {
     return { restarting: true };
   }
 
+  /** The demo box keeps everyone's files on its big drive (castled storage.rs). */
+  async storageRoot() {
+    const root = this.filesRoot ?? 'H:\\Castle';
+    return {
+      root,
+      vault: 'C:\\Castle',
+      there: true,
+      folders: ['Documents', 'Music', 'Videos', 'Pictures', 'Games', 'Projects', 'Downloads', 'Backups'],
+      user: `${root}\\user`,
+      shared: `${root}\\shared`,
+      moving: false,
+      old: this.filesOld || [],
+      canSet: true,
+    };
+  }
+
+  /** Nothing moves in the demo: the new place is simply the one shown, the old one listed. */
+  async storageRootSet(path, move = false) {
+    const before = this.filesRoot ?? 'H:\\Castle';
+    if (before && !move) throw new Error(`everyone's files are in ${before} now: move them there`);
+    this.filesOld = [...(this.filesOld || []), before];
+    this.filesRoot = path;
+    return { root: await this.storageRoot() };
+  }
+
+  async storageRootForget(path) {
+    this.filesOld = (this.filesOld || []).filter((p) => p !== path);
+    return this.storageRoot();
+  }
+
   /** The pretend box's inventory: the same reports a real one gives, with a few rows each. */
   async hostInventory() {
     return { available: true, reason: '', reports: DEMO_INVENTORY_LIST };

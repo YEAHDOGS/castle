@@ -24,8 +24,10 @@
 
   // 'download': where a download goes, on the computer the box runs on (Links and Downloads).
   const downloading = $derived(picker?.mode === 'download');
-  const title = $derived(picker?.mode === 'move' ? 'MOVE TO' : downloading ? 'DOWNLOAD TO' : 'COPY TO');
-  const verb = $derived(picker?.mode === 'move' ? 'MOVE HERE' : downloading ? 'DOWNLOAD HERE' : 'COPY HERE');
+  // Another question about a folder on the computer (Settings > Storage: the storage root)
+  // brings its own words.
+  const title = $derived(picker?.title || (picker?.mode === 'move' ? 'MOVE TO' : downloading ? 'DOWNLOAD TO' : 'COPY TO'));
+  const verb = $derived(picker?.verb || (picker?.mode === 'move' ? 'MOVE HERE' : downloading ? 'DOWNLOAD HERE' : 'COPY HERE'));
   // A move stays on one side for now: within My Drive, or within the computer.
   const sameSideOnly = $derived(picker?.mode === 'move');
   const fromHost = $derived(!!picker && (picker.mode === 'download' || isHostId(picker.ids[0])));

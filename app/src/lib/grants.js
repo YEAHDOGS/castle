@@ -124,13 +124,16 @@ export function mayOpen(sections, access, id) {
 /**
  * The places Storage shows a held session, in order: Shared, their own folder, then each
  * extra folder. `personId` is the person's id on the box (their folder is People/<id>).
+ * `files` is where a box with a storage root keeps them (lib/storage-root.js): the shared
+ * folder and the person's own folder are those then.
  * @returns {{ id: string, name: string, mode: 'read' | 'write', kind: 'shared' | 'home' | 'folder' }[]}
  */
-export function storagePlaces(grants, personId = '') {
+export function storagePlaces(grants, personId = '', files = null) {
   const { storage } = cleanGrants(grants);
   const places = [];
-  if (storage.shared !== 'none') places.push({ id: SHARED_PATH, name: 'Shared', mode: storage.shared, kind: 'shared' });
-  if (storage.home !== 'none' && personId) places.push({ id: `${PEOPLE_PATH}/${personId}`, name: 'My files', mode: storage.home, kind: 'home' });
+  if (storage.shared !== 'none') places.push({ id: files?.shared || SHARED_PATH, name: 'Shared', mode: storage.shared, kind: 'shared' });
+  const home = files ? files.home : personId ? `${PEOPLE_PATH}/${personId}` : null;
+  if (storage.home !== 'none' && home) places.push({ id: home, name: 'My files', mode: storage.home, kind: 'home' });
   for (const folder of storage.folders) {
     if (places.some((p) => p.id === folder.path)) continue;
     places.push({ id: folder.path, name: folder.path.split('/').pop(), mode: folder.mode, kind: 'folder' });

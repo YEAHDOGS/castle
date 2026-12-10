@@ -119,6 +119,11 @@ class DriveStore {
   masterTimer = null;
   /** The person's own folder in My Drive ({ id, name }), where Storage opens on a box; null elsewhere (shell.loadPeople). */
   myFolder = $state(null);
+  /**
+   * On a box with a storage root (lib/storage-root.js): { home, shared, private } ids. My
+   * Drive's top is then the person's eight folders and Shared; null on a box without one.
+   */
+  files = $state(null);
   boxUrl = $state(this.adapter.isBox ? this.adapter.url : null); // null = not on a box
   isDemo = $state(!!this.adapter.isDemo); // true on /demo: fixed sample files, nothing saved
   connectOpen = $state(false);
@@ -1079,6 +1084,20 @@ class DriveStore {
     this.view = 'drive';
     this.slideDir = 1;
     this.path = [{ id: place.id, name: place.name }];
+    this.query = '';
+    this.clearSelection();
+    await this.refresh();
+  }
+
+  /**
+   * Opens a folder that has its own row in the rail beside My Drive (the Private space, the
+   * shared folder): My Drive, then it.
+   */
+  async openBeside(id, name) {
+    if (!id) return;
+    this.view = 'drive';
+    this.slideDir = 1;
+    this.path = [{ id: 'root', name: 'My Drive' }, { id, name }];
     this.query = '';
     this.clearSelection();
     await this.refresh();
