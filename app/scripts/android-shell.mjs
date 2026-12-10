@@ -110,7 +110,7 @@ class ${MARK}(private val activity: MainActivity, private val webView: WebView) 
   }
 
   // Downloads a newer build of this app and hands it to Android's installer, in the app.
-  // The finished file is kept in the app's own files (updates/android-N.apk) until a newer
+  // The finished file is kept in Android/data/<this app>/files/updates/android-N.apk until a newer
   // one is out or this one is installed: tapping Install again, or after Castle was closed,
   // uses it instead of downloading it all over again. It is kept only when its size is the
   // size the release lists, so a cut-off download is never handed to Android.
@@ -135,7 +135,7 @@ class ${MARK}(private val activity: MainActivity, private val webView: WebView) 
           }
           if (size <= 0L) throw IOException("APK is not on the public release")
         } finally { api.disconnect() }
-        val folder = File(activity.filesDir, UPDATES)
+        val folder = updatesFolder()
         folder.mkdirs()
         val file = File(folder, tag + ".apk")
         // Anything else in the folder is an older build or a download that was cut off.
@@ -188,7 +188,7 @@ class ${MARK}(private val activity: MainActivity, private val webView: WebView) 
   @JavascriptInterface
   fun forget() {
     if (busy.get()) return
-    File(activity.filesDir, UPDATES).listFiles()?.forEach { it.delete() }
+    updatesFolder().listFiles()?.forEach { it.delete() }
     File(activity.cacheDir, "castle-update.apk").delete()
   }
 
@@ -225,6 +225,10 @@ class ${MARK}(private val activity: MainActivity, private val webView: WebView) 
 
   // One install session for the whole file. Android checks the signature against the app
   // that is running and refuses anything signed by another key.
+  // Android/data/<this app>/files/updates: the app's own folder, seen in a file manager,
+  // and removed with the app. The private files folder only when there is no such storage.
+  private fun updatesFolder(): File = File(activity.getExternalFilesDir(null) ?: activity.filesDir, UPDATES)
+
   private fun install(file: File) {
     val installer = activity.packageManager.packageInstaller
     val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)

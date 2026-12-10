@@ -362,7 +362,7 @@ mod unix {
 
     pub fn scan() -> Vec<Raw> {
         let Ok(disks) = sysinfo::Disks::new_with_refreshed_list() else { return Vec::new() };
-        disks
+        let raws = disks
             .iter()
             .map(|disk| {
                 let path = disk.mount_point().to_string_lossy().to_string();
@@ -398,8 +398,21 @@ mod unix {
                     device,
                 }
             })
-            .collect()
+            .collect::<Vec<_>>();
+        super::one_per_device(raws)
     }
+}
+
+/// One entry per device. A device mounted in several places (bind mounts: the box's service
+/// sees `/srv/castle/drives`, `/var/lib/castle` and `/var/tmp` as more mounts of the system
+/// drive) is the same drive, listed once, at its shortest path. Two entries with the same
+/// key broke This computer's list.
+#[cfg_attr(windows, allow(dead_code))]
+fn one_per_device(mut raws: Vec<Raw>) -> Vec<Raw> {
+    raws.sort_by(|a, b| a.path.len().cmp(&b.path.len()).then_with(|| a.path.cmp(&b.path)));
+    let mut seen = std::collections::HashSet::new();
+    raws.retain(|r| r.serial.is_empty() || seen.insert((r.serial.clone(), r.file_system.clone())));
+    raws
 }
 
 #[cfg(windows)]
@@ -1193,6 +1206,13 @@ fn summarize(drives: &[Drive], smartctl: bool) -> Summary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_mounted_in_several_places_is_one_drive_at_its_shortest_path() {
+        let raw = |path: &str, serial: &str| Raw { path: path.into(), serial: serial.into(), file_system: "ext4".into(), ..Raw::default() };
+        let kept = one_per_device(vec![raw("/var/lib/castle", "/dev/sdb2"), raw("/", "/dev/sdb2"), raw("/srv/castle/drives/data", "/dev/sdc2"), raw("/var/tmp", "/dev/sdb2")]);
+        assert_eq!(kept.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["/", "/srv/castle/drives/data"]);
+    }
 
     #[test]
     fn drives_are_found_and_named() {

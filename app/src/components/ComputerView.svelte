@@ -139,7 +139,7 @@
         </div>
       {:else}
         <div class="grid gap-3 lg:grid-cols-2">
-          {#each removable as drive, i (drive.key)}
+          {#each removable as drive, i (drive.key + drive.path)}
             {@const Icon = iconFor(drive)}
             {@const busyWrite = store.testing === `${drive.path}|write`}
             {@const busyRead = store.testing === `${drive.path}|read`}
@@ -219,7 +219,7 @@
         </p>
       {/if}
       <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
-        {#each fixed as drive, i (drive.key)}
+        {#each fixed as drive, i (drive.key + drive.path)}
           {@const Icon = iconFor(drive)}
           <button
             in:fly={itemIn(i)}
