@@ -20,6 +20,7 @@
   import { input } from '../lib/input.svelte.js';
   import MusicVisualizer from './MusicVisualizer.svelte';
   import { store } from '../lib/store.svelte.js';
+  import { shell } from '../lib/shell.svelte.js';
   import { hostId } from '../lib/computer.js';
   import { isBucketId } from '../lib/bucket.js';
 
@@ -68,6 +69,17 @@
       store.toast(e?.message || 'The star could not be saved');
     } finally {
       starring = false;
+    }
+  }
+
+  // The song's name, artist and album lead to its tracklist: a Theater song's album page in
+  // Theater; a song from Storage shows the list it is playing from, here.
+  function openTracklist() {
+    if (song?.library !== undefined) {
+      music.expanded = false;
+      shell.openWith('theater', { song });
+    } else {
+      listOpen = true;
     }
   }
 
@@ -192,10 +204,10 @@
             {/if}
           </div>
 
-          <div class="w-full max-w-xl shrink-0 text-center">
-            <p class="truncate text-[19px] font-semibold text-white">{song.title}</p>
-            <p class="micro mt-1 truncate text-chiral">{byline || ' '}</p>
-          </div>
+          <button class="expo t-hover block w-full max-w-xl shrink-0 text-center hover:opacity-80" onclick={openTracklist} aria-label={song.library !== undefined ? 'Open the album' : 'What plays next'}>
+            <span class="block truncate text-[19px] font-semibold text-white">{song.title}</span>
+            <span class="micro mt-1 block truncate text-chiral">{byline || ' '}</span>
+          </button>
 
           <div class="w-full max-w-xl shrink-0" data-no-swipe>
             <input

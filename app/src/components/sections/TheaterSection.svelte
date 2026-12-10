@@ -359,6 +359,36 @@
 
   // ---- cards and details ----
 
+  // The music player sent a song here (shell.openWith('theater', { song })): once the box has
+  // answered, Music opens on that song's album, its tracklist showing.
+  $effect(() => {
+    const focus = shell.focus;
+    if (focus?.section !== 'theater' || !focus.song || !fresh || !pager) return;
+    untrack(() => {
+      shell.focus = null;
+      openAlbumOf(focus.song);
+    });
+  });
+
+  async function openAlbumOf(song) {
+    view = 'music';
+    page = null;
+    query = '';
+    const holds = (c) => c.items.some((i) => i.id === song.id);
+    for (const q of [song.album, song.artist, song.title].filter(Boolean)) {
+      try {
+        const found = await pager({ kind: 'music', q, role, limit: 60 });
+        const card = found.cards.find(holds);
+        if (card) {
+          openCard(card, found.cards);
+          return;
+        }
+      } catch {
+        return;
+      }
+    }
+  }
+
   /** Back from a show's or an album's page, with focus on its poster again. */
   function closePage() {
     const key = page?.key;
