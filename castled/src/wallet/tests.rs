@@ -240,6 +240,7 @@ pub(crate) fn test_box(root: &Path) -> Shared {
         door: None,
         grants: crate::grants::Store::open(meta.join("grants.json")),
         web_dir: None,
+        parts: crate::parts::Parts::default(),
     })
 }
 

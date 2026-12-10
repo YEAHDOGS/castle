@@ -54,6 +54,7 @@ mod mcp;
 mod media_tags;
 mod network;
 mod owner;
+mod parts;
 mod people;
 mod phoenix;
 mod places;
@@ -255,6 +256,8 @@ struct AppState {
     grants: grants::Store,
     /// Built web app directory (--web / CASTLE_WEB_DIR), served on both the private box and the public door.
     web_dir: Option<PathBuf>,
+    /// Uploads arriving in pieces (parts.rs).
+    parts: parts::Parts,
 }
 
 type Shared = Arc<AppState>;
@@ -974,26 +977,47 @@ async fn upload(
     Query(q): Query<UploadQuery>,
     body: Body,
 ) -> ApiResult<Json<Node>> {
+    let ready = vault_upload_ready(&st, &caller, &who, &q)?;
+    vault_upload_land(st, ready, q, body).await.map(Json)
+}
+
+/// An upload to the vault that passed every check before its first byte: where it goes, the
+/// key that seals it in a private space, and its line in the transfer history.
+struct VaultUpload {
+    dir: PathBuf,
+    key: Option<space::Key>,
+    ticket: transfers::Ticket,
+}
+
+/// Everything an upload to the vault is checked against before its body is read. An upload
+/// in pieces (parts.rs) is checked here once, when it starts.
+fn vault_upload_ready(st: &AppState, caller: &Caller, who: &Who, q: &UploadQuery) -> ApiResult<VaultUpload> {
     if !valid_name(&q.name) {
         return Err(ApiError::bad("invalid name"));
     }
     if (q.parent.is_empty() || q.parent == PEOPLE_DIR) && !who.master {
         return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
     }
-    let dir = resolve_for(&st, &who, &q.parent)?;
+    let dir = resolve_for(st, who, &q.parent)?;
     if !dir.is_dir() {
         return Err(ApiError::not_found());
     }
     st.rules.may_add(&dir)?;
-    let key = space_key_for(&who, &join_id(&q.parent, &q.name))?;
-    let ticket = st.transfers.begin(transfers::Kind::Upload, upload_start(&st, &caller, &who, &q, join_id(&q.parent, &q.name), disk_text(&dir.join(&q.name))));
+    let key = space_key_for(who, &join_id(&q.parent, &q.name))?;
+    let ticket = st.transfers.begin(transfers::Kind::Upload, upload_start(st, caller, who, q, join_id(&q.parent, &q.name), disk_text(&dir.join(&q.name))));
+    Ok(VaultUpload { dir, key, ticket })
+}
+
+/// Reads the body of a checked upload to the vault and adds it; answers what was added.
+async fn vault_upload_land(st: Shared, ready: VaultUpload, q: UploadQuery, body: Body) -> ApiResult<Node> {
+    let VaultUpload { dir, key, ticket } = ready;
     let body = counted_body(body, ticket.counter());
     let kept = upload_into_vault(&st, body, &dir, key, &q).await;
     match kept {
         Ok(kept) => {
             let place = join_id(&q.parent, &kept);
             ticket.landed(&kept, &place, &disk_text(&dir.join(&kept)));
-            Ok(Json(stat_node(&st, &place)?))
+            stat_node(&st, &place)
         }
         Err(e) => {
             ticket.fail(&e.1);
@@ -1632,12 +1656,31 @@ async fn host_delete(State(st): State<Shared>, Json(b): Json<HostPathBody>) -> A
 /// copied into its folder under a hidden name, and gets its real name only once the copy
 /// reads back the same (landing.rs).
 async fn host_upload(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Query(q): Query<UploadQuery>, body: Body) -> ApiResult<Json<host::HostNode>> {
+    let ready = host_upload_ready(&st, &caller, &who, &q).await?;
+    host_upload_land(st, ready, q, body).await.map(Json)
+}
+
+/// An upload to a folder on this computer that passed every check before its first byte.
+struct HostUpload {
+    dir: PathBuf,
+    ticket: transfers::Ticket,
+}
+
+/// Everything an upload to a folder on this computer is checked against before its body is
+/// read (an upload in pieces, parts.rs, is checked here once, when it starts).
+async fn host_upload_ready(st: &Shared, caller: &Caller, who: &Who, q: &UploadQuery) -> ApiResult<HostUpload> {
     let (parent, wanted) = (q.parent.clone(), q.name.clone());
     let dir = host_call(st.clone(), move |_, host| host.folder_for_new(&host::parse(&parent)?, &wanted)).await?;
     let disk = disk_text(&dir.join(&q.name));
-    let ticket = st.transfers.begin(transfers::Kind::Upload, upload_start(&st, &caller, &who, &q, disk.clone(), disk));
+    let ticket = st.transfers.begin(transfers::Kind::Upload, upload_start(st, caller, who, q, disk.clone(), disk));
+    Ok(HostUpload { dir, ticket })
+}
+
+/// Reads the body of a checked upload to a folder on this computer and adds it.
+async fn host_upload_land(st: Shared, ready: HostUpload, q: UploadQuery, body: Body) -> ApiResult<host::HostNode> {
+    let HostUpload { dir, ticket } = ready;
     let body = counted_body(body, ticket.counter());
-    let added: ApiResult<Json<host::HostNode>> = async {
+    let added: ApiResult<host::HostNode> = async {
         let holding = st.root.join(META_DIR).join("tmp");
         tokio::fs::create_dir_all(&holding).await?;
         let staged = holding.join(random_hex(16));
@@ -1652,7 +1695,7 @@ async fn host_upload(State(st): State<Shared>, Extension(caller): Extension<Call
             let final_name = free_name(&dir, &name);
             let part = format!(".castle-upload-{}.part", random_hex(16));
             let path = landing::commit(&staged, &landed, &dir, &part, &final_name)?;
-            host.stat(&path).map(Json)
+            host.stat(&path)
         })
         .await;
         if added.is_err() {
@@ -5597,7 +5640,8 @@ pub(crate) async fn run_checked(st: Shared, caller: Caller, mut who: Who, path: 
     req.extensions_mut().insert(who);
     // Reads are not recorded, nor re-checking the record, nor a link test's filler.
     // Nor what is typed into the box's terminal or screen: a password passes through it.
-    if req.method() == Method::GET || path == "/security/verify" || path == "/link/up" || path == "/host/relay/in" {
+    // Nor each piece of an upload in pieces: its start is recorded (parts.rs).
+    if req.method() == Method::GET || path == "/security/verify" || path == "/link/up" || path == "/host/relay/in" || parts::is_piece(&path) {
         return next.run(req).await;
     }
 
@@ -6164,6 +6208,9 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/upload", put(upload).layer(DefaultBodyLimit::disable()))
         .route("/host/upload", put(host_upload).layer(DefaultBodyLimit::disable()))
         .route("/bucket/upload", put(bucket_upload).layer(DefaultBodyLimit::disable()))
+        // A file of any size in pieces, each under what Cloudflare takes in one request.
+        .route(parts::START, post(parts::start))
+        .route(parts::PIECE, get(parts::status).put(parts::piece).layer(DefaultBodyLimit::disable()))
 }
 
 fn router(state: Shared, web: Option<PathBuf>) -> Router {
@@ -6415,6 +6462,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         door: door_config.map(|config| Arc::new(door::Door::open(config, &root.join(META_DIR)))),
         grants: grants::Store::open(root.join(META_DIR).join("grants.json")),
         web_dir: cfg.web.clone(),
+        parts: parts::Parts::default(),
     });
     state.access.spawn_writer();
 
@@ -6496,6 +6544,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    parts::keep_tidy(state.clone());
     // The global log reads the system journal at start (what happened while Castle was not
     // running, such as a power cut), records that Castle started, then looks every minute.
     let looker = state.clone();
@@ -7382,6 +7431,35 @@ break"))] {
             .await
             .unwrap();
         assert_eq!(big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 6b. A file of any size goes through the door in pieces, each under the limit.
+        let started = door::router(st.clone())
+            .oneshot(
+                edge_req(&key, "POST", "/home/api/v1/upload/parts/start")
+                    .header(header::AUTHORIZATION, format!("Bearer {door_bearer}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::json!({ "parent": "Shared", "name": "pieces.bin", "size": 10 }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(started.status(), StatusCode::OK);
+        let started: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(started.into_body(), 4096).await.unwrap()).unwrap();
+        let id = started["id"].as_str().unwrap().to_string();
+        for (at, piece) in [(0, "hello"), (5, "world")] {
+            let sent = door::router(st.clone())
+                .oneshot(
+                    edge_req(&key, "PUT", &format!("/home/api/v1/upload/parts/{id}?at={at}"))
+                        .header(header::AUTHORIZATION, format!("Bearer {door_bearer}"))
+                        .header(header::CONTENT_LENGTH, "5")
+                        .body(Body::from(piece))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(sent.status(), StatusCode::OK);
+        }
+        assert_eq!(std::fs::read(st.root.join(SHARED_DIR).join("pieces.bin")).unwrap(), b"helloworld");
 
         // 7. Narrowing grants via PUT /api/v1/people/sam/grants ends Sam's door sessions immediately.
         let narrow = router(st.clone(), None)

@@ -21,6 +21,7 @@ import { HOST_ROOT, isHostId, hostPath, hostId } from './computer.js';
 import { isBucketId, bucketKey, bucketId } from './bucket.js';
 import { SHOWCASE, readOnly } from './showcase.js';
 import { foundLine, parentOf } from './inside-search.js';
+import { sendInPieces, isNoPieces, PIECE_BYTES } from './upload-pieces.js';
 
 const BOX_KEY = 'castle-box-v1';
 const API_BASE = '/api/v1';
@@ -55,9 +56,10 @@ const SESSION_END = '/session/end';
 const SIGNED_OUT = 'Signed out. Connect to the box again with its token.';
 const DOOR_SIGNED_OUT = 'Your time in this castle ended. Sign in again.';
 // Through a castle's public door every request crosses Cloudflare, which takes at most 100 MB
-// in one. The box takes a file in one request, so a bigger one is refused before it is sent.
+// in one. A big file goes in pieces (upload-pieces.js); a box too old for pieces takes a
+// file in one request, so there a bigger one cannot come through the door.
 export const DOOR_UPLOAD_MAX = 100_000_000;
-const TOO_BIG_FOR_DOOR = (name) => `${name} is larger than 100 MB. Away from home, files up to 100 MB go up through the castle's door; send bigger ones at home.`;
+const TOO_BIG_FOR_DOOR = (name) => `${name} is larger than 100 MB, and this castle's box is too old to take it in pieces through its door. Update the box, or send it at home.`;
 const SIGN_OUT_MS = 4000; // how long Sign out waits for the box to hear it before going anyway
 
 /**
@@ -805,14 +807,6 @@ export class HttpAdapter extends StorageAdapter {
     const host = isHostId(parentId);
     const bucket = isBucketId(parentId);
     const route = bucket ? '/bucket/upload' : host ? '/host/upload' : '/upload';
-    if (this.door) {
-      const big = files.findIndex((f) => Number(f.size) > DOOR_UPLOAD_MAX);
-      if (big >= 0) {
-        const err = new Error(TOO_BIG_FOR_DOOR(files[big].name || 'That file'));
-        onEach(big, 'failed', err);
-        throw err;
-      }
-    }
     for (const [index, file] of files.entries()) {
       const parent = bucket ? bucketKey(parentId) : host ? hostPath(parentId) : toBoxId(parentId);
       // To the vault or a folder on the box, the size goes too: a file that arrives short is
@@ -823,8 +817,7 @@ export class HttpAdapter extends StorageAdapter {
       const query = `parent=${encodeURIComponent(parent)}&name=${encodeURIComponent(file.name || 'untitled')}${size}${together}`;
       onEach(index, 'running');
       try {
-        const res = await this.call(`${route}?${query}`, { method: 'PUT', body: file });
-        const raw = await res.json();
+        const raw = !bucket && Number(file.size) > PIECE_BYTES ? await this.uploadInPieces(file, parent, { host, batch, batchName, route, query }) : await (await this.call(`${route}?${query}`, { method: 'PUT', body: file })).json();
         made.push(bucket ? this.toBucketNode(raw) : host ? this.toHostNode(raw) : this.toNode(raw));
       } catch (err) {
         onEach(index, 'failed', err);
@@ -833,6 +826,22 @@ export class HttpAdapter extends StorageAdapter {
       onEach(index, 'done');
     }
     return made;
+  }
+
+  /**
+   * One big file in pieces (castled/src/parts.rs), the same on every device and every way
+   * in. A box too old for pieces takes it in one request at home; through the door, where
+   * one request takes at most 100 MB, it cannot.
+   */
+  async uploadInPieces(file, parent, { host, batch, batchName, route, query }) {
+    const start = { parent, name: file.name || 'untitled', size: Number(file.size), batch, batchName, route: host ? 'host' : 'vault' };
+    try {
+      return await sendInPieces({ call: (path, init) => this.call(path, init), file, start });
+    } catch (err) {
+      if (!isNoPieces(err)) throw err;
+      if (this.door && Number(file.size) > DOOR_UPLOAD_MAX) throw new Error(TOO_BIG_FOR_DOOR(file.name || 'That file'));
+      return (await this.call(`${route}?${query}`, { method: 'PUT', body: file })).json();
+    }
   }
 
   /**
