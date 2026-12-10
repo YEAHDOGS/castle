@@ -6,6 +6,13 @@ import { isMonitorPage } from './lib/monitor.js'
 // This device's theme, before the first paint, so the app never flashes the default colours.
 applyTheme()
 
+// Back (or Forward) can bring the page back whole from the browser's memory, files and all,
+// without asking anyone: after Sign out that would show Storage again. A page brought back
+// like that starts over instead, so the box and castle.dogs.red decide again who this is.
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) location.reload()
+})
+
 const target = document.getElementById('app')
 
 // ?widget=1 is the monitor (lib/monitor.js): a small window with the box's numbers and

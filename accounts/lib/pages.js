@@ -176,6 +176,7 @@ ${scripts}
 </head>
 <body${bodyClass}>
 ${castle ? body : `<main><div class="spine">\n<p class="mark"><a href="/"><img src="/logo-castle.svg" alt="" height="26"><span>CASTLE</span></a></p>\n${body}\n</div></main>`}
+<script nonce="${nonce}">addEventListener('pageshow', function (e) { if (e.persisted) location.reload(); });</script>
 ${script ? `<script nonce="${nonce}">${script}</script>` : ''}
 </body>
 </html>`;
