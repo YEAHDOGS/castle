@@ -13,10 +13,13 @@
 //!   watching (`/alerts`);
 //! - the wired network going and coming back, from castle-link-watch;
 //! - the 06:20 update window's results, from castle-update;
-//! - sign-ins to the box itself: SSH, sudo, su and the console (the same lines Security >
-//!   Access log shows);
-//! - every change to BIGSHIP and to Castle's own setup, by anyone, root included, from the
-//!   kernel's audit records (audit.rs). What anything but Castle changes is an alert.
+//! - sign-ins to the box itself: SSH, sudo (with the command it ran), su and the console (the
+//!   same lines Security > Access log shows);
+//! - every change to Castle's drives and its own setup, by anyone, root included, and
+//!   everything a signed-in person does on the box (each program they run, word for word,
+//!   and each file they write), from the kernel's audit records (audit.rs). What is done
+//!   over SSH or with sudo is written here just like what is done through Castle. What
+//!   anything but Castle changes on its drives is an alert.
 //!
 //! How it is kept. One append-only file in the box's private security folder where every
 //! entry carries the hash of the one before it (security.rs), so an entry changed or removed
@@ -75,7 +78,8 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// What an entry is about, for the view's filters: box, castle, network, update or signin.
+/// What an entry is about, for the view's filters: box, castle, network, update, signin,
+/// files or person (what people did on the box).
 pub fn group(action: &str) -> &str {
     action.split('.').next().unwrap_or("")
 }
@@ -87,7 +91,7 @@ pub fn level(action: &str) -> &'static str {
         "box.power-lost" | "box.shutdown" | "castle.stopping" | "network.lost" => "alert",
         "files.changed" | "box.config-changed" | "box.audit-changed" => "alert",
         "box.castle-changed" | "box.drive-mount" | "files.marked-system" | "files.unmarked-system" => "notice",
-        "box.started" | "castle.started" | "network.back" => "notice",
+        "box.started" | "castle.started" | "network.back" | "person.ran" => "notice",
         "download.finished" | "door.join-request" => "notice",
         "update.failed" | "update.rolled-back" | "network.reconnect" | "network.bounce" | "network.tailscale" | "download.failed" => "warn",
         a if a.ends_with(".refused") => "warn",
@@ -484,13 +488,30 @@ pub fn update_event(message: &str) -> Option<(String, String)> {
     message.contains("a new kernel is installed").then(|| ("update.restart".into(), "The update window installed a new kernel and restarted the box.".into()))
 }
 
+/// The command in sudo's line ("… ; USER=root ; COMMAND=/usr/bin/install -m 644 a b"), with
+/// the folder it ran in when the line says. The audit records hold every program it started.
+fn sudo_command(line: &str) -> Option<String> {
+    let command = line.split("COMMAND=").nth(1)?.trim();
+    if command.is_empty() {
+        return None;
+    }
+    let folder = line.split("PWD=").nth(1).and_then(|r| r.split(" ;").next()).map(str::trim).filter(|p| !p.is_empty());
+    Some(match folder {
+        Some(pwd) => format!("{command} (in {pwd})"),
+        None => command.to_string(),
+    })
+}
+
 fn signin_detail(l: &access::Login) -> String {
     let refused = !l.ok;
     match l.kind {
         "ssh" if refused => format!("{} was refused over SSH from {} ({}).", l.user, l.from, l.method),
         "ssh" => format!("{} signed in over SSH from {} ({}).", l.user, l.from, l.method),
         "sudo" if refused => format!("{} was refused sudo ({}).", l.user, l.method),
-        "sudo" => format!("{} ran a command {} with sudo.", l.user, l.method),
+        "sudo" => match sudo_command(&l.what) {
+            Some(command) => format!("{} ran, {} with sudo: {command}", l.user, l.method),
+            None => format!("{} ran a command {} with sudo.", l.user, l.method),
+        },
         "su" if refused => format!("{} was refused su {}.", l.user, l.method),
         "su" => format!("{} switched account {}.", l.user, l.method),
         kind => {
@@ -549,17 +570,18 @@ mod tests {
 
     #[test]
     fn sign_ins_come_from_the_same_lines_as_the_access_log() {
-        let ssh = line("sshd-session", "Accepted publickey for wellacruz from 192.168.1.129 port 61360 ssh2: ED25519 SHA256:abc", 5_000_000);
+        let ssh = line("sshd-session", "Accepted publickey for sam from 192.168.1.129 port 61360 ssh2: ED25519 SHA256:abc", 5_000_000);
         let (_, action, detail) = journal_event(&ssh).unwrap();
         assert_eq!(action, "signin.ssh");
-        assert!(detail.contains("wellacruz") && detail.contains("192.168.1.129"), "{detail}");
-        let sudo = line("sudo", "wellacruz : PWD=/home/wellacruz ; USER=root ; COMMAND=/usr/bin/bash -s", 6_000_000);
+        assert!(detail.contains("sam") && detail.contains("192.168.1.129"), "{detail}");
+        let sudo = line("sudo", "sam : PWD=/home/sam ; USER=root ; COMMAND=/usr/bin/bash -s", 6_000_000);
         assert_eq!(journal_event(&sudo).unwrap().1, "signin.sudo");
-        let bad = line("sudo", "wellacruz : 3 incorrect password attempts ; TTY=pts/0 ; PWD=/home/wellacruz ; USER=root ; COMMAND=/usr/bin/ls", 7_000_000);
+        assert_eq!(journal_event(&sudo).unwrap().2, "sam ran, as root with sudo: /usr/bin/bash -s (in /home/sam)", "what sudo ran is said");
+        let bad = line("sudo", "sam : 3 incorrect password attempts ; TTY=pts/0 ; PWD=/home/sam ; USER=root ; COMMAND=/usr/bin/ls", 7_000_000);
         assert_eq!(journal_event(&bad).unwrap().1, "signin.sudo.refused");
         assert_eq!(level("signin.sudo.refused"), "warn");
         // A new logind session repeats the SSH line before it.
-        assert_eq!(journal_event(&line("systemd-logind", "New session 12 of user wellacruz.", 8_000_000)), None);
+        assert_eq!(journal_event(&line("systemd-logind", "New session 12 of user sam.", 8_000_000)), None);
         // Lines that are not about anything here are skipped.
         assert_eq!(journal_event(&line("sshd-session", "Connection closed by 1.2.3.4 port 22", 9_000_000)), None);
     }

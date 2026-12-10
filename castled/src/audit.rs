@@ -1,20 +1,27 @@
-//! The kernel's audit records, read into the global log: who changed what on BIGSHIP and in
-//! Castle's own setup, whoever did it (root included) and however (Castle, a shell, a script,
-//! a program run over the network).
+//! The kernel's audit records, read into the global log: who changed what on Castle's drives
+//! and in its setup, and everything a signed-in person does on the box, whoever did it (root
+//! included) and however (Castle, a shell, a script, a program run over the network). Things
+//! done to the box behind Castle's back (over SSH, with sudo) are in the global log like
+//! everything done through Castle: the kernel sees both the same way.
 //!
 //! The box's auditd watches (/etc/audit/rules.d/castle.rules), each with a key:
-//!   castle-bigship   every write, removal, rename, permission or date change on BIGSHIP
-//!   castle-config    /etc/castle (folder types), fstab, udev rules, systemd units
-//!   castle-binaries  /opt/castle (Castle's own programs and pages)
-//!   castle-audit     the audit setup itself, and every run of auditctl
-//!   castle-mount     mounting and unmounting (only Castle's drives are kept)
+//!   castle-drives        every write, removal, rename, permission or date change on any of
+//!                        Castle's drives under /srv/castle/drives (castle-bigship: older rules)
+//!   castle-config        /etc/castle (folder types), fstab, udev rules, systemd units
+//!   castle-binaries      /opt/castle (Castle's own programs and pages)
+//!   castle-audit         the audit setup itself, and every run of auditctl
+//!   castle-mount         mounting and unmounting (only Castle's drives are kept)
+//!   castle-person-ran    every program a signed-in person runs, as any account, with its
+//!                        command line
+//!   castle-person-wrote  every file a signed-in person writes anywhere on the box
 //!
 //! auditd writes /var/log/audit/audit.log, readable by the castle group. Castle reads what is
 //! new every LOOK_EVERY, gathers the records of one program doing one kind of thing in one
-//! folder into one entry ("rm, run as root by wellacruz, removed 3 items in BIGSHIP/Music:
-//! …"), and writes that into the global log. What anything but Castle changes is an alert,
-//! so every watching app hears of it. Castle's own changes are written too, quietly: Castle's
-//! access log already says who asked for them.
+//! folder into one entry ("rm, run as root by sam, removed 3 items in BIGSHIP/Music:
+//! …"), and writes that into the global log. A command a person ran is an entry of its own,
+//! word for word. What anything but Castle changes on its drives is an alert, so every
+//! watching app hears of it. Castle's own changes are written too, quietly: Castle's access
+//! log already says who asked for them.
 //!
 //! Each file's own records stay in the audit log (20 files of 8 MB, rotated by auditd); an
 //! entry here names at most EXAMPLES of them. Where the audit log was read up to is kept in
@@ -44,6 +51,14 @@ const BIGSHIP: &str = "/srv/castle/drives/bigship";
 const DRIVES: &str = "/srv/castle/drives";
 /// The audit id of something no person signed in to start (a service).
 const NO_LOGIN: u32 = u32::MAX;
+/// Castle's own accounts: castle, and castle-<something> for its helpers (torrents, tether).
+const CASTLE_ACCOUNT: &str = "castle";
+/// The most commands written for one look; past that, one line says how many more there were.
+const MAX_COMMANDS: usize = 80;
+/// A command line longer than this is cut, with an ellipsis.
+const MAX_COMMAND_CHARS: usize = 400;
+/// What a person writes under these is not a file (a terminal, /dev/null, the kernel's knobs).
+const NOT_FILES: [&str; 3] = ["/dev/", "/proc/", "/sys/"];
 
 /// Where the audit log was read up to.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
@@ -63,11 +78,15 @@ pub struct Event {
     pub success: bool,
     pub auid: u32,
     pub uid: u32,
+    /// The account it acted as (sudo's root, say).
+    pub euid: u32,
     pub comm: String,
     pub exe: String,
     pub cwd: String,
     /// (name, nametype) of each PATH record.
     pub paths: Vec<(String, String)>,
+    /// The command line of a program that was run (the EXECVE record), word by word.
+    pub argv: Vec<String>,
 }
 
 /// One line for the global log.
@@ -135,8 +154,25 @@ pub fn parse(text: &str) -> Vec<Event> {
                 event.success = f.get("success") == Some(&"yes");
                 event.auid = f.get("auid").and_then(|s| s.parse().ok()).unwrap_or(NO_LOGIN);
                 event.uid = f.get("uid").and_then(|s| s.parse().ok()).unwrap_or(0);
+                event.euid = f.get("euid").and_then(|s| s.parse().ok()).unwrap_or(event.uid);
                 event.comm = f.get("comm").unwrap_or(&"").to_string();
                 event.exe = f.get("exe").unwrap_or(&"").to_string();
+            }
+            "EXECVE" => {
+                // argc=3 a0="install" a1="-m" a2=2F746D70... (hex when the word has a space or
+                // an odd character in it).
+                let argc: usize = f.get("argc").and_then(|s| s.parse().ok()).unwrap_or(0);
+                event.argv = (0..argc)
+                    .map_while(|i| {
+                        let key = format!("a{i}");
+                        let raw = f.get(key.as_str())?;
+                        Some(name_of(raw, line.contains(&format!(" {key}=\""))))
+                    })
+                    .collect();
+                if event.argv.len() < argc {
+                    // A word too long for one record is split over several (a1[0]=, a1[1]=).
+                    event.argv.push("…".into());
+                }
             }
             "CWD" => event.cwd = f.get("cwd").unwrap_or(&"").to_string(),
             "PATH" => {
@@ -195,8 +231,9 @@ fn who(uid: u32, auid: u32, name: &dyn Fn(u32) -> String) -> String {
 
 fn action_for(key: &str, by_castle: bool) -> &'static str {
     match key {
-        "castle-bigship" if by_castle => "files.by-castle",
-        "castle-bigship" => "files.changed",
+        "castle-drives" | "castle-bigship" if by_castle => "files.by-castle",
+        "castle-drives" | "castle-bigship" => "files.changed",
+        "castle-person-wrote" => "person.wrote",
         "castle-config" => "box.config-changed",
         "castle-binaries" => "box.castle-changed",
         "castle-audit" => "box.audit-changed",
@@ -205,9 +242,82 @@ fn action_for(key: &str, by_castle: bool) -> &'static str {
     }
 }
 
+/// Castle itself, or one of its own services that nobody signed in to start.
+fn by_castle(e: &Event, name: &dyn Fn(u32) -> String) -> bool {
+    if e.exe == CASTLED {
+        return true;
+    }
+    let account = name(e.uid);
+    e.auid == NO_LOGIN && (account == CASTLE_ACCOUNT || account.starts_with("castle-"))
+}
+
+/// One word of a command line as a person would type it: quoted when it has a space.
+fn shell_word(word: &str) -> String {
+    if word.is_empty() {
+        return "''".into();
+    }
+    if word.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"') {
+        return format!("'{}'", word.replace('\'', "'\\''"));
+    }
+    word.to_string()
+}
+
+fn command_line(e: &Event) -> String {
+    let words: Vec<String> = if e.argv.is_empty() { vec![if e.exe.is_empty() { e.comm.clone() } else { e.exe.clone() }] } else { e.argv.iter().map(|w| shell_word(w)).collect() };
+    let line = words.join(" ");
+    if line.chars().count() <= MAX_COMMAND_CHARS {
+        return line;
+    }
+    let cut: String = line.chars().take(MAX_COMMAND_CHARS).collect();
+    format!("{cut}…")
+}
+
+/// The programs people ran, one line each, word for word, in the order they ran. The same
+/// command run again by the same person in one look is one line with a count.
+fn commands(events: &[&Event], name: &dyn Fn(u32) -> String) -> Vec<Change> {
+    let mut lines: Vec<(String, Change, usize)> = Vec::new();
+    for e in events {
+        let as_whom = if e.euid != e.uid { format!(" as {}", name(e.euid)) } else { String::new() };
+        let head = if e.success { format!("{}{as_whom} ran", who(e.uid, e.auid, name)) } else { format!("{}{as_whom} tried to run, and was refused,", who(e.uid, e.auid, name)) };
+        let command = command_line(e);
+        let place = if e.cwd.is_empty() { String::new() } else { format!(" (in {})", e.cwd) };
+        let key = format!("{head}|{command}|{place}");
+        match lines.iter_mut().find(|(k, _, _)| *k == key) {
+            Some((_, _, count)) => *count += 1,
+            None => lines.push((key, Change { at: e.at, action: "person.ran", detail: format!("{head}: {command}{place}") }, 1)),
+        }
+    }
+    let total = lines.len();
+    let mut out: Vec<Change> = lines
+        .into_iter()
+        .take(MAX_COMMANDS)
+        .map(|(_, mut c, count)| {
+            if count > 1 {
+                c.detail.push_str(&format!(" ({count} times)"));
+            }
+            c.detail.push('.');
+            c
+        })
+        .collect();
+    if total > MAX_COMMANDS {
+        let at = out.last().map_or(0, |c| c.at);
+        out.push(Change { at, action: "person.ran", detail: format!("…and {} more commands in the same seconds; every one is in the box's audit log ({AUDIT_LOG}).", total - MAX_COMMANDS) });
+    }
+    out
+}
+
 /// The events gathered into global log lines: one per program, person, kind of change and
-/// folder, in the order they began. `name` turns a uid into an account name.
+/// folder, in the order they began; and every program a person ran, word for word (commands).
+/// `name` turns a uid into an account name.
 pub fn changes(events: &[Event], name: &dyn Fn(u32) -> String) -> Vec<Change> {
+    let (ran, rest): (Vec<&Event>, Vec<&Event>) = events.iter().partition(|e| e.key == "castle-person-ran");
+    let mut out = file_changes(&rest, name);
+    out.extend(commands(&ran, name));
+    out.sort_by_key(|c| c.at);
+    out
+}
+
+fn file_changes(events: &[&Event], name: &dyn Fn(u32) -> String) -> Vec<Change> {
     struct Group {
         at: u64,
         action: &'static str,
@@ -221,6 +331,12 @@ pub fn changes(events: &[Event], name: &dyn Fn(u32) -> String) -> Vec<Change> {
         let created = real.iter().any(|(_, t)| t == "CREATE");
         let mut files: Vec<String> = real.iter().map(|(n, _)| absolute(n, &e.cwd)).collect();
         files.dedup();
+        if e.key == "castle-person-wrote" {
+            files.retain(|f| !NOT_FILES.iter().any(|skip| f.starts_with(skip)));
+            if files.is_empty() {
+                continue;
+            }
+        }
         if e.key == "castle-mount" {
             // Every mount on the box is seen; only Castle's drives belong here.
             files.retain(|f| f.starts_with(DRIVES));
@@ -232,8 +348,14 @@ pub fn changes(events: &[Event], name: &dyn Fn(u32) -> String) -> Vec<Change> {
             continue;
         }
         let Some(first) = files.first().cloned().or_else(|| (!e.exe.is_empty()).then(|| e.exe.clone())) else { continue };
-        let by_castle = e.exe == CASTLED;
-        let action = action_for(&e.key, by_castle);
+        let castle_did_it = by_castle(e, name);
+        // Castle writing its own bookkeeping (the global log among it): writing that down would
+        // be another write to write down, without end. The box's rules leave it out already;
+        // this holds wherever the vault is.
+        if castle_did_it && files.iter().all(|f| f.contains("/.castle/")) {
+            continue;
+        }
+        let action = action_for(&e.key, castle_did_it);
         let what = verb(e.syscall, created);
         let program = if e.comm.is_empty() { e.exe.clone() } else if e.exe.is_empty() { e.comm.clone() } else { format!("{} ({})", e.comm, e.exe) };
         let place = area(&first);
@@ -376,8 +498,61 @@ type=SYSCALL msg=audit(1765350004.000:45): arch=c000003e syscall=4 success=yes e
             0 => "root".into(),
             1000 => "sam".into(),
             956 => "castle".into(),
+            949 => "castle-torrent".into(),
             _ => format!("user {uid}"),
         }
+    }
+
+    /// What happened at 03:14 on 2026-12-10: a file copied into a person's Downloads over SSH
+    /// with sudo, which the box's history did not show.
+    const BEHIND_CASTLES_BACK: &str = r#"type=SYSCALL msg=audit(1796290477.100:900): arch=c000003e syscall=59 success=yes exit=0 auid=1000 uid=1000 euid=1000 comm="sudo" exe="/usr/bin/sudo" key="castle-person-ran"
+type=EXECVE msg=audit(1796290477.100:900): argc=6 a0="sudo" a1="-S" a2="-p" a3="" a4="bash" a5=2D6320696E7374616C6C
+type=CWD msg=audit(1796290477.100:900): cwd="/home/sam"
+type=SYSCALL msg=audit(1796290477.300:901): arch=c000003e syscall=59 success=yes exit=0 auid=1000 uid=0 euid=0 comm="install" exe="/usr/bin/install" key="castle-person-ran"
+type=EXECVE msg=audit(1796290477.300:901): argc=4 a0="install" a1="-m" a2="644" a3="/tmp/app.apk"
+type=SYSCALL msg=audit(1796290477.400:902): arch=c000003e syscall=257 success=yes exit=3 auid=1000 uid=0 euid=0 comm="install" exe="/usr/bin/install" key="castle-drives"
+type=PATH msg=audit(1796290477.400:902): item=0 name="/srv/castle/drives/data/People/owner/Downloads/" nametype=PARENT
+type=PATH msg=audit(1796290477.400:902): item=1 name="/srv/castle/drives/data/People/owner/Downloads/app.apk" nametype=CREATE
+type=SYSCALL msg=audit(1796290477.500:903): arch=c000003e syscall=257 success=yes exit=3 auid=1000 uid=1000 euid=1000 comm="bash" exe="/usr/bin/bash" key="castle-person-wrote"
+type=PATH msg=audit(1796290477.500:903): item=0 name="/dev/null" nametype=NORMAL
+type=SYSCALL msg=audit(1796290477.600:904): arch=c000003e syscall=257 success=yes exit=3 auid=1000 uid=1000 euid=1000 comm="scp" exe="/usr/bin/scp" key="castle-person-wrote"
+type=PATH msg=audit(1796290477.600:904): item=1 name="/tmp/app.apk" nametype=CREATE
+type=SYSCALL msg=audit(1796290477.700:905): arch=c000003e syscall=257 success=yes exit=3 auid=4294967295 uid=949 euid=949 comm="qbittorrent" exe="/usr/bin/qbittorrent" key="castle-drives"
+type=PATH msg=audit(1796290477.700:905): item=1 name="/srv/castle/drives/data/Open/Torrents/a.mkv" nametype=CREATE
+type=SYSCALL msg=audit(1796290477.800:906): arch=c000003e syscall=257 success=yes exit=3 auid=4294967295 uid=956 euid=956 comm="castled" exe="/opt/castle/bin/castled" key="castle-drives"
+type=PATH msg=audit(1796290477.800:906): item=1 name="/srv/castle/drives/data/Castle/.castle/security/global.log" nametype=NORMAL
+type=SYSCALL msg=audit(1796290477.900:907): arch=c000003e syscall=59 success=yes exit=0 auid=1000 uid=0 euid=0 comm="install" exe="/usr/bin/install" key="castle-person-ran"
+type=EXECVE msg=audit(1796290477.900:907): argc=4 a0="install" a1="-m" a2="644" a3="/tmp/app.apk"
+"#;
+
+    #[test]
+    fn what_a_person_does_over_ssh_and_sudo_is_written_down() {
+        let said = changes(&parse(BEHIND_CASTLES_BACK), &names);
+        let lines: Vec<(&str, &str)> = said.iter().map(|c| (c.action, c.detail.as_str())).collect();
+        assert_eq!(
+            lines,
+            vec![
+                ("person.ran", "sam ran: sudo -S -p '' bash '-c install' (in /home/sam)."),
+                ("person.ran", "root, signed in as sam, ran: install -m 644 /tmp/app.apk (2 times)."),
+                ("files.changed", "root, signed in as sam, made 1 item in /srv/castle/drives/data/People/owner/Downloads, with install (/usr/bin/install): app.apk."),
+                ("person.wrote", "sam made 1 item in /tmp, with scp (/usr/bin/scp): app.apk."),
+                ("files.by-castle", "a service running as castle-torrent made 1 item in /srv/castle/drives/data/Open/Torrents, with qbittorrent (/usr/bin/qbittorrent): a.mkv."),
+            ],
+            "the sudo, both commands, the copy into the drive (an alert), the upload to /tmp; /dev/null is not a file, Castle's helper is Castle, and Castle writing its own log is left out"
+        );
+        assert_eq!(crate::global::level("files.changed"), "alert");
+        assert_eq!(crate::global::level("person.ran"), "notice");
+    }
+
+    #[test]
+    fn a_flood_of_commands_is_cut_with_a_count() {
+        let mut lines = String::new();
+        for i in 0..(MAX_COMMANDS + 7) {
+            lines.push_str(&format!("type=SYSCALL msg=audit(1796290000.000:{i}): syscall=59 success=yes auid=1000 uid=1000 euid=1000 comm=\"cc\" exe=\"/usr/bin/cc\" key=\"castle-person-ran\"\ntype=EXECVE msg=audit(1796290000.000:{i}): argc=2 a0=\"cc\" a1=\"f{i}.c\"\n"));
+        }
+        let said = changes(&parse(&lines), &names);
+        assert_eq!(said.len(), MAX_COMMANDS + 1);
+        assert!(said.last().unwrap().detail.starts_with("…and 7 more commands"), "{}", said.last().unwrap().detail);
     }
 
     #[test]

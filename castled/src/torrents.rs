@@ -229,7 +229,7 @@ impl Settings {
             d.push(format!("{} connections in all", other.max_connections));
         }
         if self.max_per_torrent != other.max_per_torrent {
-            d.push(format!("{} per torrent", other.max_per_torrent));
+            d.push(format!("{} per download", other.max_per_torrent));
         }
         if self.ratio_on != other.ratio_on || self.ratio_limit != other.ratio_limit || self.at_ratio != other.at_ratio {
             d.push(if other.ratio_on { format!("{} at ratio {:.2}", other.at_ratio, other.ratio_limit) } else { "no ratio limit".into() });
@@ -1174,7 +1174,7 @@ impl Torrents {
                 }
                 if !first_look && from == "window" {
                     self.global.note("torrent.added", &format!("{} added \u{201c}{name}\u{201d} in the qBittorrent window.", people_name(&who)));
-                    self.notify(&who, "added", &format!("Started: {name}"), "Added in the qBittorrent window. Castle is watching it for you.", &hash, &name, None);
+                    self.notify(&who, "added", &format!("Started: {name}"), "Added in the download window. Castle is watching it for you.", &hash, &name, None);
                 }
             }
             let seeds = u("num_seeds");
@@ -1246,9 +1246,9 @@ impl Torrents {
             if was.is_some() {
                 for person in &active {
                     if door.up {
-                        self.notify(person, "door", "Mullvad is back", &format!("Torrents go on, through {}.", if door.relay.is_empty() { "Mullvad" } else { &door.relay }), "", "", None);
+                        self.notify(person, "door", "Mullvad is back", &format!("Downloads go on, through {}.", if door.relay.is_empty() { "Mullvad" } else { &door.relay }), "", "", None);
                     } else {
-                        self.notify(person, "door", "Torrents are waiting: Mullvad is down", "Nothing goes out any other way. They go on by themselves when the tunnel is back.", "", "", None);
+                        self.notify(person, "door", "Downloads are waiting: Mullvad is down", "Nothing goes out any other way. They go on by themselves when the tunnel is back.", "", "", None);
                     }
                 }
             }
@@ -1331,7 +1331,7 @@ impl Torrents {
         if matches!(t.state.as_str(), "error" | "missingFiles") {
             if !seen_flags.3 {
                 seen_flags.3 = true;
-                self.notify(person, "problem", &format!("Problem: {name}"), if t.state == "missingFiles" { "Its files are missing from the drive." } else { "qBittorrent stopped it with an error; open the qBittorrent window to see why." }, &t.hash, name, None);
+                self.notify(person, "problem", &format!("Problem: {name}"), if t.state == "missingFiles" { "Its files are missing from the drive." } else { "It stopped with an error; open the download window to see why." }, &t.hash, name, None);
             }
         } else {
             seen_flags.3 = false;
@@ -1423,9 +1423,9 @@ impl Torrents {
             said.push("where its Web UI listens");
         }
         if !put_back.is_empty() && self.qbt.post_form("app/setPreferences", &[("json", &serde_json::Value::Object(put_back).to_string())]).is_ok() {
-            let detail = format!("Changed in the qBittorrent window, and put back: {}.", said.join(", "));
+            let detail = format!("Changed in the download window, and put back: {}.", said.join(", "));
             self.global.note("torrent.sealed", &detail);
-            self.notify(people::OWNER, "settings", "Castle put a torrent setting back", &detail, "", "", None);
+            self.notify(people::OWNER, "settings", "Castle put a download setting back", &detail, "", "", None);
         }
 
         // The owner's settings: Castle's first push, or taking in the window's changes.
@@ -1452,9 +1452,9 @@ impl Torrents {
                 }
                 let _ = self.save_settings_file();
                 if !changes.is_empty() {
-                    let detail = format!("Changed in the qBittorrent window: {}. Castle's Torrents settings now say the same.", changes.join(", "));
+                    let detail = format!("Changed in the download window: {}. Castle's settings now say the same.", changes.join(", "));
                     self.global.note("torrent.settings", &detail);
-                    self.notify(people::OWNER, "settings", "Torrent settings changed in the window", &detail, "", "", None);
+                    self.notify(people::OWNER, "settings", "Download settings changed in the window", &detail, "", "", None);
                 }
             }
             Some(_) => {}
