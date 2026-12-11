@@ -96,7 +96,8 @@
                   <span class="h-3 w-3 shrink-0 rounded-full border {flow.compression === o.id ? 'border-chiral bg-chiral' : 'border-text-faint'}"></span>
                   <span class="min-w-0 flex-1">
                     <span class="block text-[13px] text-white">{o.label}{#if o.id === sample.recommended}<span class="micro ml-2 text-live">ADVISED</span>{/if}</span>
-                    <span class="block text-[11px] text-text-faint">{fmtSize(o.sampleIn)} → {fmtSize(o.sampleOut)} in {durationWords(o.sampleMillis)}</span>
+                    {#if o.about}<span class="block text-[11px] text-text-dim">{o.about}</span>{/if}
+                    <span class="block text-[11px] text-text-faint">{fmtSize(o.sampleIn)} → {fmtSize(o.sampleOut)} in {durationWords(o.sampleMillis)}{#if o.id !== 'store' && o.estimateMillis >= 1000}; about {durationWords(o.estimateMillis)} to compress all of it{/if}</span>
                   </span>
                   <span class="shrink-0 text-right">
                     <span class="block text-[13px] {o.saved < 0 ? 'text-down' : 'text-white'}">{ratioWords(o.ratio)}</span>
