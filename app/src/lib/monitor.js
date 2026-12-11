@@ -16,6 +16,8 @@ import { fmtSize } from './format.js';
 
 const OPEN_EVENT = 'castle-open';
 const VIEWS = ['screen', 'terminal', 'activity'];
+/** The sections the tray popup may send the main window to (app/src-tauri/src/tray.rs). */
+const SECTIONS = ['home', 'transfers', 'settings'];
 const POPUP_NAME = 'castle-monitor';
 const POPUP_SIZE = 'popup,width=320,height=320';
 // The activity bar: nothing below 1 KB/s, full at 500 MB/s, on a log scale so a small
@@ -83,7 +85,8 @@ export async function openInCastle(view = null) {
 }
 
 /**
- * In the main app: calls `heard(view)` when the monitor asks to show Home > Specs > view.
+ * In the main app: calls `heard(view)` when the monitor asks to show Home > Specs > view, and
+ * `heard(null, section)` when the tray popup asks for a section (Home, Transfers, Settings).
  * Returns a function that stops listening.
  */
 export function listenForMonitor(heard) {
@@ -96,7 +99,7 @@ export function listenForMonitor(heard) {
   let stopped = false;
   if (isDesktopComputer()) {
     import('@tauri-apps/api/event')
-      .then(({ listen }) => listen(OPEN_EVENT, (e) => heard(VIEWS.includes(e.payload?.view) ? e.payload.view : null)))
+      .then(({ listen }) => listen(OPEN_EVENT, (e) => heard(VIEWS.includes(e.payload?.view) ? e.payload.view : null, SECTIONS.includes(e.payload?.section) ? e.payload.section : null)))
       .then((stop) => (stopped ? stop() : (unlisten = stop)))
       .catch(() => {});
   }

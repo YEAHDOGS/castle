@@ -336,7 +336,8 @@ export function stateWord(item) {
     if (item.kind === 'download') return 'Downloading';
     if (item.kind === 'fetch') return 'Downloading';
     if (item.kind === 'upload') return 'Uploading';
-    return 'Running';
+    if (item.kind === 'copy') return 'Copying';
+    return 'Backing up';
   }
   return { paused: 'Paused', waiting: 'Waiting for the box', verifying: 'Verifying', done: 'Done', failed: 'Failed', stopped: 'Stopped' }[item.state] || item.state;
 }

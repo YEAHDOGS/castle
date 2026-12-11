@@ -94,7 +94,9 @@
     const stopShares = watchForShares();
     const stopBack = watchBack();
     // The monitor's Screen and Terminal buttons land here (lib/monitor.js).
-    const stopMonitor = listenForMonitor((view) => {
+    const stopMonitor = listenForMonitor((view, section) => {
+      // The tray popup's Open Castle (Home), All transfers and All settings.
+      if (section) return shell.setSection(section);
       if (!view) return;
       shell.setSection('home');
       shell.focus = { section: 'home', view };
