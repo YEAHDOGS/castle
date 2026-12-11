@@ -1262,7 +1262,9 @@ fn upload_start(st: &AppState, caller: &Caller, who: &Who, q: &UploadQuery, plac
         size: q.size,
         batch: q.batch.clone(),
         batch_name: q.batch_name.clone(),
-        mine_only: !q.job.is_empty(),
+        // A backup job's file is its person's alone, but only when the job is theirs: naming
+        // someone else's (or none) does not hide an ordinary upload from the owner.
+        mine_only: !q.job.is_empty() && st.backups.is_theirs(&who.person, &q.job),
     }
 }
 
@@ -6457,7 +6459,7 @@ fn recorded_for(path: &str, admin: bool, query: Option<&str>, body: &[u8]) -> St
     } else if path == "/door/page" {
         // The castle's page, cover picture and all, is the Owner's to keep, not the record's.
         String::new()
-    } else if backups::is_private_call(path, body) {
+    } else if backups::is_private_call(path, query, body) {
         // A backup job is its starter's alone: what it carried (names, places) is not the record's.
         String::new()
     } else if admin {

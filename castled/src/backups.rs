@@ -423,6 +423,11 @@ impl Backups {
         out
     }
 
+    /// Whether `id` is one of `person`'s jobs.
+    pub fn is_theirs(&self, person: &str, id: &str) -> bool {
+        self.jobs.lock().map(|jobs| jobs.get(id).is_some_and(|j| j.person.eq_ignore_ascii_case(person))).unwrap_or(false)
+    }
+
     /// One of `person`'s jobs; someone else's is the same as none.
     pub fn get(&self, person: &str, id: &str, with_files: bool) -> Option<JobView> {
         self.jobs.lock().unwrap().get(id).filter(|j| j.person.eq_ignore_ascii_case(person)).map(|j| j.view(with_files))
@@ -1214,9 +1219,14 @@ pub async fn measure_sample(Query(q): Query<SampleQuery>, body: Bytes) -> ApiRes
 }
 
 /// Whether a call's record should leave out what it carried: everything about a backup job
-/// is its starter's alone, including the names of the files an upload in pieces lands.
-pub fn is_private_call(path: &str, body: &[u8]) -> bool {
-    path == "/backups" || path.starts_with("/backups/") || (path == crate::parts::START && serde_json::from_slice::<Value>(body).is_ok_and(|v| v.get("job").and_then(Value::as_str).is_some_and(|j| !j.is_empty())))
+/// is its starter's alone, including the names of the files it lands, in pieces (the job in
+/// the body) or, for an empty file, in one request (the job in the query).
+pub fn is_private_call(path: &str, query: Option<&str>, body: &[u8]) -> bool {
+    let job_in_query = || query.unwrap_or("").split('&').any(|pair| pair.strip_prefix("job=").is_some_and(|j| !j.is_empty()));
+    path == "/backups"
+        || path.starts_with("/backups/")
+        || (path == crate::parts::START && serde_json::from_slice::<Value>(body).is_ok_and(|v| v.get("job").and_then(Value::as_str).is_some_and(|j| !j.is_empty())))
+        || ((path == "/upload" || path == "/host/upload") && job_in_query())
 }
 
 #[cfg(test)]

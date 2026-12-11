@@ -350,9 +350,21 @@ async fn a_job_is_its_starters_alone_the_owner_included() {
     let names = |a: &Answer| a.body["history"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!(names(&call(&st, "GET", "/transfers", OWNER, None).await), ["ordinary.bin"]);
     assert_eq!(names(&call(&st, "GET", "/transfers", &mom, None).await), ["ordinary.bin", "diary.bin"]);
+    // Naming a job that is not hers does not hide an ordinary upload from the owner.
+    let start = call(&st, "POST", "/upload/parts/start", &mom, Some(json!({ "parent": "Shared", "name": "not-a-job.bin", "size": 10, "job": owners }))).await;
+    assert_eq!(put_piece(&st, &mom, start.body["id"].as_str().unwrap(), 0, data.clone()).await.body["done"], true);
+    assert_eq!(names(&call(&st, "GET", "/transfers", OWNER, None).await), ["not-a-job.bin", "ordinary.bin"]);
 
     // The owner's own job calls (an admin's are recorded with detail) leave no names behind.
     assert_eq!(upload(&st, OWNER, &owners, "Shared/OwnerSecret", "plans.bin", &data, &sha_of(&data)).await.body["done"], true);
+    let empty = Request::builder()
+        .method("PUT")
+        .uri(format!("/api/v1/upload?parent=Shared%2FOwnerSecret&name=blank-plans.txt&size=0&job={owners}"))
+        .header(header::HOST, "127.0.0.1")
+        .header(header::AUTHORIZATION, format!("Bearer {OWNER}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(crate::router(st.clone(), None).oneshot(empty).await.unwrap().status(), StatusCode::OK);
     let mut seen = String::new();
     fn read_all(dir: &Path, skip: &[&str], out: &mut String) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -365,7 +377,7 @@ async fn a_job_is_its_starters_alone_the_owner_included() {
         }
     }
     read_all(&root.join(crate::META_DIR).join("security"), &[LOG_FILE, "transfers.log"], &mut seen);
-    for secret in ["OwnerSecret", "SecretTrip", "plans.bin", "diary.bin"] {
+    for secret in ["OwnerSecret", "SecretTrip", "plans.bin", "blank-plans", "diary.bin"] {
         assert!(!seen.contains(secret), "{secret} is in the security record");
     }
     clean_up(&[&root]);
@@ -433,11 +445,16 @@ fn the_history_is_chained_and_read_back_at_start() {
 
 #[test]
 fn a_private_call_is_known() {
-    assert!(is_private_call("/backups/new", b"{}"));
-    assert!(is_private_call("/backups/abc/file", b""));
-    assert!(is_private_call("/upload/parts/start", br#"{"parent":"Shared","name":"x","job":"abc"}"#));
-    assert!(!is_private_call("/upload/parts/start", br#"{"parent":"Shared","name":"x"}"#));
-    assert!(!is_private_call("/transfers", b""));
+    assert!(is_private_call("/backups/new", None, b"{}"));
+    assert!(is_private_call("/backups/abc/file", None, b""));
+    assert!(is_private_call("/upload/parts/start", None, br#"{"parent":"Shared","name":"x","job":"abc"}"#));
+    assert!(!is_private_call("/upload/parts/start", None, br#"{"parent":"Shared","name":"x"}"#));
+    // An empty file of a job goes up in one request, the job in its query.
+    assert!(is_private_call("/upload", Some("parent=Shared%2FPics&name=empty.txt&size=0&job=abc"), b""));
+    assert!(is_private_call("/host/upload", Some("job=abc&parent=%2Fsrv&name=x"), b""));
+    assert!(!is_private_call("/upload", Some("parent=Shared&name=x&job="), b""));
+    assert!(!is_private_call("/upload", Some("parent=Shared&name=x"), b""));
+    assert!(!is_private_call("/transfers", None, b""));
 }
 
 #[test]
