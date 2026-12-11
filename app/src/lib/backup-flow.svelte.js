@@ -40,6 +40,10 @@ class BackupFlow {
   starting = $state(false);
   /** Jobs this page is sending: id → the last thing they said. */
   live = $state({});
+  /** Jobs this page paused (or the box went away from): id → { job, analysis }, to carry on without picking the folder again. */
+  paused = $state.raw({});
+  /** Jobs asked to pause: they stop once the file under way is in. */
+  pausing = new Set();
 
   analysis = null; // the browser's analysis, files and all (not reactive: it holds File objects)
   sampleStep = null;
@@ -249,6 +253,27 @@ class BackupFlow {
     }
   }
 
+  /** Pauses a job this page is sending, once the file under way is in. */
+  pause(id) {
+    this.pausing.add(id);
+  }
+
+  /** Carries on a job this page paused, with the folder it still has. */
+  async resumePaused(id) {
+    const held = this.paused[id];
+    if (!held) return;
+    const { [id]: _, ...rest } = this.paused;
+    this.paused = rest;
+    try {
+      const view = await (await this.boxCall(`/backups/${encodeURIComponent(id)}?files=1`)).json();
+      if (view.state !== 'sending') return store.toast(`${view.name} is not waiting to be sent any more`);
+      this.runInPage(held.job, held.analysis, view);
+    } catch (err) {
+      this.paused = { ...this.paused, [id]: held };
+      store.toast(err?.message || 'The box could not say where this job is');
+    }
+  }
+
   runInPage(job, analysis = this.analysis, resume = null) {
     const call = this.boxCall;
     let id = resume?.id || '';
@@ -256,13 +281,22 @@ class BackupFlow {
       if (e.job) id = e.job;
       if (id) this.live = { ...this.live, [id]: { ...e, at: Date.now() } };
     };
-    sendFromBrowser({ call, analysis, job, resume, say })
+    const hold = () => {
+      if (id) this.paused = { ...this.paused, [id]: { job: { route: job.route, folder: job.folder, mode: job.mode }, analysis } };
+    };
+    sendFromBrowser({ call, analysis, job, resume, say, stopped: () => this.pausing.has(id) })
       .then((seen) => {
         store.toast(seen.report || `${job.folder} is verified`);
         this.notify(`${job.folder} is verified`, seen.report || '');
       })
       .catch((err) => {
+        if (err?.stopped) {
+          hold();
+          store.toast(`${job.folder} is paused: Resume it from Transfers > Backups`);
+          return;
+        }
         if (err?.away) {
+          hold();
           // Nothing failed: the box went away (or this device was signed out) mid-job.
           store.toast(`${job.folder} stopped where it was: ${err?.message || 'the box is away'}. Carry it on from Transfers > Backups.`);
           this.notify(`${job.folder} is waiting for the box`, 'Carry it on from Transfers > Backups.');
@@ -273,6 +307,7 @@ class BackupFlow {
       })
       .finally(() => {
         if (id) {
+          this.pausing.delete(id);
           const { [id]: _, ...rest } = this.live;
           this.live = rest;
         }

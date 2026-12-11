@@ -179,3 +179,20 @@ test('a different or changed folder is not taken to carry a job on', () => {
   assert.equal(isAway(Object.assign(new Error('nope'), { status: 422 })), false);
   assert.equal(isAway(new Error('fg-01.bin landed as fg-01 (2).bin')), false);
 });
+
+test('a paused send stops between files, marks nothing failed, and resumes where it was', async () => {
+  const box = fakeBox();
+  let pause = false;
+  const job = { mode: 'backup', parent: 'user/mom/Backups', folder: 'Trip', compression: 'store' };
+  const say = (e) => {
+    if (e.event === 'progress' && e.step === 'send') pause = true;
+  };
+  const err = await sendFromBrowser({ call: box.call, analysis: trip(), job, say, stopped: () => pause, pause: async () => {} }).catch((e) => e);
+  assert.equal(err.stopped, true);
+  assert.equal(box.landed.size, 1, 'the file under way went in, then it stopped');
+  assert.ok(!box.steps.some((s) => s.state === 'failed'));
+  const view = { id: 'j1', place: 'user/mom/Backups/Trip', source: 'Trip', filesTotal: 3, bytesTotal: 12, landed: [...box.landed], steps: [{ step: 'source-check', state: 'skipped' }] };
+  const seen = await sendFromBrowser({ call: box.call, analysis: trip(), job, resume: view, pause: async () => {} });
+  assert.equal(seen.state, 'verified');
+  assert.equal(box.landed.size, 3);
+});

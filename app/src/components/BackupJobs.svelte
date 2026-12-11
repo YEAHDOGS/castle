@@ -46,7 +46,7 @@
    * (the page that sent it was closed): it can be carried on by picking its folder again.
    */
   const STALLED_MS = 10 * 60 * 1000;
-  const isStalled = (job, mine) => job.state === 'sending' && !mine && !backupFlow.live[job.id] && Date.now() - (job.updated || 0) > STALLED_MS;
+  const isStalled = (job, mine) => job.state === 'sending' && !mine && !backupFlow.live[job.id] && !backupFlow.paused[job.id] && Date.now() - (job.updated || 0) > STALLED_MS;
 
   /** The time left at the rate so far: "about 1 h 52 min left". */
   const leftWords = (p) => (p.rate > 0 && p.total > p.bytes ? `about ${durationWords(((p.total - p.bytes) / p.rate) * 1000)} left` : '');
@@ -158,6 +158,8 @@
   async function stop(job) {
     try {
       await stopOnBox(job.id);
+      const { [job.id]: _, ...rest } = backupFlow.paused;
+      backupFlow.paused = rest;
       await load();
     } catch (err) {
       store.toast(err?.message || 'The box could not stop it');
@@ -214,6 +216,8 @@
       {@const open = opened.has(job.id)}
       {@const ModeIcon = job.mode === 'copy' ? Copy : ShieldCheck}
       {@const stalled = isStalled(job, mine)}
+      {@const sendingHere = job.state === 'sending' && !!backupFlow.live[job.id]}
+      {@const pausedHere = job.state === 'sending' && !!backupFlow.paused[job.id]}
       <div class="border border-hairline">
         <button class="expo t-hover flex w-full items-center gap-2.5 px-3 py-2.5 text-left hover:bg-white/[0.03]" onclick={() => toggle(job.id)} aria-expanded={open}>
           {#if open}<ChevronDown class="h-4 w-4 shrink-0 text-text-faint" />{:else}<ChevronRight class="h-4 w-4 shrink-0 text-text-faint" />{/if}
@@ -257,12 +261,17 @@
           {#if job.written?.sha256 && !compact}<p class="px-3 pb-2 text-[11px] text-text-faint">Beside it: {[job.written.sha256, job.written.md5, job.written.manifest].filter(Boolean).map((p) => p.split('/').pop()).join(', ')}</p>{/if}
         {/if}
 
-        {#if job.written?.sha256 || (job.state === 'sending' && job.filesLanded >= job.filesTotal && !p?.file) || stalled || (mine && mine.outcome !== 'verified' && mine.outcome !== 'failed')}
+        {#if job.written?.sha256 || (job.state === 'sending' && job.filesLanded >= job.filesTotal && !p?.file) || stalled || sendingHere || pausedHere || (mine && mine.outcome !== 'verified' && mine.outcome !== 'failed')}
           <div class="flex flex-wrap gap-2 border-t border-hairline-faint px-3 py-2">
             {#if job.written?.sha256 && job.state !== 'verifying'}
               <button class="micro expo t-hover flex items-center gap-1.5 border border-hairline px-2.5 py-1.5 text-text-dim hover:text-white disabled:opacity-40" onclick={() => verify(job, true)} disabled={asking.has(job.id)}><RotateCcw class="h-3.5 w-3.5" />VERIFY AGAIN</button>
             {:else if job.state === 'sending' && job.filesLanded >= job.filesTotal && !mine}
               <button class="micro expo t-hover flex items-center gap-1.5 border border-hairline px-2.5 py-1.5 text-text-dim hover:text-white disabled:opacity-40" onclick={() => verify(job, false)} disabled={asking.has(job.id)}><ShieldCheck class="h-3.5 w-3.5" />VERIFY</button>
+            {:else if sendingHere}
+              <button class="micro expo t-hover flex items-center gap-1.5 border border-hairline px-2.5 py-1.5 text-text-dim hover:text-white" onclick={() => backupFlow.pause(job.id)} title="Stops once the file under way is in"><Pause class="h-3.5 w-3.5" />PAUSE</button>
+            {:else if pausedHere}
+              <button class="micro expo t-hover flex items-center gap-1.5 border border-hairline px-2.5 py-1.5 text-text-dim hover:text-white" onclick={() => backupFlow.resumePaused(job.id)}><Play class="h-3.5 w-3.5" />RESUME</button>
+              <button class="micro expo t-hover flex items-center gap-1.5 border border-hairline px-2.5 py-1.5 text-text-dim hover:text-white" onclick={() => stop(job)}><X class="h-3.5 w-3.5" />STOP</button>
             {:else if stalled}
               <!-- Nothing is sending it (the page that was closed or reloaded): pick the folder again. -->
               <button class="micro expo t-hover flex items-center gap-1.5 border border-hairline px-2.5 py-1.5 text-text-dim hover:text-white" onclick={() => pickToCarryOn(job)} title="Pick {job.source} again: what the box has is not sent again"><Play class="h-3.5 w-3.5" />CARRY ON</button>
