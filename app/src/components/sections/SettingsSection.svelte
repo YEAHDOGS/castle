@@ -80,6 +80,16 @@
     if (group === 'people' && accounts && shell.peopleKnown) untrack(loadSpaces);
   });
 
+  // With a storage root each space has its own row under Shared (StorageSection), from what
+  // the box says about this person: asked again once a space is made, changed or deleted.
+  async function spacesChanged() {
+    await loadSpaces();
+    if (store.files) await shell.loadPeople();
+  }
+
+  // Where a space is found: under Shared once there is a storage root, in My Drive's Spaces before.
+  const spaceWhere = $derived(store.files ? 'under Shared' : 'in My Drive under Spaces');
+
   async function makeSpace(e) {
     e.preventDefault();
     if (makingSpace) return;
@@ -87,10 +97,10 @@
     try {
       const members = Object.keys(spaceMembers).filter((id) => spaceMembers[id]);
       const space = await store.adapter.spacesAdd(spaceName.trim(), members);
-      store.toast(`${space.name} is ready: Spaces/${space.id} in My Drive, for ${space.members.length} ${space.members.length === 1 ? 'person' : 'people'}`);
+      store.toast(`${space.name} is ready ${spaceWhere}, for ${space.members.length} ${space.members.length === 1 ? 'person' : 'people'}`);
       spaceName = '';
       spaceMembers = {};
-      await loadSpaces();
+      await spacesChanged();
     } catch (err) {
       store.toast(err?.message || 'That space could not be made');
     }
@@ -101,7 +111,7 @@
     const members = space.members.includes(id) ? space.members.filter((m) => m !== id) : [...space.members, id];
     try {
       await store.adapter.spacesMembers(space.id, members);
-      await loadSpaces();
+      await spacesChanged();
     } catch (err) {
       store.toast(err?.message || 'The members could not be changed');
     }
@@ -111,7 +121,7 @@
     if (!(await ask(`Delete the shared space ${space.name}? It must be empty: deleting it never deletes what is in it.`, { yes: 'Delete it', danger: true }))) return;
     try {
       await store.adapter.spacesRemove(space.id);
-      await loadSpaces();
+      await spacesChanged();
     } catch (err) {
       store.toast(err?.message || 'It could not be deleted');
     }
@@ -435,7 +445,7 @@
       <section class="glass mb-4 p-5" aria-label="Shared spaces">
         <h2 class="text-[15px] font-bold text-white">Shared spaces</h2>
         <p class="mt-1 text-[13px] leading-relaxed text-text-dim">
-          A folder for the people you choose, in My Drive under Spaces. Only its members can open it; an admin who is not one cannot.
+          A folder for the people you choose, {spaceWhere}. Only its members can open it; an admin who is not one cannot.
         </p>
         {#if spaces.length}
           <ul class="mt-3 border border-hairline">
