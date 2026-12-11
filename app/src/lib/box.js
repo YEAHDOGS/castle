@@ -1416,6 +1416,16 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/security/global/verify', { method: 'POST' })).json();
   }
 
+  /** Settings > Notifications: the box's hosted apps, and whether this person is told of each one's own work (castled/src/notices.rs). */
+  async notices() {
+    return (await this.call('/me/notices')).json();
+  }
+
+  async setNotice(app, tell) {
+    const res = await this.call('/me/notices', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ app, tell }) });
+    return res.json();
+  }
+
   // ---- Links and Downloads: the box downloads for people (castled/src/downloads.rs) ----
 
   async downloads() {

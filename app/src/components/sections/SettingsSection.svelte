@@ -19,6 +19,7 @@
   import AppsPanel from '../settings/AppsPanel.svelte';
   import GrantsEditor from '../settings/GrantsEditor.svelte';
   import StorageRootPanel from '../settings/StorageRootPanel.svelte';
+  import NotificationsPanel from '../settings/NotificationsPanel.svelte';
   import { door } from '../../lib/door.svelte.js';
   import MasterSwitch from '../MasterSwitch.svelte';
   import { tour } from '../tour/tour.svelte.js';
@@ -534,6 +535,8 @@
       <!-- a member's Settings: their account (above) and this device's look; nothing of the box's -->
     {:else if group === 'addons'}
       <AddonsView />
+    {:else if group === 'notifications'}
+      <NotificationsPanel />
     {:else if group === 'connections'}
       <section class="glass mb-4 p-5">
         <h2 class="text-[15px] font-bold text-white">Where the box answers</h2>
