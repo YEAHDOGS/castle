@@ -490,7 +490,7 @@ export class HttpAdapter extends StorageAdapter {
   async call(path, { within = 0, ...init } = {}) {
     if (!this.cookie && (!this.token || !this.stillHeld())) {
       this.lost();
-      throw new Error(SIGNED_OUT);
+      throw Object.assign(new Error(SIGNED_OUT), { signedOut: true });
     }
     // `within` (ms): give up on an answer that takes longer, and say so.
     let timer = null;
@@ -518,14 +518,15 @@ export class HttpAdapter extends StorageAdapter {
         headers,
       });
     } catch {
-      throw Object.assign(new Error(late ? slowWords(within) : UNREACHABLE), { slow: late });
+      // `unreachable`: no answer at all, which a caller that can wait (a backup) waits out.
+      throw Object.assign(new Error(late ? slowWords(within) : UNREACHABLE), { slow: late, unreachable: true });
     } finally {
       clearTimeout(timer);
     }
     if (res.ok) return res;
     if (res.status === 401) {
       this.lost();
-      throw new Error(SIGNED_OUT);
+      throw Object.assign(new Error(SIGNED_OUT), { signedOut: true, status: 401 });
     }
     let message = `Box error ${res.status}`;
     let body = null;

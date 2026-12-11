@@ -9,6 +9,7 @@
   import { FolderUp, LogIn } from '@lucide/svelte';
   import { store } from '../lib/store.svelte.js';
   import { backupFlow, isDesktop } from '../lib/backup-flow.svelte.js';
+  import { cleanFiles } from '../lib/storage-root.js';
   import BackupDialog from './BackupDialog.svelte';
   import BackupJobs from './BackupJobs.svelte';
   import FolderPicker from './FolderPicker.svelte';
@@ -35,8 +36,12 @@
       adapter
         .me?.()
         .then((me) => {
+          // With a storage root a backup goes into the person's Backups folder there (the
+          // box says where in `files`); without one, into their own folder in the vault.
+          const files = cleanFiles(me?.files);
+          if (files && !store.files) store.files = files;
           const id = me?.person?.id || me?.id;
-          if (id && !store.myFolder) store.myFolder = { id: `People/${id}`, name: me?.person?.name || me?.name || 'My files' };
+          if (id && !files && !store.myFolder) store.myFolder = { id: `People/${id}`, name: me?.person?.name || me?.name || 'My files' };
         })
         .catch(() => {});
       store.loadMaster?.();

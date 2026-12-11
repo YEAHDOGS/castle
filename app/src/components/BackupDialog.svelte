@@ -1,5 +1,6 @@
 <!-- BackupDialog: a dropped folder, before it goes. What is in it, Back up or Copy, where to
-     (backups/<name> unless you pick another place), whether it fits there, and what the box
+     (your own Backups folder unless you pick another place: lib/backup.js defaultParent),
+     whether it fits there, and what the box
      measured compressing a sample of it: in, out, the ratio and the whole folder estimated.
      When compressing would make it bigger or save under 3% it says so plainly and Store stays
      chosen; choosing compression anyway takes a second tap. Phase 1 sends files as they are.
@@ -68,7 +69,7 @@
           <div class="flex items-center gap-2">
             <button class="expo t-hover flex min-w-0 flex-1 items-center gap-2 border border-hairline px-3 py-2.5 text-left hover:bg-white/[0.04]" onclick={() => flow.pickPlace()}>
               <FolderOpen class="h-4 w-4 shrink-0 text-chiral" />
-              <span class="truncate text-[13px] text-white">{where || 'My Drive'}/</span>
+              <span class="truncate text-[13px] text-white">{flow.placed ? `${where || 'My Drive'}/` : 'Pick where it goes'}</span>
             </button>
             <input class="w-[42%] min-w-0 border border-hairline bg-transparent px-3 py-2.5 text-[13px] text-white outline-none focus:border-bridge" bind:value={flow.folder} aria-label="Folder name" spellcheck="false" />
           </div>

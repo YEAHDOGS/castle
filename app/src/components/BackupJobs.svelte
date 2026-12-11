@@ -12,6 +12,7 @@
   import { store } from '../lib/store.svelte.js';
   import { backupFlow, isDesktop, invoke } from '../lib/backup-flow.svelte.js';
   import { STEP_WORDS, durationWords } from '../lib/backup.js';
+  import { fromPicked } from '../lib/dropped.js';
   import { fmtSize, fmtDate } from '../lib/format.js';
 
   let { compact = false } = $props();
@@ -23,6 +24,33 @@
   let problem = $state('');
   let opened = $state(new Set());
   let asking = $state(new Set());
+  // "Carry on": the folder of a job this page was sending is picked again (lib/backup-flow.svelte.js).
+  let carryInput = $state(null);
+  let carrying = null;
+
+  function pickToCarryOn(job) {
+    carrying = job;
+    carryInput?.click();
+  }
+
+  function onCarry(e) {
+    const items = fromPicked(e.target.files);
+    e.target.value = '';
+    if (carrying && items.length) backupFlow.carryOn(carrying, items);
+    carrying = null;
+  }
+
+  /**
+   * A job still sending that nothing here sends and the box has heard nothing of for a while
+   * (the page that sent it was closed): it can be carried on by picking its folder again.
+   */
+  const STALLED_MS = 10 * 60 * 1000;
+  const isStalled = (job, mine) => job.state === 'sending' && !mine && !backupFlow.live[job.id] && Date.now() - (job.updated || 0) > STALLED_MS;
+
+  /** The time left at the rate so far: "about 1 h 52 min left". */
+  const leftWords = (p) => (p.rate > 0 && p.total > p.bytes ? `about ${durationWords(((p.total - p.bytes) / p.rate) * 1000)} left` : '');
+  /** What the box says a read-back waits for, as a sentence. */
+  const waitingWords = (w) => w.charAt(0).toUpperCase() + w.slice(1);
 
   const call = $derived(backupFlow.boxCall);
   const desktop = isDesktop();
@@ -124,6 +152,7 @@
 </script>
 
 {#if call}
+  <input bind:this={carryInput} type="file" webkitdirectory class="hidden" onchange={onCarry} />
   <div class="space-y-2">
     {#if problem}<p class="text-[13px] text-text-dim">{problem}</p>{/if}
 
@@ -144,6 +173,7 @@
       {@const mine = localFor(job)}
       {@const open = opened.has(job.id)}
       {@const ModeIcon = job.mode === 'copy' ? Copy : ShieldCheck}
+      {@const stalled = isStalled(job, mine)}
       <div class="border border-hairline">
         <button class="expo t-hover flex w-full items-center gap-2.5 px-3 py-2.5 text-left hover:bg-white/[0.03]" onclick={() => toggle(job.id)} aria-expanded={open}>
           {#if open}<ChevronDown class="h-4 w-4 shrink-0 text-text-faint" />{:else}<ChevronRight class="h-4 w-4 shrink-0 text-text-faint" />{/if}
@@ -159,7 +189,7 @@
           <div class="px-3 pb-2.5">
             <div class="h-1 overflow-hidden bg-white/10"><div class="h-full bg-chiral transition-[width]" style="width: {p.total ? Math.min(100, (p.bytes / p.total) * 100) : 0}%"></div></div>
             <p class="mt-1 text-[11px] text-text-dim">
-              {#if p.waiting}Waiting for {p.waiting} to finish{:else}{STEP_WORDS[p.step] || p.step}: {fmtSize(p.bytes)} of {fmtSize(p.total)}{#if p.rate}, {fmtSize(p.rate)}/s{/if}{#if p.file} · {p.file}{/if}{/if}
+              {#if p.waiting}{waitingWords(p.waiting)}{:else}{STEP_WORDS[p.step] || p.step}: {fmtSize(p.bytes)} of {fmtSize(p.total)}{#if p.rate}, {fmtSize(p.rate)}/s{/if}{#if leftWords(p)}, {leftWords(p)}{/if}{#if p.file} · {p.file}{/if}{/if}
             </p>
           </div>
         {/if}
@@ -187,12 +217,15 @@
           {#if job.written?.sha256 && !compact}<p class="px-3 pb-2 text-[11px] text-text-faint">Beside it: {[job.written.sha256, job.written.md5, job.written.manifest].filter(Boolean).map((p) => p.split('/').pop()).join(', ')}</p>{/if}
         {/if}
 
-        {#if job.written?.sha256 || (job.state === 'sending' && job.filesLanded >= job.filesTotal && !p?.file) || (mine && mine.outcome !== 'verified' && mine.outcome !== 'failed')}
+        {#if job.written?.sha256 || (job.state === 'sending' && job.filesLanded >= job.filesTotal && !p?.file) || stalled || (mine && mine.outcome !== 'verified' && mine.outcome !== 'failed')}
           <div class="flex flex-wrap gap-2 border-t border-hairline-faint px-3 py-2">
             {#if job.written?.sha256 && job.state !== 'verifying'}
               <button class="micro expo t-hover flex items-center gap-1.5 border border-hairline px-2.5 py-1.5 text-text-dim hover:text-white disabled:opacity-40" onclick={() => verify(job, true)} disabled={asking.has(job.id)}><RotateCcw class="h-3.5 w-3.5" />VERIFY AGAIN</button>
             {:else if job.state === 'sending' && job.filesLanded >= job.filesTotal && !mine}
               <button class="micro expo t-hover flex items-center gap-1.5 border border-hairline px-2.5 py-1.5 text-text-dim hover:text-white disabled:opacity-40" onclick={() => verify(job, false)} disabled={asking.has(job.id)}><ShieldCheck class="h-3.5 w-3.5" />VERIFY</button>
+            {:else if stalled}
+              <!-- Nothing is sending it (the page that was closed or reloaded): pick the folder again. -->
+              <button class="micro expo t-hover flex items-center gap-1.5 border border-hairline px-2.5 py-1.5 text-text-dim hover:text-white" onclick={() => pickToCarryOn(job)} title="Pick {job.source} again: what the box has is not sent again"><Play class="h-3.5 w-3.5" />CARRY ON</button>
             {/if}
             {#if mine && mine.outcome !== 'verified' && mine.outcome !== 'failed'}
               {#if mine.outcome === 'paused' || mine.outcome === 'stopped' || mine.outcome === 'waiting'}

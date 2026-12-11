@@ -11,7 +11,7 @@
 // their progress between the box's answers.
 
 import { store } from './store.svelte.js';
-import { analyzeItems, measureSample, sendFromBrowser, defaultParent, againstAdvice } from './backup.js';
+import { analyzeItems, measureSample, sendFromBrowser, defaultParent, againstAdvice, sameFolder } from './backup.js';
 import { isHostId, hostPath } from './computer.js';
 
 const isDesktop = () => typeof window !== 'undefined' && !!window.__TAURI_INTERNALS__;
@@ -26,7 +26,9 @@ class BackupFlow {
   open = $state(null);
   mode = $state('backup'); // backup | copy
   route = $state('vault');
-  parent = $state('backups');
+  parent = $state('');
+  /** Whether a place was chosen (or is the person's own default): Start waits for one. */
+  placed = $state(false);
   folder = $state('');
   sample = $state(null); // the box's verdict (castled/src/sample.rs SampleResult)
   sampling = $state(false);
@@ -52,7 +54,8 @@ class BackupFlow {
   reset() {
     this.mode = 'backup';
     this.route = 'vault';
-    this.parent = defaultParent({ master: !!store.master?.on, myFolder: store.myFolder?.id });
+    this.parent = defaultParent({ backups: store.files?.backups, myFolder: store.myFolder?.id });
+    this.placed = !!this.parent;
     this.sample = null;
     this.sampling = false;
     this.compression = 'store';
@@ -128,6 +131,7 @@ class BackupFlow {
   /** Whether Start may go: a place that fits, and a second tap for compression against advice. */
   get blocked() {
     if (!this.open || this.starting || this.sampling) return 'wait';
+    if (!this.placed) return 'Pick where it goes';
     if (!this.folder.trim()) return 'Name the folder';
     if (this.fits && !this.fits.fits) return 'It will not fit there';
     if (againstAdvice(this.sample, this.compression) && !this.confirmed) return 'confirm';
@@ -143,6 +147,7 @@ class BackupFlow {
       this.route = 'vault';
       this.parent = id === 'root' ? '' : id;
     }
+    this.placed = true;
     this.checkFits();
   }
 
@@ -153,7 +158,7 @@ class BackupFlow {
   /** Asks the box how much room there is where the job would go. */
   async checkFits() {
     const call = this.boxCall;
-    if (!call || !this.open) return;
+    if (!call || !this.open || !this.placed) return;
     const ask = { route: this.route, parent: this.parent, bytes: this.open.total, files: this.open.files };
     try {
       const answer = await (await call('/backups/fits', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ask) })).json();
@@ -186,6 +191,12 @@ class BackupFlow {
   async start() {
     if (this.blocked) return;
     this.starting = true;
+    // Asked now, while the tap counts as the person's: a long job says when it is verified or failed.
+    try {
+      if (typeof Notification !== 'undefined' && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
+    } catch {
+      // No notifications here: the toasts say it.
+    }
     this.error = '';
     try {
       await this.ensureParent();
@@ -212,20 +223,51 @@ class BackupFlow {
     if (items) store.uploadItems(items).catch((err) => store.toast(err?.message || 'The upload failed'));
   }
 
-  runInPage(job) {
+  /**
+   * Carries on a job this page was sending before it was reloaded (or another page was): the
+   * folder is picked again, checked to be the same one, and what the box has is not sent again.
+   */
+  async carryOn(job, items) {
     const call = this.boxCall;
-    const analysis = this.analysis;
-    let id = '';
+    if (!call) return;
+    const analysis = analyzeItems(items);
+    const wrong = sameFolder(job, analysis);
+    if (wrong) {
+      store.toast(wrong);
+      return;
+    }
+    try {
+      const view = await (await call(`/backups/${encodeURIComponent(job.id)}?files=1`)).json();
+      if (view.state !== 'sending') {
+        store.toast(`${job.name} is not waiting to be sent any more`);
+        return;
+      }
+      this.runInPage({ route: view.route, folder: view.name, mode: view.mode }, analysis, view);
+      store.toast(`Carrying on with ${view.name}: keep this page open until it is sent`);
+    } catch (err) {
+      store.toast(err?.message || 'The box could not say where this job is');
+    }
+  }
+
+  runInPage(job, analysis = this.analysis, resume = null) {
+    const call = this.boxCall;
+    let id = resume?.id || '';
     const say = (e) => {
       if (e.job) id = e.job;
       if (id) this.live = { ...this.live, [id]: { ...e, at: Date.now() } };
     };
-    sendFromBrowser({ call, analysis, job, say })
+    sendFromBrowser({ call, analysis, job, resume, say })
       .then((seen) => {
         store.toast(seen.report || `${job.folder} is verified`);
         this.notify(`${job.folder} is verified`, seen.report || '');
       })
       .catch((err) => {
+        if (err?.away) {
+          // Nothing failed: the box went away (or this device was signed out) mid-job.
+          store.toast(`${job.folder} stopped where it was: ${err?.message || 'the box is away'}. Carry it on from Transfers > Backups.`);
+          this.notify(`${job.folder} is waiting for the box`, 'Carry it on from Transfers > Backups.');
+          return;
+        }
         store.toast(`The backup of ${job.folder} failed: ${err?.message || err}`);
         this.notify(`The backup of ${job.folder} failed`, err?.message || '');
       })

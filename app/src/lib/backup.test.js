@@ -1,7 +1,7 @@
 // node --test src/lib/backup.test.js
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseList, resolveListPath, listKind, planSample, analyzeItems, validName, savedWords, againstAdvice, defaultParent, sendFromBrowser, SLICE, SMALL_BUDGET } from './backup.js';
+import { parseList, resolveListPath, listKind, planSample, analyzeItems, validName, savedWords, againstAdvice, defaultParent, sendFromBrowser, isAway, sameFolder, SLICE, SMALL_BUDGET } from './backup.js';
 import { Md5 } from './hashing.js';
 
 const GB = 1024 ** 3;
@@ -68,8 +68,11 @@ test('words for the sample and the default place', () => {
   assert.equal(againstAdvice({ warning: 'already compressed' }, 'zstd-max'), true);
   assert.equal(againstAdvice({ warning: 'already compressed' }, 'store'), false);
   assert.equal(againstAdvice({ warning: '' }, 'zstd-max'), false);
-  assert.equal(defaultParent({ master: true }), 'backups');
-  assert.equal(defaultParent({ master: false, myFolder: 'People/mom' }), 'People/mom/backups');
+  // Always somewhere of your own: your Backups folder under the storage root, else your own
+  // folder in the vault; never the vault's top or Shared, Master or not.
+  assert.equal(defaultParent({ backups: 'user/mom/Backups', myFolder: null }), 'user/mom/Backups');
+  assert.equal(defaultParent({ myFolder: 'People/mom' }), 'People/mom/backups');
+  assert.equal(defaultParent({}), '', 'nothing of your own known: the dialog asks where');
 });
 
 test('a folder whose own MD5 list says it is damaged is stopped before anything is sent', async () => {
@@ -81,10 +84,12 @@ test('a folder whose own MD5 list says it is damaged is stopped before anything 
   const run = async (want) => {
     const calls = [];
     let sending = '';
+    let verifying = false;
     const call = async (path, init = {}) => {
       calls.push(path);
       if (path === '/upload/parts/start') sending = JSON.parse(init.body).name;
-      const body = path === '/backups/new' ? { id: 'j1', place: 'backups/Repack' } : path === '/backups/j1' ? { state: 'verified' } : path === '/upload/parts/start' ? { id: 'u1', got: 0 } : path.startsWith('/upload/parts/u1') ? { done: true, node: { name: sending } } : {};
+      if (path === '/backups/j1/verify') verifying = true;
+      const body = path === '/backups/new' ? { id: 'j1', place: 'backups/Repack' } : path === '/backups/j1' ? { state: verifying ? 'verified' : 'sending' } : path === '/upload/parts/start' ? { id: 'u1', got: 0 } : path.startsWith('/upload/parts/u1') ? { done: true, node: { name: sending } } : {};
       return { ok: true, json: async () => body };
     };
     const analysis = analyzeItems([{ file: bin, path: 'Repack/fg-01.bin' }, { file: list(want), path: 'Repack/MD5/fitgirl.md5' }]);
@@ -103,4 +108,74 @@ test('a folder whose own MD5 list says it is damaged is stopped before anything 
   assert.equal(ok.error, null);
   assert.ok(ok.calls.includes('/backups/j1/file'));
   assert.ok(ok.calls.includes('/backups/j1/verify'));
+});
+
+/** A box in memory for the browser's sender: the job's files, what landed, and a switch for going away. */
+function fakeBox({ landed = [], away = () => false } = {}) {
+  const box = { calls: [], landed: new Set(landed), told: new Set(landed), state: 'sending', steps: [] };
+  let sending = '';
+  box.call = async (path, init = {}) => {
+    box.calls.push(path);
+    if (away(path)) throw Object.assign(new Error("Can't reach the box"), { unreachable: true });
+    const body = init.body && typeof init.body === 'string' ? JSON.parse(init.body) : null;
+    let answer = {};
+    if (path === '/backups/new') answer = { id: 'j1', place: 'user/mom/Backups/Trip' };
+    else if (path === '/backups/j1/step') box.steps.push(body);
+    else if (path === '/backups/j1/file') {
+      if (!box.landed.has(body.path)) throw Object.assign(new Error('that file is not on the box'), { status: 404 });
+      box.told.add(body.path);
+    } else if (path === '/backups/j1/verify') box.state = 'verified';
+    else if (path === '/backups/j1') answer = { state: box.state };
+    else if (path === '/upload/parts/start') {
+      sending = body.parent.replace('user/mom/Backups/Trip', '').replace(/^\//, '');
+      sending = sending ? `${sending}/${body.name}` : body.name;
+      answer = { id: 'u1', got: 0 };
+    } else if (path.startsWith('/upload/parts/u1')) {
+      box.landed.add(sending);
+      answer = { done: true, node: { name: sending.split('/').pop() } };
+    }
+    return { ok: true, json: async () => answer };
+  };
+  return box;
+}
+
+const trip = () =>
+  analyzeItems([
+    { file: new Blob(['aaaa']), path: 'Trip/a.jpg' },
+    { file: new Blob(['bbbbbb']), path: 'Trip/b.jpg' },
+    { file: new Blob(['cc']), path: 'Trip/day 1/c.jpg' },
+  ]);
+
+test('a box that goes away stops the send without failing the job, and it carries on later', async () => {
+  // The box stops answering after the first file is told.
+  let told = 0;
+  const box = fakeBox({ away: (path) => told > 0 || (path === '/backups/j1/file' && (told += 1) && false) });
+  const job = { mode: 'backup', parent: 'user/mom/Backups', folder: 'Trip', compression: 'store' };
+  const err = await sendFromBrowser({ call: box.call, analysis: trip(), job, pause: async () => {} }).catch((e) => e);
+  assert.equal(err.away, true);
+  assert.equal(err.job, 'j1');
+  assert.ok(isAway(err));
+  assert.ok(!box.steps.some((s) => s.state === 'failed'), 'nothing was marked failed');
+
+  // Picked again after a reload: what landed is not sent again; one that landed without the
+  // box being told is told, not sent twice.
+  box.landed.add('b.jpg');
+  const view = { id: 'j1', place: 'user/mom/Backups/Trip', source: 'Trip', filesTotal: 3, bytesTotal: 12, landed: ['a.jpg'], steps: [{ step: 'source-check', state: 'skipped' }] };
+  assert.equal(sameFolder(view, trip()), '');
+  const again = fakeBox({ landed: [...box.landed] });
+  const seen = await sendFromBrowser({ call: again.call, analysis: trip(), job: { route: 'vault', folder: 'Trip' }, resume: view, pause: async () => {} });
+  assert.equal(seen.state, 'verified');
+  assert.ok(!again.calls.includes('/backups/new'), 'the same job carried on');
+  assert.equal(again.calls.filter((c) => c === '/upload/parts/start').length, 1, 'only day 1/c.jpg was sent');
+  assert.deepEqual([...again.told].sort(), ['a.jpg', 'b.jpg', 'day 1/c.jpg']);
+});
+
+test('a different or changed folder is not taken to carry a job on', () => {
+  const view = { source: 'Trip', filesTotal: 3, bytesTotal: 12 };
+  assert.match(sameFolder({ ...view, source: 'Holiday' }, trip()), /not Holiday/);
+  assert.match(sameFolder({ ...view, filesTotal: 4 }, trip()), /has changed/);
+  assert.equal(isAway(Object.assign(new Error('everyone\'s files are being moved to their new place'), { status: 409 })), true);
+  assert.equal(isAway(Object.assign(new Error('this job is past sending'), { status: 409 })), false);
+  assert.equal(isAway(Object.assign(new Error('nope'), { status: 422 })), false);
+  assert.equal(isAway(new Error('fg-01.bin landed as fg-01 (2).bin')), false);
 });
