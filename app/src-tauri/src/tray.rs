@@ -262,12 +262,31 @@ pub fn prepare(app: &tauri::AppHandle) {
   std::thread::spawn(move || keep_ticking(handle));
 }
 
+/// The app's news has been up long enough: the popup's last summary goes back in the tooltip.
+/// (The popup only says its summary again when it changes, so it is put back from here.)
+#[cfg(desktop)]
+fn news_over(app: &tauri::AppHandle) {
+  let state = app.state::<TrayState>();
+  {
+    let Ok(mut until) = state.held_until.lock() else { return };
+    if !until.is_some_and(|at| Instant::now() >= at) {
+      return;
+    }
+    *until = None;
+  } // let go before the tooltip changes: that waits for the main thread, which may want this lock
+  let summary = state.summary.lock().map(|s| s.clone()).unwrap_or_default();
+  if let Some(tray) = app.tray_by_id(crate::TRAY_ID) {
+    let _ = tray.set_tooltip(Some(if summary.is_empty() { "Castle".to_string() } else { summary }));
+  }
+}
+
 #[cfg(desktop)]
 fn keep_ticking(app: tauri::AppHandle) {
   let mut n: u32 = 0;
   loop {
     std::thread::sleep(TICK);
     n = n.wrapping_add(1);
+    news_over(&app);
     let Some(window) = app.get_webview_window(POPUP_LABEL) else { continue };
     let shown = window.is_visible().unwrap_or(false);
     if shown || n % TICK_HIDDEN_EVERY == 0 {
