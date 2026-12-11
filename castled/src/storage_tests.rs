@@ -573,3 +573,24 @@ async fn a_shared_space_still_reaches_its_members_alone_once_there_is_a_root() {
     assert!(!found.text.contains("Spaces/trip"), "{}", found.text);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_into_a_persons_folder_lands_on_the_storage_root_and_is_found_there() {
+    let (dir, st, root, sam, _alex) = box_with_root().await;
+    // Not beside everyone's folders: inside one of the eight.
+    for parent in ["", "user", "user/sam"] {
+        let refused = call(&st, "POST", "/backups/new", &sam, Some(json!({ "parent": parent, "folder": "Phone", "filesTotal": 1, "bytesTotal": 5 }))).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{parent}: {}", refused.text);
+    }
+    let made = call(&st, "POST", "/backups/new", &sam, Some(json!({ "parent": "user/sam/Backups", "folder": "Phone", "filesTotal": 1, "bytesTotal": 5 }))).await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text);
+    assert!(root.join("user/sam/Backups/Phone").is_dir(), "the job's folder is made on the root");
+    assert!(!st.root.join("user").exists(), "nothing named user is made in the vault");
+    // The file goes up as any upload does, and the job finds it where it landed.
+    assert_eq!(upload(&st, &sam, "user/sam/Backups/Phone", "a.txt", b"hello").await, StatusCode::OK);
+    let id = made.body["id"].as_str().unwrap();
+    let body = json!({ "path": "a.txt", "size": 5, "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", "md5": "5d41402abc4b2a76b9719d911017c592" });
+    let kept = call(&st, "POST", &format!("/backups/{id}/file"), &sam, Some(body)).await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.text);
+    let _ = std::fs::remove_dir_all(dir);
+}
