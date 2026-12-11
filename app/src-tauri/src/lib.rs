@@ -2,17 +2,19 @@
 //! the `castled` daemon that ships next to the app. The window asks for `local_box` on
 //! start and connects to it, so there is no address or token to type.
 //!
-//! While it runs it has an icon in the tray (Open, Monitor, Start at sign-in, Keep running
-//! when the window closes, Quit). Quitting stops everything: the box it is connected to is
+//! While it runs it has an icon in the tray: its tooltip sums up what the signed-in person is
+//! uploading, downloading and backing up; a click opens a small popup with those, a few
+//! settings (Start at sign-in, Keep running when the window closes, the monitor) and About;
+//! its menu has Open Castle and Quit (see tray.rs). Quitting stops everything: the box it is connected to is
 //! asked to stop, and the box stops what it started (Clones' machines, DOGS AI, ComfyUI)
 //! before it goes. The app waits for that. Closing the window does the same, unless "Keep
 //! running" is on: then the window hides and the box carries on (see server.rs, which also
 //! has the sign-in start, the restarts of a box that stopped with an error, and the door
 //! that keeps a second copy from opening).
 //!
-//! The tray's Uploads & Downloads place backs up folders from this computer to the box: a
-//! folder dropped on it is read from the disk by the bundled castled, which carries on after
-//! a restart; its steps show there and in the tray's tooltip (see backups.rs).
+//! The Uploads & Downloads window backs up folders from this computer to the box: a folder
+//! dropped on it is read from the disk by the bundled castled, which carries on after a
+//! restart; its steps show there and in the tray's popup and tooltip (see backups.rs).
 //!
 //! When Security > Machines set it up, this computer also reports what it installs and
 //! changes to the box every 15 minutes while the app is open (see watch.rs).
@@ -24,7 +26,7 @@
 //!
 //! The monitor is a second, small window (label `widget`) with the box's numbers: the app's
 //! own page opened with `?widget=1` (app/src/lib/monitor.js), kept above other windows,
-//! without a frame or a taskbar button. The tray's Monitor entry and the app's Monitor
+//! without a frame or a taskbar button. The tray popup's Monitor switch and the app's Monitor
 //! button show and hide it. Hidden means closed, so it asks the box for nothing while it is
 //! away. Where it was, its size and whether it was open are kept in `monitor.json` in the
 //! app's config folder. Closing the main window quits Castle, monitor and all, unless Keep
@@ -32,6 +34,7 @@
 
 mod backups;
 mod server;
+mod tray;
 mod update;
 mod watch;
 
@@ -456,20 +459,20 @@ fn watch_box(app: tauri::AppHandle) {
     let Ok(Some(status)) = child.try_wait() else { continue };
     *running = None;
     if status.success() {
-      tray_says(&app, "Castle: the box was stopped. Open Castle to start it again.");
+      tray_alert(&app, "Castle: the box was stopped. Open Castle to start it again.");
       continue;
     }
     if !restarts.allow(Instant::now()) {
-      tray_says(&app, "Castle: the box keeps stopping, so it was left off. See box.log.");
+      tray_alert(&app, "Castle: the box keeps stopping, so it was left off. See box.log.");
       continue;
     }
     match restart_box(&app) {
       Ok(Some(child)) => {
         *running = Some(child);
-        tray_says(&app, "Castle: the box stopped with an error and was started again.");
+        tray_alert(&app, "Castle: the box stopped with an error and was started again.");
       }
-      Ok(None) => tray_says(&app, "Castle: the box stopped, and something else now answers on its port."),
-      Err(e) => tray_says(&app, &format!("Castle: the box stopped and could not start again: {e}")),
+      Ok(None) => tray_alert(&app, "Castle: the box stopped, and something else now answers on its port."),
+      Err(e) => tray_alert(&app, &format!("Castle: the box stopped and could not start again: {e}")),
     }
   }
 }
@@ -487,22 +490,21 @@ fn restart_box(app: &tauri::AppHandle) -> Result<Option<Child>, String> {
   spawn_daemon(&exe, &config_dir, &config, clonewars.as_deref(), &data, port, false).map(Some)
 }
 
-/// What the tray icon says when the pointer rests on it.
+/// What the tray icon says when the pointer rests on it, for a few seconds: then the summary
+/// of what is moving comes back (tray.rs).
 fn tray_says(app: &tauri::AppHandle, text: &str) {
-  #[cfg(desktop)]
-  if let Some(tray) = app.tray_by_id(TRAY_ID) {
-    let _ = tray.set_tooltip(Some(text));
-  }
-  #[cfg(not(desktop))]
-  let _ = (app, text);
+  tray::say(app, text, tray::NOTICE_HOLD);
 }
 
-/// The desktop settings (desktop.json) and the tray's two check marks, kept in step.
+/// The same for the box itself stopping, which stays in the tooltip for longer.
+fn tray_alert(app: &tauri::AppHandle, text: &str) {
+  tray::say(app, text, tray::ALERT_HOLD);
+}
+
+/// The desktop settings (desktop.json).
 #[derive(Default)]
 struct ServerState {
   settings: Mutex<server::Settings>,
-  #[cfg(desktop)]
-  checks: Mutex<Option<(tauri::menu::CheckMenuItem<tauri::Wry>, tauri::menu::CheckMenuItem<tauri::Wry>)>>,
 }
 
 #[cfg_attr(mobile, allow(dead_code))]
@@ -563,17 +565,9 @@ fn refresh_sign_in_entry() {
   }
 }
 
-/// Puts the tray's check marks where the settings really are.
+/// Tells the tray popup the settings changed, so its switches show where they really are.
 fn sync_checks(app: &tauri::AppHandle) {
-  #[cfg(desktop)]
-  if let Ok(checks) = app.state::<ServerState>().checks.lock() {
-    if let Some((sign_in, keep)) = checks.as_ref() {
-      let _ = sign_in.set_checked(server::sign_in_entry(server::SIGN_IN_NAME).is_some());
-      let _ = keep.set_checked(keep_running(app));
-    }
-  }
-  #[cfg(not(desktop))]
-  let _ = app;
+  tray::settings_changed(app);
 }
 
 /// Asks the box on `port` to stop (POST /api/v1/box/stop). It answers at once and then stops
@@ -800,6 +794,8 @@ fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
         keep_monitor_place(app, place, false);
       }
     }
+    // The tray popup goes away when something else is clicked (tray.rs).
+    (tray::POPUP_LABEL, _) => tray::on_popup_event(window, event),
     // Closed some other way (Alt+F4): closed next time too.
     (MONITOR_LABEL, WindowEvent::CloseRequested { .. }) => {
       if !app.state::<MonitorState>().quitting.load(Ordering::SeqCst) {
@@ -812,65 +808,13 @@ fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     ("main", WindowEvent::CloseRequested { api, .. }) if keep_running(app) => {
       api.prevent_close();
       let _ = window.hide();
-      tray_says(app, "Castle: the box is running. Quit from this menu to stop it.");
+      tray_says(app, "Castle: the box is running. Quit from this icon's menu to stop it.");
     }
     // Otherwise the main window closing quits Castle, as it always has: the monitor goes too,
     // and opens again next time if it was open.
     ("main", WindowEvent::CloseRequested { .. }) => monitor_close(app, true),
     _ => {}
   }
-}
-
-/// The tray icon: a click opens the window; its menu opens it or quits Castle.
-#[cfg(desktop)]
-fn tray(app: &tauri::App) -> tauri::Result<()> {
-  use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
-  use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-
-  let open = MenuItem::with_id(app, "open", "Open Castle", true, None::<&str>)?;
-  let monitor = MenuItem::with_id(app, "monitor", "Monitor", true, None::<&str>)?;
-  let uploads = MenuItem::with_id(app, "uploads", "Uploads & Downloads", true, None::<&str>)?;
-  let starts = server::sign_in_entry(server::SIGN_IN_NAME).is_some();
-  let sign_in = CheckMenuItem::with_id(app, "sign-in", "Start at sign-in", true, starts, None::<&str>)?;
-  let keep = CheckMenuItem::with_id(app, "keep", "Keep running when the window closes", true, keep_running(app.handle()), None::<&str>)?;
-  let quit = MenuItem::with_id(app, "quit", "Quit Castle (stops the box)", true, None::<&str>)?;
-  let separator = PredefinedMenuItem::separator(app)?;
-  let menu = Menu::with_items(app, &[&open, &monitor, &uploads, &separator, &sign_in, &keep, &PredefinedMenuItem::separator(app)?, &quit])?;
-  if let Ok(mut checks) = app.state::<ServerState>().checks.lock() {
-    *checks = Some((sign_in, keep));
-  }
-  let mut builder = TrayIconBuilder::with_id(TRAY_ID)
-    .tooltip("Castle")
-    .menu(&menu)
-    .show_menu_on_left_click(false)
-    .on_menu_event(|app, event| match event.id.as_ref() {
-      "open" => show_window(app),
-      "monitor" => {
-        let _ = monitor_flip(app);
-      }
-      "uploads" => {
-        let _ = backups::show(app);
-      }
-      // A check mark flips itself when clicked; the setting is changed and the mark put back
-      // where the setting really is.
-      "sign-in" => set_start_at_sign_in(app, server::sign_in_entry(server::SIGN_IN_NAME).is_none()),
-      "keep" => set_keep_running(app, !keep_running(app)),
-      "quit" => {
-        monitor_close(app, true); // it opens again next time
-        app.exit(0)
-      }
-      _ => {}
-    })
-    .on_tray_icon_event(|tray, event| {
-      if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-        show_window(tray.app_handle());
-      }
-    });
-  if let Some(icon) = app.default_window_icon() {
-    builder = builder.icon(icon.clone());
-  }
-  builder.build(app)?;
-  Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -887,7 +831,8 @@ pub fn run() {
     .manage(MonitorState::default())
     .manage(ServerState::default())
     .manage(backups::Senders::default())
-    .invoke_handler(tauri::generate_handler![local_box, open_castle_page, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable, backups::uploads_show, backups::backup_analyze, backups::backup_start, backups::backup_local, backups::backup_pause, backups::backup_resume, backups::backup_forget])
+    .manage(tray::TrayState::default())
+    .invoke_handler(tauri::generate_handler![local_box, open_castle_page, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable, backups::uploads_show, backups::backup_analyze, backups::backup_start, backups::backup_local, backups::backup_pause, backups::backup_resume, backups::backup_forget, tray::tray_tooltip, tray::tray_facts, tray::tray_set, tray::tray_open, tray::tray_hide])
     .on_window_event(|_window, _event| {
       #[cfg(desktop)]
       on_window_event(_window, _event);
@@ -901,7 +846,8 @@ pub fn run() {
       #[cfg(desktop)]
       {
         refresh_sign_in_entry();
-        tray(app)?;
+        tray::build(app)?;
+        tray::prepare(app.handle());
         let handle = app.handle().clone();
         let _ = server::open_door(server::DOOR_PORT, move || show_window(&handle));
         // The window starts hidden (tauri.windows.conf.json, tauri.linux.conf.json) so that a
@@ -910,10 +856,10 @@ pub fn run() {
           let handle = app.handle().clone();
           std::thread::spawn(move || {
             if let Err(e) = start_box(&handle) {
-              tray_says(&handle, &format!("Castle: the box did not start: {e}"));
+              tray_alert(&handle, &format!("Castle: the box did not start: {e}"));
             }
           });
-          tray_says(app.handle(), "Castle: the box is running. Click to open.");
+          tray_says(app.handle(), "Castle: the box is running. Click for what it is doing.");
         } else {
           show_window(app.handle());
         }
