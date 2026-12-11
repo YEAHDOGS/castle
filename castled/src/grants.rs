@@ -194,6 +194,7 @@ const CALLS: &[(&str, Need)] = &[
     ("/hello", Anyone),
     ("/me", Anyone),
     ("/me/folders", Anyone),
+    ("/me/notices", Anyone),
     ("/session", Anyone),
     ("/session/end", Anyone),
     ("/people", Anyone),
