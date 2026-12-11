@@ -43,7 +43,7 @@ const READS = new Set([
   // Theater (a demo "play" opens the sample picture; nothing is streamed)
   'theater', 'theaterCards', 'theaterSearch', 'theaterItems', 'theaterArt', 'theaterDetails', 'theaterPlay', 'theaterFolders',
   // Network, the box, Settings and Security
-  'network', 'networkProvider', 'deviceLinkTest', 'sites', 'siteRequests', 'system', 'settings', 'boxInfo', 'storagePlaces',
+  'network', 'networkProvider', 'deviceLinkTest', 'sites', 'siteRequests', 'system', 'settings', 'boxInfo', 'storagePlaces', 'storageRoot',
   'hostInventory', 'hostInventoryReport', 'hostConsole', 'hostActivity', 'hostActivityWriters',
   'security', 'securityLog', 'securityVerify', 'securityAudits', 'record', 'sessions', 'changes',
   'accessLog', 'accessSummary', 'accessVerify', 'boxLogins', 'watch', 'watchEvents', 'watchVerify', 'globalLog', 'globalVerify',

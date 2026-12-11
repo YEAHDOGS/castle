@@ -1042,11 +1042,57 @@ impl Downloads {
     fn save(&self) {
         let Ok(jobs) = self.jobs.lock() else { return };
         let text = serde_json::to_string(&Saved { jobs: jobs.clone() }).unwrap_or_default();
-        drop(jobs);
         write_atomic(&self.dir.join("jobs.json"), text.as_bytes());
+        drop(jobs);
         if let Ok(speeds) = self.speeds.lock() {
             write_atomic(&self.dir.join("speeds.json"), serde_json::to_string(&*speeds).unwrap_or_default().as_bytes());
         }
+    }
+
+    /// Whether a download not yet settled (queued, running, paused, finishing) writes under
+    /// `dir`: a move of the storage root waits for it.
+    pub fn unsettled_into(&self, dir: &Path) -> bool {
+        let jobs = self.jobs.lock().map(|j| j.clone()).unwrap_or_default();
+        let real_dir = crate::host::Host::real(dir);
+        jobs.iter().any(|j| {
+            let dest = Path::new(&j.dest);
+            // As named, and where it really leads (a /home link into the root).
+            !j.state.settled() && [dest.to_path_buf(), crate::host::Host::real(dest)].iter().any(|d| crate::drives::is_within(d, dir) || crate::drives::is_within(d, &real_dir))
+        })
+    }
+
+    /// The storage root moved: every download's folder and files under the old root are named
+    /// under the new one (`moved` answers a path's new place, None when it did not move), so
+    /// a retry, a resume or what is done after lands in the root in use.
+    pub fn moved(&self, moved: &dyn Fn(&Path) -> Option<PathBuf>) -> Result<(), String> {
+        let swap = |text: &mut String| {
+            if let Some(new) = moved(Path::new(text.as_str())) {
+                *text = new.to_string_lossy().into_owned();
+            }
+        };
+        let mut jobs = self.jobs.lock().map_err(|_| "downloads are unavailable".to_string())?;
+        let mut next = jobs.clone();
+        for job in &mut next {
+            swap(&mut job.dest);
+            for item in &mut job.items {
+                swap(&mut item.path);
+                item.made.iter_mut().for_each(swap);
+            }
+        }
+        let saved = Saved { jobs: next };
+        let raw = serde_json::to_vec(&saved).map_err(|e| e.to_string())?;
+        if !crate::write_if_changed(&self.dir.join("jobs.json"), &raw) {
+            return Err("the moved download paths could not be saved".into());
+        }
+        *jobs = saved.jobs;
+        self.bump();
+        Ok(())
+    }
+
+    /// A download as it was kept, for a test.
+    #[cfg(test)]
+    pub fn keep_for_test(&self, job: Job) {
+        self.jobs.lock().unwrap().push(job);
     }
 
     pub fn overview(&self, person: &str) -> Overview {

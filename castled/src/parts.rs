@@ -155,6 +155,11 @@ impl Parts {
         self.open.lock().unwrap().get(id).cloned()
     }
 
+    /// Whether any upload is still receiving or landing, anyone's.
+    pub fn any_open(&self) -> bool {
+        self.open.lock().unwrap().values().any(|u| u.outcome().is_none())
+    }
+
     fn open_for(&self, person: &str) -> usize {
         self.open.lock().unwrap().values().filter(|u| u.person == person && u.outcome().is_none()).count()
     }

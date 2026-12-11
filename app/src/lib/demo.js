@@ -6,6 +6,7 @@
 // type, a new state), add it to this file so the case stays covered.
 
 import { svgThumb } from './adapter.js';
+import { FOLDERS, canHide } from './storage-root.js';
 
 const DEMO_PATH = '/demo';
 const ROOT = 'root';
@@ -25,6 +26,77 @@ const FIELD_NOTES = 'FIELD NOTES\n\n- Uplink stable.\n- Vault at 41 percent.\n- 
 const README_MD = '# Demo drive\n\nEverything here is sample data. Change anything you like: a reload puts it back.\n\n- [x] Folders, three levels deep\n- [x] Starred, shared and trashed items\n- [ ] Your next feature\n';
 const SETTINGS_JSON = JSON.stringify({ theme: 'void', density: 'grid', sync: { enabled: true, intervalMinutes: 15 } }, null, 2);
 const LONG_TEXT = Array.from({ length: 120 }, (_, i) => `Line ${i + 1}: the quick brown dog jumps over the lazy fence.`).join('\n');
+
+/** Where the demo box keeps everyone's files (castled storage.rs): a folder on its big drive. */
+const DEMO_ROOT = 'H:\\Castle';
+/** Where the demo's Private spaces sit: not under My Drive's top, opened from their own row. */
+const VAULT = 'vault';
+
+/** The id prefix of a person's demo files: none for the first person, `<id>-` for the rest. */
+const prefixOf = (person) => (!person || person.id === FIRST_PERSON_ID ? '' : `${person.id}-`);
+
+/**
+ * My Drive's top on a box with a storage root: the person's eight folders and the shared
+ * folder, each with where it lives (lib/storage-root.js). Ids are the folder's name in lower
+ * case, Pictures being "photos" for the first person's older links.
+ */
+function rootTiles(prefix, folder, now) {
+  const tile = (id, name, kind, place) => ({
+    id: `${prefix}${id}`, name, parentId: ROOT, kind: 'folder', mime: '', size: 0, modified: now - 2 * DAY,
+    starred: false, trashed: false, shared: false, tile: kind, place,
+  });
+  return [
+    ...FOLDERS.map((name) => tile(name === 'Pictures' && !prefix ? 'photos' : name.toLowerCase(), name, name === 'Backups' ? 'backups' : 'folder', `${DEMO_ROOT}\\user\\${folder}\\${name}`)),
+    tile('shared', 'Shared', 'shared', `${DEMO_ROOT}\\shared`),
+  ];
+}
+
+/** The demo's shared space: in the vault, as a box keeps them, for every person but a guest. */
+const DEMO_SPACE = { id: 'Spaces/beach-trip', name: 'Beach trip' };
+
+/** Where the demo's storage root keeps this person's things, as the box's /me says it. */
+export function demoFiles(person = null) {
+  const prefix = prefixOf(person);
+  const guest = person?.role === 'Guest';
+  return {
+    home: null,
+    shared: `${prefix}shared`,
+    private: guest ? null : `${prefix}private`,
+    backups: guest ? null : `${prefix}backups`,
+    hidden: [],
+    spaces: guest ? [] : [{ id: `${DEMO_SPACE.id}${prefix ? `-${prefix.slice(0, -1)}` : ''}`, name: DEMO_SPACE.name }],
+  };
+}
+
+/** The demo space's folder and a file in it, for one person's prefix (see demoFiles). */
+function spaceNodes(prefix, now) {
+  const id = `${DEMO_SPACE.id}${prefix ? `-${prefix.slice(0, -1)}` : ''}`;
+  const base = { kind: 'file', mime: '', size: 0, modified: now - 3 * DAY, starred: false, trashed: false, shared: false };
+  return [
+    { ...base, id, name: 'beach-trip', parentId: 'Spaces', kind: 'folder' },
+    { ...base, id: `${id}/sunset.jpg`, name: 'sunset.jpg', parentId: id, mime: 'image/jpeg', size: 2.4 * MB, thumb: svgThumb('SUNSET.JPG', PHOTO_TINTS[0][0], PHOTO_TINTS[0][1]) },
+  ];
+}
+
+/**
+ * Hide and show the eight folders at My Drive's top in the demo, as a box does per person
+ * (castled /me/folders): nothing is removed, search still finds what is in them.
+ */
+export function demoHiding(adapter) {
+  const hidden = new Set();
+  const listChildren = adapter.listChildren.bind(adapter);
+  adapter.listChildren = async (id) => {
+    const kids = await listChildren(id);
+    return id === ROOT ? kids.filter((n) => !(canHide(n) && hidden.has(n.name))) : kids;
+  };
+  adapter.hideFolder = async (name, hide) => {
+    if (!FOLDERS.includes(name)) throw new Error('Only the eight folders at the top can be hidden');
+    if (hide) hidden.add(name);
+    else hidden.delete(name);
+    return { hidden: FOLDERS.filter((f) => hidden.has(f)) };
+  };
+  return adapter;
+}
 
 /** True when the app was opened at /demo (with or without a trailing slash). */
 export function isDemoRoute() {
@@ -60,14 +132,19 @@ export function demoNodes(person = null) {
   });
 
   return [
-    // ---- top level: one of each kind of thing ----
-    folder('projects', 'Projects', ROOT, { modified: now - 2 * DAY, starred: true }),
-    folder('photos', 'Photos', ROOT, { modified: now - 5 * DAY }),
-    folder('music', 'Music', ROOT, { modified: now - 9 * DAY }),
-    folder('backups', 'Backups', ROOT, { modified: now - 14 * DAY }),
-    folder('family', 'Family Shared', ROOT, { modified: now - 1 * DAY, shared: true }),
-    folder('empty', 'Empty folder', ROOT, { modified: now - 30 * DAY }),
-    node('readme', 'README.md', ROOT, { mime: 'text/markdown', size: README_MD.length, modified: now - 1 * HOUR, text: README_MD, starred: true }),
+    // ---- top level: the eight folders and Shared, as a box with a storage root shows them ----
+    ...rootTiles('', FIRST_PERSON_ID, now),
+    folder('family', 'Family Shared', 'shared', { modified: now - 1 * DAY, shared: true }),
+    folder('empty', 'Empty folder', 'documents', { modified: now - 30 * DAY }),
+    node('readme', 'README.md', 'documents', { mime: 'text/markdown', size: README_MD.length, modified: now - 1 * HOUR, text: README_MD, starred: true }),
+    node('clip-2', 'trailer.mp4', 'videos', { mime: 'video/mp4', size: 92 * MB, modified: now - 4 * DAY }),
+
+    // ---- Private: the encrypted space in the vault, opened from its own row ----
+    folder('private', 'Private', VAULT, { modified: now - 1 * DAY }),
+    node('private-note', 'passport-scan.pdf', 'private', { mime: 'application/pdf', size: 1.2 * MB, modified: now - 8 * DAY }),
+
+    // ---- A shared space this person is in: its own row, and in Shared ----
+    ...spaceNodes('', now),
 
     // ---- Projects: previews, nesting three deep ----
     folder('castle', 'Castle', 'projects', { modified: now - 3 * HOUR }),
@@ -105,7 +182,7 @@ export function demoNodes(person = null) {
     node('shared-single', 'invoice-shared.pdf', 'projects', { mime: 'application/pdf', size: 210 * KB, modified: now - 4 * DAY, shared: true, starred: true }),
 
     // ---- Trash: a lone file, and a folder that took its contents with it ----
-    node('old-resume', 'old-resume.pdf', ROOT, { mime: 'application/pdf', size: 96 * KB, modified: now - 60 * DAY, trashed: true }),
+    node('old-resume', 'old-resume.pdf', 'documents', { mime: 'application/pdf', size: 96 * KB, modified: now - 60 * DAY, trashed: true }),
     image('blurry', 'blurry-shot.jpg', 'photos', PHOTO_TINTS[4], { modified: now - 12 * DAY, trashed: true }),
     folder('old-project', 'Old project', 'projects', { modified: now - 200 * DAY, trashed: true }),
     node('old-notes', 'notes-2024.txt', 'old-project', { mime: 'text/plain', size: 2 * KB, modified: now - 200 * DAY, trashed: true, text: 'Nothing here worth keeping.\n' }),
@@ -123,21 +200,27 @@ function personalNodes(person) {
     id: `${tag}-${id}`, name, parentId, kind: 'file', mime: 'application/octet-stream', size: 0,
     modified: now - 2 * DAY, starred: false, trashed: false, shared: false, ...extra,
   });
-  const dir = (id, name, extra = {}) => file(id, name, ROOT, { kind: 'folder', mime: '', ...extra });
+  const dir = (id, name, parentId, extra = {}) => file(id, name, parentId, { kind: 'folder', mime: '', ...extra });
+  const tiles = rootTiles(`${tag}-`, tag, now);
   const shared = [
-    dir('family', 'Family Shared', { shared: true, modified: now - 1 * DAY }),
+    ...tiles.filter((t) => t.tile === 'shared'),
+    dir('family', 'Family Shared', `${tag}-shared`, { shared: true, modified: now - 1 * DAY }),
     file('reunion', 'reunion.jpg', `${tag}-family`, { mime: 'image/jpeg', size: 3.8 * MB, shared: true, thumb: svgThumb('REUNION.JPG', PHOTO_TINTS[3][0], PHOTO_TINTS[3][1]) }),
     file('trip', 'trip-plan.md', `${tag}-family`, { mime: 'text/markdown', size: 1.9 * KB, shared: true, text: '# Trip plan\n\n- [x] Flights\n- [ ] Pack\n' }),
   ];
   if (person.role === 'Guest') return shared;
   return [
+    ...tiles.filter((t) => t.tile !== 'shared'),
     ...shared,
-    dir('docs', `${person.name}'s documents`, { modified: now - 3 * HOUR }),
+    dir('private', 'Private', VAULT, { modified: now - 2 * DAY }),
+    ...spaceNodes(`${tag}-`, now),
+    file('secret', 'diary.txt', `${tag}-private`, { mime: 'text/plain', size: 40, text: `${person.name}'s Private space: only they open it.\n` }),
+    dir('docs', `${person.name}'s documents`, `${tag}-documents`, { modified: now - 3 * HOUR }),
     file('notes', 'notes.txt', `${tag}-docs`, { mime: 'text/plain', size: 64, modified: now - 3 * HOUR, starred: true, text: `Private to ${person.name}. Nobody else on the box can open this.\n` }),
     file('homework', person.role === 'Child' ? 'homework-week-12.pdf' : 'tax-2026.pdf', `${tag}-docs`, { mime: 'application/pdf', size: 420 * KB, modified: now - 4 * DAY }),
-    dir('pics', 'Photos', { modified: now - 6 * DAY }),
+    dir('pics', 'Photos', `${tag}-pictures`, { modified: now - 6 * DAY }),
     file('pic1', 'park.jpg', `${tag}-pics`, { mime: 'image/jpeg', size: 2.9 * MB, modified: now - 6 * DAY, thumb: svgThumb('PARK.JPG', PHOTO_TINTS[5][0], PHOTO_TINTS[5][1]) }),
-    file('old', 'old-draft.txt', ROOT, { mime: 'text/plain', size: 12, trashed: true, text: 'Never mind.\n' }),
+    file('old', 'old-draft.txt', `${tag}-documents`, { mime: 'text/plain', size: 12, trashed: true, text: 'Never mind.\n' }),
   ];
 }
 

@@ -36,7 +36,6 @@ pub struct Mine {
 
 #[derive(Serialize, Deserialize, Default)]
 struct Kept {
-    #[serde(default)]
     people: BTreeMap<String, Mine>,
 }
 
@@ -62,28 +61,31 @@ impl Stars {
     /// Reads `file`. `old_host` is the computer's stars from before they were each person's
     /// own (host-stars.json): they go to `owner` if `file` is still the old plain list or is
     /// not there yet.
-    pub fn open(file: PathBuf, old_host: BTreeSet<String>, owner: &str) -> Self {
-        let raw = std::fs::read(&file).ok();
-        let people = match raw.as_deref().map(serde_json::from_slice::<serde_json::Value>) {
-            Some(Ok(serde_json::Value::Object(map))) => serde_json::from_value::<Kept>(serde_json::Value::Object(map)).map(|k| k.people).unwrap_or_default(),
-            other => {
-                // The old plain list, or no file yet: everything was the Owner's.
-                let vault: BTreeSet<String> = match other {
-                    Some(Ok(value @ serde_json::Value::Array(_))) => serde_json::from_value(value).unwrap_or_default(),
-                    _ => BTreeSet::new(),
-                };
-                let mut people = BTreeMap::new();
-                if !vault.is_empty() || !old_host.is_empty() {
-                    people.insert(owner.to_string(), Mine { vault, host: old_host });
-                }
-                let stars = Stars { file: file.clone(), people: Mutex::new(people.clone()) };
-                if raw.is_some() || !people.is_empty() {
-                    let _ = stars.save(&people);
-                }
-                people
-            }
+    pub fn open(file: PathBuf, old_host: BTreeSet<String>, owner: &str) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            Current(Kept),
+            Legacy(BTreeSet<String>),
+        }
+        let saved = crate::read_optional_json::<Saved>(&file)?;
+        if let Some(Saved::Current(kept)) = saved {
+            return Ok(Self { file, people: Mutex::new(kept.people) });
+        }
+        let migrate = saved.is_some() || !old_host.is_empty();
+        let vault = match saved {
+            Some(Saved::Legacy(vault)) => vault,
+            _ => BTreeSet::new(),
         };
-        Stars { file, people: Mutex::new(people) }
+        let mut people = BTreeMap::new();
+        if !vault.is_empty() || !old_host.is_empty() {
+            people.insert(owner.to_string(), Mine { vault, host: old_host });
+        }
+        let stars = Self { file, people: Mutex::new(people) };
+        if migrate {
+            stars.save(&stars.people.lock().unwrap()).map_err(|e| format!("{}: {e}", stars.file.display()))?;
+        }
+        Ok(stars)
     }
 
     fn save(&self, people: &BTreeMap<String, Mine>) -> std::io::Result<()> {
@@ -122,14 +124,21 @@ impl Stars {
     /// `from` (and everything in it) is now at `to`, for everyone who starred it; gone when
     /// `to` is None.
     pub fn moved(&self, place: Place, from: &str, to: Option<&str>) -> std::io::Result<()> {
+        self.moved_if(place, from, to, &|_| true)
+    }
+
+    /// `moved`, for the stars `carry` picks by what follows `from` in them ("" for `from`
+    /// itself, "/a.jpg" for one in it): the others stay as they are.
+    pub fn moved_if(&self, place: Place, from: &str, to: Option<&str>, carry: &dyn Fn(&str) -> bool) -> std::io::Result<()> {
         let mut people = self.people.lock().map_err(|_| std::io::Error::other("stars are unavailable"))?;
+        let mut next = people.clone();
         let mut changed = false;
-        for mine in people.values_mut() {
+        for mine in next.values_mut() {
             let list = match place {
                 Place::Vault => &mut mine.vault,
                 Place::Host => &mut mine.host,
             };
-            let hit: Vec<String> = list.iter().filter(|s| is_under(s, from)).cloned().collect();
+            let hit: Vec<String> = list.iter().filter(|s| is_under(s, from) && carry(&s[from.len()..])).cloned().collect();
             for old in hit {
                 list.remove(&old);
                 if let Some(to) = to {
@@ -138,7 +147,11 @@ impl Stars {
                 changed = true;
             }
         }
-        if changed { self.save(&people) } else { Ok(()) }
+        if changed {
+            self.save(&next)?;
+            *people = next;
+        }
+        Ok(())
     }
 
     /// The file, for a test or a report.
@@ -160,13 +173,13 @@ mod tests {
     #[test]
     fn each_person_has_their_own_stars_kept_on_the_box() {
         let dir = scratch();
-        let stars = Stars::open(dir.join("stars.json"), BTreeSet::new(), "owner");
+        let stars = Stars::open(dir.join("stars.json"), BTreeSet::new(), "owner").unwrap();
         assert!(stars.toggle("sam", Place::Vault, "Shared/Trip").unwrap());
         assert!(stars.toggle("alex", Place::Host, "/srv/drives/big/Films").unwrap());
         assert_eq!(stars.mine("sam").vault.len(), 1);
         assert!(stars.mine("alex").vault.is_empty());
         // Read again, as after a restart: the same.
-        let again = Stars::open(dir.join("stars.json"), BTreeSet::new(), "owner");
+        let again = Stars::open(dir.join("stars.json"), BTreeSet::new(), "owner").unwrap();
         assert_eq!(again.mine("sam"), stars.mine("sam"));
         assert_eq!(again.mine("alex").host.iter().next().map(String::as_str), Some("/srv/drives/big/Films"));
         // A second toggle takes it off.
@@ -180,12 +193,12 @@ mod tests {
         let dir = scratch();
         std::fs::write(dir.join("stars.json"), r#"["Shared/Photos","notes.txt"]"#).unwrap();
         let old_host: BTreeSet<String> = ["/mnt/big/Films".to_string()].into();
-        let stars = Stars::open(dir.join("stars.json"), old_host.clone(), "owner");
+        let stars = Stars::open(dir.join("stars.json"), old_host.clone(), "owner").unwrap();
         let mine = stars.mine("owner");
         assert_eq!(mine.vault.len(), 2);
         assert_eq!(mine.host, old_host);
         // Written in the new form at once, so the old host list is never taken twice.
-        let again = Stars::open(dir.join("stars.json"), ["/mnt/other".to_string()].into(), "owner");
+        let again = Stars::open(dir.join("stars.json"), ["/mnt/other".to_string()].into(), "owner").unwrap();
         assert_eq!(again.mine("owner"), mine);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -193,7 +206,7 @@ mod tests {
     #[test]
     fn a_star_follows_its_item_and_what_is_in_a_moved_folder() {
         let dir = scratch();
-        let stars = Stars::open(dir.join("stars.json"), BTreeSet::new(), "owner");
+        let stars = Stars::open(dir.join("stars.json"), BTreeSet::new(), "owner").unwrap();
         stars.toggle("owner", Place::Vault, "Trip").unwrap();
         stars.toggle("owner", Place::Vault, "Trip/day 1/a.jpg").unwrap();
         stars.toggle("sam", Place::Vault, "Trip/b.jpg").unwrap();
