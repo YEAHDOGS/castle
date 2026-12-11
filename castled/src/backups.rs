@@ -513,9 +513,11 @@ fn valid_inside(path: &str) -> bool {
 }
 
 /// The disk path of `inside` (a path in the job's folder, or empty for the folder itself).
+/// A vault place is an id, resolved wherever it lives now: `user/...` and `shared/...` under
+/// the storage root (storage.rs), so a job's files are found after the Owner moves the root.
 fn disk_path(st: &AppState, info: &Info, inside: &str) -> ApiResult<PathBuf> {
     match info.route {
-        Route::Vault => crate::resolve(&st.root, &crate::join_id(&info.place, inside).trim_end_matches('/').to_string()),
+        Route::Vault => crate::resolve_id(st, crate::join_id(&info.place, inside).trim_end_matches('/')),
         Route::Host => {
             let mut path = crate::host::parse(&info.place)?;
             for part in inside.split('/').filter(|p| !p.is_empty()) {
@@ -743,9 +745,10 @@ pub async fn new(State(st): State<Shared>, Extension(caller): Extension<Caller>,
     let (parent, folder, folders) = (b.parent.clone(), b.folder.clone(), b.folders.clone());
     let place = match b.route {
         Route::Vault => {
-            if (parent.is_empty() || parent == crate::PEOPLE_DIR) && !who.master {
-                return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
-            }
+            // As a new folder would be: not at My Drive's top or beside everyone's folders
+            // (`user/`, a person's own folder with a storage root; the vault's top and People
+            // without Master).
+            crate::closed_parent(&st, &who, &parent)?;
             if parent == crate::SPACES_DIR {
                 return Err(ApiError::bad("a backup goes inside a shared space, not beside them"));
             }

@@ -431,3 +431,60 @@ fn room_is_measured_on_the_disk_of_a_folder_not_made_yet() {
     assert_eq!(space_at(&dir.join("backups").join("photos")), space_at(&dir));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A box whose storage root is `<scratch>/files` with Sam as a member (storage.rs): answers
+/// the box, the root and Sam's session.
+async fn box_with_root() -> (PathBuf, Shared, PathBuf, String) {
+    let dir = scratch();
+    let st = test_box(&dir.join("vault"));
+    let root = dir.join("files");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    st.people.add("Sam", "first-password-1", people::MEMBER).unwrap();
+    std::fs::create_dir_all(st.root.join(crate::PEOPLE_DIR).join("sam")).unwrap();
+    st.people.set_password("sam", "first-password-1", "sam-password-1").unwrap();
+    st.files.set_root(root.clone(), None).unwrap();
+    let everyone: Vec<(String, String)> = st.people.list().into_iter().map(|p| (p.id, p.name)).collect();
+    st.files.ensure_all(&everyone).unwrap();
+    let sam = sign_in(&st, "sam", "sam-password-1").await;
+    (dir, st, root, sam)
+}
+
+// With a storage root, a backup goes into the person's own Backups folder under it: the box
+// finds each file there as it lands and reads it back from there, it shows in My Drive, and
+// after the Owner moves the root it is verified again from where it is now. It is never made
+// beside everyone's folders.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_lands_under_the_storage_root_and_is_found_after_the_root_moves() {
+    let (dir, st, root, sam) = box_with_root().await;
+    for closed in ["", "user", "user/sam"] {
+        let refused = call(&st, "POST", "/backups/new", &sam, Some(json!({ "parent": closed, "folder": "Trip", "filesTotal": 1, "bytesTotal": 1 }))).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{closed:?}: {}", refused.text);
+    }
+    assert!(!root.join("user/Trip").exists() && !root.join("user/sam/Trip").exists());
+
+    let src = scratch().join("Trip");
+    let device = scratch();
+    repack(&src, false);
+    let base = serve(&st).await;
+    let file = state_file(&device, &base, &src, "user/sam/Backups");
+    let (out, said) = send(&file, &sam, quick(None)).await;
+    out.unwrap_or_else(|e| panic!("{e}: {said:?}"));
+    let kept = State::load(&file).unwrap();
+    assert_eq!((kept.outcome.as_str(), kept.place.as_str()), ("verified", "user/sam/Backups/Trip"), "{}", kept.error);
+    assert!(root.join("user/sam/Backups/Trip/fg-01.bin").is_file(), "the files are under the root");
+    assert!(root.join("user/sam/Backups/Trip/SHA256SUMS").is_file());
+    assert!(!st.root.join("user").exists(), "nothing was made in the vault");
+    let listed = call(&st, "GET", "/list?path=user%2Fsam%2FBackups%2FTrip", &sam, None).await;
+    assert!(listed.text.contains("user/sam/Backups/Trip/fg-01.bin"), "{}", listed.text);
+
+    // The Owner moves the root: the job's place is an id, so it is found in the new one.
+    let moved = dir.join("moved");
+    crate::storage::copy_tree(&root, &moved).unwrap();
+    st.files.set_root(moved.clone(), Some(root.clone())).unwrap();
+    clean_up(&[&root]);
+    assert_eq!(call(&st, "POST", &format!("/backups/{}/verify", kept.job), &sam, Some(json!({ "again": true }))).await.status, StatusCode::OK);
+    let after = settled(&st, &sam, &kept.job).await;
+    assert_eq!(after.body["state"], VERIFIED, "{}", after.text);
+    clean_up(&[&dir, src.parent().unwrap(), &device]);
+}
