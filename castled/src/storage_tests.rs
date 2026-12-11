@@ -594,3 +594,39 @@ async fn a_backup_into_a_persons_folder_lands_on_the_storage_root_and_is_found_t
     assert_eq!(kept.status, StatusCode::OK, "{}", kept.text);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_type_given_to_the_root_or_a_folder_above_it_does_not_take_everyones_files_offline() {
+    let dir = scratch();
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    // A box whose rules keep the Owner's system marks, as the daemon's do.
+    let base = std::sync::Arc::try_unwrap(test_box(&dir.join("vault"))).ok().expect("a fresh box");
+    let rules = std::sync::Arc::new(rules::Rules::open(None, &base.root).with_marks(base.root.join(META_DIR).join("marks.json")));
+    let st: Shared = std::sync::Arc::new(AppState { rules, ..base });
+    let root = dir.join("files");
+    std::fs::create_dir_all(&root).unwrap();
+    st.files.set_root(root.clone(), None).unwrap();
+    st.files.ensure_all(&[("owner".into(), "Owner".into())]).unwrap();
+    std::fs::write(root.join("user/owner/Documents/plan.txt"), b"plan").unwrap();
+    // The folder above the root, then the root itself, typed as system (as the box's own
+    // folder types file could): looked at again, the files are still there to open.
+    for marked in [dir.clone(), root.clone()] {
+        st.rules.mark_system(&marked, true).unwrap();
+        watch_root(&st);
+        assert!(st.files.is_ready(), "{}", marked.display());
+        let listed = call(&st, "GET", "/list?path=user%2Fowner%2FDocuments", OWNER_TOKEN, None).await;
+        assert_eq!(listed.status, StatusCode::OK, "{}", listed.text);
+        assert!(listed.text.contains("plan.txt"), "{}", listed.text);
+        st.rules.mark_system(&marked, false).unwrap();
+    }
+    // A drive that goes away is still noticed, and its coming back.
+    let away = dir.join("away");
+    std::fs::rename(&root, &away).unwrap();
+    watch_root(&st);
+    assert!(!st.files.is_ready());
+    std::fs::rename(&away, &root).unwrap();
+    watch_root(&st);
+    assert!(st.files.is_ready());
+    let _ = std::fs::remove_dir_all(dir);
+}

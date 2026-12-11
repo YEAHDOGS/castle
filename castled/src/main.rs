@@ -4365,7 +4365,8 @@ fn watch_root(st: &AppState) {
     if st.files.is_moving() {
         return;
     }
-    let there = root.is_dir() && storage::check_root(&root, &st.root, &st.rules).is_ok();
+    // Only whether the drive is there: a folder type that changed is not a drive gone.
+    let there = storage::drive_there(&root);
     if there == st.files.is_ready() {
         if there && st.files.pending_carry().is_some() && st.files.begin_move() {
             if let Err(why) = finish_storage_move(st) {
@@ -7600,7 +7601,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("[castled] storage: {why}");
             }
         }
-        let checked = storage::check_root(&files_root, &root, &state.rules).map(|_| ());
+        // Whether its drive is there, as `watch_root` asks every half minute. A root that
+        // check_root would no longer take (a folder type given to it since) is still served,
+        // with that type, and the reason is logged.
+        if let Err(why) = storage::check_root(&files_root, &root, &state.rules) {
+            eprintln!("[castled] the storage root {}: {why}", files_root.display());
+        }
+        let checked = if storage::drive_there(&files_root) { Ok(()) } else { Err("its drive is not there".to_string()) };
         if checked.is_err() {
             // Not made on, nor served, until its drive is back: looked for again every half minute.
             state.files.set_ready(false);
