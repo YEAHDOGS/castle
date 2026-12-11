@@ -5297,6 +5297,15 @@ fn in_sealed_space(who: &Who, id: &str) -> bool {
     who.sealed && id.split('/').next() == Some(PEOPLE_DIR) && id.split('/').nth(1).is_some_and(|p| p.eq_ignore_ascii_case(&who.person))
 }
 
+/// Reads an optional state file, preserving parse and I/O errors.
+fn read_optional_json<T: serde::de::DeserializeOwned>(file: &Path) -> Result<Option<T>, String> {
+    match std::fs::read(file) {
+        Ok(raw) => serde_json::from_slice(&raw).map(Some).map_err(|e| format!("{}: {e}", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
+}
+
 /// Each person's private folder lives here: `People/<id>/`.
 const PEOPLE_DIR: &str = "People";
 /// Everyone signed in may open this.
@@ -5953,6 +5962,9 @@ async fn people_remove(State(st): State<Shared>, Extension(who): Extension<Who>,
 /// was made for them is not handed to anyone later. The caller keeps a move of the storage
 /// root out (`Changing`).
 pub(crate) fn add_person(st: &AppState, name: &str, password: &str, role: &str) -> Result<people::Person, String> {
+    if st.files.root().is_some() {
+        root_ready(st).map_err(|e| e.1)?;
+    }
     let person = st.people.add_with(name, password, role, &|id| person_id_in_use(st, id))?;
     let made = (|| -> Result<(), String> {
         std::fs::create_dir_all(st.root.join(PEOPLE_DIR).join(&person.id)).map_err(|_| "their folder could not be made".to_string())?;
@@ -6012,7 +6024,7 @@ pub(crate) fn remove_person(st: &AppState, id: &str) -> Result<(), String> {
     st.spaces.unshare_all_of(id);
     note(st.grants.remove(id));
     note(st.files.retire(id));
-    failed.map_or(Ok(()), Err)
+    failed.map_or(Ok(()), |why| Err(format!("{id} was removed, but cleanup was incomplete: {why}")))
 }
 
 /// Keeps as removed every id a box that removed people before ids were kept left behind:
@@ -7401,8 +7413,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::create_dir_all(root.join(dir))?;
     }
     // The computer's stars from before each person had their own (stars.rs).
-    let old_host_stars: BTreeSet<String> = std::fs::read(root.join(META_DIR).join("host-stars.json")).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
-    let stars = stars::Stars::open(stars_file(&root), old_host_stars, people::OWNER);
+    let files = storage::Files::load(root.join(META_DIR).join(storage::STATE_FILE), cfg.files.clone())?;
+    let people = people::People::open_vault(&root, &files)?;
+    let spaces = spaces::Spaces::open(root.join(META_DIR).join("spaces.json"))?;
+    let old_host_stars: BTreeSet<String> = read_optional_json(&root.join(META_DIR).join("host-stars.json"))?.unwrap_or_default();
+    let stars = stars::Stars::open(stars_file(&root), old_host_stars, people::OWNER)?;
+    files.recover();
 
     let addr: SocketAddr = cfg.bind.parse().map_err(|_| format!("bad --bind address: {}", cfg.bind))?;
     // The public door is optional: a setting that is wrong leaves it shut and the box running.
@@ -7452,8 +7468,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let state = Arc::new(AppState {
         root: root.clone(),
-        // A storage setting that cannot be read stops the box: it would open everyone's folders.
-        files: storage::Files::open(root.join(META_DIR).join(storage::STATE_FILE), cfg.files.clone()).map_err(|why| format!("[castled] storage: {why}: not starting"))?,
+        files,
         rules: folder_rules.clone(),
         jobs: jobs::Jobs::default(),
         token: RwLock::new(token.clone()),
@@ -7465,8 +7480,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         transfers,
         addons,
         sessions: sessions::Sessions::open(root.join(META_DIR).join("sessions.json")),
-        people: people::People::open(root.join(META_DIR).join("people.json")),
-        spaces: spaces::Spaces::open(root.join(META_DIR).join("spaces.json")),
+        people,
+        spaces,
         master: master::Master::default(),
         fscrypt: fscrypt::Keeper::new(kernel_encryption, root.join(PEOPLE_DIR)),
         layout: box_layout.clone(),
@@ -7565,7 +7580,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if state.files.is_ready() {
-        finish_storage_move(&state)?;
+        if let Err(why) = finish_storage_move(&state) {
+            eprintln!("[castled] storage references will be retried: {why}");
+        }
     }
 
     // The storage root's drive, looked at every half minute: one that goes away is neither
@@ -8025,7 +8042,7 @@ mod tests {
         assert_eq!(mine(&owner).await, ["Shared/Trip 2019/beach.jpg"]);
         assert_eq!(mine(&sam).await, ["Shared/Trip 2019"]);
         // Kept on the box: read again after a restart, the same.
-        let again = stars::Stars::open(stars_file(&st.root), BTreeSet::new(), people::OWNER);
+        let again = stars::Stars::open(stars_file(&st.root), BTreeSet::new(), people::OWNER).unwrap();
         assert!(again.mine("sam").vault.contains("Shared/Trip 2019"));
         let _ = std::fs::remove_dir_all(root);
     }

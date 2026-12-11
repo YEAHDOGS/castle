@@ -104,6 +104,7 @@ impl Files {
     /// --apply`): a move a stop cut short is ended (`recover`). `first` (from `--files` or
     /// CASTLE_FILES_DIR) is the root only while none is kept, and is kept once the box has
     /// made its folders (`ensure_all`).
+    #[cfg(test)]
     pub fn open(file: PathBuf, first: Option<PathBuf>) -> Result<Self, String> {
         let files = Self::load(file, first)?;
         files.recover();
@@ -1311,15 +1312,6 @@ pub fn apply(m: &Migration, steps: &[Step], follow: &Follow) -> Vec<Result<(), S
     out
 }
 
-/// Fails when `file` is there and is not JSON, or cannot be read.
-fn readable_json(file: &Path) -> Result<(), String> {
-    match std::fs::read(file) {
-        Ok(raw) => serde_json::from_slice::<serde_json::Value>(&raw).map(|_| ()).map_err(|e| format!("{} is not readable ({e}): put back a good copy of it first", file.display())),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("{} could not be read: {e}", file.display())),
-    }
-}
-
 /// What `migrate-old` is given: the vault, the box's folder types, and whether the daemon
 /// answers on its address now (it keeps the stars in memory and would write them back over
 /// the carried ones, so nothing is moved while it runs).
@@ -1355,6 +1347,24 @@ pub fn run_migrate(run: MigrateRun, args: impl Iterator<Item = String>) -> i32 {
         eprintln!("castled storage migrate-old: {} is not a Castle vault (no .castle in it)", vault.display());
         return 1;
     }
+    // Held to the end: a daemon started meanwhile finds the vault taken and does not start.
+    // A dry run takes no lock (and makes no lock file): it would keep the daemon from starting.
+    let lock = if apply_it {
+        match vault_lock(vault) {
+            Ok(lock) => lock,
+            Err(e) => {
+                eprintln!("castled storage migrate-old: the vault's lock could not be taken: {e}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    let running = run.running || (apply_it && lock.is_none());
+    if apply_it && running {
+        eprintln!("castled storage migrate-old: castled is running. Stop it first (it would write its stars back over the moved ones), then run this again.");
+        return 1;
+    }
     let first = files_flag.or_else(|| std::env::var(ENV).ok().filter(|v| !v.is_empty()).map(PathBuf::from));
     // Read only: a dry run writes nothing, the daemon may be running (and moving the root).
     let files = match Files::load(meta.join(STATE_FILE), first) {
@@ -1383,38 +1393,32 @@ pub fn run_migrate(run: MigrateRun, args: impl Iterator<Item = String>) -> i32 {
         eprintln!("castled storage migrate-old: the storage root {}: {why}", root.display());
         return 1;
     }
-    // Held to the end: a daemon started meanwhile finds the vault taken and does not start.
-    // A dry run takes no lock (and makes no lock file): it would keep the daemon from starting.
-    let lock = if apply_it {
-        match vault_lock(vault) {
-            Ok(lock) => lock,
-            Err(e) => {
-                eprintln!("castled storage migrate-old: the vault's lock could not be taken: {e}");
-                return 1;
-            }
-        }
-    } else {
-        None
-    };
-    let running = run.running || (apply_it && lock.is_none());
-    if apply_it && running {
-        eprintln!("castled storage migrate-old: castled is running. Stop it first (it would write its stars back over the moved ones), then run this again.");
-        return 1;
-    }
-    let stars_file = meta.join("stars.json");
-    let spaces_file = meta.join("spaces.json");
-    if apply_it {
-        // Stars or share links that cannot be read would be written over with none once one
-        // is carried.
-        if let Err(why) = readable_json(&stars_file).and_then(|()| readable_json(&spaces_file)) {
+    let book = match crate::people::People::open_vault(vault, &files) {
+        Ok(book) => book,
+        Err(why) => {
             eprintln!("castled storage migrate-old: {why}");
             return 1;
         }
-        // The vault is held: a move a stop cut short is ended now, as the daemon would.
-        files.recover();
-    }
-    let book = crate::people::People::open(meta.join("people.json"));
+    };
     let owner_id = crate::people::OWNER;
+    let references = if apply_it {
+        let load = || -> Result<_, String> {
+            let links = crate::spaces::Spaces::open(meta.join("spaces.json"))?;
+            let old_host = crate::read_optional_json(&meta.join("host-stars.json"))?.unwrap_or_default();
+            let stars = crate::stars::Stars::open(meta.join("stars.json"), old_host, owner_id)?;
+            Ok((stars, links))
+        };
+        match load() {
+            Ok(references) => {
+                files.recover();
+                Some(references)
+            }
+            Err(why) => {
+                eprintln!("castled storage migrate-old: {why}");
+                return 1;
+            }
+        }
+    } else { None };
     let owner_name = book.get(owner_id).map(|p| p.name).unwrap_or_else(|| owner_id.into());
     let owner = if apply_it {
         // The layout is made first, so what goes into the eight folders merges into them.
@@ -1455,10 +1459,7 @@ pub fn run_migrate(run: MigrateRun, args: impl Iterator<Item = String>) -> i32 {
         println!("Nothing was changed. Run again with --apply to do it.");
         return 0;
     }
-    // Read as the daemon reads them (an old box's single list becomes the Owner's).
-    let old_host: std::collections::BTreeSet<String> = std::fs::read(meta.join("host-stars.json")).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
-    let stars = crate::stars::Stars::open(stars_file, old_host, owner_id);
-    let links = crate::spaces::Spaces::open(spaces_file);
+    let (stars, links) = references.expect("apply loaded the references under the vault lock");
     let follow = match Follow::open(&stars, &links, meta.join(CARRY_FILE)) {
         Ok(follow) => follow,
         Err(why) => {
@@ -1497,6 +1498,29 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("castle-storage-{tag}-{}", crate::random_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
         dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn missing_member_roster_and_invalid_reference_records_are_preserved() {
+        let dir = scratch("missing-roster");
+        let meta = dir.join(crate::META_DIR);
+        std::fs::create_dir_all(&meta).unwrap();
+        let files = Files::load(meta.join(STATE_FILE), None).unwrap();
+        assert!(crate::people::People::open_vault(&dir, &files).is_ok());
+        std::fs::create_dir_all(dir.join("People/sam")).unwrap();
+        assert!(crate::people::People::open_vault(&dir, &files).is_err());
+        assert!(!meta.join("people-removed.json").exists());
+        let invalid = br#"{"people":[]}"#;
+        for name in ["people.json", "spaces.json", "stars.json"] {
+            std::fs::write(meta.join(name), invalid).unwrap();
+        }
+        assert!(crate::people::People::open_vault(&dir, &files).is_err());
+        assert!(crate::spaces::Spaces::open(meta.join("spaces.json")).is_err());
+        assert!(crate::stars::Stars::open(meta.join("stars.json"), Default::default(), "owner").is_err());
+        for name in ["people.json", "spaces.json", "stars.json"] {
+            assert_eq!(std::fs::read(meta.join(name)).unwrap(), invalid);
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1685,7 +1709,7 @@ mod tests {
         assert!(vault.join("Backups/phone/phone.zip").exists() && !dated.exists());
         // Carried out, with the stars.
         // Stars, each person's own (stars.rs): the Owner's on the vault and on the computer, Sam's.
-        let stars = crate::stars::Stars::open(dir.join("stars.json"), Default::default(), crate::people::OWNER);
+        let stars = crate::stars::Stars::open(dir.join("stars.json"), Default::default(), crate::people::OWNER).unwrap();
         for id in ["Shared/Photos/beach.jpg", "Shared", "Shared/Empty", "Backups/phone/phone.zip", "Spaces/trip", "nightmare notes.txt", "People/sam/n.txt", "Archive/old.txt"] {
             stars.toggle("owner", crate::stars::Place::Vault, id).unwrap();
         }
@@ -1693,7 +1717,7 @@ mod tests {
         let on_disk = crate::host::text_of(&vault.join("Backups/phone"));
         stars.toggle("owner", crate::stars::Place::Host, &on_disk).unwrap();
         // Share links: in a merged folder, renamed for a taken name, kept in place, removed.
-        let links = crate::spaces::Spaces::open(dir.join("spaces.json"));
+        let links = crate::spaces::Spaces::open(dir.join("spaces.json")).unwrap();
         let share = |id: &str, maker: &str| links.share(id, maker, 0).unwrap();
         let beach = share("Shared/Photos/beach.jpg", "sam");
         let notes = share("Shared/notes.txt", "owner");
@@ -1710,7 +1734,7 @@ mod tests {
         assert_eq!(opens(&phone), Some(("user/owner/Backups/phone/phone.zip".into(), "owner".into())));
         assert_eq!(opens(&kept), Some(("People/sam/n.txt".into(), "sam".into())), "what stays keeps its link");
         assert_eq!(opens(&blank), None, "a link to what was removed ends");
-        assert_eq!(crate::spaces::Spaces::open(dir.join("spaces.json")).opens(&beach).map(|o| o.0).as_deref(), Some("shared/Photos/beach.jpg"), "kept on the disk");
+        assert_eq!(crate::spaces::Spaces::open(dir.join("spaces.json")).unwrap().opens(&beach).map(|o| o.0).as_deref(), Some("shared/Photos/beach.jpg"), "kept on the disk");
         assert_eq!(std::fs::read(root.join("shared/Photos/beach.jpg")).unwrap(), b"jpg");
         assert_eq!(std::fs::read(root.join("shared/notes (2).txt")).unwrap(), b"old notes");
         assert_eq!(std::fs::read(root.join("shared/notes.txt")).unwrap(), b"already there");
@@ -1766,8 +1790,8 @@ mod tests {
         std::fs::create_dir_all(vault.join("Shared/Photos")).unwrap();
         std::fs::write(vault.join("Shared/Photos/new.jpg"), b"n").unwrap();
         let m = Migration { vault: &vault, root: &root, owner: "owner", dated: "Old vault", rules: &rules };
-        let stars = crate::stars::Stars::open(dir.join("stars.json"), Default::default(), crate::people::OWNER);
-        let links = crate::spaces::Spaces::open(dir.join("spaces.json"));
+        let stars = crate::stars::Stars::open(dir.join("stars.json"), Default::default(), crate::people::OWNER).unwrap();
+        let links = crate::spaces::Spaces::open(dir.join("spaces.json")).unwrap();
         let trip = links.share("Shared/Trip/a.jpg", "sam", 0).unwrap();
         // A link to a file that was gone already: Photos merges into a folder that has a file of that name.
         let stale = links.share("Shared/Photos/old.jpg", "sam", 0).unwrap();
@@ -1824,8 +1848,8 @@ mod tests {
         unique.dedup();
         assert_eq!(targets.len(), unique.len(), "no two moves go to one place: {lines:#?}");
         assert!(plan.contains(&Step::Move { from: vault.join("notes.txt"), to: dated.join("notes (2).txt"), files: 1, bytes: 5 }), "{lines:#?}");
-        let stars = crate::stars::Stars::open(dir.join("stars.json"), Default::default(), crate::people::OWNER);
-        let links = crate::spaces::Spaces::open(dir.join("spaces.json"));
+        let stars = crate::stars::Stars::open(dir.join("stars.json"), Default::default(), crate::people::OWNER).unwrap();
+        let links = crate::spaces::Spaces::open(dir.join("spaces.json")).unwrap();
         let outcomes = apply(&m, &plan, &Follow::open(&stars, &links, dir.join(CARRY_FILE)).unwrap());
         if cfg!(windows) {
             // One folder on a drive that does not tell case apart: nothing to tell apart.
@@ -1865,8 +1889,8 @@ mod tests {
             assert!(plan.iter().any(|s| matches!(s, Step::Keep(p, _) if *p == vault.join("Shared/locked"))), "{lines:#?}");
             assert!(!plan.iter().any(|s| matches!(s, Step::Move { from, .. } | Step::Remove(from) if from.starts_with(vault.join("Shared/locked")))), "{lines:#?}");
         }
-        let stars = crate::stars::Stars::open(dir.join("stars.json"), Default::default(), crate::people::OWNER);
-        let links = crate::spaces::Spaces::open(dir.join("spaces.json"));
+        let stars = crate::stars::Stars::open(dir.join("stars.json"), Default::default(), crate::people::OWNER).unwrap();
+        let links = crate::spaces::Spaces::open(dir.join("spaces.json")).unwrap();
         let _ = apply(&m, &plan, &Follow::open(&stars, &links, dir.join(CARRY_FILE)).unwrap());
         std::fs::set_permissions(vault.join("Shared/locked"), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(std::fs::read(vault.join("Backups/a.zip")).unwrap(), b"zip", "kept where it is");

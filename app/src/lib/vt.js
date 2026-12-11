@@ -599,7 +599,7 @@ export function rowHtml(row, cursorAt = -1) {
 }
 
 /** The plain text of a row, trailing spaces dropped. */
-export const rowText = (row) => row.map((c) => c.ch).join('').replace(/\s+$/, '');
+export const rowText = (row) => row.map((c) => c.ch).join('').trimEnd();
 
 // ---- Keys to bytes ----
 

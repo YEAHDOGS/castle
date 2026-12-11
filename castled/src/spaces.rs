@@ -76,9 +76,9 @@ fn sha256_hex(text: &str) -> String {
 }
 
 impl Spaces {
-    pub fn open(file: PathBuf) -> Self {
-        let kept = std::fs::read(&file).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
-        Self { file, kept: Mutex::new(kept) }
+    pub fn open(file: PathBuf) -> Result<Self, String> {
+        let kept = crate::read_optional_json(&file)?.unwrap_or_default();
+        Ok(Self { file, kept: Mutex::new(kept) })
     }
 
     fn save(&self, kept: &Kept) -> Result<(), String> {
@@ -91,7 +91,6 @@ impl Spaces {
     }
 
     /// The space `id`, if there is one.
-    #[cfg(test)]
     pub fn get(&self, id: &str) -> Option<Space> {
         self.kept.lock().ok()?.spaces.iter().find(|s| s.id.eq_ignore_ascii_case(id)).cloned()
     }
@@ -262,7 +261,7 @@ mod tests {
     #[test]
     fn a_space_is_its_members_and_nobody_else() {
         let file = scratch();
-        let spaces = Spaces::open(file.clone());
+        let spaces = Spaces::open(file.clone()).unwrap();
         let known = |p: &str| ["owner", "mom", "wife"].contains(&p);
         let space = spaces.add("Mom and me", "owner", &["mom".to_string()], &known).unwrap();
         assert_eq!(space.id, "mom-and-me");
@@ -276,7 +275,7 @@ mod tests {
         assert_eq!(spaces.of("mom").len(), 1);
         assert!(spaces.of("wife").is_empty());
         // Kept across a restart; only the maker deletes it.
-        assert!(Spaces::open(file.clone()).is_member("mom-and-me", "mom"));
+        assert!(Spaces::open(file.clone()).unwrap().is_member("mom-and-me", "mom"));
         assert!(spaces.remove("mom-and-me", "mom").is_err());
         spaces.remove("mom-and-me", "owner").unwrap();
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
@@ -285,7 +284,7 @@ mod tests {
     #[test]
     fn a_share_link_opens_one_thing_until_it_is_ended_and_its_token_is_not_kept() {
         let file = scratch();
-        let spaces = Spaces::open(file.clone());
+        let spaces = Spaces::open(file.clone()).unwrap();
         let token = spaces.share("Spaces/trip/beach.jpg", "mom", 0).unwrap();
         assert_eq!(spaces.opens(&token), Some(("Spaces/trip/beach.jpg".to_string(), "mom".to_string())));
         assert!(spaces.opens("00").is_none() && spaces.opens(&"0".repeat(48)).is_none());

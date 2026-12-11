@@ -172,6 +172,7 @@ pub struct People {
     file: PathBuf,
     /// The people file was read (or there was none yet): see `read_whole`.
     whole: bool,
+    missing_on_open: bool,
     list: Mutex<Vec<Stored>>,
     /// The ids of everyone removed: never given again. Locked only while `list` is.
     removed: Mutex<Removed>,
@@ -325,10 +326,10 @@ impl People {
     pub fn open(file: PathBuf) -> Self {
         // No file is a new box: the Owner alone. A file that cannot be read is not: who is on
         // the box is not known, and nothing is taken as "everyone else" (`whole`).
-        let read: Option<Vec<Stored>> = match std::fs::read(&file) {
-            Ok(raw) => serde_json::from_slice(&raw).ok(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
-            Err(_) => None,
+        let (read, missing_on_open): (Option<Vec<Stored>>, bool) = match std::fs::read(&file) {
+            Ok(raw) => (serde_json::from_slice(&raw).ok(), false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Some(Vec::new()), true),
+            Err(_) => (None, false),
         };
         let whole = read.is_some();
         if !whole {
@@ -339,7 +340,36 @@ impl People {
             list.insert(0, Stored { id: OWNER.into(), login: String::new(), name: "Owner".into(), role: ADMIN.into(), hash: String::new(), created: now_ms(), space: None, first: false, master: false });
         }
         let removed = Removed::open(file.with_file_name("people-removed.json"));
-        Self { file, whole, list: Mutex::new(list), removed: Mutex::new(removed), misses: Mutex::new(HashMap::new()) }
+        Self { file, whole, missing_on_open, list: Mutex::new(list), removed: Mutex::new(removed), misses: Mutex::new(HashMap::new()) }
+    }
+
+    /// A missing roster is valid on a new box. Existing personal folders require the
+    /// original roster before startup or migration can reconcile memberships and homes.
+    pub fn open_vault(vault: &std::path::Path, files: &crate::storage::Files) -> Result<Self, String> {
+        let file = vault.join(crate::META_DIR).join("people.json");
+        let book = Self::open(file.clone());
+        if !book.read_whole() {
+            return Err(format!("Restore {} before opening the vault", file.display()));
+        }
+        if book.missing_on_open {
+            let private = vault.join(crate::PEOPLE_DIR);
+            let mut has_members = files.assigned_people().iter().any(|id| id != OWNER);
+            match std::fs::read_dir(&private) {
+                Ok(entries) => for entry in entries {
+                    let entry = entry.map_err(|e| format!("{}: {e}", private.display()))?;
+                    if entry.file_name() != OWNER && entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                        has_members = true;
+                        break;
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{}: {e}", private.display())),
+            }
+            if has_members {
+                return Err(format!("Member folders exist but {} is missing. Restore the roster before opening the vault", file.display()));
+            }
+        }
+        Ok(book)
     }
 
     /// Whether everyone on the box was read: false when the people file is there but could not

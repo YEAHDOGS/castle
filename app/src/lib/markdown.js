@@ -30,7 +30,7 @@ export function inline(text, hooks = {}) {
   let s = codeSpans(text, (code) => hold(`<code>${esc(code.trim() || code)}</code>`));
   s = s.replace(/\\([\\`*_{}[\]()#+\-.!|>])/g, (_, c) => hold(esc(c)));
   s = esc(s);
-  s = s.replace(/\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;([^"]*?)&quot;)?\)/g, (_, label, href, title) => {
+  s = s.replace(/\[([^[\]]*)\]\(([^)\s]+)(?:\s+&quot;([^"]*?)&quot;)?\)/g, (_, label, href, title) => {
     const inner = emphasis(label);
     const url = href.replace(/&amp;/g, '&');
     return hold(hooks.link ? hooks.link({ href: url, title: title || '', inner }) : `<a href="${esc(url)}">${inner}</a>`);

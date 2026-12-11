@@ -467,14 +467,20 @@ async fn the_folder_of_everyones_folders_is_never_taken_whole_and_a_removed_pers
     }
     let starred = call(&st, "GET", "/starred", &newcomer, None).await;
     assert!(!starred.text.contains("secret.txt"), "{}", starred.text);
-    // A folder made for someone that could not be finished: they are taken off again, and
-    // their id with them; the name is free for a second try.
+    // An unavailable drive is detected before assigning a new identity.
     st.files.set_ready(false);
     assert!(add_person(&st, "Jamie", "first-password-1", people::MEMBER).is_err());
     st.files.set_ready(true);
-    assert!(st.people.get("jamie").is_none() && st.people.was_removed("jamie"));
+    assert!(st.people.get("jamie").is_none() && !st.people.was_removed("jamie"));
     let jamie = add_person(&st, "Jamie", "first-password-1", people::MEMBER).unwrap();
-    assert_eq!((jamie.id.as_str(), jamie.login.as_str()), ("jamie-2", "jamie"));
+    assert_eq!((jamie.id.as_str(), jamie.login.as_str()), ("jamie", "jamie"));
+    // If the drive disappears during provisioning, the rollback still reserves its id.
+    let away = dir.join("temporarily-away");
+    std::fs::rename(&root, &away).unwrap();
+    assert!(add_person(&st, "Blair", "first-password-1", people::MEMBER).is_err());
+    std::fs::rename(&away, &root).unwrap();
+    assert!(st.people.get("blair").is_none() && st.people.was_removed("blair"));
+    assert_eq!(add_person(&st, "Blair", "first-password-1", people::MEMBER).unwrap().id, "blair-2");
     // A box that removed people before removed ids were kept: their People/ folder is what is
     // left. It is not given out, at start or before.
     std::fs::create_dir_all(st.root.join(PEOPLE_DIR).join("robin")).unwrap();
