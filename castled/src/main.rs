@@ -59,6 +59,7 @@ mod storage_tests;
 mod mcp;
 mod media_tags;
 mod network;
+mod notices;
 mod owner;
 mod parts;
 mod people;
@@ -197,6 +198,8 @@ struct AppState {
     changes: changes::Changes,
     /// Each person's stars (stars.rs).
     stars: stars::Stars,
+    /// What each person is told about as it happens (notices.rs).
+    notices: notices::Notices,
     /// Each docked phone's saved tasks (docked/tasks.rs).
     docked_tasks: docked::tasks::Store,
     /// When Castle last used each docked phone from afar (docked/used.rs).
@@ -4671,11 +4674,51 @@ async fn global_verify(State(st): State<Shared>) -> ApiResult<Json<security::Ver
     security_call(st, |st| Ok(st.global.verify())).await
 }
 
+/// The apps this box hosts, each under its own account (notices.rs).
+fn hosted_apps(st: &AppState) -> Vec<notices::HostedApp> {
+    let registry: Vec<(String, String)> = st.door.as_ref().map(|d| d.apps.list().into_iter().map(|a| (a.id, a.title)).collect()).unwrap_or_default();
+    notices::hosted(&registry)
+}
+
+/// `{ apps: [{ account, title, tell }] }`: each hosted app, and whether the asker is told of
+/// its own work as it happens.
+fn notices_answer(st: &AppState, who: &Who) -> serde_json::Value {
+    let mine = st.notices.mine(&who.person);
+    let apps: Vec<serde_json::Value> = hosted_apps(st)
+        .into_iter()
+        .map(|a| serde_json::json!({ "tell": mine.apps.contains(&a.account), "account": a.account, "title": a.title }))
+        .collect();
+    serde_json::json!({ "apps": apps })
+}
+
+/// `GET /me/notices`: what the asker is told about as it happens (Settings > Notifications).
+async fn notices_get(State(st): State<Shared>, Extension(who): Extension<Who>) -> Json<serde_json::Value> {
+    Json(notices_answer(&st, &who))
+}
+
+#[derive(Deserialize)]
+struct NoticeBody {
+    /// A hosted app's account.
+    app: String,
+    tell: bool,
+}
+
+/// `PUT /me/notices`: whether the asker is told of a hosted app's own work. Their own choice
+/// alone; the global log keeps that work either way.
+async fn notices_put(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<NoticeBody>) -> ApiResult<Json<serde_json::Value>> {
+    if !hosted_apps(&st).iter().any(|a| a.account == b.app) {
+        return Err(ApiError::bad("there is no such app on this box"));
+    }
+    st.notices.set_app(&who.person, &b.app, b.tell)?;
+    Ok(Json(notices_answer(&st, &who)))
+}
+
 /// `/alerts`: a stream (text/event-stream) that stays open while an app watches the box.
 /// It opens with `hello` (this boot, when it began, the latest box and Castle entries), then
-/// sends every new global log entry as `entry`, a `ping` every STREAM_PING so a dead line is
-/// noticed, and `stopping` just before Castle goes, after which it ends.
-async fn alerts_stream(State(st): State<Shared>) -> Response {
+/// sends every new global log entry the person is told of (notices.rs: a hosted app's own work
+/// only if they asked) as `entry`, a `ping` every STREAM_PING so a dead line is noticed, and
+/// `stopping` just before Castle goes, after which it ends.
+async fn alerts_stream(State(st): State<Shared>, Extension(who): Extension<Who>) -> Response {
     let (entries, stopping) = st.global.subscribe();
     let hello = sse("hello", &serde_json::to_value(st.global.hello()).unwrap_or_default());
     enum Step {
@@ -4683,33 +4726,42 @@ async fn alerts_stream(State(st): State<Shared>) -> Response {
         Live,
         Done,
     }
-    let state = (Step::Start, entries, stopping, hello);
-    let stream = futures_util::stream::unfold(state, |(step, mut entries, mut stopping, hello)| async move {
+    let state = (Step::Start, entries, stopping, hello, st, who.person);
+    let stream = futures_util::stream::unfold(state, |(step, mut entries, mut stopping, hello, st, person)| async move {
         match step {
             Step::Done => None,
-            Step::Start => Some((hello.clone(), (Step::Live, entries, stopping, hello))),
+            Step::Start => Some((hello.clone(), (Step::Live, entries, stopping, hello, st, person))),
             Step::Live => {
                 enum Got {
                     Chunk(axum::body::Bytes),
+                    Untold,
                     Stop,
                     End,
                 }
-                // Biased: an entry already waiting (Castle saying it is stopping) goes out
-                // before the stream ends, never instead of it.
-                let got = tokio::select! {
-                    biased;
-                    got = entries.recv() => match got {
-                        Ok(entry) => Got::Chunk(sse("entry", &serde_json::to_value(entry).unwrap_or_default())),
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Got::Chunk(sse("ping", &serde_json::json!({ "missed": true }))),
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => Got::End,
-                    },
-                    _ = async { let _ = stopping.wait_for(|going| *going).await; } => Got::Stop,
-                    _ = tokio::time::sleep(global::STREAM_PING) => Got::Chunk(sse("ping", &serde_json::json!({}))),
-                };
-                match got {
-                    Got::Chunk(chunk) => Some((chunk, (Step::Live, entries, stopping, hello))),
-                    Got::Stop => Some((sse("stopping", &serde_json::json!({})), (Step::Done, entries, stopping, hello))),
-                    Got::End => None,
+                // The ping is due STREAM_PING after the last thing sent, however many untold
+                // entries pass meanwhile: an app writing all day must not starve the line of
+                // pings, or the watching app would think it dead.
+                let ping_at = tokio::time::Instant::now() + global::STREAM_PING;
+                loop {
+                    // Biased: an entry already waiting (Castle saying it is stopping) goes out
+                    // before the stream ends, never instead of it.
+                    let got = tokio::select! {
+                        biased;
+                        got = entries.recv() => match got {
+                            Ok(entry) if !st.notices.tells(&person, &entry.action, &entry.detail) => Got::Untold,
+                            Ok(entry) => Got::Chunk(sse("entry", &serde_json::to_value(entry).unwrap_or_default())),
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Got::Chunk(sse("ping", &serde_json::json!({ "missed": true }))),
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => Got::End,
+                        },
+                        _ = async { let _ = stopping.wait_for(|going| *going).await; } => Got::Stop,
+                        _ = tokio::time::sleep_until(ping_at) => Got::Chunk(sse("ping", &serde_json::json!({}))),
+                    };
+                    break match got {
+                        Got::Untold => continue,
+                        Got::Chunk(chunk) => Some((chunk, (Step::Live, entries, stopping, hello, st, person))),
+                        Got::Stop => Some((sse("stopping", &serde_json::json!({})), (Step::Done, entries, stopping, hello, st, person))),
+                        Got::End => None,
+                    };
                 }
             }
         }
@@ -7141,6 +7193,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/storage/root", get(storage_root).post(storage_root_set))
         .route("/storage/root/forget", post(storage_root_forget))
         .route("/me/folders", post(me_folders))
+        .route("/me/notices", get(notices_get).put(notices_put))
         .route("/box", get(box_info))
         .route("/box/stop", post(box_stop))
         .route("/system", get(system_vitals))
@@ -7526,6 +7579,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         downloads: download::Downloads::default(),
         changes: changes::Changes::open(root.join(META_DIR).join("changes")),
         stars,
+        notices: notices::Notices::open(root.join(META_DIR).join(notices::FILE)),
         docked_tasks: docked::tasks::Store::new(root.join(META_DIR).join("docked-tasks.json")),
         docked_used: docked::used::Used::new(root.join(META_DIR).join("docked-used.json")),
         clones: RwLock::new(clones.map(|c| running_clones(c, addr.port()))),
@@ -7727,7 +7781,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             every.tick().await;
             let state = auditor.clone();
-            let _ = tokio::task::spawn_blocking(move || state.global.look_at_audit()).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let apps: Vec<String> = hosted_apps(&state).into_iter().map(|a| a.account).collect();
+                state.global.look_at_audit(&apps)
+            })
+            .await;
         }
     });
     // An Owner with no password can only come in with the box token, which lives on this box.
