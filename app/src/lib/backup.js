@@ -10,7 +10,7 @@
 // lib/hashing.js), sent in pieces with its SHA-256 said up front (lib/upload-pieces.js), and
 // told to the box; then the box reads it all back from its disk.
 
-import { hashBlob } from './hashing.js';
+import { hashOffThread } from './hashing.js';
 import { sendInPieces } from './upload-pieces.js';
 
 // The sample, as castled/src/sample.rs plans it.
@@ -340,7 +340,7 @@ async function sendJob({ call, post, analysis, job, resume, id, place, say, stop
   };
   const hashes = new Map();
   const hashOf = async (f, onBytes) => {
-    if (!hashes.has(f.path)) hashes.set(f.path, await hashBlob(f.file, { onBytes, stopped }));
+    if (!hashes.has(f.path)) hashes.set(f.path, await hashOffThread(f.file, { onBytes, stopped }));
     return hashes.get(f.path);
   };
 
