@@ -144,42 +144,18 @@ export function transferReadings(running = [], me, jobIds = new Set()) {
 const JOB_STATES = { sending: 'running', verifying: 'verifying', verified: 'done', failed: 'failed', stopped: 'stopped' };
 
 /**
- * Backup jobs as items. `jobs` from GET /backups (already only the asker's own), `local`
- * from backup_local (this computer's senders), `heard` the senders' latest events by local
- * id. A job this computer is sending shows the sender's own numbers (speed and file); a
- * paused one says so. Jobs this computer has started that the box has not heard of yet come
- * first, from what is on this computer alone.
+ * Backup jobs as items. `jobs` from GET /backups (only the asker's own: the box keeps each
+ * job to the person who started it, the Owner included), `local` from backup_local (this
+ * computer's senders), `heard` the senders' latest events by local id. A job this computer
+ * is sending shows the sender's own numbers (speed and file); a paused one says so.
+ *
+ * A sender on this computer is shown only through a job the box says is the asker's. This
+ * computer keeps the jobs of whoever started them here, and does not know whose they are:
+ * one the box has not heard of yet (just dropped, or the box was away) shows once it has.
  */
 export function backupItems({ jobs = [], local = [], heard = {}, rates = {} }) {
   const items = [];
   const said = (l) => heard[l.local] || l.last || null;
-  for (const l of local) {
-    if (l.job && jobs.some((j) => j.id === l.job)) continue;
-    const e = said(l);
-    const progress = e?.event === 'progress' ? e : null;
-    const state = l.error || l.outcome === 'failed' ? 'failed' : l.outcome === 'verified' ? 'done' : l.outcome === 'paused' ? 'paused' : l.outcome === 'waiting' ? 'waiting' : 'running';
-    items.push({
-      key: `l:${l.local}`,
-      kind: 'backup',
-      name: l.folder || lastPart(l.source) || 'A folder',
-      from: l.source,
-      to: l.place,
-      bytes: progress?.bytes || 0,
-      total: progress?.total || 0,
-      percent: progress ? percentOf(progress.bytes, progress.total) : null,
-      rate: progress?.rate || 0,
-      state,
-      step: progress?.step || (state === 'running' ? 'analyze' : ''),
-      file: progress?.file || '',
-      error: l.error || '',
-      started: 0,
-      ended: 0,
-      files: 0,
-      filesTotal: 0,
-      steps: null,
-      local: l.local,
-    });
-  }
   for (const job of jobs) {
     const mine = local.find((l) => l.job === job.id);
     const e = mine ? said(mine) : null;
@@ -252,11 +228,6 @@ function currentStep(job) {
   const steps = job.steps || [];
   const running = steps.find((s) => s.state === 'running');
   return (running || steps[steps.length - 1])?.step || '';
-}
-
-function lastPart(path = '') {
-  const parts = path.split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] || '';
 }
 
 /**

@@ -131,11 +131,14 @@ test('a job the box is reading back shows the read-back, and an ended one is don
   assert.equal(failed.error, 'A file changed');
 });
 
-test('a job this computer started that the box has not heard of yet is listed from here', () => {
-  const local = [{ local: 'abc', job: '', source: 'D:\\Games\\Setup', folder: '', place: '', outcome: 'waiting', error: '', sending: false, last: null }];
-  const [item] = backupItems({ jobs: [], local });
-  assert.equal(item.name, 'Setup');
-  assert.equal(item.state, 'waiting');
+test('a sender on this computer shows only through a job the box says is yours', () => {
+  const local = [
+    { local: 'new', job: '', source: 'D:\Games\Setup', folder: 'Setup', place: '', outcome: 'waiting', error: '', sending: false, last: null },
+    { local: 'theirs', job: 'j-other', source: 'E:\Private', folder: 'Private', place: 'Backups/Private', outcome: 'running', error: '', sending: true, last: null },
+  ];
+  assert.deepEqual(backupItems({ jobs: [], local }), [], 'whose they are is not known here');
+  assert.deepEqual(backupItems({ jobs: [job()], local }).map((i) => i.name), ['Setup']);
+  assert.equal(backupItems({ jobs: [job()], local })[0].local, '', 'and none of them can be paused from here');
 });
 
 test('box speeds are read for moving jobs that no sender here reports', () => {

@@ -73,7 +73,8 @@
   });
   const lists = $derived(arrange(items));
   const summary = $derived(summarize(items));
-  const sending = $derived(local.filter((l) => l.job && l.outcome !== 'verified' && l.outcome !== 'failed'));
+  // This computer's unfinished backups that the box says are this person's (see backupItems).
+  const sending = $derived(local.filter((l) => l.job && jobs.some((j) => j.id === l.job) && l.outcome !== 'verified' && l.outcome !== 'failed'));
   const anyRunning = $derived(sending.some((l) => l.outcome !== 'paused'));
   const anyPaused = $derived(sending.some((l) => l.outcome === 'paused' || l.outcome === 'waiting' || l.outcome === 'stopped'));
 
