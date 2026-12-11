@@ -57,6 +57,8 @@ const MAX_RESULT: usize = 64 * 1024;
 const MAX_FOLDERS: usize = 100_000;
 /// Said to whoever waits behind someone else's read-back: nothing about it.
 pub const ANOTHER: &str = "another person's transfer";
+/// Said while the Owner moves the storage root (storage.rs): nothing about whose files.
+const MOVING_WAIT: &str = "waiting for everyone's files to finish moving";
 /// How often a waiting read-back looks whether the disk is free.
 const WAIT_STEP: Duration = Duration::from_millis(250);
 /// Room kept on top of the files themselves: the sums, the manifest, the drive's own needs.
@@ -487,6 +489,28 @@ impl Backups {
             }
             std::thread::sleep(WAIT_STEP);
         }
+    }
+}
+
+/// Waits while the Owner moves the storage root, then counts the read-back as a change to
+/// everyone's files (main.rs `Changing`) until it is dropped. A read-back writes the sums and
+/// the manifest and marks files read-only, after the request that started it has answered: a
+/// move that copied the old root meanwhile would switch to a copy without them, so the move
+/// waits for it (or is refused), and a read-back never starts in the middle of one.
+fn wait_for_no_move(st: &AppState, live: &Live) -> crate::Changing {
+    loop {
+        let changing = crate::Changing::start();
+        if !st.files.is_moving() {
+            if let Ok(mut w) = live.waiting.lock() {
+                w.clear();
+            }
+            return changing;
+        }
+        drop(changing);
+        if let Ok(mut w) = live.waiting.lock() {
+            *w = MOVING_WAIT.into();
+        }
+        std::thread::sleep(WAIT_STEP);
     }
 }
 
@@ -970,6 +994,7 @@ fn read_back(st: &AppState, id: &str, person: &str, key: Option<crate::space::Ke
     let mut step = Step { key: turn_key.clone(), step: step_name.into(), state: "running".into(), started: now_ms(), detail: "waiting for the disk".into(), ..Step::default() };
     hub.step(id, person, &step)?;
     let _turn = hub.take_disk(person, &live);
+    let _changing = wait_for_no_move(st, &live);
     step.detail = "reading every file back from the disk".into();
     hub.step(id, person, &step)?;
 

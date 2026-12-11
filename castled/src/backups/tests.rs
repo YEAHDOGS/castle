@@ -488,3 +488,36 @@ async fn a_backup_lands_under_the_storage_root_and_is_found_after_the_root_moves
     assert_eq!(after.body["state"], VERIFIED, "{}", after.text);
     clean_up(&[&dir, src.parent().unwrap(), &device]);
 }
+
+// A read-back writes the sums after its request has answered: while the Owner moves the
+// storage root it waits, saying only that everyone's files are moving, and carries on after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_back_waits_for_a_root_move() {
+    let (dir, st, _root, sam) = box_with_root().await;
+    let data = bytes(3000, 4);
+    let id = start_job(&st, &sam, "user/sam/Backups", "Notes", 1, 3000).await;
+    assert_eq!(upload(&st, &sam, &id, "user/sam/Backups/Notes", "n.bin", &data, &sha_of(&data)).await.body["done"], true);
+    let told = call(&st, "POST", &format!("/backups/{id}/file"), &sam, Some(json!({ "path": "n.bin", "size": 3000, "sha256": sha_of(&data), "md5": md5_of(&data) }))).await;
+    assert_eq!(told.status, StatusCode::OK, "{}", told.text);
+
+    // Held behind someone else's read-back, then a move begins.
+    *st.backups.disk.lock().unwrap() = Some(people::OWNER.to_string());
+    assert_eq!(call(&st, "POST", &format!("/backups/{id}/verify"), &sam, None).await.status, StatusCode::OK);
+    assert!(st.files.begin_move());
+    *st.backups.disk.lock().unwrap() = None;
+    let mut said = String::new();
+    for _ in 0..200 {
+        let a = call(&st, "GET", &format!("/backups/{id}"), &sam, None).await;
+        said = a.body["verify"]["waiting"].as_str().unwrap_or_default().to_string();
+        if said == MOVING_WAIT {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(said, MOVING_WAIT);
+    assert_eq!(call(&st, "GET", &format!("/backups/{id}"), &sam, None).await.body["state"], VERIFYING);
+    st.files.end_move();
+    let done = settled(&st, &sam, &id).await;
+    assert_eq!(done.body["state"], VERIFIED, "{}", done.text);
+    clean_up(&[&dir]);
+}
