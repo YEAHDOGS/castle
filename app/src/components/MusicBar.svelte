@@ -4,20 +4,25 @@
      The bar: the cover, the song, play and pause, next, and a line showing how far in it is.
      The full player: the cover with the visualizer under it, a bar to seek on, previous and
      next, back and forward ten seconds, shuffle, repeat (the list, or the one song), speed,
-     and the list of what plays next.
+     the visualizer, a star for the song (the same star Storage shows), and the list of what
+     plays next.
 
      Keys while the full player is open: Space plays and pauses, left and right jump ten
      seconds, Shift+N and Shift+P are next and previous, Escape (and a phone's Back) closes
      it. On a touch screen, swipe down to close. A headset's buttons and the lock screen
      work whether it is open or not (lib/music.svelte.js). -->
 <script>
-  import { X, SkipBack, SkipForward, Play, Pause, ChevronDown, ChevronUp, Shuffle, Repeat, Repeat1, RotateCcw, RotateCw, ListMusic, AudioLines, LoaderCircle, Music } from '@lucide/svelte';
+  import { X, SkipBack, SkipForward, Play, Pause, ChevronDown, ChevronUp, Shuffle, Repeat, Repeat1, RotateCcw, RotateCw, ListMusic, AudioLines, LoaderCircle, Music, Star } from '@lucide/svelte';
   import { fly } from 'svelte/transition';
   import { untrack } from 'svelte';
   import { music, clock, SPEEDS, SKIP_S, REPEAT_OFF, REPEAT_ONE } from '../lib/music.svelte.js';
   import { reducedMotion } from '../lib/motion.js';
   import { input } from '../lib/input.svelte.js';
   import MusicVisualizer from './MusicVisualizer.svelte';
+  import { store } from '../lib/store.svelte.js';
+  import { shell } from '../lib/shell.svelte.js';
+  import { hostId } from '../lib/computer.js';
+  import { isBucketId } from '../lib/bucket.js';
 
   const SWIPE_PX = 70;
   const OPEN_MS = 320;
@@ -33,6 +38,50 @@
   // While a finger drags the seek bar, the bar shows the finger, not the song.
   let dragging = $state(null);
   const shownTime = $derived(dragging ?? music.time);
+
+  // The song's star is its file's star: a Storage song is its own item; a Theater song is its
+  // file on the computer (a Theater item names its library and its path).
+  const starId = $derived(!song ? null : song.library !== undefined ? (song.path ? hostId(song.path) : null) : isBucketId(song.id) ? null : song.id);
+  let starred = $state(false);
+  let starring = $state(false);
+  $effect(() => {
+    const id = starId;
+    starred = false;
+    if (!id) return;
+    let gone = false;
+    store.adapter
+      .get(id)
+      .then((node) => !gone && (starred = !!node?.starred))
+      .catch(() => {});
+    return () => (gone = true);
+  });
+
+  async function toggleStar() {
+    const id = starId;
+    if (!id || starring) return;
+    starring = true;
+    try {
+      const node = await store.adapter.toggleStar(id);
+      if (id === starId) starred = !!node?.starred;
+      store.toast(node?.starred ? 'Starred' : 'Unstarred');
+      if (store.view === 'starred' || store.items.some((i) => i.id === id)) store.refresh();
+    } catch (e) {
+      store.toast(e?.message || 'The star could not be saved');
+    } finally {
+      starring = false;
+    }
+  }
+
+  // The song's name, artist and album lead to its tracklist: a Theater song's album page in
+  // Theater; a song from Storage shows the list it is playing from, here.
+  function openTracklist() {
+    if (song?.library !== undefined) {
+      music.expanded = false;
+      shell.openWith('theater', { song });
+    } else {
+      listOpen = true;
+    }
+  }
 
   function commitSeek() {
     if (dragging === null) return;
@@ -155,10 +204,10 @@
             {/if}
           </div>
 
-          <div class="w-full max-w-xl shrink-0 text-center">
-            <p class="truncate text-[19px] font-semibold text-white">{song.title}</p>
-            <p class="micro mt-1 truncate text-chiral">{byline || ' '}</p>
-          </div>
+          <button class="expo t-hover block w-full max-w-xl shrink-0 text-center hover:opacity-80" onclick={openTracklist} aria-label={song.library !== undefined ? 'Open the album' : 'What plays next'}>
+            <span class="block truncate text-[19px] font-semibold text-white">{song.title}</span>
+            <span class="micro mt-1 block truncate text-chiral">{byline || ' '}</span>
+          </button>
 
           <div class="w-full max-w-xl shrink-0" data-no-swipe>
             <input
@@ -190,16 +239,23 @@
             </button>
           </div>
 
-          <div class="flex w-full max-w-xl shrink-0 flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center border border-hairline" role="group" aria-label="Speed">
+          <!-- one line: speed (each choice the same width), what repeats, the visualizer, the star -->
+          <div class="flex w-full max-w-xl shrink-0 items-center gap-2">
+            <div class="grid h-10 shrink-0 border border-hairline" style:grid-template-columns="repeat({SPEEDS.length}, 3rem)" role="group" aria-label="Speed">
               {#each SPEEDS as speed (speed)}
-                <button class="micro expo t-hover px-3 py-2 {music.rate === speed ? 'bg-chiral font-bold text-black' : 'text-text-dim hover:text-white'}" onclick={() => music.setRate(speed)} aria-pressed={music.rate === speed}>{speed}×</button>
+                <!-- the left pad evens out the letter spacing after the last letter -->
+                <button class="micro expo t-hover grid h-full place-items-center pl-[0.14em] {music.rate === speed ? 'bg-chiral font-bold text-black' : 'text-text-dim hover:text-white'}" onclick={() => music.setRate(speed)} aria-pressed={music.rate === speed}>{speed}×</button>
               {/each}
             </div>
-            <span class="micro text-text-faint">{music.shuffle ? 'SHUFFLE · ' : ''}{repeatSays}</span>
-            <button class="expo t-hover flex items-center gap-2 border border-hairline px-3 py-2 hover:text-white {music.visual ? 'text-chiral' : 'text-text-dim'}" onclick={() => music.toggleVisual()} aria-pressed={music.visual} aria-label="Visualizer">
-              <AudioLines class="h-4 w-4" /><span class="micro">VISUALIZER</span>
+            <span class="micro min-w-0 flex-1 truncate text-center text-text-faint">{music.shuffle ? 'SHUFFLE · ' : ''}{repeatSays}</span>
+            <button class="expo t-hover grid h-10 w-10 shrink-0 place-items-center border border-hairline hover:text-white {music.visual ? 'text-chiral' : 'text-text-dim'}" onclick={() => music.toggleVisual()} aria-pressed={music.visual} aria-label="Visualizer" title="Visualizer">
+              <AudioLines class="h-4 w-4" />
             </button>
+            {#if starId}
+              <button class="expo t-hover grid h-10 w-10 shrink-0 place-items-center border border-hairline hover:text-white disabled:opacity-50 {starred ? 'text-chiral' : 'text-text-dim'}" onclick={toggleStar} disabled={starring} aria-pressed={starred} aria-label={starred ? 'Unstar this song' : 'Star this song'} title={starred ? 'Starred' : 'Star'}>
+                <Star class="h-4 w-4" fill={starred ? 'currentColor' : 'none'} />
+              </button>
+            {/if}
           </div>
         </div>
 

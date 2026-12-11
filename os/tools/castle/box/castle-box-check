@@ -275,9 +275,10 @@ if [ -n "$castled" ]; then
 fi
 if systemctl is-active --quiet auditd; then
   n=$(auditctl -l 2>/dev/null | grep -c 'castle-')
-  [ "$n" -ge 9 ] && ok "every change to BIGSHIP and Castle's setup is audited ($n rules)" || bad "the change watch has $n of Castle's 9 audit rules"
+  [ "$n" -ge 13 ] && ok "every change to Castle's drives and setup, and everything a signed-in person does, is audited ($n rules)" || bad "the change watch has $n of Castle's 13 audit rules"
+  auditctl -l 2>/dev/null | grep -q 'castle-person-ran' && ok "every command a person runs on the box is recorded" || bad "commands people run on the box are not recorded (castle-person-ran)"
   [ "$(stat -c %G /var/log/audit/audit.log 2>/dev/null)" = castle ] && ok "Castle can read the audit log" || bad "Castle cannot read /var/log/audit/audit.log (log_group = castle)"
-else bad "auditd is not running: changes to BIGSHIP are not being recorded"; fi
+else bad "auditd is not running: changes to the box are not being recorded"; fi
 failed=$(systemctl list-units --state=failed --no-legend --plain 2>/dev/null | awk '{print $1}' | tr '\n' ' ')
 [ -z "$failed" ] && ok "no unit has failed" || bad "failed units: $failed"
 

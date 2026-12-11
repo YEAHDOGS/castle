@@ -25,6 +25,12 @@
 //      removed, has a tracker removed by the guard, reaches its connection limit (with a
 //      "Raise to N" button that raises it on the box from the notification), or when Mullvad
 //      goes down or comes back. Only the torrents this person started.
+//      Every other global log entry (commands people ran on the box, files changed, sign-ins,
+//      Castle's setup) goes to one Global log notification that lists the newest few and
+//      rings at most every 15 seconds; update-window results and network changes get their own.
+//      The phone's settings list four kinds, and nothing in them says "torrent": Network (the
+//      box going and coming back, and the silent watching line), Downloads (notices and
+//      silent progress bars), Updates, and Global log.
 //      Android may ask once whether Castle may post notifications (Android 13 and later).
 //   2. window.CastleWatch for the page (app/src/lib/alerts.svelte.js): start(box, session),
 //      stop(byPerson), isOff(), running(). Stopped by the person (the notification's Stop, or
@@ -169,15 +175,26 @@ class ${RECEIVER} : BroadcastReceiver() {
 class ${SERVICE} : Service() {
   companion object {
     @Volatile var running = false
-    private const val QUIET = "castle-watch"
-    private const val LOUD = "castle-alerts"
+    // Four kinds of notification, as the phone's settings list them: Network (the box going
+    // away and coming back, and the watcher's own line), Downloads, Updates, and the Global log
+    // (everything else that happens on the box, as it happens).
+    private const val NETWORK = "castle-network"
+    private const val DOWNLOADS = "castle-downloads"
+    private const val UPDATES = "castle-updates"
+    private const val GLOBAL = "castle-global-log"
+    /** The kinds earlier versions made; taken away so only the four above are listed. */
+    private val OLD_CHANNELS = listOf("castle-watch", "castle-alerts", "castle-torrents", "castle-torrent-progress")
+    private const val GLOBAL_ID = 7500
+    private const val UPDATE_ID = 7501
+    /** The Global log rings at most this often; entries between rings join the one notification. */
+    private const val GLOBAL_RING_MS = 15_000L
+    /** How many of the newest entries the Global log notification lists. */
+    private const val GLOBAL_LINES = 6
     private const val ONGOING = 7300
     private const val GOING = 7302
     private const val BACK = 7303
     private const val STOP = "castle.watch.STOP"
     private const val RAISE = "castle.torrents.RAISE"
-    private const val TORRENTS = "castle-torrents"
-    private const val TORRENT_PROGRESS = "castle-torrent-progress"
     /** A progress notification with no news for this long is taken away. */
     private const val PROGRESS_STALE_MS = 30_000L
     /** No answer for this long, unannounced: the box stopped answering. */
@@ -215,6 +232,9 @@ class ${SERVICE} : Service() {
   private var restartSaidAt = 0L
   private var silenceTold = false
   private var bootedAt = 0L
+  /** The Global log notification's newest lines, newest first, and when it last rang. */
+  private val globalLines = ArrayDeque<String>()
+  private var globalRangAt = 0L
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -351,17 +371,24 @@ class ${SERVICE} : Service() {
         update("Watching your Castle box", if (bootedAt > 0) "Box up since \${clock(bootedAt)}" else "Connected")
       }
       "entry" -> {
-        when (json.optString("action")) {
-          "box.shutdown" -> {
+        val action = json.optString("action")
+        val detail = json.optString("detail")
+        when {
+          action == "box.shutdown" -> {
             shutdownSaid = true
             alert(GOING, "Castle is shutting down", json.optString("detail", "The box is going off."))
           }
-          "castle.stopping" -> {
+          action == "castle.stopping" -> {
             restartSaidAt = System.currentTimeMillis()
           }
           // Downloads the box did for you: one notification each, kept apart by the entry's number.
-          "download.finished" -> alert(7400 + (json.optInt("seq") % 500), "Download finished", json.optString("detail"))
-          "download.failed" -> alert(7400 + (json.optInt("seq") % 500), "Download failed", json.optString("detail"))
+          action == "download.finished" -> post(DOWNLOADS, 7400 + (json.optInt("seq") % 100), "Download finished", detail, android.R.drawable.stat_sys_download_done)
+          action == "download.failed" -> post(DOWNLOADS, 7400 + (json.optInt("seq") % 100), "Download failed", detail, android.R.drawable.stat_sys_warning)
+          // The person's own download notices (watchTorrents) already say these.
+          action.startsWith("torrent.") -> {}
+          action.startsWith("update.") -> post(UPDATES, UPDATE_ID, updateTitle(action), detail, android.R.drawable.stat_sys_download_done)
+          action.startsWith("network.") -> post(NETWORK, 7310, networkTitle(action), detail, if (action == "network.lost") android.R.drawable.stat_sys_warning else android.R.drawable.stat_notify_sync)
+          else -> globalLog(action, detail)
         }
       }
     }
@@ -405,7 +432,83 @@ class ${SERVICE} : Service() {
     return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
   }
 
-  // ---- Torrents: the person's own notices (castled/src/torrents.rs) ----
+  // ---- Updates, Network and the Global log, from the box's global log (castled/src/global.rs) ----
+
+  private fun post(channel: String, id: Int, title: String, text: String, icon: Int) {
+    val note = builder(channel)
+      .setSmallIcon(icon)
+      .setContentTitle(title)
+      .setContentText(text)
+      .setStyle(Notification.BigTextStyle().bigText(text))
+      .setAutoCancel(true)
+      .setContentIntent(opener())
+      .build()
+    if (!ending) getSystemService(NotificationManager::class.java).notify(id, note)
+  }
+
+  private fun updateTitle(action: String): String = when (action) {
+    "update.ok" -> "Box updated"
+    "update.failed" -> "Update failed"
+    "update.rolled-back" -> "Update rolled back"
+    "update.offline" -> "Update skipped: no internet"
+    "update.restart" -> "Update restarted the box"
+    else -> "Update"
+  }
+
+  private fun networkTitle(action: String): String = when (action) {
+    "network.lost" -> "The box lost its network"
+    "network.back" -> "The box is back on the network"
+    "network.reconnect" -> "The box is reconnecting"
+    "network.bounce" -> "The box reset its network port"
+    "network.tailscale" -> "Tailscale on the box"
+    else -> "Network"
+  }
+
+  /** What a global log entry is, in a few words (the same words as Security > Global log). */
+  private fun globalTitle(action: String): String = when (action) {
+    "person.ran" -> "Command run on the box"
+    "person.wrote" -> "File written on the box"
+    "files.changed" -> "Files changed, not by Castle"
+    "files.by-castle" -> "Files changed by Castle"
+    "box.config-changed" -> "Castle's setup changed"
+    "box.castle-changed" -> "Castle program changed"
+    "box.audit-changed" -> "Change watch changed"
+    "box.drive-mount" -> "Drive mounted or unmounted"
+    "box.started" -> "Box started"
+    "box.power-lost" -> "Box went down without shutting down"
+    "castle.started" -> "Castle started"
+    "signin.ssh" -> "SSH sign-in"
+    "signin.sudo" -> "sudo"
+    "signin.su" -> "su"
+    "signin.console" -> "Console sign-in"
+    "signin.desktop" -> "Desktop sign-in"
+    else -> if (action.endsWith(".refused")) globalTitle(action.removeSuffix(".refused")) + " refused" else action
+  }
+
+  /** One notification that keeps the newest few entries; it rings at most every GLOBAL_RING_MS. */
+  private fun globalLog(action: String, detail: String) {
+    val title = globalTitle(action)
+    globalLines.addFirst("$title: $detail")
+    while (globalLines.size > GLOBAL_LINES) globalLines.removeLast()
+    val now = System.currentTimeMillis()
+    val ring = now - globalRangAt >= GLOBAL_RING_MS
+    if (ring) globalRangAt = now
+    val style = Notification.InboxStyle().setBigContentTitle("Global log")
+    for (line in globalLines) style.addLine(line)
+    val note = builder(GLOBAL)
+      .setSmallIcon(android.R.drawable.ic_menu_info_details)
+      .setContentTitle(title)
+      .setContentText(detail)
+      .setSubText("Global log")
+      .setStyle(style)
+      .setOnlyAlertOnce(!ring)
+      .setAutoCancel(true)
+      .setContentIntent(opener())
+      .build()
+    if (!ending) getSystemService(NotificationManager::class.java).notify(GLOBAL_ID, note)
+  }
+
+  // ---- Downloads: the person's own notices (castled/src/torrents.rs) ----
 
   private fun watchTorrents() {
     var attempt = 0
@@ -494,7 +597,7 @@ class ${SERVICE} : Service() {
     val id = 7600 + ((hash + kind).hashCode() and 0x3ff)
     val title = n.optString("title")
     val text = n.optString("detail")
-    val note = builder(TORRENTS)
+    val note = builder(DOWNLOADS)
       .setSmallIcon(if (kind == "finished" || kind == "seeded") android.R.drawable.stat_sys_download_done else if (kind in setOf("problem", "tracker", "limit", "stalled")) android.R.drawable.stat_sys_warning else android.R.drawable.stat_sys_download)
       .setContentTitle(title)
       .setContentText(text)
@@ -529,7 +632,7 @@ class ${SERVICE} : Service() {
       else -> " · " + (eta / 3600) + " h " + ((eta % 3600) / 60) + " min left"
     }
     val text = String.format("%.1f%%", done * 100) + " · " + speed(n.optLong("dl")) + " down · " + speed(n.optLong("up")) + " up" + left
-    val note = builder(TORRENT_PROGRESS)
+    val progressNote = builder(DOWNLOADS)
       .setSmallIcon(android.R.drawable.stat_sys_download)
       .setContentTitle(n.optString("name"))
       .setContentText(text)
@@ -538,7 +641,9 @@ class ${SERVICE} : Service() {
       .setOngoing(true)
       .setOnlyAlertOnce(true)
       .setContentIntent(opener())
-      .build()
+    // A progress bar shares the Downloads kind with the notices but never makes a sound.
+    silent(progressNote, "castle-progress")
+    val note = progressNote.build()
     if (!ending) getSystemService(NotificationManager::class.java).notify(8800 + (hash.hashCode() and 0x3ff), note)
   }
 
@@ -575,11 +680,11 @@ class ${SERVICE} : Service() {
       c.setRequestProperty("Authorization", "Bearer $session")
       c.setRequestProperty("Content-Type", "application/json")
       c.outputStream.use { it.write(JSONObject().put("which", which).put("to", to).toString().toByteArray(Charsets.UTF_8)) }
-      if (c.responseCode == 200) "Raised to " + String.format("%,d", to) + (if (which == "total") " connections in all." else " connections per torrent.") else "The box said no (" + c.responseCode + ")."
+      if (c.responseCode == 200) "Raised to " + String.format("%,d", to) + (if (which == "total") " connections in all." else " connections per download.") else "The box said no (" + c.responseCode + ")."
     } catch (e: Exception) {
       "The box could not be reached."
     }
-    val note = builder(TORRENTS)
+    val note = builder(DOWNLOADS)
       .setSmallIcon(android.R.drawable.stat_sys_download)
       .setContentTitle("Connection limit")
       .setContentText(said)
@@ -592,19 +697,24 @@ class ${SERVICE} : Service() {
   private fun channels() {
     if (Build.VERSION.SDK_INT < 26) return
     val nm = getSystemService(NotificationManager::class.java)
-    nm.createNotificationChannel(NotificationChannel(QUIET, "Castle watching your box", NotificationManager.IMPORTANCE_MIN).apply {
-      description = "Shown while Castle watches your box. Castle runs nothing you cannot see."
-      setShowBadge(false)
+    for (old in OLD_CHANNELS) {
+      try {
+        nm.deleteNotificationChannel(old)
+      } catch (e: Exception) {
+        // Still holding a running notification from before the update: it goes next time.
+      }
+    }
+    nm.createNotificationChannel(NotificationChannel(NETWORK, "Network", NotificationManager.IMPORTANCE_HIGH).apply {
+      description = "The box shut down, stopped answering, came back, or lost or got back its network. The quiet line that shows Castle is watching is here too."
     })
-    nm.createNotificationChannel(NotificationChannel(LOUD, "Castle box alerts", NotificationManager.IMPORTANCE_HIGH).apply {
-      description = "The box shut down, stopped answering, or came back."
+    nm.createNotificationChannel(NotificationChannel(DOWNLOADS, "Downloads", NotificationManager.IMPORTANCE_DEFAULT).apply {
+      description = "Your downloads on the box: started, how far, finished, stalled, problems, limits reached."
     })
-    nm.createNotificationChannel(NotificationChannel(TORRENTS, "Your torrents", NotificationManager.IMPORTANCE_DEFAULT).apply {
-      description = "Torrents you started on the box: started, downloaded, done, stalled, problems, trackers removed, limits reached."
+    nm.createNotificationChannel(NotificationChannel(UPDATES, "Updates", NotificationManager.IMPORTANCE_DEFAULT).apply {
+      description = "The box's update window: updated, failed, rolled back, restarted."
     })
-    nm.createNotificationChannel(NotificationChannel(TORRENT_PROGRESS, "Torrent progress", NotificationManager.IMPORTANCE_LOW).apply {
-      description = "How far each of your torrents is, while it downloads."
-      setShowBadge(false)
+    nm.createNotificationChannel(NotificationChannel(GLOBAL, "Global log", NotificationManager.IMPORTANCE_DEFAULT).apply {
+      description = "Everything else that happens on the box as it happens: commands people run, files changed, sign-ins, Castle's setup."
     })
   }
 
@@ -613,12 +723,20 @@ class ${SERVICE} : Service() {
     return PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
   }
 
+  /**
+   * Keeps one notification from ringing though its kind rings: in a group whose alerts go only
+   * to a summary, and no summary is ever posted (Notification.Builder has no setSilent).
+   */
+  private fun silent(note: Notification.Builder, group: String) {
+    if (Build.VERSION.SDK_INT >= 26) note.setGroup(group).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
+  }
+
   @Suppress("DEPRECATION")
   private fun builder(channel: String): Notification.Builder = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, channel) else Notification.Builder(this)
 
   private fun ongoing(title: String, text: String): Notification {
     val stop = PendingIntent.getService(this, 1, Intent(this, ${SERVICE}::class.java).setAction(STOP), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-    return builder(QUIET)
+    val note = builder(NETWORK)
       .setSmallIcon(android.R.drawable.ic_popup_sync)
       .setContentTitle(title)
       .setContentText(text)
@@ -626,7 +744,9 @@ class ${SERVICE} : Service() {
       .setOnlyAlertOnce(true)
       .setContentIntent(opener())
       .addAction(Notification.Action.Builder(null, "Stop watching", stop).build())
-      .build()
+    // It sits in Network, which rings for the box going away; this line itself never rings.
+    silent(note, "castle-watching")
+    return note.build()
   }
 
   private fun update(title: String, text: String) {
@@ -634,7 +754,7 @@ class ${SERVICE} : Service() {
   }
 
   private fun alert(id: Int, title: String, text: String) {
-    val note = builder(LOUD)
+    val note = builder(NETWORK)
       .setSmallIcon(android.R.drawable.stat_sys_warning)
       .setContentTitle(title)
       .setContentText(text)

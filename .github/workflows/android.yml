@@ -80,6 +80,11 @@ jobs:
       - name: Watch the box
         run: node scripts/android-watch.mjs
 
+      # The phone's own media notification for Castle's music: lock screen, shade, headset.
+      # After android-share: it adds a line after the one that script writes.
+      - name: Music notification
+        run: node scripts/android-media.mjs
+
       # The sketch mark from the homepage as the app's icon.
       - name: App icon
         run: node scripts/android-icon.mjs

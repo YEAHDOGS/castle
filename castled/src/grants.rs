@@ -295,6 +295,7 @@ pub fn need_of(path: &str) -> Option<Need> {
 /// themselves.
 const DOOR_CALLS: &[(&str, Need)] = &[
     ("/signout", Anyone),
+    ("/handoff", Anyone),
     ("/apps/{app}/approval", Anyone),
 ];
 

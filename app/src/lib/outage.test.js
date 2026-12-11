@@ -4,7 +4,7 @@ import { boxName, whyDown, lastDown, noContact, spanWords } from './outage.js';
 
 test('a box is named from its address, or its host where the address is a number', () => {
   assert.equal(boxName('https://castle.dogs.red', ''), 'Castle dogs');
-  assert.equal(boxName('http://100.126.21.33:8787', 'wellacruz-linux'), 'Wellacruz-linux');
+  assert.equal(boxName('http://100.126.21.33:8787', 'sam-linux'), 'Sam-linux');
   assert.equal(boxName('http://127.0.0.1:8787', ''), 'Castle');
 });
 
