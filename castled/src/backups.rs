@@ -980,6 +980,9 @@ struct Found {
     mismatched: Vec<String>,
     /// Paths that are not there any more.
     missing: Vec<String>,
+    /// Where SHA256SUMS beside the data no longer says what the job sent (Verify again).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    list: Vec<String>,
     millis: u64,
 }
 
@@ -1003,8 +1006,13 @@ fn read_back(st: &AppState, id: &str, person: &str, key: Option<crate::space::Ke
         Ok(dir) => dir,
         Err(e) => return fail(hub, id, person, step, &e.1, again),
     };
-    // What each file should be: what the device sent, or what SHA256SUMS says now.
-    let expected: Vec<(String, String, Option<String>)> = if again {
+    // What each file should be: what the device sent, as the history keeps it (hash-chained,
+    // in the box's private folder). Verify again also reads SHA256SUMS beside the data and
+    // checks it still says the same: a list that lost a line would otherwise check less than
+    // the job sent and still say all is well.
+    let expected: Vec<(String, String, String)> = files.values().map(|f| (f.path.clone(), f.sha256.clone(), f.md5.clone())).collect();
+    let mut list_problems: Vec<String> = Vec::new();
+    if again {
         let text = match open_landed(&dir.join(&written.sha256), key.as_ref()).and_then(|mut r| {
             let mut s = String::new();
             r.read_to_string(&mut s).map(|_| s)
@@ -1012,13 +1020,10 @@ fn read_back(st: &AppState, id: &str, person: &str, key: Option<crate::space::Ke
             Ok(text) => text,
             Err(_) => return fail(hub, id, person, step, &format!("{} is not there any more", written.sha256), again),
         };
-        sums::parse_list(sums::Algo::Sha256, &text).into_iter().filter_map(|l| sums::resolve(&written.sha256, &l.name).map(|p| (p, l.want, None))).collect()
-    } else {
-        files.values().map(|f| (f.path.clone(), f.sha256.clone(), Some(f.md5.clone()))).collect()
-    };
+        list_problems = sums_disagree(&written.sha256, &text, &files);
+    }
     live.total.store(files.values().map(|f| f.size).sum(), Ordering::SeqCst);
     let mut found = Found::default();
-    let mut read_md5: BTreeMap<String, String> = BTreeMap::new();
     for (path, sha, md5) in &expected {
         found.files += 1;
         let full = dir.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -1034,10 +1039,8 @@ fn read_back(st: &AppState, id: &str, person: &str, key: Option<crate::space::Ke
         match hashed {
             Ok(h) => {
                 found.bytes += h.size;
-                let md5_ok = md5.as_ref().is_none_or(|m| m.eq_ignore_ascii_case(&h.md5));
-                if h.sha256.eq_ignore_ascii_case(sha) && md5_ok {
+                if h.sha256.eq_ignore_ascii_case(sha) && h.md5.eq_ignore_ascii_case(md5) {
                     found.matched += 1;
-                    read_md5.insert(path.clone(), h.md5);
                 } else {
                     found.mismatched.push(path.clone());
                 }
@@ -1048,7 +1051,8 @@ fn read_back(st: &AppState, id: &str, person: &str, key: Option<crate::space::Ke
     found.millis = started.elapsed().as_millis() as u64;
     // A job of only empty folders has nothing to read; any other job must have something.
     let nothing_to_read = expected.is_empty() && info.files_total == 0;
-    let good = found.mismatched.is_empty() && found.missing.is_empty() && (!expected.is_empty() || nothing_to_read);
+    found.list = list_problems;
+    let good = found.mismatched.is_empty() && found.missing.is_empty() && found.list.is_empty() && (!expected.is_empty() || nothing_to_read);
     step.ended = now_ms();
     step.files = found.files;
     step.bytes = found.bytes;
@@ -1056,18 +1060,21 @@ fn read_back(st: &AppState, id: &str, person: &str, key: Option<crate::space::Ke
     if !good {
         let mut words = Vec::new();
         if let Some(first) = found.mismatched.first() {
-            words.push(format!("{} does not match {} (of {} that do not)", first, if again { "its SHA-256 in SHA256SUMS" } else { "what the device sent" }, found.mismatched.len()));
+            words.push(format!("{} does not match {} (of {} that do not)", first, if again { "what was sent and verified" } else { "what the device sent" }, found.mismatched.len()));
         }
         if let Some(first) = found.missing.first() {
             words.push(format!("{first} is missing (of {})", found.missing.len()));
         }
+        if let Some(first) = found.list.first() {
+            words.push(if found.list.len() > 1 { format!("{first} (and {} more)", found.list.len() - 1) } else { first.clone() });
+        }
         return fail(hub, id, person, step, &words.join("; "), again);
     }
     step.state = "done".into();
-    step.detail = format!("all {} files match ({}, {})", found.files, if again { "SHA-256" } else { "SHA-256 + MD5" }, sample::bytes_words(found.bytes));
+    step.detail = format!("all {} files match (SHA-256 + MD5{}), {}", found.files, if again { ", and SHA256SUMS agrees" } else { "" }, sample::bytes_words(found.bytes));
     hub.step(id, person, &step)?;
     if again {
-        let report = format!("Verified again: all {} files still match their SHA-256, {}.", found.files, sample::bytes_words(found.bytes));
+        let report = format!("Verified again: all {} files still match their SHA-256 and MD5, {}.", found.files, sample::bytes_words(found.bytes));
         let (state, error) = (VERIFIED.to_string(), String::new());
         return hub.set_state(id, person, StateData { state, report, error, written: None });
     }
@@ -1144,6 +1151,30 @@ fn read_back(st: &AppState, id: &str, person: &str, key: Option<crate::space::Ke
     );
     hub.step(id, person, &Step { key: "done".into(), step: "done".into(), state: "done".into(), started: now_ms(), ended: now_ms(), files: found.files, bytes: found.bytes, detail: report.clone(), ..Step::default() })?;
     hub.set_state(id, person, StateData { state: VERIFIED.into(), report, error: String::new(), written: Some(written) })
+}
+
+/// Where the SHA256SUMS at `list` (its name in the job's folder) and the files a job sent
+/// disagree: a file left out of it, a line changed, or a line for a file the job never sent.
+fn sums_disagree(list: &str, text: &str, files: &BTreeMap<String, Landed>) -> Vec<String> {
+    let mut said: BTreeMap<String, String> = BTreeMap::new();
+    let mut out = Vec::new();
+    for line in sums::parse_list(sums::Algo::Sha256, text) {
+        match sums::resolve(list, &line.name) {
+            Some(path) => {
+                said.insert(path, line.want);
+            }
+            None => out.push(format!("{list} line {} points outside the folder", line.line)),
+        }
+    }
+    for (path, f) in files {
+        match said.remove(path) {
+            None => out.push(format!("{path} is not in {list} any more")),
+            Some(want) if !want.eq_ignore_ascii_case(&f.sha256) => out.push(format!("{list} was changed: its line for {path} is not what was sent")),
+            Some(_) => {}
+        }
+    }
+    out.extend(said.into_keys().map(|path| format!("{list} names {path}, which this job did not send")));
+    out
 }
 
 fn fail(hub: &Backups, id: &str, person: &str, mut step: Step, why: &str, again: bool) -> std::io::Result<()> {

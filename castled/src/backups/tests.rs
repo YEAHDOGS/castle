@@ -261,7 +261,8 @@ async fn a_hash_mismatch_refuses_the_commit() {
     clean_up(&[&root]);
 }
 
-// Verify again re-reads the files against SHA256SUMS and says which one changed.
+// Verify again re-reads the files against what was sent (SHA-256 and MD5), checks SHA256SUMS
+// beside them still says the same, and says which one changed.
 #[tokio::test(flavor = "multi_thread")]
 async fn verify_again_finds_a_file_that_changed_on_the_disk() {
     let root = scratch();
@@ -290,13 +291,29 @@ async fn verify_again_finds_a_file_that_changed_on_the_disk() {
     assert_eq!(call(&st, "POST", &format!("/backups/{id}/verify"), OWNER, Some(json!({ "again": true }))).await.status, StatusCode::OK);
     let found = settled(&st, OWNER, &id).await;
     assert_eq!(found.body["state"], FAILED, "{}", found.text);
-    assert_eq!(found.body["error"], "notes.bin does not match its SHA-256 in SHA256SUMS (of 1 that do not)");
+    assert_eq!(found.body["error"], "notes.bin does not match what was sent and verified (of 1 that do not)");
     let last = found.body["steps"].as_array().unwrap().last().unwrap().clone();
     assert_eq!((last["step"].as_str(), last["state"].as_str()), (Some("verify-again"), Some("failed")));
     assert_eq!(last["result"]["mismatched"], json!(["notes.bin"]));
 
     // Put right, it verifies again.
     std::fs::write(&path, &data).unwrap();
+    call(&st, "POST", &format!("/backups/{id}/verify"), OWNER, Some(json!({ "again": true }))).await;
+    assert_eq!(settled(&st, OWNER, &id).await.body["state"], VERIFIED);
+
+    // SHA256SUMS loses its line (or gains one): the file still matches what was sent, but the
+    // list beside it no longer says so, and Verify again says that rather than "all is well".
+    let list = root.join("Shared/Docs/SHA256SUMS");
+    std::fs::write(&list, format!("{}  other.bin
+", sha_of(b"x"))).unwrap();
+    call(&st, "POST", &format!("/backups/{id}/verify"), OWNER, Some(json!({ "again": true }))).await;
+    let found = settled(&st, OWNER, &id).await;
+    assert_eq!(found.body["state"], FAILED, "{}", found.text);
+    assert_eq!(found.body["error"], "notes.bin is not in SHA256SUMS any more (and 1 more)");
+    let last = found.body["steps"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["result"]["list"], json!(["notes.bin is not in SHA256SUMS any more", "SHA256SUMS names other.bin, which this job did not send"]));
+    std::fs::write(&list, format!("{}  notes.bin
+", sha_of(&data))).unwrap();
     call(&st, "POST", &format!("/backups/{id}/verify"), OWNER, Some(json!({ "again": true }))).await;
     assert_eq!(settled(&st, OWNER, &id).await.body["state"], VERIFIED);
     clean_up(&[&root]);
