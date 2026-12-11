@@ -583,6 +583,13 @@ fn root_tiles(st: &AppState, who: &Who, root: &Path, every: bool) -> ApiResult<V
             tile(format!("{}/{folder}/{name}", storage::USER_DIR), name, kind, &mut out)?;
         }
     }
+    // The Owner's: the folders of people who were removed, named so, until they are cleared.
+    for folder in &who.removed {
+        let id = format!("{}/{folder}", storage::USER_DIR);
+        if root.join(storage::USER_DIR).join(folder).is_dir() {
+            tile(id, &format!("{folder} (removed)"), "folder", &mut out)?;
+        }
+    }
     tile(storage::SHARED_DIR.to_string(), "Shared", "shared", &mut out)?;
     Ok(out)
 }
@@ -1076,7 +1083,11 @@ async fn restore(State(st): State<Shared>, Extension(who): Extension<Who>, Json(
     }
     let name = name_of(&record.path);
     let mut parent = parent_of(&id).to_string();
-    if !resolve_for(&st, &who, &parent)?.is_dir() {
+    // Deleted from the vault's own folders before there was a storage root (its top, its
+    // Backups, ...): those are out of sight in My Drive now, so it comes back into Documents.
+    let top = id.split('/').next().unwrap_or("");
+    let out_of_sight = who.folder.is_some() && root_of(&st, &id).is_none() && ![PEOPLE_DIR, SPACES_DIR, SHARED_DIR].contains(&top);
+    if out_of_sight || !resolve_for(&st, &who, &parent)?.is_dir() {
         // Its folder is gone: back to the top of the person's own space, or the vault's; with
         // a storage root, into their Documents.
         let parts: Vec<_> = id.split('/').collect();
@@ -4365,7 +4376,8 @@ fn watch_root(st: &AppState) {
     if st.files.is_moving() {
         return;
     }
-    let there = root.is_dir() && storage::check_root(&root, &st.root, &st.rules).is_ok();
+    // Only whether the drive is there: a folder type that changed is not a drive gone.
+    let there = storage::drive_there(&root);
     if there == st.files.is_ready() {
         if there && st.files.pending_carry().is_some() && st.files.begin_move() {
             if let Err(why) = finish_storage_move(st) {
@@ -5277,6 +5289,10 @@ struct Who {
     /// A storage root is set: `user/...` ids are the root's, whether or not this person's own
     /// folder could be found (a `folder` of None then opens none of them).
     on_root: bool,
+    /// The folders under `user/` of people who were removed, for the Owner alone: the Owner
+    /// has full access to everything (owner's decision, 2026-12-09), and a removed person's
+    /// files would otherwise be shut to everyone for good. Empty for everyone else.
+    removed: Vec<String>,
 }
 
 const LOCKED: &str = "your private space is locked: sign in on this device with your name and password to open it";
@@ -5347,7 +5363,8 @@ fn rules_open(who: &Who, id: &str) -> bool {
         // The storage root (storage.rs): `user/<folder>` is its person's alone, whoever else
         // asks, an admin with Master included; `shared/` is everyone's, as Shared is.
         (storage::USER_DIR, None) if on_root => true,
-        (storage::USER_DIR, Some(folder)) if on_root => who.folder.as_deref() == Some(folder),
+        // A removed person's folder is no one's: the Owner's alone (`Who::removed`).
+        (storage::USER_DIR, Some(folder)) if on_root => who.folder.as_deref() == Some(folder) || who.removed.iter().any(|f| f == folder),
         (storage::SHARED_DIR, _) if on_root => true,
         (PEOPLE_DIR, None) => true,
         (PEOPLE_DIR, Some(person)) => person.eq_ignore_ascii_case(&who.person),
@@ -5367,7 +5384,7 @@ fn may_see(who: &Who, id: &str) -> bool {
         None if on_root && (id == storage::USER_DIR || id == storage::SHARED_DIR) => true,
         None => who.master || id == PEOPLE_DIR || id == SHARED_DIR || id == SPACES_DIR,
         // Nobody else's folder is even listed, with Master or without.
-        Some((storage::USER_DIR, rest)) if on_root && !rest.contains('/') => who.folder.as_deref() == Some(rest),
+        Some((storage::USER_DIR, rest)) if on_root && !rest.contains('/') => who.folder.as_deref() == Some(rest) || who.removed.iter().any(|f| f == rest),
         Some((PEOPLE_DIR, rest)) if !rest.contains('/') => who.master || rest.eq_ignore_ascii_case(&who.person),
         _ => rules_open(who, id),
     };
@@ -5672,7 +5689,8 @@ async fn share_open(State(st): State<Shared>, UrlPath(token): UrlPath<String>, h
     let grants = (!person.is_admin()).then(|| st.grants.of(&person.id, door_member(&st, &person.id)));
     let folder = folder_for(&st, &person);
     let on_root = st.files.root().is_some();
-    let who = Who { admin: person.is_admin(), sealed: person.sealed, first: false, space: None, spaces: st.spaces.of(&maker).into_iter().map(|s| s.id).collect(), master: person.master, shut: None, person: person.id, grants, door: false, mode: grants::Mode::Read, folder, on_root };
+    let removed = removed_folders(&st, &person.id);
+    let who = Who { admin: person.is_admin(), sealed: person.sealed, first: false, space: None, spaces: st.spaces.of(&maker).into_iter().map(|s| s.id).collect(), master: person.master, shut: None, person: person.id, grants, door: false, mode: grants::Mode::Read, folder, on_root, removed };
     if !may_open(&who, &id) || in_sealed_space(&who, &id) {
         return Err(ApiError::not_found());
     }
@@ -6501,7 +6519,14 @@ fn who_of(st: &AppState, caller: &Caller, space: Option<space::Key>, asked: bool
     let grants = (!admin).then(|| st.grants.of(&person.id, door));
     let folder = folder_for(st, &person);
     let on_root = st.files.root().is_some();
-    Some(Who { admin, sealed: person.sealed, first: person.first_password, space, spaces, master, shut, person: person.id, grants, door, mode: grants::Mode::Read, folder, on_root })
+    let removed = removed_folders(st, &person.id);
+    Some(Who { admin, sealed: person.sealed, first: person.first_password, space, spaces, master, shut, person: person.id, grants, door, mode: grants::Mode::Read, folder, on_root, removed })
+}
+
+/// The removed people's folders `person` opens: all of them for the Owner while a storage
+/// root is set, none for anyone else (`Who::removed`).
+fn removed_folders(st: &AppState, person: &str) -> Vec<String> {
+    if person == people::OWNER && st.files.root().is_some() { st.files.retired() } else { Vec::new() }
 }
 
 /// `person`'s folder under the storage root, made the first time it is asked for; None
@@ -7600,7 +7625,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("[castled] storage: {why}");
             }
         }
-        let checked = storage::check_root(&files_root, &root, &state.rules).map(|_| ());
+        // Whether its drive is there, as `watch_root` asks every half minute. A root that
+        // check_root would no longer take (a folder type given to it since) is still served,
+        // with that type, and the reason is logged.
+        if let Err(why) = storage::check_root(&files_root, &root, &state.rules) {
+            eprintln!("[castled] the storage root {}: {why}", files_root.display());
+        }
+        let checked = if storage::drive_there(&files_root) { Ok(()) } else { Err("its drive is not there".to_string()) };
         if checked.is_err() {
             // Not made on, nor served, until its drive is back: looked for again every half minute.
             state.files.set_ready(false);
@@ -8053,8 +8084,8 @@ mod tests {
         let st = crate::wallet::tests::test_box(&root);
         std::fs::create_dir_all(st.root.join("Shared/Trip")).unwrap();
         std::fs::write(st.root.join("Shared/Trip/beach.jpg"), b"x").unwrap();
-        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: vec![], master: true, shut: None, grants: None, door: false, mode: grants::Mode::Read, folder: None, on_root: false };
-        let sam = Who { person: "sam".into(), admin: false, sealed: false, space: None, first: false, spaces: vec![], master: false, shut: None, grants: Some(grants::Grants::home_default()), door: false, mode: grants::Mode::Read, folder: None, on_root: false };
+        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: vec![], master: true, shut: None, grants: None, door: false, mode: grants::Mode::Read, folder: None, on_root: false, removed: Vec::new() };
+        let sam = Who { person: "sam".into(), admin: false, sealed: false, space: None, first: false, spaces: vec![], master: false, shut: None, grants: Some(grants::Grants::home_default()), door: false, mode: grants::Mode::Read, folder: None, on_root: false, removed: Vec::new() };
         let listed = |who: &Who| {
             let (st, who) = (st.clone(), who.clone());
             async move { list(State(st), Extension(who), Query(PathQuery { path: "Shared/Trip".into() })).await.unwrap().0 }
@@ -8088,8 +8119,8 @@ mod tests {
     #[test]
     fn a_private_space_opens_for_its_person_alone_an_admin_included() {
         // The Owner with Master on: administrative storage opens, people's spaces still do not.
-        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: vec![], master: true, shut: None, grants: None, door: false, mode: grants::Mode::Read, folder: None, on_root: false };
-        let mom = Who { person: "mom".into(), admin: false, sealed: true, space: None, first: false, spaces: vec!["mom-and-me".into()], master: false, shut: None, grants: Some(grants::Grants::home_default()), door: false, mode: grants::Mode::Read, folder: None, on_root: false };
+        let owner = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: vec![], master: true, shut: None, grants: None, door: false, mode: grants::Mode::Read, folder: None, on_root: false, removed: Vec::new() };
+        let mom = Who { person: "mom".into(), admin: false, sealed: true, space: None, first: false, spaces: vec!["mom-and-me".into()], master: false, shut: None, grants: Some(grants::Grants::home_default()), door: false, mode: grants::Mode::Read, folder: None, on_root: false, removed: Vec::new() };
         // A shared space opens for its members alone; an admin who is not one is refused.
         assert!(may_open(&mom, "Spaces/mom-and-me/beach.jpg"));
         assert!(!may_open(&owner, "Spaces/mom-and-me/beach.jpg"));

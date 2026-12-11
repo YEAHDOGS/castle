@@ -91,7 +91,8 @@
         `with "castled storage migrate-old" on the box (it prints a plan first; --apply runs with Castle stopped).
 
 ` +
-        `Castle's own state, everyone's Private space and the shared spaces stay in the vault and keep working.`;
+        `Castle's own state, everyone's Private space and the shared spaces stay in the vault and keep working. ` +
+        `Folder permissions given on the vault's Shared folder now name the new shared folder.`;
     if (!(await ask(question, { yes: moving ? 'Move them' : 'Use this folder' }))) return;
     if (source !== from) return; // the box changed while the question was open
     busy = true;

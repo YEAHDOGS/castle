@@ -166,6 +166,11 @@ impl Files {
         self.read().folders.get(person).cloned()
     }
 
+    /// The folders under `user/` of people who were removed: no one's now.
+    pub fn retired(&self) -> Vec<String> {
+        self.read().retired.clone()
+    }
+
     pub fn assigned_people(&self) -> Vec<String> {
         self.read().folders.keys().cloned().collect()
     }
@@ -868,6 +873,14 @@ pub fn check_root_with(path: &Path, vault: &Path, rules: &crate::rules::Rules, m
         }
     }
     Ok(real)
+}
+
+/// Whether the storage root's drive is there to be used: the folder is, and, under a folder
+/// drives are mounted in, a mounted drive holds it. Folder types are not asked: a type given
+/// to the root or a folder above it later (at the box, in its folder types file) narrows what
+/// may be done there, and does not take everyone's files offline as a missing drive does.
+pub fn drive_there(root: &Path) -> bool {
+    root.is_dir() && mount_table().is_none_or(|table| unmounted(root, &table).is_none())
 }
 
 /// Why `path` is on a drive that is not mounted, when it is under a folder drives are

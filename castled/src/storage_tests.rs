@@ -65,6 +65,7 @@ fn who(person: &str, admin: bool, master: bool, folder: Option<&str>) -> Who {
         mode: grants::Mode::Read,
         folder: folder.map(str::to_string),
         on_root: folder.is_some(),
+        removed: Vec::new(),
     }
 }
 
@@ -571,5 +572,178 @@ async fn a_shared_space_still_reaches_its_members_alone_once_there_is_a_root() {
     assert_eq!(call(&st, "GET", "/list?path=Spaces%2Ftrip", &alex, None).await.status, StatusCode::FORBIDDEN);
     let found = call(&st, "GET", "/find/text?q=jpg", &alex, None).await;
     assert!(!found.text.contains("Spaces/trip"), "{}", found.text);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_into_a_persons_folder_lands_on_the_storage_root_and_is_found_there() {
+    let (dir, st, root, sam, _alex) = box_with_root().await;
+    // Not beside everyone's folders: inside one of the eight.
+    for parent in ["", "user", "user/sam"] {
+        let refused = call(&st, "POST", "/backups/new", &sam, Some(json!({ "parent": parent, "folder": "Phone", "filesTotal": 1, "bytesTotal": 5 }))).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{parent}: {}", refused.text);
+    }
+    let made = call(&st, "POST", "/backups/new", &sam, Some(json!({ "parent": "user/sam/Backups", "folder": "Phone", "filesTotal": 1, "bytesTotal": 5 }))).await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text);
+    assert!(root.join("user/sam/Backups/Phone").is_dir(), "the job's folder is made on the root");
+    assert!(!st.root.join("user").exists(), "nothing named user is made in the vault");
+    // The file goes up as any upload does, and the job finds it where it landed.
+    assert_eq!(upload(&st, &sam, "user/sam/Backups/Phone", "a.txt", b"hello").await, StatusCode::OK);
+    let id = made.body["id"].as_str().unwrap();
+    let body = json!({ "path": "a.txt", "size": 5, "sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", "md5": "5d41402abc4b2a76b9719d911017c592" });
+    let kept = call(&st, "POST", &format!("/backups/{id}/file"), &sam, Some(body)).await;
+    assert_eq!(kept.status, StatusCode::OK, "{}", kept.text);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_type_given_to_the_root_or_a_folder_above_it_does_not_take_everyones_files_offline() {
+    let dir = scratch();
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    // A box whose rules keep the Owner's system marks, as the daemon's do.
+    let base = std::sync::Arc::try_unwrap(test_box(&dir.join("vault"))).ok().expect("a fresh box");
+    let rules = std::sync::Arc::new(rules::Rules::open(None, &base.root).with_marks(base.root.join(META_DIR).join("marks.json")));
+    let st: Shared = std::sync::Arc::new(AppState { rules, ..base });
+    let root = dir.join("files");
+    std::fs::create_dir_all(&root).unwrap();
+    st.files.set_root(root.clone(), None).unwrap();
+    st.files.ensure_all(&[("owner".into(), "Owner".into())]).unwrap();
+    std::fs::write(root.join("user/owner/Documents/plan.txt"), b"plan").unwrap();
+    // The folder above the root, then the root itself, typed as system (as the box's own
+    // folder types file could): looked at again, the files are still there to open.
+    for marked in [dir.clone(), root.clone()] {
+        st.rules.mark_system(&marked, true).unwrap();
+        watch_root(&st);
+        assert!(st.files.is_ready(), "{}", marked.display());
+        let listed = call(&st, "GET", "/list?path=user%2Fowner%2FDocuments", OWNER_TOKEN, None).await;
+        assert_eq!(listed.status, StatusCode::OK, "{}", listed.text);
+        assert!(listed.text.contains("plan.txt"), "{}", listed.text);
+        st.rules.mark_system(&marked, false).unwrap();
+    }
+    // A drive that goes away is still noticed, and its coming back.
+    let away = dir.join("away");
+    std::fs::rename(&root, &away).unwrap();
+    watch_root(&st);
+    assert!(!st.files.is_ready());
+    std::fs::rename(&away, &root).unwrap();
+    watch_root(&st);
+    assert!(st.files.is_ready());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_persons_folder_opens_for_the_owner_alone() {
+    let (dir, st, root, sam, _alex) = box_with_root().await;
+    std::fs::write(root.join("user/alex/Documents/notes.txt"), b"alex's notes").unwrap();
+    let gone = call(&st, "POST", "/people/remove", OWNER_TOKEN, Some(json!({ "id": "alex" }))).await;
+    assert!(gone.status.is_success(), "{}", gone.text);
+    // The Owner sees it at My Drive's top, named as removed, and opens what is in it.
+    let top = call(&st, "GET", "/list?path=", OWNER_TOKEN, None).await;
+    let tile = top.body.as_array().unwrap().iter().find(|n| n["id"] == "user/alex").cloned();
+    assert_eq!(tile.map(|t| t["name"].clone()), Some(json!("alex (removed)")), "{}", top.text);
+    let read = call(&st, "GET", "/file?path=user%2Falex%2FDocuments%2Fnotes.txt", OWNER_TOKEN, None).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.text);
+    assert!(ids(&call(&st, "GET", "/tree", OWNER_TOKEN, None).await.body).contains(&"user/alex/Documents/notes.txt".to_string()));
+    // It stays where it is: the folder itself is not deleted or moved from Castle.
+    assert!(!call(&st, "POST", "/trash", OWNER_TOKEN, Some(json!({ "id": "user/alex" }))).await.status.is_success());
+    // Nobody else: not Sam, and not a newcomer of the same name.
+    let added = call(&st, "POST", "/people/add", OWNER_TOKEN, Some(json!({ "name": "Alex", "password": "first-password-1" }))).await;
+    let id = added.body["person"]["id"].as_str().unwrap().to_string();
+    st.people.set_password(&id, "first-password-1", "alex-password-2").unwrap();
+    let newcomer = sign_in(&st, "Alex", "alex-password-2").await;
+    for bearer in [sam.as_str(), newcomer.as_str()] {
+        let read = call(&st, "GET", "/file?path=user%2Falex%2FDocuments%2Fnotes.txt", bearer, None).await;
+        assert!(!read.status.is_success(), "{}", read.text);
+        assert!(!call(&st, "GET", "/list?path=", bearer, None).await.text.contains("(removed)"));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_does_not_start_while_the_roots_drive_is_away() {
+    let (dir, st, root, _sam, _alex) = box_with_root().await;
+    let next = dir.join("next");
+    let text = |p: &Path| p.to_string_lossy().to_string();
+    let untouched = |st: &Shared| {
+        assert_eq!(st.files.root(), Some(root.clone()));
+        assert!(st.files.closed_copies().is_empty() && !st.files.is_moving());
+        assert!(!next.exists(), "nothing is made in the new place");
+    };
+    // Known to be away (the half-minute look found it gone).
+    st.files.set_ready(false);
+    let answer = call(&st, "POST", "/storage/root", OWNER_TOKEN, Some(json!({ "path": text(&next), "move": true }))).await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE, "{}", answer.text);
+    untouched(&st);
+    // Gone since the last look: the old root is looked at again before anything is copied.
+    st.files.set_ready(true);
+    let away = dir.join("away");
+    std::fs::rename(&root, &away).unwrap();
+    let answer = call(&st, "POST", "/storage/root", OWNER_TOKEN, Some(json!({ "path": text(&next), "move": true }))).await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text);
+    untouched(&st);
+    std::fs::rename(&away, &root).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn storage_settings_written_at_once_from_several_places_are_all_kept() {
+    let dir = scratch();
+    std::fs::create_dir_all(dir.join("files")).unwrap();
+    let file = dir.join(storage::STATE_FILE);
+    let files = std::sync::Arc::new(storage::Files::load(file.clone(), None).unwrap());
+    files.set_root(dir.join("files"), None).unwrap();
+    let people: Vec<(String, String)> = (0..6).map(|n| (format!("p{n}"), format!("P{n}"))).collect();
+    std::thread::scope(|s| {
+        let f = files.clone();
+        s.spawn(move || {
+            for n in 0..40 {
+                f.set_hidden("p0", "Games", n % 2 == 0).unwrap();
+            }
+        });
+        let f = files.clone();
+        let people = people.clone();
+        s.spawn(move || {
+            for _ in 0..40 {
+                f.ensure_all(&people).unwrap();
+            }
+        });
+        let f = files.clone();
+        let dir = dir.clone();
+        s.spawn(move || {
+            for n in 0..40 {
+                f.set_target(&dir.join(format!("target-{n}"))).unwrap();
+                f.end_target(None).unwrap();
+            }
+            f.set_target(&dir.join("last")).unwrap();
+        });
+    });
+    // What is on the disk is what the box holds: no write put back an older copy.
+    let read = storage::Files::load(file, None).unwrap();
+    assert_eq!(read.root(), files.root());
+    assert_eq!(read.assigned_people(), files.assigned_people());
+    assert_eq!(read.assigned_people().len(), 6);
+    assert_eq!(read.hidden_of("p0"), files.hidden_of("p0"));
+    assert_eq!(read.closed_copies(), vec![dir.join("last")]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_deleted_from_the_vaults_own_folders_before_the_root_comes_back_into_documents() {
+    let (dir, st, root, _, _) = box_with_root().await;
+    // The vault's Archive folder is still there, but no longer shown in My Drive.
+    std::fs::create_dir_all(st.root.join("Archive")).unwrap();
+    for (path, body) in [("notes.txt", "loose notes"), ("Archive/old.txt", "an old file")] {
+        let key = random_hex(16);
+        let slot = trash_dir(&st).join(&key);
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(slot.join(name_of(path)), body).unwrap();
+        std::fs::write(trash_dir(&st).join(format!("{key}.json")), json!({ "path": path, "deleted": 1 }).to_string()).unwrap();
+        let answer = call(&st, "POST", "/restore", OWNER_TOKEN, Some(json!({ "id": format!("trash:{key}") }))).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+        assert_eq!(answer.body["id"], json!(format!("user/owner/Documents/{}", name_of(path))));
+        assert_eq!(std::fs::read_to_string(root.join("user/owner/Documents").join(name_of(path))).unwrap(), body);
+    }
+    assert!(!st.root.join("notes.txt").exists() && !st.root.join("Archive/old.txt").exists());
     let _ = std::fs::remove_dir_all(dir);
 }
