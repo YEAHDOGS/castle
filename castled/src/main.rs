@@ -1083,7 +1083,11 @@ async fn restore(State(st): State<Shared>, Extension(who): Extension<Who>, Json(
     }
     let name = name_of(&record.path);
     let mut parent = parent_of(&id).to_string();
-    if !resolve_for(&st, &who, &parent)?.is_dir() {
+    // Deleted from the vault's own folders before there was a storage root (its top, its
+    // Backups, ...): those are out of sight in My Drive now, so it comes back into Documents.
+    let top = id.split('/').next().unwrap_or("");
+    let out_of_sight = who.folder.is_some() && root_of(&st, &id).is_none() && ![PEOPLE_DIR, SPACES_DIR, SHARED_DIR].contains(&top);
+    if out_of_sight || !resolve_for(&st, &who, &parent)?.is_dir() {
         // Its folder is gone: back to the top of the person's own space, or the vault's; with
         // a storage root, into their Documents.
         let parts: Vec<_> = id.split('/').collect();

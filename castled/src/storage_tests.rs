@@ -727,3 +727,23 @@ fn storage_settings_written_at_once_from_several_places_are_all_kept() {
     assert_eq!(read.closed_copies(), vec![dir.join("last")]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_deleted_from_the_vaults_own_folders_before_the_root_comes_back_into_documents() {
+    let (dir, st, root, _, _) = box_with_root().await;
+    // The vault's Archive folder is still there, but no longer shown in My Drive.
+    std::fs::create_dir_all(st.root.join("Archive")).unwrap();
+    for (path, body) in [("notes.txt", "loose notes"), ("Archive/old.txt", "an old file")] {
+        let key = random_hex(16);
+        let slot = trash_dir(&st).join(&key);
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(slot.join(name_of(path)), body).unwrap();
+        std::fs::write(trash_dir(&st).join(format!("{key}.json")), json!({ "path": path, "deleted": 1 }).to_string()).unwrap();
+        let answer = call(&st, "POST", "/restore", OWNER_TOKEN, Some(json!({ "id": format!("trash:{key}") }))).await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+        assert_eq!(answer.body["id"], json!(format!("user/owner/Documents/{}", name_of(path))));
+        assert_eq!(std::fs::read_to_string(root.join("user/owner/Documents").join(name_of(path))).unwrap(), body);
+    }
+    assert!(!st.root.join("notes.txt").exists() && !st.root.join("Archive/old.txt").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
