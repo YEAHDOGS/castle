@@ -10,6 +10,10 @@
 //! has the sign-in start, the restarts of a box that stopped with an error, and the door
 //! that keeps a second copy from opening).
 //!
+//! The tray's Uploads & Downloads place backs up folders from this computer to the box: a
+//! folder dropped on it is read from the disk by the bundled castled, which carries on after
+//! a restart; its steps show there and in the tray's tooltip (see backups.rs).
+//!
 //! When Security > Machines set it up, this computer also reports what it installs and
 //! changes to the box every 15 minutes while the app is open (see watch.rs).
 //!
@@ -26,6 +30,7 @@
 //! app's config folder. Closing the main window quits Castle, monitor and all, unless Keep
 //! running is on (the monitor then stays where it is).
 
+mod backups;
 mod server;
 mod update;
 mod watch;
@@ -620,6 +625,8 @@ fn stop_box(app: &tauri::AppHandle) {
 /// Stops the box and the tunnel this app started, as quitting does (an update's installer
 /// needs their files free). Run again at exit it finds nothing left to stop.
 fn stop_everything(app: &tauri::AppHandle) {
+  // Backups being sent stop where they are and carry on next time.
+  backups::stop_all(app);
   stop_box(app);
   if let Ok(mut child) = app.state::<Tunnel>().child.lock() {
     stop_child(&mut child);
@@ -822,12 +829,13 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
 
   let open = MenuItem::with_id(app, "open", "Open Castle", true, None::<&str>)?;
   let monitor = MenuItem::with_id(app, "monitor", "Monitor", true, None::<&str>)?;
+  let uploads = MenuItem::with_id(app, "uploads", "Uploads & Downloads", true, None::<&str>)?;
   let starts = server::sign_in_entry(server::SIGN_IN_NAME).is_some();
   let sign_in = CheckMenuItem::with_id(app, "sign-in", "Start at sign-in", true, starts, None::<&str>)?;
   let keep = CheckMenuItem::with_id(app, "keep", "Keep running when the window closes", true, keep_running(app.handle()), None::<&str>)?;
   let quit = MenuItem::with_id(app, "quit", "Quit Castle (stops the box)", true, None::<&str>)?;
   let separator = PredefinedMenuItem::separator(app)?;
-  let menu = Menu::with_items(app, &[&open, &monitor, &separator, &sign_in, &keep, &PredefinedMenuItem::separator(app)?, &quit])?;
+  let menu = Menu::with_items(app, &[&open, &monitor, &uploads, &separator, &sign_in, &keep, &PredefinedMenuItem::separator(app)?, &quit])?;
   if let Ok(mut checks) = app.state::<ServerState>().checks.lock() {
     *checks = Some((sign_in, keep));
   }
@@ -839,6 +847,9 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
       "open" => show_window(app),
       "monitor" => {
         let _ = monitor_flip(app);
+      }
+      "uploads" => {
+        let _ = backups::show(app);
       }
       // A check mark flips itself when clicked; the setting is changed and the mark put back
       // where the setting really is.
@@ -875,7 +886,8 @@ pub fn run() {
     .manage(Tunnel::default())
     .manage(MonitorState::default())
     .manage(ServerState::default())
-    .invoke_handler(tauri::generate_handler![local_box, open_castle_page, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable])
+    .manage(backups::Senders::default())
+    .invoke_handler(tauri::generate_handler![local_box, open_castle_page, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable, backups::uploads_show, backups::backup_analyze, backups::backup_start, backups::backup_local, backups::backup_pause, backups::backup_resume, backups::backup_forget])
     .on_window_event(|_window, _event| {
       #[cfg(desktop)]
       on_window_event(_window, _event);
@@ -913,6 +925,9 @@ pub fn run() {
       // This computer reports its installs and changes to a box, when it was set up to (watch.rs).
       let reporter = app.handle().clone();
       std::thread::spawn(move || watch::keep_reporting(reporter));
+      // Backups this computer had not finished carry on (backups.rs).
+      let sender = app.handle().clone();
+      std::thread::spawn(move || backups::keep_going(sender));
       // The monitor opens again if it was open when Castle last closed.
       #[cfg(desktop)]
       if monitor_place(app.handle()).open {

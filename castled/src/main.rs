@@ -17,6 +17,8 @@
 
 mod access;
 mod audit;
+mod backup_send;
+mod backups;
 mod stars;
 mod addons;
 mod activity;
@@ -66,6 +68,7 @@ mod presence;
 mod relay;
 mod results;
 mod rules;
+mod sample;
 mod saves;
 mod script;
 mod security;
@@ -75,6 +78,7 @@ mod space;
 mod spaces;
 mod steam;
 mod storage;
+mod sums;
 mod stream;
 mod system;
 mod tailnet;
@@ -269,6 +273,8 @@ struct AppState {
     web_dir: Option<PathBuf>,
     /// Uploads arriving in pieces (parts.rs).
     parts: parts::Parts,
+    /// Backup jobs: each its starter's alone, with their history (backups.rs).
+    backups: Arc<backups::Backups>,
 }
 
 type Shared = Arc<AppState>;
@@ -831,6 +837,9 @@ struct UploadQuery {
     batch: String,
     #[serde(default, rename = "batchName")]
     batch_name: String,
+    /// The backup job this file is for (backups.rs): its transfer is then its person's alone.
+    #[serde(default)]
+    job: String,
 }
 
 async fn hello() -> Json<serde_json::Value> {
@@ -1253,6 +1262,7 @@ fn upload_start(st: &AppState, caller: &Caller, who: &Who, q: &UploadQuery, plac
         size: q.size,
         batch: q.batch.clone(),
         batch_name: q.batch_name.clone(),
+        mine_only: !q.job.is_empty(),
     }
 }
 
@@ -4594,7 +4604,7 @@ const MAX_LOG_ENTRIES: usize = 2000;
 /// A call's JSON body is read to record what it acted on; anything larger is refused.
 const MAX_RECORDED_BODY: usize = 1024 * 1024;
 /// Calls whose body is a file: passed on untouched, not read into the record.
-const STREAMED_BODIES: [&str; 8] = ["/upload", "/host/upload", "/bucket/upload", "/comms/import", "/contacts/import", "/contacts/photo", "/calendar/import", "/link/up"];
+const STREAMED_BODIES: [&str; 9] = ["/upload", "/host/upload", "/bucket/upload", "/comms/import", "/contacts/import", "/contacts/photo", "/calendar/import", "/link/up", "/backups/sample"];
 /// Body fields worth recording. Never the whole body: a login's password must not land in the record.
 const RECORDED_FIELDS: [&str; 8] = ["id", "name", "parent", "to", "system", "hash", "path", "target"];
 
@@ -6447,6 +6457,9 @@ fn recorded_for(path: &str, admin: bool, query: Option<&str>, body: &[u8]) -> St
     } else if path == "/door/page" {
         // The castle's page, cover picture and all, is the Owner's to keep, not the record's.
         String::new()
+    } else if backups::is_private_call(path, body) {
+        // A backup job is its starter's alone: what it carried (names, places) is not the record's.
+        String::new()
     } else if admin {
         recorded_detail(query, body)
     } else {
@@ -7235,6 +7248,16 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         // A file of any size in pieces, each under what Cloudflare takes in one request.
         .route(parts::START, post(parts::start))
         .route(parts::PIECE, get(parts::status).put(parts::piece).layer(DefaultBodyLimit::disable()))
+        // Backup jobs (backups.rs): each its starter's alone.
+        .route("/backups", get(backups::list))
+        .route("/backups/fits", post(backups::fits))
+        .route("/backups/new", post(backups::new))
+        .route("/backups/sample", post(backups::measure_sample).layer(DefaultBodyLimit::max(sample::SAMPLE_MAX as usize + 1024)))
+        .route("/backups/{id}", get(backups::one))
+        .route("/backups/{id}/step", post(backups::step))
+        .route("/backups/{id}/file", post(backups::file))
+        .route("/backups/{id}/verify", post(backups::verify))
+        .route("/backups/{id}/cancel", post(backups::cancel))
 }
 
 fn router(state: Shared, web: Option<PathBuf>) -> Router {
@@ -7320,6 +7343,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(1);
         }
         return Ok(());
+    }
+    // `castled backup-analyze` / `castled backup-send --state <file>`: the Castle desktop app
+    // looks at a folder on this device and backs it up to a box (see backup_send.rs), then exits.
+    for (word, command) in [("backup-analyze", backup_send::analyze_command as fn(std::iter::Skip<std::env::Args>) -> Result<(), String>), ("backup-send", backup_send::send_command)] {
+        if std::env::args().nth(1).as_deref() == Some(word) {
+            // Its own thread: the blocking HTTP client may not run inside the async runtime.
+            let ran = std::thread::spawn(move || command(std::env::args().skip(2))).join();
+            if let Err(msg) = ran.unwrap_or_else(|_| Err("it stopped unexpectedly".into())) {
+                eprintln!("castled {word}: {msg}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
     }
     // `castled layout`: makes the storage layout's folders, or says what is missing (see
     // layout.rs). Nothing else of the daemon starts, and nothing that exists is changed.
@@ -7455,6 +7491,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let global = Arc::new(global::Global::open(root.join(META_DIR).join("security"))?);
     let addons = Arc::new(addons::Addons::new(global.clone()));
     let transfers = transfers::Transfers::open(root.join(META_DIR).join("security"))?;
+    let backups = backups::Backups::open(root.join(META_DIR).join("security"))?;
     let downloader = downloads::Downloads::open(root.join(META_DIR).join("downloads"), global.clone(), transfers.clone(), theater::ffmpeg_paths());
     let torrents = torrents::Torrents::open(root.join(META_DIR).join("torrents"), global.clone());
     security.record("box.start", &format!("castled {} on {addr}", env!("CARGO_PKG_VERSION")));
@@ -7530,6 +7567,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         grants: grants::Store::open(root.join(META_DIR).join("grants.json")),
         web_dir: cfg.web.clone(),
         parts: parts::Parts::default(),
+        backups,
     });
     state.access.spawn_writer();
     // Ids of people removed before removed ids were kept (people.rs): never given again.

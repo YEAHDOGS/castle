@@ -33,6 +33,7 @@
   import ConnectModal from './components/ConnectModal.svelte';
   import Toasts from './components/Toasts.svelte';
   import DropZone from './components/DropZone.svelte';
+  import BackupDialog from './components/BackupDialog.svelte';
   import TransfersPanel from './components/TransfersPanel.svelte';
   import MusicBar from './components/MusicBar.svelte';
   import DownloadBar from './components/DownloadBar.svelte';
@@ -146,6 +147,7 @@
   <Toasts />
   <JoinPrompt />
   <DropZone />
+  <BackupDialog />
   <TransfersPanel />
   <UpdateNotice />
   <YourPassword />

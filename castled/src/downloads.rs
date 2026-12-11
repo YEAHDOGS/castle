@@ -1123,6 +1123,7 @@ impl Downloads {
                         batch: if job.items.len() > 1 { job.id.clone() } else { String::new() },
                         batch_name: job.bundle.clone(),
                         started: if item.started > 0 { item.started } else { job.created },
+                        mine_only: false,
                     }
                 })
             })
@@ -1143,6 +1144,7 @@ impl Downloads {
             size: item.size,
             batch: if job.items.len() > 1 { job.id.clone() } else { String::new() },
             batch_name: job.bundle.clone(),
+            mine_only: false,
         };
         self.transfers.record(transfers::Kind::Fetch, start, if item.started > 0 { item.started } else { job.created }, got, outcome, why);
     }

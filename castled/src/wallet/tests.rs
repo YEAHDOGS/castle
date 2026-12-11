@@ -242,6 +242,7 @@ pub(crate) fn test_box(root: &Path) -> Shared {
         grants: crate::grants::Store::open(meta.join("grants.json")),
         web_dir: None,
         parts: crate::parts::Parts::default(),
+        backups: crate::backups::Backups::open(meta.join("security")).unwrap(),
     })
 }
 
