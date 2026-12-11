@@ -9,6 +9,8 @@
   import DriveControls from './DriveControls.svelte';
   import Avatar from './Avatar.svelte';
   import { shell } from '../lib/shell.svelte.js';
+  import { backupFlow } from '../lib/backup-flow.svelte.js';
+  import { fromPicked } from '../lib/dropped.js';
 
   let searchEl = $state(null);
   let newButton = $state(null);
@@ -16,10 +18,18 @@
   // The file pickers stay here, not in the menu: the menu is gone by the time a pick comes back.
   let fileInput = $state(null);
   let folderInput = $state(null);
+  let backupInput = $state(null);
 
   function onFiles(e) {
     store.uploadFiles(e.target.files);
     e.target.value = '';
+  }
+
+  // "Back up a folder": the folder is looked at and sampled first (components/BackupDialog.svelte).
+  function onBackup(e) {
+    const items = fromPicked(e.target.files);
+    e.target.value = '';
+    if (items.length) backupFlow.fromItems(items);
   }
   let debounce = null;
 
@@ -93,9 +103,10 @@
       <span class="micro hidden font-bold md:block">NEW</span>
     </button>
     {#if store.newMenuOpen}
-      <NewMenu anchor={newButton} onclose={() => (store.newMenuOpen = false)} pickFiles={() => fileInput?.click()} pickFolder={() => folderInput?.click()} />
+      <NewMenu anchor={newButton} onclose={() => (store.newMenuOpen = false)} pickFiles={() => fileInput?.click()} pickFolder={() => folderInput?.click()} pickBackup={store.adapter?.isBox ? () => backupInput?.click() : null} />
     {/if}
     <input bind:this={fileInput} type="file" multiple class="hidden" onchange={onFiles} />
     <input bind:this={folderInput} type="file" webkitdirectory class="hidden" onchange={onFiles} />
+    <input bind:this={backupInput} type="file" webkitdirectory class="hidden" onchange={onBackup} />
   </div>
 </header>

@@ -230,6 +230,16 @@ const CALLS: &[(&str, Need)] = &[
     // as `/host/upload` does, which the start checks.
     ("/upload/parts/start", Storage(Add)),
     ("/upload/parts/{id}", Storage(Add)),
+    // Backup jobs (backups.rs): each person's own, the places they go checked as an upload's.
+    ("/backups", Storage(Read)),
+    ("/backups/fits", Storage(Read)),
+    ("/backups/sample", Storage(Read)),
+    ("/backups/new", Storage(Add)),
+    ("/backups/{id}", Storage(Read)),
+    ("/backups/{id}/step", Storage(Add)),
+    ("/backups/{id}/file", Storage(Add)),
+    ("/backups/{id}/verify", Storage(Add)),
+    ("/backups/{id}/cancel", Storage(Add)),
     ("/copy", Storage(Add)),
     ("/convert", Storage(Add)),
     ("/rename", Storage(Change)),
@@ -605,6 +615,9 @@ mod tests {
         assert_eq!(need_of("/wallet/items"), Some(Section("wallet")));
         assert_eq!(need_of("/transfers"), Some(Section("transfers")));
         assert_eq!(need_of("/transfers/verify"), Some(Admin));
+        assert_eq!(need_of("/backups"), Some(Storage(Read)));
+        assert_eq!(need_of("/backups/new"), Some(Storage(Add)));
+        assert_eq!(need_of("/backups/0a1b/verify"), Some(Storage(Add)));
         assert_eq!(need_of("/door/apps/decide"), Some(Admin));
         assert_eq!(need_of("/doorway"), None);
         assert_eq!(need_of("/nothing"), None);

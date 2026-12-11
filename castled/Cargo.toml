@@ -31,6 +31,12 @@ tower = { version = "0.5.3", default-features = false, features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors", "fs"] }
 trash = "5.4.0"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+# Already in every build through zip (same backend); named here so a backup's compression
+# sample (sample.rs) can measure deflate without building a ZIP. No new crate.
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+# zstd for a backup's compression sample (sample.rs), and next for tar.zst packaging on the
+# box: the reference library, approved for backups on 2026-12-10.
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 tower = { version = "0.5.3", features = ["util"] }

@@ -6,7 +6,7 @@
      now: which disks are reading and writing and which programs are doing it, the same live
      numbers as Box > Activity (only an admin may read those). -->
 <script>
-  import { History, ArrowUpDown, Smartphone, Server, HardDrive, Upload, Download, Copy, Clapperboard, LoaderCircle, Check, X, CircleSlash, Inbox } from '@lucide/svelte';
+  import { History, ShieldCheck, ArrowUpDown, Smartphone, Server, HardDrive, Upload, Download, Copy, Clapperboard, LoaderCircle, Check, X, CircleSlash, Inbox } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { fmtSize, fmtDate } from '../../lib/format.js';
@@ -18,10 +18,12 @@
   import Notice from '../Notice.svelte';
   import HostActivity from '../box/HostActivity.svelte';
   import TransferHistory from '../TransferHistory.svelte';
+  import BackupJobs from '../BackupJobs.svelte';
 
   const VIEWS = [
     { id: 'all', label: 'Everything', icon: ArrowUpDown },
     { id: 'history', label: 'Uploads and downloads', icon: History },
+    { id: 'backups', label: 'Backups', icon: ShieldCheck },
     { id: 'device', label: 'This device', icon: Smartphone },
     { id: 'box', label: 'On the box', icon: Server },
     { id: 'disks', label: 'Disks right now', icon: HardDrive },
@@ -176,11 +178,14 @@
     <div class="flex min-w-0 flex-col gap-8">
       <section>{@render deviceList()}</section>
       <section><TransferHistory source={historySource} showHistory={false} /></section>
+      {#if store.adapter?.isBox}<section><p class="micro mb-2 text-text-faint">YOUR BACKUPS</p><BackupJobs compact /></section>{/if}
       <section>{@render boxList()}</section>
       <section>{@render disks()}</section>
     </div>
   {:else if view === 'history'}
     <TransferHistory source={historySource} />
+  {:else if view === 'backups'}
+    {#if store.adapter?.isBox}<BackupJobs />{:else}<Notice icon={Inbox} title="NO BOX">Backups go to a Castle box. Connect one in Settings.</Notice>{/if}
   {:else if view === 'device'}
     {@render deviceList()}
   {:else if view === 'box'}

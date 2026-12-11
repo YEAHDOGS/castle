@@ -12,6 +12,7 @@
   import { fmtSize } from '../lib/format.js';
   import { portal } from '../lib/portal.js';
   import TransferHistory from './TransferHistory.svelte';
+  import BackupJobs from './BackupJobs.svelte';
 
   const close = () => (store.transfersOpen = false);
   // This device's, still going: the ones the page is sending or saving.
@@ -84,6 +85,12 @@
             </ul>
           {/if}
         </section>
+        {#if store.adapter?.isBox}
+          <section class="mb-6">
+            <p class="micro mb-2 text-text-faint">YOUR BACKUPS</p>
+            <BackupJobs compact />
+          </section>
+        {/if}
         <TransferHistory {source} compact />
       </div>
     </aside>
