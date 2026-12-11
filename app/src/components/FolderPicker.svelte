@@ -37,9 +37,11 @@
   // Not into itself, and not into the folder it is already in (a move there does nothing).
   const intoItself = $derived(!!picker && at !== PLACES && picker.ids.some((id) => at === id || at.startsWith(`${id}/`) || at.startsWith(`${id}\\`)));
   const alreadyHere = $derived(!!picker && picker.mode === 'move' && at === store.cwd.id);
-  const allowed = $derived(at !== PLACES && rule.add && !intoItself && !alreadyHere);
+  // `any`: a folder is picked to be looked at, not put into (a backup checked where it is), so
+  // a sealed one will do; My Drive's top is not a folder of anyone's.
+  const allowed = $derived(at !== PLACES && (picker?.any ? at !== ROOT : rule.add) && !intoItself && !alreadyHere);
   const why = $derived(
-    at === PLACES ? 'CHOOSE A PLACE' : intoItself ? 'A FOLDER CANNOT GO INSIDE ITSELF' : alreadyHere ? 'IT IS ALREADY HERE' : !rule.add ? 'THIS FOLDER IS SEALED' : rule.rule === 'add' ? 'THIS FOLDER ONLY TAKES NEW FILES: A COPY STAYS FOR GOOD' : '',
+    at === PLACES ? 'CHOOSE A PLACE' : picker?.any ? (at === ROOT ? 'OPEN THE FOLDER TO CHECK' : '') : intoItself ? 'A FOLDER CANNOT GO INSIDE ITSELF' : alreadyHere ? 'IT IS ALREADY HERE' : !rule.add ? 'THIS FOLDER IS SEALED' : rule.rule === 'add' ? 'THIS FOLDER ONLY TAKES NEW FILES: A COPY STAYS FOR GOOD' : '',
   );
 
   const places = $derived.by(() => {
@@ -86,7 +88,7 @@
   // Opens where you are; the bucket and the drive list are not places to drop into.
   $effect(() => {
     if (!picker) return;
-    const here = picker.mode === 'download' || picker.mode === 'backup' ? picker.start || PLACES : store.browsing && !isBucketId(store.cwd.id) && store.cwd.id !== HOST_ROOT ? store.cwd.id : fromHost ? PLACES : ROOT;
+    const here = picker.mode === 'download' || picker.mode === 'backup' || picker.mode === 'adopt' ? picker.start || PLACES : store.browsing && !isBucketId(store.cwd.id) && store.cwd.id !== HOST_ROOT ? store.cwd.id : fromHost ? PLACES : ROOT;
     open(here);
   });
 </script>

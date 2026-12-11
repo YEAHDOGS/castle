@@ -630,3 +630,60 @@ async fn a_read_back_with_the_drive_away_waits_rather_than_fails() {
     assert_eq!(done.body["error"], "");
     clean_up(&[&dir]);
 }
+
+// A backup made by hand (the GTA VI repack, by a script: plain files with SHA256SUMS and
+// MD5SUMS) is adopted where it is: every file it lists is read back and checked, nothing in
+// the folder is written, and from then on it has a history and Verify again. A damaged one
+// says which file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_made_by_hand_is_adopted_and_checked_where_it_is() {
+    let root = scratch();
+    let st = test_box(&root);
+    let mom = mom_with_sealed_space(&st).await;
+    let made = |name: &str, damaged: bool| {
+        let dir = root.join("Shared").join(name);
+        std::fs::create_dir_all(dir.join("Redist")).unwrap();
+        let (big, small) = (bytes(40_000, 1), bytes(900, 2));
+        std::fs::write(dir.join("fg-01.bin"), &big).unwrap();
+        std::fs::write(dir.join("Redist").join("a.txt"), &small).unwrap();
+        let sha_small = if damaged { "f".repeat(64) } else { sha_of(&small) };
+        std::fs::write(dir.join("SHA256SUMS"), format!("{} *fg-01.bin\n{sha_small}  Redist/a.txt\n", sha_of(&big))).unwrap();
+        // MD5SUMS covers one of the two: the other's MD5 is read and kept.
+        std::fs::write(dir.join("MD5SUMS"), format!("{}  fg-01.bin\n", md5_of(&big))).unwrap();
+        dir
+    };
+    let dir = made("GTA VI", false);
+    let before: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+    let a = call(&st, "POST", "/backups/adopt", &mom, Some(json!({ "place": "Shared/GTA VI" }))).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    let id = a.body["id"].as_str().unwrap().to_string();
+    let done = settled(&st, &mom, &id).await;
+    assert_eq!(done.body["state"], VERIFIED, "{}", done.text);
+    assert_eq!(done.body["report"], "Checked where it is: all 2 files match SHA256SUMS and MD5SUMS, 39.9 KiB.");
+    assert_eq!((done.body["adopted"].as_bool(), done.body["filesTotal"].as_u64()), (Some(true), Some(2)));
+    assert_eq!(done.body["written"]["sha256"], "SHA256SUMS");
+    let after: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(before, after, "nothing was written in the folder");
+    assert!(!std::fs::metadata(dir.join("fg-01.bin")).unwrap().permissions().readonly(), "nor changed");
+    // Hers alone, like any job.
+    assert_eq!(call(&st, "GET", &format!("/backups/{id}"), OWNER, None).await.status, StatusCode::NOT_FOUND);
+    // Verify again checks SHA-256 and the MD5 read for the file MD5SUMS left out.
+    assert_eq!(call(&st, "POST", &format!("/backups/{id}/verify"), &mom, Some(json!({ "again": true }))).await.status, StatusCode::OK);
+    assert_eq!(settled(&st, &mom, &id).await.body["state"], VERIFIED);
+    std::fs::write(dir.join("Redist").join("a.txt"), bytes(900, 3)).unwrap();
+    call(&st, "POST", &format!("/backups/{id}/verify"), &mom, Some(json!({ "again": true }))).await;
+    assert_eq!(settled(&st, &mom, &id).await.body["error"], "Redist/a.txt does not match what was sent and verified (of 1 that do not)");
+
+    // One whose list says otherwise than its files: failed, naming the file.
+    made("Damaged", true);
+    let b = call(&st, "POST", "/backups/adopt", &mom, Some(json!({ "place": "Shared/Damaged" }))).await;
+    let failed = settled(&st, &mom, b.body["id"].as_str().unwrap()).await;
+    assert_eq!(failed.body["state"], FAILED, "{}", failed.text);
+    assert_eq!(failed.body["error"], "Redist/a.txt does not match its SHA-256 in SHA256SUMS (of 1 that do not)");
+    // No SHA256SUMS: nothing to check against.
+    std::fs::create_dir_all(root.join("Shared/Plain")).unwrap();
+    assert_eq!(call(&st, "POST", "/backups/adopt", &mom, Some(json!({ "place": "Shared/Plain" }))).await.status, StatusCode::BAD_REQUEST);
+    // Someone else's space is not hers to check.
+    assert_eq!(call(&st, "POST", "/backups/adopt", &mom, Some(json!({ "place": "People/owner" }))).await.status, StatusCode::FORBIDDEN);
+    clean_up(&[&root]);
+}

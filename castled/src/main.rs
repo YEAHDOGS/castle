@@ -7254,6 +7254,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/backups", get(backups::list))
         .route("/backups/fits", post(backups::fits))
         .route("/backups/new", post(backups::new))
+        .route("/backups/adopt", post(backups::adopt))
         .route("/backups/sample", post(backups::measure_sample).layer(DefaultBodyLimit::max(sample::SAMPLE_MAX as usize + 1024)))
         .route("/backups/{id}", get(backups::one))
         .route("/backups/{id}/step", post(backups::step))

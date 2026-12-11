@@ -13,6 +13,7 @@
   import { backupFlow, isDesktop, invoke } from '../lib/backup-flow.svelte.js';
   import { STEP_WORDS, durationWords } from '../lib/backup.js';
   import { fromPicked } from '../lib/dropped.js';
+  import { isHostId, hostPath } from '../lib/computer.js';
   import { fmtSize, fmtDate } from '../lib/format.js';
 
   let { compact = false } = $props();
@@ -131,6 +132,24 @@
     }
   }
 
+  /**
+   * A backup already on the box with its own SHA256SUMS (one made by hand or by a script):
+   * picked, then read back and checked where it is, and kept here with Verify again.
+   */
+  function pickToCheck() {
+    store.picker = { mode: 'adopt', any: true, title: 'CHECK WHICH FOLDER', verb: 'CHECK THIS FOLDER', ids: [], start: store.files?.backups || 'root', onpick: check };
+  }
+
+  async function check(id) {
+    const body = isHostId(id) ? { route: 'host', place: hostPath(id) } : { route: 'vault', place: id };
+    try {
+      await call('/backups/adopt', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      await load();
+    } catch (err) {
+      store.toast(err?.message || 'The box could not check that folder');
+    }
+  }
+
   /** Ends a job for good on the box: it stops waiting to be sent (the history keeps it). */
   async function stopOnBox(id) {
     await call(`/backups/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
@@ -170,6 +189,11 @@
 {#if call}
   <input bind:this={carryInput} type="file" webkitdirectory class="hidden" onchange={onCarry} />
   <div class="space-y-2">
+    {#if !compact}
+      <div class="flex justify-end">
+        <button class="micro expo t-hover flex items-center gap-1.5 border border-hairline px-2.5 py-1.5 text-text-dim hover:text-white" onclick={pickToCheck} title="A folder on the box with its own SHA256SUMS: read back and checked, nothing in it changed"><ShieldCheck class="h-3.5 w-3.5" />CHECK A BACKUP ALREADY ON THE BOX</button>
+      </div>
+    {/if}
     {#if problem}<p class="text-[13px] text-text-dim">{problem}</p>{/if}
 
     {#each localOnly as l (l.local)}

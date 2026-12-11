@@ -236,6 +236,8 @@ const CALLS: &[(&str, Need)] = &[
     ("/backups/fits", Storage(Read)),
     ("/backups/sample", Storage(Read)),
     ("/backups/new", Storage(Add)),
+    // A folder already on the box checked against its own SHA256SUMS: it reads, writes nothing.
+    ("/backups/adopt", Storage(Read)),
     ("/backups/{id}", Storage(Read)),
     ("/backups/{id}/step", Storage(Add)),
     ("/backups/{id}/file", Storage(Add)),
