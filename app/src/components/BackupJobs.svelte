@@ -131,9 +131,25 @@
     }
   }
 
+  /** Ends a job for good on the box: it stops waiting to be sent (the history keeps it). */
+  async function stopOnBox(id) {
+    await call(`/backups/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
+  }
+
+  async function stop(job) {
+    try {
+      await stopOnBox(job.id);
+      await load();
+    } catch (err) {
+      store.toast(err?.message || 'The box could not stop it');
+    }
+  }
+
   async function act(cmd, l) {
     try {
       await invoke(cmd, cmd === 'backup_resume' ? { local: l.local, bearer: store.adapter?.token || null } : { local: l.local });
+      // Stopped on this computer for good: the box's job is ended too, not left sending.
+      if (cmd === 'backup_forget' && l.job) await stopOnBox(l.job).catch(() => {});
       await load();
     } catch (err) {
       store.toast(String(err?.message || err));
@@ -226,6 +242,7 @@
             {:else if stalled}
               <!-- Nothing is sending it (the page that was closed or reloaded): pick the folder again. -->
               <button class="micro expo t-hover flex items-center gap-1.5 border border-hairline px-2.5 py-1.5 text-text-dim hover:text-white" onclick={() => pickToCarryOn(job)} title="Pick {job.source} again: what the box has is not sent again"><Play class="h-3.5 w-3.5" />CARRY ON</button>
+              <button class="micro expo t-hover flex items-center gap-1.5 border border-hairline px-2.5 py-1.5 text-text-dim hover:text-white" onclick={() => stop(job)}><X class="h-3.5 w-3.5" />STOP</button>
             {/if}
             {#if mine && mine.outcome !== 'verified' && mine.outcome !== 'failed'}
               {#if mine.outcome === 'paused' || mine.outcome === 'stopped' || mine.outcome === 'waiting'}

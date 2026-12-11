@@ -157,7 +157,7 @@ async fn a_folder_is_backed_up_resumes_mid_file_and_is_verified_from_the_disk() 
     let report = job.body["report"].as_str().unwrap();
     assert!(report.starts_with("All 5 files verified (SHA-256 + MD5)"), "{report}");
     let steps: Vec<(&str, &str)> = job.body["steps"].as_array().unwrap().iter().map(|s| (s["step"].as_str().unwrap(), s["state"].as_str().unwrap())).collect();
-    assert_eq!(steps, [("analyze", "done"), ("sample", "done"), ("source-check", "done"), ("send", "done"), ("verify", "done"), ("sums", "done"), ("done", "done")]);
+    assert_eq!(steps, [("analyze", "done"), ("sample", "done"), ("source-check", "done"), ("send", "done"), ("package", "skipped"), ("verify", "done"), ("sums", "done"), ("done", "done")]);
     let check = job.body["steps"][2]["detail"].as_str().unwrap();
     assert!(check.contains("2 files match MD5/fitgirl-bins.md5"), "{check}");
     assert!(job.body["sample"]["options"].as_array().is_some_and(|o| o.len() == 5));
@@ -462,7 +462,9 @@ fn room_is_measured_on_the_disk_of_a_folder_not_made_yet() {
     let dir = scratch();
     std::fs::create_dir_all(&dir).unwrap();
     assert!(space_at(&dir) > 0);
-    assert_eq!(space_at(&dir.join("backups").join("photos")), space_at(&dir));
+    // The same disk: the same free space, give or take what other tests write meanwhile.
+    let (deeper, here) = (space_at(&dir.join("backups").join("photos")), space_at(&dir));
+    assert!(deeper.abs_diff(here) < 256 * 1024 * 1024, "{deeper} and {here}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -599,4 +601,32 @@ async fn a_box_that_goes_away_mid_job_is_waited_for_not_failed() {
     assert_eq!(kept.outcome, "verified", "{}", kept.error);
     assert_eq!(settled(&st, OWNER, &kept.job).await.body["state"], VERIFIED);
     clean_up(&[&root, src.parent().unwrap(), &device]);
+}
+
+// A read-back that cannot reach the place at all (the storage root's drive unplugged) is not
+// the files being wrong: the job is left sending, the step says why, and it verifies once the
+// drive is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_back_with_the_drive_away_waits_rather_than_fails() {
+    let (dir, st, _root, sam) = box_with_root().await;
+    let data = bytes(1500, 6);
+    let id = start_job(&st, &sam, "user/sam/Backups", "Away", 1, 1500).await;
+    assert_eq!(upload(&st, &sam, &id, "user/sam/Backups/Away", "a.bin", &data, &sha_of(&data)).await.body["done"], true);
+    let told = call(&st, "POST", &format!("/backups/{id}/file"), &sam, Some(json!({ "path": "a.bin", "size": 1500, "sha256": sha_of(&data), "md5": md5_of(&data) }))).await;
+    assert_eq!(told.status, StatusCode::OK, "{}", told.text);
+    // The verify call itself is refused while the drive is away; one under way finds it gone.
+    *st.backups.disk.lock().unwrap() = Some(people::OWNER.to_string());
+    assert_eq!(call(&st, "POST", &format!("/backups/{id}/verify"), &sam, None).await.status, StatusCode::OK);
+    st.files.set_ready(false);
+    *st.backups.disk.lock().unwrap() = None;
+    let away = settled(&st, &sam, &id).await;
+    assert_eq!(away.body["state"], SENDING, "{}", away.text);
+    assert!(away.body["error"].as_str().unwrap().contains("not there now"), "{}", away.text);
+    assert!(away.body["steps"].as_array().unwrap().iter().all(|s| s["step"] != "done"), "{}", away.text);
+    st.files.set_ready(true);
+    assert_eq!(call(&st, "POST", &format!("/backups/{id}/verify"), &sam, None).await.status, StatusCode::OK);
+    let done = settled(&st, &sam, &id).await;
+    assert_eq!(done.body["state"], VERIFIED, "{}", done.text);
+    assert_eq!(done.body["error"], "");
+    clean_up(&[&dir]);
 }

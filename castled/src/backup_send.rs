@@ -681,6 +681,9 @@ impl Run<'_> {
             let answer = self.retry(|| self.client.post(&format!("/backups/{job}/verify"), &json!({})));
             answer.map_err(|e| self.noted(e))?;
         }
+        // Asked again once in this run (the box restarted mid read-back); a second time it is
+        // the place not being there (an unplugged drive): the job waits, and is asked later.
+        let mut asked_again = false;
         loop {
             let answer = self.retry(|| self.client.get(&format!("/backups/{job}")));
             let seen = answer.map_err(|e| self.noted(e))?;
@@ -695,6 +698,12 @@ impl Run<'_> {
                 return Err(seen["error"].as_str().unwrap_or("the box could not verify it").to_string());
             }
             if state == crate::backups::SENDING && seen["verify"].is_null() {
+                let why = seen["error"].as_str().unwrap_or_default();
+                if asked_again && !why.is_empty() {
+                    self.away = Some(why.to_string());
+                    return Err(why.to_string());
+                }
+                asked_again = true;
                 // The box restarted mid read-back: ask again.
                 let answer = self.retry(|| self.client.post(&format!("/backups/{job}/verify"), &json!({})));
                 answer.map_err(|e| self.noted(e))?;

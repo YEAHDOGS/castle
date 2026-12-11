@@ -277,6 +277,7 @@ export const STEP_WORDS = {
   sample: 'Compression sample',
   'source-check': "Check the folder's own checksums",
   send: 'Hash and send',
+  package: 'Package',
   verify: 'Read back on the box',
   'verify-again': 'Verify again',
   sums: 'Write SHA256SUMS and MD5SUMS',
@@ -426,13 +427,20 @@ async function sendJob({ call, post, analysis, job, resume, id, place, say, stop
   // The box reads everything back from its disk.
   const before = await (await call(`/backups/${id}`)).json();
   if (before.state === 'sending') await post(`/backups/${id}/verify`, {});
+  // Asked again once (the box restarted mid read-back); a second time it is the place not being
+  // there (an unplugged drive): the job waits, to be carried on later.
+  let askedAgain = false;
   for (;;) {
     const seen = await (await call(`/backups/${id}`)).json();
     say({ event: 'progress', job: id, step: 'verify', bytes: seen.verify?.bytes || 0, total: seen.verify?.total || 0, waiting: seen.verify?.waiting || '' });
     if (seen.state === 'verified') return seen;
     if (seen.state === 'failed' || seen.state === 'stopped') throw new Error(seen.error || 'the box could not verify it');
-    // The box restarted in the middle of reading it back: ask again.
-    if (seen.state === 'sending' && !seen.verify) await post(`/backups/${id}/verify`, {});
+    if (seen.state === 'sending' && !seen.verify) {
+      if (askedAgain && seen.error) throw Object.assign(new Error(seen.error), { away: true });
+      askedAgain = true;
+      // The box restarted in the middle of reading it back: ask again.
+      await post(`/backups/${id}/verify`, {});
+    }
     await pause(1000);
   }
 }

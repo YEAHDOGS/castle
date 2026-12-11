@@ -997,6 +997,11 @@ fn read_back(st: &AppState, id: &str, person: &str, key: Option<crate::space::Ke
     let hub = &st.backups;
     let snapshot = hub.jobs.lock().unwrap().get(id).map(|j| (j.info.clone(), j.files.clone(), j.written.clone(), j.live.clone(), j.steps.clone(), j.created));
     let Some((info, files, written, live, steps, created)) = snapshot else { return Ok(()) };
+    if !again {
+        // Packing on the box is the next phase: the timeline says the files went as they are.
+        let words = if info.compression.is_empty() || info.compression == "store" { "sent as files, as they are".to_string() } else { format!("{} was chosen; for now every file is sent as it is, and packing on the box comes later", info.compression) };
+        hub.step(id, person, &Step { key: "package".into(), step: "package".into(), state: "skipped".into(), started: now_ms(), ended: now_ms(), detail: words, ..Step::default() })?;
+    }
     let turn_key = if again { format!("reverify-{}", now_ms()) } else { "verify".to_string() };
     let step_name = if again { "verify-again" } else { "verify" };
     let mut step = Step { key: turn_key.clone(), step: step_name.into(), state: "running".into(), started: now_ms(), detail: "waiting for the disk".into(), ..Step::default() };
@@ -1007,9 +1012,14 @@ fn read_back(st: &AppState, id: &str, person: &str, key: Option<crate::space::Ke
     hub.step(id, person, &step)?;
 
     let started = std::time::Instant::now();
-    let dir = match disk_path(st, &info, "") {
+    // The place not there now (the storage root's drive unplugged, a drive of the computer
+    // not mounted) is not the files being wrong: the job waits to be read back again.
+    let dir = match disk_path(st, &info, "").and_then(|dir| if dir.is_dir() { Ok(dir) } else { Err(ApiError::not_found()) }) {
         Ok(dir) => dir,
-        Err(e) => return fail(hub, id, person, step, &e.1, again),
+        Err(e) => {
+            let why = if e.0 == StatusCode::NOT_FOUND { format!("{} is not there now: verify again when its drive is back", info.place) } else { e.1 };
+            return not_now(hub, id, person, step, &why, again);
+        }
     };
     // What each file should be: what the device sent, as the history keeps it (hash-chained,
     // in the box's private folder). Verify again also reads SHA256SUMS beside the data and
@@ -1180,6 +1190,19 @@ fn sums_disagree(list: &str, text: &str, files: &BTreeMap<String, Landed>) -> Ve
     }
     out.extend(said.into_keys().map(|path| format!("{list} names {path}, which this job did not send")));
     out
+}
+
+/// A read-back that could not reach the files at all: said on its step, and the job is left as
+/// it was (sending, or verified for Verify again) to be read back once they can be reached.
+fn not_now(hub: &Backups, id: &str, person: &str, mut step: Step, why: &str, again: bool) -> std::io::Result<()> {
+    step.state = "failed".into();
+    step.ended = now_ms();
+    step.detail = why.to_string();
+    hub.step(id, person, &step)?;
+    if again {
+        return Ok(());
+    }
+    hub.set_state(id, person, StateData { state: SENDING.into(), error: why.to_string(), ..StateData::default() })
 }
 
 fn fail(hub: &Backups, id: &str, person: &str, mut step: Step, why: &str, again: bool) -> std::io::Result<()> {
