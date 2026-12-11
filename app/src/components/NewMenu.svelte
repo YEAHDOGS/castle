@@ -36,13 +36,13 @@
     else pickFolder?.();
   }
 
-  const ROWS = [
+  const ROWS = $derived([
     { kind: 'folder', label: 'New folder', hint: 'CTRL+SHIFT+N', icon: FolderPlus },
     { kind: 'file', label: 'Upload files', hint: '', icon: FileUp },
     { kind: 'dir', label: 'Upload folder', hint: '', icon: FolderUp },
     // On a box: a folder backed up or copied, checked on the box file by file (BackupDialog).
     ...(pickBackup ? [{ kind: 'backup', label: 'Back up a folder', hint: '', icon: ShieldCheck }] : []),
-  ];
+  ]);
 </script>
 
 <svelte:window onresize={() => (place = spot())} />

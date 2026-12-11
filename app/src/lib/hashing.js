@@ -1,5 +1,5 @@
 // SHA-256, MD5 and CRC32 worked out a piece at a time, for backups sent from a browser
-// (lib/backup.js). The browser's own crypto.subtle only hashes a whole buffer at once, which a
+// (lib/backup.js), in a worker when the page has them (hashOffThread, lib/hash-worker.js). The browser's own crypto.subtle only hashes a whole buffer at once, which a
 // 4 GB file is not; these take a file a slice at a time. The same three as the box's
 // castled/src/sums.rs, checked against the same published values (hashing.test.js).
 
@@ -182,4 +182,38 @@ export async function hashBlob(blob, { slice = 8 * 1024 * 1024, onBytes = () => 
     onBytes(bytes.length);
   }
   return h.finish();
+}
+
+/**
+ * hashBlob, in a worker where the page has workers (lib/hash-worker.js), so a big file does
+ * not hold up the page; on the page itself otherwise (tests, an old browser). `stopped()` is
+ * asked as the slices go by and ends the worker.
+ */
+export async function hashOffThread(blob, { slice = 8 * 1024 * 1024, onBytes = () => {}, stopped = () => false } = {}) {
+  let worker = null;
+  try {
+    if (typeof Worker !== 'undefined') worker = new Worker(new URL('./hash-worker.js', import.meta.url), { type: 'module' });
+  } catch {
+    worker = null;
+  }
+  if (!worker) return hashBlob(blob, { slice, onBytes, stopped });
+  try {
+    return await new Promise((resolve, reject) => {
+      let heard = false;
+      worker.onmessage = (e) => {
+        heard = true;
+        const m = e.data || {};
+        if (m.bytes) {
+          onBytes(m.bytes);
+          if (stopped()) reject(Object.assign(new Error('stopped'), { stopped: true }));
+        } else if (m.done) resolve(m.done);
+        else if (m.error) reject(new Error(m.error));
+      };
+      // A worker that never started (a page whose rules forbid them): hashed on the page.
+      worker.onerror = (e) => (heard ? reject(new Error(e?.message || 'the file could not be hashed')) : resolve(hashBlob(blob, { slice, onBytes, stopped })));
+      worker.postMessage({ file: blob, slice });
+    });
+  } finally {
+    worker.terminate();
+  }
 }

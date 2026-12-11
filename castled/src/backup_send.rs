@@ -16,8 +16,11 @@
 //!
 //! Everything it learns is kept in the state file as it goes (the job, each file's hashes,
 //! the files that landed, the upload under way), so a run that is stopped (a pause, a
-//! reboot) picks up where it was: mid-file from where the box is. It prints one JSON line per
-//! event for the app to show: `{"event":"step"|"progress"|"done"|"failed", ...}`.
+//! reboot) picks up where it was: mid-file from where the box is. A box that cannot be
+//! reached, is restarting, is moving everyone's files or signed this computer out does not
+//! fail the job: the run ends `waiting`, and the desktop app carries it on later. It prints one
+//! JSON line per event for the app to show:
+//! `{"event":"step"|"progress"|"waiting"|"done"|"failed", ...}`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -230,6 +233,18 @@ impl CallError {
     fn is_final(&self) -> bool {
         matches!(self.status, Some(400 | 401 | 403 | 404 | 413 | 422 | 507))
     }
+
+    /// The box is away or busy rather than saying no: it cannot be reached, it is restarting
+    /// or overloaded, everyone's files are being moved, or this computer's session ended.
+    /// A run that meets this waits and is carried on later; the job is not failed for it.
+    fn is_passing(&self) -> bool {
+        match self.status {
+            None => true,
+            Some(401 | 408 | 429 | 502 | 503 | 504) => true,
+            Some(409) => self.words == crate::MOVING,
+            Some(code) => (500..600).contains(&code),
+        }
+    }
 }
 
 pub struct BoxClient {
@@ -314,6 +329,9 @@ pub struct Ran {
 
 struct Run<'a> {
     state: State,
+    /// Why the box could not be reached (or was busy), when that is what ended the run: the
+    /// job then waits to be carried on, rather than failing.
+    away: Option<String>,
     file: &'a Path,
     client: BoxClient,
     opts: &'a Options,
@@ -330,9 +348,21 @@ impl Run<'_> {
         self.state.save(self.file)
     }
 
+    /// A call's failure in words, noting when it was the box being away rather than a no.
+    fn noted(&mut self, e: CallError) -> String {
+        let words = if e.status == Some(401) { "the box signed this computer out: open Castle and sign in to carry on".to_string() } else { e.words.clone() };
+        if e.is_passing() {
+            self.away = Some(words.clone());
+        }
+        words
+    }
+
     fn step(&mut self, step: &Step) -> Result<(), String> {
         (self.say)(json!({ "event": "step", "job": self.state.job, "step": step }));
-        self.client.post(&format!("/backups/{}/step", self.state.job), &serde_json::to_value(step).unwrap_or_default()).map(|_| ()).map_err(|e| e.words)
+        let path = format!("/backups/{}/step", self.state.job);
+        let body = serde_json::to_value(step).unwrap_or_default();
+        let answer = self.retry(|| self.client.post(&path, &body));
+        answer.map(|_| ()).map_err(|e| self.noted(e))
     }
 
     fn progress(&mut self, file: &str, force: bool) {
@@ -355,7 +385,7 @@ impl Run<'_> {
         loop {
             match f() {
                 Ok(v) => return Ok(v),
-                Err(e) if e.is_final() || e.status == Some(409) => return Err(e),
+                Err(e) if e.is_final() || (e.status == Some(409) && !e.is_passing()) => return Err(e),
                 Err(e) => {
                     failures += 1;
                     if failures >= TRIES {
@@ -460,15 +490,25 @@ impl Run<'_> {
     /// Tells the box a file landed. Answers false when the box does not have it.
     fn tell_landed(&mut self, inside: &str, h: &Hashes) -> Result<bool, String> {
         let body = json!({ "path": inside, "size": h.size, "sha256": h.sha256, "md5": h.md5 });
-        match self.retry(|| self.client.post(&format!("/backups/{}/file", self.state.job), &body)) {
+        let answer = self.retry(|| self.client.post(&format!("/backups/{}/file", self.state.job), &body));
+        match answer {
             Ok(_) => Ok(true),
             Err(e) if e.status == Some(404) => Ok(false),
-            Err(e) => Err(e.words),
+            Err(e) => Err(self.noted(e)),
         }
     }
 
-    /// Sends one file (or carries on with it) until the box has it under its name.
+    /// Sends one file (or carries on with it) until the box has it under its name. An upload
+    /// the box no longer knows (it restarted mid-file, and keeps uploads in memory) is begun
+    /// again once.
     fn send_file(&mut self, root: &Path, f: &sample::FileInfo) -> Result<(), String> {
+        match self.send_file_once(root, f) {
+            Err(e) if e == UPLOAD_GONE => self.send_file_once(root, f),
+            other => other,
+        }
+    }
+
+    fn send_file_once(&mut self, root: &Path, f: &sample::FileInfo) -> Result<(), String> {
         let h = self.hashes_of(root, f)?;
         self.save()?;
         let name = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
@@ -494,10 +534,15 @@ impl Run<'_> {
             }
         }
         if h.size == 0 {
-            // An empty file goes up in one request.
+            // An empty file goes up in one request: unless it already did, and the run that
+            // sent it stopped before keeping that (a second one would land as "name (2)").
+            if self.tell_landed(&f.path, &h)? {
+                return self.finish_file(f, &h);
+            }
             let route = if self.state.route == Route::Host { "/host/upload" } else { "/upload" };
             let path = format!("{route}?parent={}&name={}&size=0&job={}", query(&parent), query(&name), query(&self.state.job));
-            let node = self.retry(|| self.client.put(&path, Vec::new())).map_err(|e| e.words)?;
+            let answer = self.retry(|| self.client.put(&path, Vec::new()));
+            let node = answer.map_err(|e| self.noted(e))?;
             return self.landed(f, &h, &node, &name, &parent);
         }
         if upload.is_empty() {
@@ -506,7 +551,8 @@ impl Run<'_> {
                 "route": if self.state.route == Route::Host { "host" } else { "vault" },
                 "job": self.state.job, "batch": self.state.job, "batchName": self.state.folder,
             });
-            let begun = self.retry(|| self.client.post("/upload/parts/start", &start)).map_err(|e| e.words)?;
+            let answer = self.retry(|| self.client.post("/upload/parts/start", &start));
+            let begun = answer.map_err(|e| self.noted(e))?;
             upload = begun["id"].as_str().unwrap_or_default().to_string();
             self.state.current = Some(Current { path: f.path.clone(), upload: upload.clone() });
             self.save()?;
@@ -529,11 +575,17 @@ impl Run<'_> {
             let seen = match answer {
                 Ok(seen) => seen,
                 Err(e) if e.status == Some(409) && e.body["got"].is_u64() => e.body,
-                Err(e) if e.is_final() => return Err(format!("{}: {}", f.path, e.words)),
+                Err(e) if e.status == Some(404) => {
+                    // The box has forgotten this upload (it restarted): begin the file again.
+                    self.state.current = None;
+                    self.save()?;
+                    return Err(UPLOAD_GONE.into());
+                }
+                Err(e) if e.is_final() => return Err(format!("{}: {}", f.path, self.noted(e))),
                 Err(e) => {
                     failures += 1;
                     if failures >= TRIES {
-                        return Err(format!("{}: {}", f.path, e.words));
+                        return Err(format!("{}: {}", f.path, self.noted(e)));
                     }
                     std::thread::sleep(self.opts.pause * (1u32 << failures.min(5)));
                     match self.client.get(&format!("/upload/parts/{upload}")) {
@@ -597,7 +649,8 @@ impl Run<'_> {
             }
             self.progress(&f.path, true);
             if let Err(e) = self.send_file(&root, f) {
-                if e != STOPPED {
+                // Stopped, or the box is away: the job is not over, so nothing says it failed.
+                if e != STOPPED && self.away.is_none() {
                     step.state = "failed".into();
                     step.ended = now_ms();
                     step.detail = e.clone();
@@ -622,12 +675,18 @@ impl Run<'_> {
 
     fn verify(&mut self) -> Result<(), String> {
         let job = self.state.job.clone();
-        let seen = self.client.get(&format!("/backups/{job}")).map_err(|e| e.words)?;
+        let answer = self.retry(|| self.client.get(&format!("/backups/{job}")));
+        let seen = answer.map_err(|e| self.noted(e))?;
         if seen["state"] == crate::backups::SENDING {
-            self.retry(|| self.client.post(&format!("/backups/{job}/verify"), &json!({}))).map_err(|e| e.words)?;
+            let answer = self.retry(|| self.client.post(&format!("/backups/{job}/verify"), &json!({})));
+            answer.map_err(|e| self.noted(e))?;
         }
+        // Asked again once in this run (the box restarted mid read-back); a second time it is
+        // the place not being there (an unplugged drive): the job waits, and is asked later.
+        let mut asked_again = false;
         loop {
-            let seen = self.retry(|| self.client.get(&format!("/backups/{job}"))).map_err(|e| e.words)?;
+            let answer = self.retry(|| self.client.get(&format!("/backups/{job}")));
+            let seen = answer.map_err(|e| self.noted(e))?;
             let state = seen["state"].as_str().unwrap_or_default().to_string();
             (self.say)(json!({ "event": "progress", "job": job, "step": "verify", "bytes": seen["verify"]["bytes"], "total": seen["verify"]["total"], "waiting": seen["verify"]["waiting"] }));
             if state == crate::backups::VERIFIED {
@@ -639,8 +698,15 @@ impl Run<'_> {
                 return Err(seen["error"].as_str().unwrap_or("the box could not verify it").to_string());
             }
             if state == crate::backups::SENDING && seen["verify"].is_null() {
+                let why = seen["error"].as_str().unwrap_or_default();
+                if asked_again && !why.is_empty() {
+                    self.away = Some(why.to_string());
+                    return Err(why.to_string());
+                }
+                asked_again = true;
                 // The box restarted mid read-back: ask again.
-                self.retry(|| self.client.post(&format!("/backups/{job}/verify"), &json!({}))).map_err(|e| e.words)?;
+                let answer = self.retry(|| self.client.post(&format!("/backups/{job}/verify"), &json!({})));
+                answer.map_err(|e| self.noted(e))?;
             }
             std::thread::sleep(self.opts.pause.min(POLL));
         }
@@ -655,7 +721,8 @@ impl Run<'_> {
             "folders": self.state.folders(), "compression": self.state.compression, "sample": self.state.sample,
             "lists": a.lists, "leftOut": a.bad_names, "steps": self.state.steps,
         });
-        let job = self.client.post("/backups/new", &body).map_err(|e| e.words)?;
+        let answer = self.client.post("/backups/new", &body);
+        let job = answer.map_err(|e| self.noted(e))?;
         self.state.job = job["id"].as_str().unwrap_or_default().to_string();
         self.state.place = job["place"].as_str().unwrap_or_default().to_string();
         if self.state.job.is_empty() {
@@ -667,6 +734,8 @@ impl Run<'_> {
 }
 
 const STOPPED: &str = "stopped";
+/// Said inside a run when the box no longer knows the upload under way.
+const UPLOAD_GONE: &str = "the box no longer knows this upload";
 
 /// Runs (or carries on with) the job in the state file at `file`.
 pub fn run(file: &Path, bearer: &str, opts: &Options, say: &mut dyn FnMut(Value)) -> Result<Ran, String> {
@@ -683,7 +752,7 @@ pub fn run(file: &Path, bearer: &str, opts: &Options, say: &mut dyn FnMut(Value)
     state.outcome = "running".into();
     state.error.clear();
     let client = BoxClient::new(&state.box_url, bearer)?;
-    let mut run = Run { state, file, client, opts, say, ran: Ran::default(), last_progress: Instant::now(), send_started: Instant::now(), total: 0, done_bytes: 0 };
+    let mut run = Run { state, away: None, file, client, opts, say, ran: Ran::default(), last_progress: Instant::now(), send_started: Instant::now(), total: 0, done_bytes: 0 };
     run.save()?;
     let result = (|| {
         if run.state.job.is_empty() {
@@ -704,6 +773,15 @@ pub fn run(file: &Path, bearer: &str, opts: &Options, say: &mut dyn FnMut(Value)
             run.state.outcome = "stopped".into();
             run.save()?;
             (run.say)(json!({ "event": "paused", "job": run.state.job }));
+            Ok(run.ran)
+        }
+        // The box is away or busy: everything so far is kept, and the app carries the job on
+        // when it can (app/src-tauri/src/backups.rs tries waiting jobs every few minutes).
+        Err(e) if run.away.is_some() => {
+            run.state.outcome = "waiting".into();
+            run.state.error = e.clone();
+            run.save()?;
+            (run.say)(json!({ "event": "waiting", "job": run.state.job, "error": e }));
             Ok(run.ran)
         }
         Err(e) => {

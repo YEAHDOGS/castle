@@ -10,7 +10,7 @@
 // lib/hashing.js), sent in pieces with its SHA-256 said up front (lib/upload-pieces.js), and
 // told to the box; then the box reads it all back from its disk.
 
-import { hashBlob } from './hashing.js';
+import { hashOffThread } from './hashing.js';
 import { sendInPieces } from './upload-pieces.js';
 
 // The sample, as castled/src/sample.rs plans it.
@@ -237,10 +237,38 @@ export function againstAdvice(sample, id) {
   return !!sample?.warning && id !== 'store';
 }
 
-/** Where a backup goes by default: backups/ at the top with Master, else in your own folder. */
-export function defaultParent({ master, myFolder }) {
-  if (master) return 'backups';
-  return myFolder ? `${myFolder}/backups` : 'Shared/backups';
+/**
+ * Where a backup goes by default: always somewhere of your own, since a backup is yours alone.
+ * With a storage root, your Backups folder (`user/<you>/Backups`, the box's `files.backups`);
+ * without one, backups/ in your own folder (People/<you>). Neither known (someone held to
+ * granted places): '' and the dialog asks where. Never the vault's top or Shared, which others
+ * open.
+ */
+export function defaultParent({ backups, myFolder }) {
+  if (backups) return backups;
+  return myFolder ? `${myFolder}/backups` : '';
+}
+
+/**
+ * Whether a failed call is the box being away or busy rather than saying no: no answer, a
+ * restart or overload, everyone's files being moved, or this device signed out. A backup
+ * that meets one stops where it is and is not failed: it can be carried on.
+ */
+export function isAway(err) {
+  if (!err) return false;
+  if (err.unreachable || err.signedOut || err.away) return true;
+  const status = Number(err.status) || 0;
+  if ([401, 408, 429, 502, 503, 504].includes(status) || (status >= 500 && status < 600)) return true;
+  return status === 409 && /being moved/.test(err.message || '');
+}
+
+/** A job the box has (GET /backups/{id}?files=1) and the folder picked again: the same one? */
+export function sameFolder(job, analysis) {
+  if (analysis.name !== job.source) return `That is ${analysis.name}, not ${job.source}: pick the folder this job was sending.`;
+  if (analysis.files.length !== job.filesTotal || analysis.total !== job.bytesTotal) {
+    return `${analysis.name} has changed since this job began (${analysis.files.length} files now, ${job.filesTotal} then): start a new backup of it instead.`;
+  }
+  return '';
 }
 
 /** A step's name as people read it. */
@@ -249,6 +277,7 @@ export const STEP_WORDS = {
   sample: 'Compression sample',
   'source-check': "Check the folder's own checksums",
   send: 'Hash and send',
+  package: 'Package',
   verify: 'Read back on the box',
   'verify-again': 'Verify again',
   sums: 'Write SHA256SUMS and MD5SUMS',
@@ -265,34 +294,61 @@ const json = (body) => ({ method: 'POST', headers: { 'Content-Type': 'applicatio
  * Runs a backup from the dropped files. `call(path, init)` is the box's call (throws on an
  * answer that is not ok). `job` is { mode, route, parent, folder, compression, sample,
  * sampleStep }. `say(event)` hears each step and progress. Resolves to the job's last view.
+ *
+ * `resume` carries on a job the box already has (its view with `landed`, after the page was
+ * reloaded and the folder picked again): the files that landed are not sent again, and a file
+ * that landed without the box being told is told now rather than sent twice.
+ *
+ * When the box is away (isAway) the run stops where it is and throws with `away`; nothing is
+ * marked failed, so the job can be carried on.
  */
-export async function sendFromBrowser({ call, analysis, job, say = () => {}, stopped = () => false, pause = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+export async function sendFromBrowser({ call, analysis, job, resume = null, say = () => {}, stopped = () => false, pause = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const post = async (path, body) => (await call(path, json(body))).json();
   const now = Date.now;
-  const analyzeStep = { key: 'analyze', step: 'analyze', state: 'done', started: analysis.started || now(), ended: analysis.ended || now(), bytes: analysis.total, files: analysis.files.length, detail: `${analysis.files.length} files in ${analysis.folders.length} folders`, result: { byType: analysis.byType.slice(0, 12), lists: analysis.lists, leftOut: analysis.leftOut } };
-  const steps = [analyzeStep];
-  if (job.sampleStep) steps.push(job.sampleStep);
-  const created = await post('/backups/new', {
-    mode: job.mode, route: job.route || 'vault', parent: job.parent, folder: job.folder, source: analysis.name,
-    filesTotal: analysis.files.length, bytesTotal: analysis.total, folders: analysis.folders,
-    compression: job.compression, sample: job.sample || null, lists: analysis.lists, leftOut: analysis.leftOut, steps,
-  });
-  const id = created.id;
-  const place = created.place;
+  let id;
+  let place;
+  if (resume) {
+    id = resume.id;
+    place = resume.place;
+  } else {
+    const analyzeStep = { key: 'analyze', step: 'analyze', state: 'done', started: analysis.started || now(), ended: analysis.ended || now(), bytes: analysis.total, files: analysis.files.length, detail: `${analysis.files.length} files in ${analysis.folders.length} folders`, result: { byType: analysis.byType.slice(0, 12), lists: analysis.lists, leftOut: analysis.leftOut } };
+    const steps = [analyzeStep];
+    if (job.sampleStep) steps.push(job.sampleStep);
+    const created = await post('/backups/new', {
+      mode: job.mode, route: job.route || 'vault', parent: job.parent, folder: job.folder, source: analysis.name,
+      filesTotal: analysis.files.length, bytesTotal: analysis.total, folders: analysis.folders,
+      compression: job.compression, sample: job.sample || null, lists: analysis.lists, leftOut: analysis.leftOut, steps,
+    });
+    id = created.id;
+    place = created.place;
+  }
   say({ event: 'started', job: id, place });
+  try {
+    return await sendJob({ call, post, analysis, job, resume, id, place, say, stopped, pause, now });
+  } catch (err) {
+    if (isAway(err)) throw Object.assign(err, { away: true, job: id });
+    throw err;
+  }
+}
+
+async function sendJob({ call, post, analysis, job, resume, id, place, say, stopped, pause, now }) {
+  const landed = new Set(resume?.landed || []);
+  const checkedBefore = (resume?.steps || []).some((s) => s.step === 'source-check' && (s.state === 'done' || s.state === 'skipped'));
   const step = async (s) => {
     say({ event: 'step', job: id, step: s });
     await post(`/backups/${id}/step`, s);
   };
   const hashes = new Map();
   const hashOf = async (f, onBytes) => {
-    if (!hashes.has(f.path)) hashes.set(f.path, await hashBlob(f.file, { onBytes, stopped }));
+    if (!hashes.has(f.path)) hashes.set(f.path, await hashOffThread(f.file, { onBytes, stopped }));
     return hashes.get(f.path);
   };
 
   // The folder's own checksum lists, before anything is sent.
   const check = { key: 'source-check', step: 'source-check', state: 'running', started: now() };
-  if (!analysis.lists.length) {
+  if (checkedBefore) {
+    // Checked when the job began, before anything was sent.
+  } else if (!analysis.lists.length) {
     await step({ ...check, state: 'skipped', ended: now(), detail: 'the folder has no checksum lists' });
   } else {
     await step({ ...check, detail: `checking against ${analysis.lists.join(', ')}` });
@@ -328,10 +384,23 @@ export async function sendFromBrowser({ call, analysis, job, say = () => {}, sto
   await step(send);
   let done = 0;
   const startedAt = now();
+  const tell = (f, h) => post(`/backups/${id}/file`, { path: f.path, size: h.size, sha256: h.sha256, md5: h.md5 });
   try {
     for (const f of analysis.files) {
       if (stopped()) throw Object.assign(new Error('stopped'), { stopped: true });
+      if (landed.has(f.path)) {
+        done += f.size;
+        continue;
+      }
       const h = await hashOf(f, () => {});
+      if (resume) {
+        // It may have landed after all, the page gone before the box was told.
+        const told = await tell(f, h).then(() => true, (err) => (err?.status === 404 ? false : Promise.reject(err)));
+        if (told) {
+          done += h.size;
+          continue;
+        }
+      }
       const dir = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
       const parent = dir ? `${place}/${dir}` : place;
       const name = f.path.split('/').pop();
@@ -343,24 +412,35 @@ export async function sendFromBrowser({ call, analysis, job, say = () => {}, sto
         node = await sendInPieces({ call, file: f.file, start: { parent, name, size: h.size, sha256: h.sha256, job: id, batch: id, batchName: job.folder, route: job.route || 'vault' } });
       }
       if (node?.name && node.name !== name) throw new Error(`${f.path} landed as ${node.name}: something else had its name`);
-      await post(`/backups/${id}/file`, { path: f.path, size: h.size, sha256: h.sha256, md5: h.md5 });
+      await tell(f, h);
       done += h.size;
       const secs = Math.max(0.001, (now() - startedAt) / 1000);
       say({ event: 'progress', job: id, step: 'send', file: f.path, bytes: done, total: analysis.total, rate: Math.round(done / secs) });
     }
   } catch (err) {
-    if (!err?.stopped) await step({ ...send, state: 'failed', ended: now(), bytes: done, detail: `${err?.message || 'the send failed'}` }).catch(() => {});
+    // Stopped, or the box is away: the job is not over, so nothing says it failed.
+    if (!err?.stopped && !isAway(err)) await step({ ...send, state: 'failed', ended: now(), bytes: done, detail: `${err?.message || 'the send failed'}` }).catch(() => {});
     throw err;
   }
   await step({ ...send, state: 'done', ended: now(), bytes: analysis.total, files: analysis.files.length, detail: `${analysis.files.length} files hashed (SHA-256 + MD5) and sent` });
 
   // The box reads everything back from its disk.
-  await post(`/backups/${id}/verify`, {});
+  const before = await (await call(`/backups/${id}`)).json();
+  if (before.state === 'sending') await post(`/backups/${id}/verify`, {});
+  // Asked again once (the box restarted mid read-back); a second time it is the place not being
+  // there (an unplugged drive): the job waits, to be carried on later.
+  let askedAgain = false;
   for (;;) {
     const seen = await (await call(`/backups/${id}`)).json();
     say({ event: 'progress', job: id, step: 'verify', bytes: seen.verify?.bytes || 0, total: seen.verify?.total || 0, waiting: seen.verify?.waiting || '' });
     if (seen.state === 'verified') return seen;
     if (seen.state === 'failed' || seen.state === 'stopped') throw new Error(seen.error || 'the box could not verify it');
+    if (seen.state === 'sending' && !seen.verify) {
+      if (askedAgain && seen.error) throw Object.assign(new Error(seen.error), { away: true });
+      askedAgain = true;
+      // The box restarted in the middle of reading it back: ask again.
+      await post(`/backups/${id}/verify`, {});
+    }
     await pause(1000);
   }
 }

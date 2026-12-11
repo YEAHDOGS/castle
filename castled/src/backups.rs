@@ -57,6 +57,8 @@ const MAX_RESULT: usize = 64 * 1024;
 const MAX_FOLDERS: usize = 100_000;
 /// Said to whoever waits behind someone else's read-back: nothing about it.
 pub const ANOTHER: &str = "another person's transfer";
+/// Said while the Owner moves the storage root (storage.rs): nothing about whose files.
+const MOVING_WAIT: &str = "waiting for everyone's files to finish moving";
 /// How often a waiting read-back looks whether the disk is free.
 const WAIT_STEP: Duration = Duration::from_millis(250);
 /// Room kept on top of the files themselves: the sums, the manifest, the drive's own needs.
@@ -129,6 +131,9 @@ pub struct Info {
     /// Items the box would not take, left out (with the person's say-so).
     #[serde(default)]
     pub left_out: Vec<String>,
+    /// A folder already on the box, checked against its own lists (`POST /backups/adopt`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopted: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -388,9 +393,17 @@ impl Backups {
         }
         let me = Arc::new(Self { file, chain: Mutex::new(Chain { seq: count, head }), jobs: Mutex::new(jobs), disk: Mutex::new(None) });
         // A read-back the box was in the middle of when it stopped is asked for again.
-        let cut: Vec<(String, String, bool)> = me.jobs.lock().unwrap().values().filter(|j| j.state == VERIFYING).map(|j| (j.id.clone(), j.person.clone(), !j.written.sha256.is_empty())).collect();
-        for (id, person, finished_before) in cut {
-            let (state, error) = if finished_before { (VERIFIED, "") } else { (SENDING, "the box restarted while reading the files back: verify again") };
+        let cut: Vec<(String, String, bool, bool)> = me.jobs.lock().unwrap().values().filter(|j| j.state == VERIFYING).map(|j| (j.id.clone(), j.person.clone(), !j.written.sha256.is_empty(), j.info.adopted)).collect();
+        for (id, person, finished_before, adopted) in cut {
+            // An adopted folder has no device to send it or ask again, and a first read-back
+            // would write sums into it: it is over, to be checked again as a new one.
+            let (state, error) = if finished_before {
+                (VERIFIED, "")
+            } else if adopted {
+                (FAILED, "the box restarted while checking this folder: check it again")
+            } else {
+                (SENDING, "the box restarted while reading the files back: verify again")
+            };
             let _ = me.append(&id, &person, "state", json!(StateData { state: state.into(), error: error.into(), ..StateData::default() }));
         }
         Ok(me)
@@ -419,6 +432,11 @@ impl Backups {
         let mut out: Vec<JobView> = jobs.values().filter(|j| j.person.eq_ignore_ascii_case(person)).map(|j| j.view(false)).collect();
         out.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
         out
+    }
+
+    /// Whether `id` is one of `person`'s jobs.
+    pub fn is_theirs(&self, person: &str, id: &str) -> bool {
+        self.jobs.lock().map(|jobs| jobs.get(id).is_some_and(|j| j.person.eq_ignore_ascii_case(person))).unwrap_or(false)
     }
 
     /// One of `person`'s jobs; someone else's is the same as none.
@@ -490,6 +508,28 @@ impl Backups {
     }
 }
 
+/// Waits while the Owner moves the storage root, then counts the read-back as a change to
+/// everyone's files (main.rs `Changing`) until it is dropped. A read-back writes the sums and
+/// the manifest and marks files read-only, after the request that started it has answered: a
+/// move that copied the old root meanwhile would switch to a copy without them, so the move
+/// waits for it (or is refused), and a read-back never starts in the middle of one.
+fn wait_for_no_move(st: &AppState, live: &Live) -> crate::Changing {
+    loop {
+        let changing = crate::Changing::start();
+        if !st.files.is_moving() {
+            if let Ok(mut w) = live.waiting.lock() {
+                w.clear();
+            }
+            return changing;
+        }
+        drop(changing);
+        if let Ok(mut w) = live.waiting.lock() {
+            *w = MOVING_WAIT.into();
+        }
+        std::thread::sleep(WAIT_STEP);
+    }
+}
+
 /// The disk, while a read-back has it; given back when dropped.
 struct DiskTurn<'a> {
     hub: &'a Backups,
@@ -513,9 +553,10 @@ fn valid_inside(path: &str) -> bool {
 }
 
 /// The disk path of `inside` (a path in the job's folder, or empty for the folder itself).
+/// A vault place is an id, resolved wherever it lives now: `user/...` and `shared/...` under
+/// the storage root (storage.rs), so a job's files are found after the Owner moves the root.
 fn disk_path(st: &AppState, info: &Info, inside: &str) -> ApiResult<PathBuf> {
     match info.route {
-        // `user/...` and `shared/...` are the storage root's, wherever it is now (storage.rs).
         Route::Vault => crate::resolve_id(st, crate::join_id(&info.place, inside).trim_end_matches('/')),
         Route::Host => {
             let mut path = crate::host::parse(&info.place)?;
@@ -744,8 +785,9 @@ pub async fn new(State(st): State<Shared>, Extension(caller): Extension<Caller>,
     let (parent, folder, folders) = (b.parent.clone(), b.folder.clone(), b.folders.clone());
     let place = match b.route {
         Route::Vault => {
-            // As for a new folder: not at My Drive's top or in `user/` once there is a storage
-            // root, and the vault's top and People only with Master on.
+            // As a new folder would be: not at My Drive's top or beside everyone's folders
+            // (`user/`, a person's own folder with a storage root; the vault's top and People
+            // without Master).
             crate::closed_parent(&st, &who, &parent)?;
             if parent == crate::SPACES_DIR {
                 return Err(ApiError::bad("a backup goes inside a shared space, not beside them"));
@@ -797,6 +839,7 @@ pub async fn new(State(st): State<Shared>, Extension(caller): Extension<Caller>,
         sample: if serde_json::to_string(&b.sample).map_or(0, |t| t.len()) > MAX_RESULT { Value::Null } else { b.sample },
         lists: b.lists.iter().take(1000).map(|l| clean(l)).collect(),
         left_out: b.left_out.iter().take(1000).map(|l| clean(l)).collect(),
+        adopted: false,
     };
     let id = crate::random_hex(12);
     let hub = st.backups.clone();
@@ -914,22 +957,26 @@ pub async fn verify(State(st): State<Shared>, Extension(who): Extension<Who>, Ur
         Route::Vault => crate::space_key_for(&who, &info.place)?,
         Route::Host => None,
     };
+    start_read_back(&st, &who.person, &id, &live, key, if again { Turn::Again } else { Turn::First })?;
+    st.backups.get(&who.person, &id, false).map(Json).ok_or_else(not_yours_or_gone)
+}
+
+/// Starts a read-back on its own thread (one per job at a time).
+fn start_read_back(st: &Shared, person: &str, id: &str, live: &Live, key: Option<crate::space::Key>, turn: Turn) -> ApiResult<()> {
     if live.running.swap(true, Ordering::SeqCst) {
         return Err(ApiError::conflict("the box is already reading this job back"));
     }
     live.bytes.store(0, Ordering::SeqCst);
     live.total.store(0, Ordering::SeqCst);
-    let person = who.person.clone();
-    let worker = st.clone();
-    let id2 = id.clone();
-    if !again {
-        st.backups.set_state(&id, &person, StateData { state: VERIFYING.into(), ..StateData::default() }).map_err(|e| {
+    if turn != Turn::Again {
+        st.backups.set_state(id, person, StateData { state: VERIFYING.into(), ..StateData::default() }).map_err(|e| {
             live.running.store(false, Ordering::SeqCst);
             io_err(e)
         })?;
     }
+    let (worker, id2, person) = (st.clone(), id.to_string(), person.to_string());
     std::thread::spawn(move || {
-        let outcome = read_back(&worker, &id2, &person, key, again);
+        let outcome = read_back(&worker, &id2, &person, key, turn);
         if let Err(e) = outcome {
             eprintln!("[castled] a backup read-back could not be recorded: {e}");
         }
@@ -940,7 +987,16 @@ pub async fn verify(State(st): State<Shared>, Extension(who): Extension<Who>, Ur
             }
         }
     });
-    st.backups.get(&who.person, &id, false).map(Json).ok_or_else(not_yours_or_gone)
+    Ok(())
+}
+
+/// Which read-back: the first of a job sent here (it writes the sums), Verify again, or the
+/// first of a folder already on the box with its own SHA256SUMS (adopted: nothing is written).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Turn {
+    First,
+    Again,
+    Adopt,
 }
 
 /// What a read-back found.
@@ -954,30 +1010,52 @@ struct Found {
     mismatched: Vec<String>,
     /// Paths that are not there any more.
     missing: Vec<String>,
+    /// Where SHA256SUMS beside the data no longer says what the job sent (Verify again).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    list: Vec<String>,
     millis: u64,
 }
 
 /// Reads every file of a job back from its disk and compares; on the first read-back also
 /// writes the sums and the manifest. Runs on its own thread.
-fn read_back(st: &AppState, id: &str, person: &str, key: Option<crate::space::Key>, again: bool) -> std::io::Result<()> {
+fn read_back(st: &AppState, id: &str, person: &str, key: Option<crate::space::Key>, turn: Turn) -> std::io::Result<()> {
+    let again = turn == Turn::Again;
+    let adopt = turn == Turn::Adopt;
     let hub = &st.backups;
     let snapshot = hub.jobs.lock().unwrap().get(id).map(|j| (j.info.clone(), j.files.clone(), j.written.clone(), j.live.clone(), j.steps.clone(), j.created));
     let Some((info, files, written, live, steps, created)) = snapshot else { return Ok(()) };
+    if turn == Turn::First {
+        // Packing on the box is the next phase: the timeline says the files went as they are.
+        let words = if info.compression.is_empty() || info.compression == "store" { "sent as files, as they are".to_string() } else { format!("{} was chosen; for now every file is sent as it is, and packing on the box comes later", info.compression) };
+        hub.step(id, person, &Step { key: "package".into(), step: "package".into(), state: "skipped".into(), started: now_ms(), ended: now_ms(), detail: words, ..Step::default() })?;
+    }
     let turn_key = if again { format!("reverify-{}", now_ms()) } else { "verify".to_string() };
     let step_name = if again { "verify-again" } else { "verify" };
     let mut step = Step { key: turn_key.clone(), step: step_name.into(), state: "running".into(), started: now_ms(), detail: "waiting for the disk".into(), ..Step::default() };
     hub.step(id, person, &step)?;
     let _turn = hub.take_disk(person, &live);
+    let _changing = wait_for_no_move(st, &live);
     step.detail = "reading every file back from the disk".into();
     hub.step(id, person, &step)?;
 
     let started = std::time::Instant::now();
-    let dir = match disk_path(st, &info, "") {
+    // The place not there now (the storage root's drive unplugged, a drive of the computer
+    // not mounted) is not the files being wrong: the job waits to be read back again.
+    let dir = match disk_path(st, &info, "").and_then(|dir| if dir.is_dir() { Ok(dir) } else { Err(ApiError::not_found()) }) {
         Ok(dir) => dir,
-        Err(e) => return fail(hub, id, person, step, &e.1, again),
+        Err(e) => {
+            let why = if e.0 == StatusCode::NOT_FOUND { format!("{} is not there now: verify again when its drive is back", info.place) } else { e.1 };
+            // An adopted folder has no device to ask again: it is simply not checked.
+            return if adopt { fail(hub, id, person, step, &why, false) } else { not_now(hub, id, person, step, &why, again) };
+        }
     };
-    // What each file should be: what the device sent, or what SHA256SUMS says now.
-    let expected: Vec<(String, String, Option<String>)> = if again {
+    // What each file should be: what the device sent, as the history keeps it (hash-chained,
+    // in the box's private folder). Verify again also reads SHA256SUMS beside the data and
+    // checks it still says the same: a list that lost a line would otherwise check less than
+    // the job sent and still say all is well.
+    let expected: Vec<(String, String, String)> = files.values().map(|f| (f.path.clone(), f.sha256.clone(), f.md5.clone())).collect();
+    let mut list_problems: Vec<String> = Vec::new();
+    if again {
         let text = match open_landed(&dir.join(&written.sha256), key.as_ref()).and_then(|mut r| {
             let mut s = String::new();
             r.read_to_string(&mut s).map(|_| s)
@@ -985,13 +1063,11 @@ fn read_back(st: &AppState, id: &str, person: &str, key: Option<crate::space::Ke
             Ok(text) => text,
             Err(_) => return fail(hub, id, person, step, &format!("{} is not there any more", written.sha256), again),
         };
-        sums::parse_list(sums::Algo::Sha256, &text).into_iter().filter_map(|l| sums::resolve(&written.sha256, &l.name).map(|p| (p, l.want, None))).collect()
-    } else {
-        files.values().map(|f| (f.path.clone(), f.sha256.clone(), Some(f.md5.clone()))).collect()
-    };
+        list_problems = sums_disagree(&written.sha256, &text, &files);
+    }
     live.total.store(files.values().map(|f| f.size).sum(), Ordering::SeqCst);
     let mut found = Found::default();
-    let mut read_md5: BTreeMap<String, String> = BTreeMap::new();
+    let mut md5_read: Vec<(String, String)> = Vec::new();
     for (path, sha, md5) in &expected {
         found.files += 1;
         let full = dir.join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -1007,10 +1083,12 @@ fn read_back(st: &AppState, id: &str, person: &str, key: Option<crate::space::Ke
         match hashed {
             Ok(h) => {
                 found.bytes += h.size;
-                let md5_ok = md5.as_ref().is_none_or(|m| m.eq_ignore_ascii_case(&h.md5));
-                if h.sha256.eq_ignore_ascii_case(sha) && md5_ok {
+                // An adopted folder without MD5SUMS has no MD5 to check yet: it is kept from this read.
+                if h.sha256.eq_ignore_ascii_case(sha) && (md5.is_empty() || h.md5.eq_ignore_ascii_case(md5)) {
                     found.matched += 1;
-                    read_md5.insert(path.clone(), h.md5);
+                    if md5.is_empty() {
+                        md5_read.push((path.clone(), h.md5.clone()));
+                    }
                 } else {
                     found.mismatched.push(path.clone());
                 }
@@ -1021,7 +1099,8 @@ fn read_back(st: &AppState, id: &str, person: &str, key: Option<crate::space::Ke
     found.millis = started.elapsed().as_millis() as u64;
     // A job of only empty folders has nothing to read; any other job must have something.
     let nothing_to_read = expected.is_empty() && info.files_total == 0;
-    let good = found.mismatched.is_empty() && found.missing.is_empty() && (!expected.is_empty() || nothing_to_read);
+    found.list = list_problems;
+    let good = found.mismatched.is_empty() && found.missing.is_empty() && found.list.is_empty() && (!expected.is_empty() || nothing_to_read);
     step.ended = now_ms();
     step.files = found.files;
     step.bytes = found.bytes;
@@ -1029,18 +1108,29 @@ fn read_back(st: &AppState, id: &str, person: &str, key: Option<crate::space::Ke
     if !good {
         let mut words = Vec::new();
         if let Some(first) = found.mismatched.first() {
-            words.push(format!("{} does not match {} (of {} that do not)", first, if again { "its SHA-256 in SHA256SUMS" } else { "what the device sent" }, found.mismatched.len()));
+            let against = match turn {
+                Turn::First => "what the device sent",
+                Turn::Again => "what was sent and verified",
+                Turn::Adopt => "its SHA-256 in SHA256SUMS",
+            };
+            words.push(format!("{} does not match {} (of {} that do not)", first, against, found.mismatched.len()));
         }
         if let Some(first) = found.missing.first() {
             words.push(format!("{first} is missing (of {})", found.missing.len()));
         }
+        if let Some(first) = found.list.first() {
+            words.push(if found.list.len() > 1 { format!("{first} (and {} more)", found.list.len() - 1) } else { first.clone() });
+        }
         return fail(hub, id, person, step, &words.join("; "), again);
     }
     step.state = "done".into();
-    step.detail = format!("all {} files match ({}, {})", found.files, if again { "SHA-256" } else { "SHA-256 + MD5" }, sample::bytes_words(found.bytes));
+    step.detail = format!("all {} files match (SHA-256 + MD5{}), {}", found.files, if again { ", and SHA256SUMS agrees" } else { "" }, sample::bytes_words(found.bytes));
     hub.step(id, person, &step)?;
+    if adopt {
+        return adopted(hub, id, person, &info, &files, md5_read, &found);
+    }
     if again {
-        let report = format!("Verified again: all {} files still match their SHA-256, {}.", found.files, sample::bytes_words(found.bytes));
+        let report = format!("Verified again: all {} files still match their SHA-256 and MD5, {}.", found.files, sample::bytes_words(found.bytes));
         let (state, error) = (VERIFIED.to_string(), String::new());
         return hub.set_state(id, person, StateData { state, report, error, written: None });
     }
@@ -1119,6 +1209,63 @@ fn read_back(st: &AppState, id: &str, person: &str, key: Option<crate::space::Ke
     hub.set_state(id, person, StateData { state: VERIFIED.into(), report, error: String::new(), written: Some(written) })
 }
 
+/// Where the SHA256SUMS at `list` (its name in the job's folder) and the files a job sent
+/// disagree: a file left out of it, a line changed, or a line for a file the job never sent.
+fn sums_disagree(list: &str, text: &str, files: &BTreeMap<String, Landed>) -> Vec<String> {
+    let mut said: BTreeMap<String, String> = BTreeMap::new();
+    let mut out = Vec::new();
+    for line in sums::parse_list(sums::Algo::Sha256, text) {
+        match sums::resolve(list, &line.name) {
+            Some(path) => {
+                said.insert(path, line.want);
+            }
+            None => out.push(format!("{list} line {} points outside the folder", line.line)),
+        }
+    }
+    for (path, f) in files {
+        match said.remove(path) {
+            None => out.push(format!("{path} is not in {list} any more")),
+            Some(want) if !want.eq_ignore_ascii_case(&f.sha256) => out.push(format!("{list} was changed: its line for {path} is not what was sent")),
+            Some(_) => {}
+        }
+    }
+    out.extend(said.into_keys().map(|path| format!("{list} names {path}, which this job did not send")));
+    out
+}
+
+/// An adopted folder read back whole: the MD5s read for files MD5SUMS did not list are kept, so
+/// Verify again checks both from now on, and the job is verified with the lists it already had.
+fn adopted(hub: &Backups, id: &str, person: &str, info: &Info, files: &BTreeMap<String, Landed>, md5_read: Vec<(String, String)>, found: &Found) -> std::io::Result<()> {
+    for (path, md5) in md5_read {
+        if let Some(f) = files.get(&path) {
+            hub.append(id, person, "file", serde_json::to_value(Landed { md5, ..f.clone() }).map_err(std::io::Error::other)?)?;
+        }
+    }
+    let lists = |algo: sums::Algo| info.lists.iter().find(|l| sums::list_kind(l) == Some(algo)).cloned().unwrap_or_default();
+    let written = Written { sha256: lists(sums::Algo::Sha256), md5: lists(sums::Algo::Md5), manifest: String::new() };
+    let report = format!(
+        "Checked where it is: all {} files match {}, {}.",
+        found.files,
+        if written.md5.is_empty() { written.sha256.clone() } else { format!("{} and {}", written.sha256, written.md5) },
+        sample::bytes_words(found.bytes)
+    );
+    hub.step(id, person, &Step { key: "done".into(), step: "done".into(), state: "done".into(), started: now_ms(), ended: now_ms(), files: found.files, bytes: found.bytes, detail: report.clone(), ..Step::default() })?;
+    hub.set_state(id, person, StateData { state: VERIFIED.into(), report, error: String::new(), written: Some(written) })
+}
+
+/// A read-back that could not reach the files at all: said on its step, and the job is left as
+/// it was (sending, or verified for Verify again) to be read back once they can be reached.
+fn not_now(hub: &Backups, id: &str, person: &str, mut step: Step, why: &str, again: bool) -> std::io::Result<()> {
+    step.state = "failed".into();
+    step.ended = now_ms();
+    step.detail = why.to_string();
+    hub.step(id, person, &step)?;
+    if again {
+        return Ok(());
+    }
+    hub.set_state(id, person, StateData { state: SENDING.into(), error: why.to_string(), ..StateData::default() })
+}
+
 fn fail(hub: &Backups, id: &str, person: &str, mut step: Step, why: &str, again: bool) -> std::io::Result<()> {
     step.state = "failed".into();
     step.ended = now_ms();
@@ -1128,6 +1275,98 @@ fn fail(hub: &Backups, id: &str, person: &str, mut step: Step, why: &str, again:
         hub.step(id, person, &Step { key: "done".into(), step: "done".into(), state: "failed".into(), started: now_ms(), ended: now_ms(), detail: why.to_string(), ..Step::default() })?;
     }
     hub.set_state(id, person, StateData { state: FAILED.into(), error: why.to_string(), report: String::new(), written: None })
+}
+
+#[derive(Deserialize)]
+pub struct AdoptBody {
+    #[serde(default)]
+    route: Route,
+    /// The folder: a vault id, or a path on the box's computer.
+    place: String,
+}
+
+/// `POST /backups/adopt`: a folder already on the box that carries its own SHA256SUMS (and
+/// perhaps MD5SUMS), such as a backup made by hand, becomes one of the person's jobs. The box
+/// reads every file it lists back from the disk and checks it, and from then on it has a
+/// history and "Verify again" like any other. Nothing in the folder is written or changed.
+pub async fn adopt(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Json(b): Json<AdoptBody>) -> ApiResult<Json<JobView>> {
+    let place = b.place.trim_end_matches(['/', '\\']).to_string();
+    let probe = Info { route: b.route, place: place.clone(), ..Info::default() };
+    still_reaches(&st, &who, &probe)?;
+    let key = match b.route {
+        Route::Vault => crate::space_key_for(&who, &place)?,
+        Route::Host => None,
+    };
+    let sealed_space = b.route == Route::Vault && crate::in_sealed_space(&who, &place);
+    let dir = disk_path(&st, &probe, "")?;
+    if !dir.is_dir() {
+        return Err(ApiError::not_found());
+    }
+    let (sha_name, md5_name, files) = tokio::task::spawn_blocking(move || -> ApiResult<(String, String, BTreeMap<String, Landed>)> {
+        let names: Vec<String> = std::fs::read_dir(&dir)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let find = |want: &str| names.iter().find(|n| n.eq_ignore_ascii_case(want)).cloned();
+        let sha_name = find(SHA256SUMS).ok_or_else(|| ApiError::bad("this folder has no SHA256SUMS to check it against"))?;
+        let read = |name: &str| -> ApiResult<String> {
+            let mut text = String::new();
+            open_landed(&dir.join(name), key.as_ref())?.take(64 * 1024 * 1024).read_to_string(&mut text).map_err(|_| ApiError::bad("a checksum list here could not be read as text"))?;
+            Ok(text)
+        };
+        let mut md5s: BTreeMap<String, String> = BTreeMap::new();
+        let md5_name = find(MD5SUMS).unwrap_or_default();
+        if !md5_name.is_empty() {
+            for line in sums::parse_list(sums::Algo::Md5, &read(&md5_name)?) {
+                if let Some(path) = sums::resolve(&md5_name, &line.name) {
+                    md5s.insert(path, line.want);
+                }
+            }
+        }
+        let mut files = BTreeMap::new();
+        for line in sums::parse_list(sums::Algo::Sha256, &read(&sha_name)?) {
+            let path = sums::resolve(&sha_name, &line.name).filter(|p| valid_inside(p)).ok_or_else(|| ApiError::bad(&format!("{sha_name} line {} names a file outside this folder", line.line)))?;
+            let size = landed_size(&dir.join(path.replace('/', std::path::MAIN_SEPARATOR_STR)), sealed_space).unwrap_or(0);
+            let md5 = md5s.remove(&path).unwrap_or_default();
+            files.insert(path.clone(), Landed { path, size, sha256: line.want, md5 });
+        }
+        if files.is_empty() {
+            return Err(ApiError::bad(&format!("{sha_name} lists no files")));
+        }
+        Ok((sha_name, md5_name, files))
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))??;
+    let name = place.rsplit(['/', '\\']).find(|p| !p.is_empty()).unwrap_or("folder").to_string();
+    let info = Info {
+        name: clean(&name),
+        mode: Mode::Backup,
+        source: "already on the box".into(),
+        device: crate::device_of(&st, &caller),
+        route: b.route,
+        place,
+        files_total: files.len() as u64,
+        bytes_total: files.values().map(|f| f.size).sum(),
+        compression: "store".into(),
+        sample: Value::Null,
+        lists: [sha_name, md5_name].into_iter().filter(|n| !n.is_empty()).collect(),
+        left_out: Vec::new(),
+        adopted: true,
+    };
+    let id = crate::random_hex(12);
+    let hub = st.backups.clone();
+    let person = who.person.clone();
+    let id2 = id.clone();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        hub.append(&id2, &person, "created", serde_json::to_value(&info).map_err(std::io::Error::other)?)?;
+        for f in files.values() {
+            hub.append(&id2, &person, "file", serde_json::to_value(f).map_err(std::io::Error::other)?)?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
+    .map_err(io_err)?;
+    let live = st.backups.with_job(&who.person, &id, |j| j.live.clone())?;
+    start_read_back(&st, &who.person, &id, &live, key, Turn::Adopt)?;
+    st.backups.get(&who.person, &id, false).map(Json).ok_or_else(not_yours_or_gone)
 }
 
 #[derive(Deserialize)]
@@ -1156,9 +1395,14 @@ pub async fn measure_sample(Query(q): Query<SampleQuery>, body: Bytes) -> ApiRes
 }
 
 /// Whether a call's record should leave out what it carried: everything about a backup job
-/// is its starter's alone, including the names of the files an upload in pieces lands.
-pub fn is_private_call(path: &str, body: &[u8]) -> bool {
-    path == "/backups" || path.starts_with("/backups/") || (path == crate::parts::START && serde_json::from_slice::<Value>(body).is_ok_and(|v| v.get("job").and_then(Value::as_str).is_some_and(|j| !j.is_empty())))
+/// is its starter's alone, including the names of the files it lands, in pieces (the job in
+/// the body) or, for an empty file, in one request (the job in the query).
+pub fn is_private_call(path: &str, query: Option<&str>, body: &[u8]) -> bool {
+    let job_in_query = || query.unwrap_or("").split('&').any(|pair| pair.strip_prefix("job=").is_some_and(|j| !j.is_empty()));
+    path == "/backups"
+        || path.starts_with("/backups/")
+        || (path == crate::parts::START && serde_json::from_slice::<Value>(body).is_ok_and(|v| v.get("job").and_then(Value::as_str).is_some_and(|j| !j.is_empty())))
+        || ((path == "/upload" || path == "/host/upload") && job_in_query())
 }
 
 #[cfg(test)]

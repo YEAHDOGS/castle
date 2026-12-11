@@ -157,7 +157,7 @@ async fn a_folder_is_backed_up_resumes_mid_file_and_is_verified_from_the_disk() 
     let report = job.body["report"].as_str().unwrap();
     assert!(report.starts_with("All 5 files verified (SHA-256 + MD5)"), "{report}");
     let steps: Vec<(&str, &str)> = job.body["steps"].as_array().unwrap().iter().map(|s| (s["step"].as_str().unwrap(), s["state"].as_str().unwrap())).collect();
-    assert_eq!(steps, [("analyze", "done"), ("sample", "done"), ("source-check", "done"), ("send", "done"), ("verify", "done"), ("sums", "done"), ("done", "done")]);
+    assert_eq!(steps, [("analyze", "done"), ("sample", "done"), ("source-check", "done"), ("send", "done"), ("package", "skipped"), ("verify", "done"), ("sums", "done"), ("done", "done")]);
     let check = job.body["steps"][2]["detail"].as_str().unwrap();
     assert!(check.contains("2 files match MD5/fitgirl-bins.md5"), "{check}");
     assert!(job.body["sample"]["options"].as_array().is_some_and(|o| o.len() == 5));
@@ -261,7 +261,8 @@ async fn a_hash_mismatch_refuses_the_commit() {
     clean_up(&[&root]);
 }
 
-// Verify again re-reads the files against SHA256SUMS and says which one changed.
+// Verify again re-reads the files against what was sent (SHA-256 and MD5), checks SHA256SUMS
+// beside them still says the same, and says which one changed.
 #[tokio::test(flavor = "multi_thread")]
 async fn verify_again_finds_a_file_that_changed_on_the_disk() {
     let root = scratch();
@@ -290,13 +291,29 @@ async fn verify_again_finds_a_file_that_changed_on_the_disk() {
     assert_eq!(call(&st, "POST", &format!("/backups/{id}/verify"), OWNER, Some(json!({ "again": true }))).await.status, StatusCode::OK);
     let found = settled(&st, OWNER, &id).await;
     assert_eq!(found.body["state"], FAILED, "{}", found.text);
-    assert_eq!(found.body["error"], "notes.bin does not match its SHA-256 in SHA256SUMS (of 1 that do not)");
+    assert_eq!(found.body["error"], "notes.bin does not match what was sent and verified (of 1 that do not)");
     let last = found.body["steps"].as_array().unwrap().last().unwrap().clone();
     assert_eq!((last["step"].as_str(), last["state"].as_str()), (Some("verify-again"), Some("failed")));
     assert_eq!(last["result"]["mismatched"], json!(["notes.bin"]));
 
     // Put right, it verifies again.
     std::fs::write(&path, &data).unwrap();
+    call(&st, "POST", &format!("/backups/{id}/verify"), OWNER, Some(json!({ "again": true }))).await;
+    assert_eq!(settled(&st, OWNER, &id).await.body["state"], VERIFIED);
+
+    // SHA256SUMS loses its line (or gains one): the file still matches what was sent, but the
+    // list beside it no longer says so, and Verify again says that rather than "all is well".
+    let list = root.join("Shared/Docs/SHA256SUMS");
+    std::fs::write(&list, format!("{}  other.bin
+", sha_of(b"x"))).unwrap();
+    call(&st, "POST", &format!("/backups/{id}/verify"), OWNER, Some(json!({ "again": true }))).await;
+    let found = settled(&st, OWNER, &id).await;
+    assert_eq!(found.body["state"], FAILED, "{}", found.text);
+    assert_eq!(found.body["error"], "notes.bin is not in SHA256SUMS any more (and 1 more)");
+    let last = found.body["steps"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["result"]["list"], json!(["notes.bin is not in SHA256SUMS any more", "SHA256SUMS names other.bin, which this job did not send"]));
+    std::fs::write(&list, format!("{}  notes.bin
+", sha_of(&data))).unwrap();
     call(&st, "POST", &format!("/backups/{id}/verify"), OWNER, Some(json!({ "again": true }))).await;
     assert_eq!(settled(&st, OWNER, &id).await.body["state"], VERIFIED);
     clean_up(&[&root]);
@@ -333,9 +350,21 @@ async fn a_job_is_its_starters_alone_the_owner_included() {
     let names = |a: &Answer| a.body["history"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!(names(&call(&st, "GET", "/transfers", OWNER, None).await), ["ordinary.bin"]);
     assert_eq!(names(&call(&st, "GET", "/transfers", &mom, None).await), ["ordinary.bin", "diary.bin"]);
+    // Naming a job that is not hers does not hide an ordinary upload from the owner.
+    let start = call(&st, "POST", "/upload/parts/start", &mom, Some(json!({ "parent": "Shared", "name": "not-a-job.bin", "size": 10, "job": owners }))).await;
+    assert_eq!(put_piece(&st, &mom, start.body["id"].as_str().unwrap(), 0, data.clone()).await.body["done"], true);
+    assert_eq!(names(&call(&st, "GET", "/transfers", OWNER, None).await), ["not-a-job.bin", "ordinary.bin"]);
 
     // The owner's own job calls (an admin's are recorded with detail) leave no names behind.
     assert_eq!(upload(&st, OWNER, &owners, "Shared/OwnerSecret", "plans.bin", &data, &sha_of(&data)).await.body["done"], true);
+    let empty = Request::builder()
+        .method("PUT")
+        .uri(format!("/api/v1/upload?parent=Shared%2FOwnerSecret&name=blank-plans.txt&size=0&job={owners}"))
+        .header(header::HOST, "127.0.0.1")
+        .header(header::AUTHORIZATION, format!("Bearer {OWNER}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(crate::router(st.clone(), None).oneshot(empty).await.unwrap().status(), StatusCode::OK);
     let mut seen = String::new();
     fn read_all(dir: &Path, skip: &[&str], out: &mut String) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -348,7 +377,7 @@ async fn a_job_is_its_starters_alone_the_owner_included() {
         }
     }
     read_all(&root.join(crate::META_DIR).join("security"), &[LOG_FILE, "transfers.log"], &mut seen);
-    for secret in ["OwnerSecret", "SecretTrip", "plans.bin", "diary.bin"] {
+    for secret in ["OwnerSecret", "SecretTrip", "plans.bin", "blank-plans", "diary.bin"] {
         assert!(!seen.contains(secret), "{secret} is in the security record");
     }
     clean_up(&[&root]);
@@ -416,11 +445,16 @@ fn the_history_is_chained_and_read_back_at_start() {
 
 #[test]
 fn a_private_call_is_known() {
-    assert!(is_private_call("/backups/new", b"{}"));
-    assert!(is_private_call("/backups/abc/file", b""));
-    assert!(is_private_call("/upload/parts/start", br#"{"parent":"Shared","name":"x","job":"abc"}"#));
-    assert!(!is_private_call("/upload/parts/start", br#"{"parent":"Shared","name":"x"}"#));
-    assert!(!is_private_call("/transfers", b""));
+    assert!(is_private_call("/backups/new", None, b"{}"));
+    assert!(is_private_call("/backups/abc/file", None, b""));
+    assert!(is_private_call("/upload/parts/start", None, br#"{"parent":"Shared","name":"x","job":"abc"}"#));
+    assert!(!is_private_call("/upload/parts/start", None, br#"{"parent":"Shared","name":"x"}"#));
+    // An empty file of a job goes up in one request, the job in its query.
+    assert!(is_private_call("/upload", Some("parent=Shared%2FPics&name=empty.txt&size=0&job=abc"), b""));
+    assert!(is_private_call("/host/upload", Some("job=abc&parent=%2Fsrv&name=x"), b""));
+    assert!(!is_private_call("/upload", Some("parent=Shared&name=x&job="), b""));
+    assert!(!is_private_call("/upload", Some("parent=Shared&name=x"), b""));
+    assert!(!is_private_call("/transfers", None, b""));
 }
 
 #[test]
@@ -428,6 +462,228 @@ fn room_is_measured_on_the_disk_of_a_folder_not_made_yet() {
     let dir = scratch();
     std::fs::create_dir_all(&dir).unwrap();
     assert!(space_at(&dir) > 0);
-    assert_eq!(space_at(&dir.join("backups").join("photos")), space_at(&dir));
+    // The same disk: the same free space, give or take what other tests write meanwhile.
+    let (deeper, here) = (space_at(&dir.join("backups").join("photos")), space_at(&dir));
+    assert!(deeper.abs_diff(here) < 256 * 1024 * 1024, "{deeper} and {here}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A box whose storage root is `<scratch>/files` with Sam as a member (storage.rs): answers
+/// the box, the root and Sam's session.
+async fn box_with_root() -> (PathBuf, Shared, PathBuf, String) {
+    let dir = scratch();
+    let st = test_box(&dir.join("vault"));
+    let root = dir.join("files");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    st.people.add("Sam", "first-password-1", people::MEMBER).unwrap();
+    std::fs::create_dir_all(st.root.join(crate::PEOPLE_DIR).join("sam")).unwrap();
+    st.people.set_password("sam", "first-password-1", "sam-password-1").unwrap();
+    st.files.set_root(root.clone(), None).unwrap();
+    let everyone: Vec<(String, String)> = st.people.list().into_iter().map(|p| (p.id, p.name)).collect();
+    st.files.ensure_all(&everyone).unwrap();
+    let sam = sign_in(&st, "sam", "sam-password-1").await;
+    (dir, st, root, sam)
+}
+
+// With a storage root, a backup goes into the person's own Backups folder under it: the box
+// finds each file there as it lands and reads it back from there, it shows in My Drive, and
+// after the Owner moves the root it is verified again from where it is now. It is never made
+// beside everyone's folders.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_lands_under_the_storage_root_and_is_found_after_the_root_moves() {
+    let (dir, st, root, sam) = box_with_root().await;
+    for closed in ["", "user", "user/sam"] {
+        let refused = call(&st, "POST", "/backups/new", &sam, Some(json!({ "parent": closed, "folder": "Trip", "filesTotal": 1, "bytesTotal": 1 }))).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{closed:?}: {}", refused.text);
+    }
+    assert!(!root.join("user/Trip").exists() && !root.join("user/sam/Trip").exists());
+
+    let src = scratch().join("Trip");
+    let device = scratch();
+    repack(&src, false);
+    let base = serve(&st).await;
+    let file = state_file(&device, &base, &src, "user/sam/Backups");
+    let (out, said) = send(&file, &sam, quick(None)).await;
+    out.unwrap_or_else(|e| panic!("{e}: {said:?}"));
+    let kept = State::load(&file).unwrap();
+    assert_eq!((kept.outcome.as_str(), kept.place.as_str()), ("verified", "user/sam/Backups/Trip"), "{}", kept.error);
+    assert!(root.join("user/sam/Backups/Trip/fg-01.bin").is_file(), "the files are under the root");
+    assert!(root.join("user/sam/Backups/Trip/SHA256SUMS").is_file());
+    assert!(!st.root.join("user").exists(), "nothing was made in the vault");
+    let listed = call(&st, "GET", "/list?path=user%2Fsam%2FBackups%2FTrip", &sam, None).await;
+    assert!(listed.text.contains("user/sam/Backups/Trip/fg-01.bin"), "{}", listed.text);
+
+    // The Owner moves the root: the job's place is an id, so it is found in the new one.
+    let moved = dir.join("moved");
+    crate::storage::copy_tree(&root, &moved).unwrap();
+    st.files.set_root(moved.clone(), Some(root.clone())).unwrap();
+    clean_up(&[&root]);
+    assert_eq!(call(&st, "POST", &format!("/backups/{}/verify", kept.job), &sam, Some(json!({ "again": true }))).await.status, StatusCode::OK);
+    let after = settled(&st, &sam, &kept.job).await;
+    assert_eq!(after.body["state"], VERIFIED, "{}", after.text);
+    clean_up(&[&dir, src.parent().unwrap(), &device]);
+}
+
+// A read-back writes the sums after its request has answered: while the Owner moves the
+// storage root it waits, saying only that everyone's files are moving, and carries on after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_back_waits_for_a_root_move() {
+    let (dir, st, _root, sam) = box_with_root().await;
+    let data = bytes(3000, 4);
+    let id = start_job(&st, &sam, "user/sam/Backups", "Notes", 1, 3000).await;
+    assert_eq!(upload(&st, &sam, &id, "user/sam/Backups/Notes", "n.bin", &data, &sha_of(&data)).await.body["done"], true);
+    let told = call(&st, "POST", &format!("/backups/{id}/file"), &sam, Some(json!({ "path": "n.bin", "size": 3000, "sha256": sha_of(&data), "md5": md5_of(&data) }))).await;
+    assert_eq!(told.status, StatusCode::OK, "{}", told.text);
+
+    // Held behind someone else's read-back, then a move begins.
+    *st.backups.disk.lock().unwrap() = Some(people::OWNER.to_string());
+    assert_eq!(call(&st, "POST", &format!("/backups/{id}/verify"), &sam, None).await.status, StatusCode::OK);
+    assert!(st.files.begin_move());
+    *st.backups.disk.lock().unwrap() = None;
+    let mut said = String::new();
+    for _ in 0..200 {
+        let a = call(&st, "GET", &format!("/backups/{id}"), &sam, None).await;
+        said = a.body["verify"]["waiting"].as_str().unwrap_or_default().to_string();
+        if said == MOVING_WAIT {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(said, MOVING_WAIT);
+    assert_eq!(call(&st, "GET", &format!("/backups/{id}"), &sam, None).await.body["state"], VERIFYING);
+    st.files.end_move();
+    let done = settled(&st, &sam, &id).await;
+    assert_eq!(done.body["state"], VERIFIED, "{}", done.text);
+    clean_up(&[&dir]);
+}
+
+// The box going away mid-job (unreachable, or restarted and forgetting the upload under way)
+// is waited out, not failed: the run ends "waiting", the box's job is still sending with no
+// failed step, and the next run carries on and verifies it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_box_that_goes_away_mid_job_is_waited_for_not_failed() {
+    let root = scratch();
+    let src = scratch().join("Away");
+    let device = scratch();
+    let st = test_box(&root);
+    repack(&src, false);
+    let base = serve(&st).await;
+    let file = state_file(&device, &base, &src, "Shared");
+
+    let (first, _) = send(&file, OWNER, quick(Some(150_000))).await;
+    assert!(first.is_ok());
+    // The box restarts (its uploads in pieces are forgotten) and cannot be reached for a while.
+    st.parts.sweep(Duration::ZERO);
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let nowhere = format!("http://{}", gone.local_addr().unwrap());
+    drop(gone);
+    let mut kept = State::load(&file).unwrap();
+    kept.box_url = nowhere;
+    kept.save(&file).unwrap();
+    let (second, said) = send(&file, OWNER, quick(None)).await;
+    assert!(second.is_ok(), "{second:?}");
+    assert!(said.iter().any(|l| l["event"] == "waiting"), "{said:?}");
+    let kept = State::load(&file).unwrap();
+    assert_eq!(kept.outcome, "waiting");
+    assert!(kept.error.contains("could not be reached"), "{}", kept.error);
+    let job = call(&st, "GET", &format!("/backups/{}", kept.job), OWNER, None).await;
+    assert_eq!(job.body["state"], SENDING, "the job is not failed: {}", job.text);
+    assert!(job.body["steps"].as_array().unwrap().iter().all(|s| s["state"] != "failed"), "{}", job.text);
+
+    // Back again: the file the box forgot is begun again, and the job is verified.
+    let mut kept = State::load(&file).unwrap();
+    kept.box_url = base.clone();
+    kept.save(&file).unwrap();
+    let (third, said) = send(&file, OWNER, quick(None)).await;
+    third.unwrap_or_else(|e| panic!("{e}: {said:?}"));
+    let kept = State::load(&file).unwrap();
+    assert_eq!(kept.outcome, "verified", "{}", kept.error);
+    assert_eq!(settled(&st, OWNER, &kept.job).await.body["state"], VERIFIED);
+    clean_up(&[&root, src.parent().unwrap(), &device]);
+}
+
+// A read-back that cannot reach the place at all (the storage root's drive unplugged) is not
+// the files being wrong: the job is left sending, the step says why, and it verifies once the
+// drive is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_back_with_the_drive_away_waits_rather_than_fails() {
+    let (dir, st, _root, sam) = box_with_root().await;
+    let data = bytes(1500, 6);
+    let id = start_job(&st, &sam, "user/sam/Backups", "Away", 1, 1500).await;
+    assert_eq!(upload(&st, &sam, &id, "user/sam/Backups/Away", "a.bin", &data, &sha_of(&data)).await.body["done"], true);
+    let told = call(&st, "POST", &format!("/backups/{id}/file"), &sam, Some(json!({ "path": "a.bin", "size": 1500, "sha256": sha_of(&data), "md5": md5_of(&data) }))).await;
+    assert_eq!(told.status, StatusCode::OK, "{}", told.text);
+    // The verify call itself is refused while the drive is away; one under way finds it gone.
+    *st.backups.disk.lock().unwrap() = Some(people::OWNER.to_string());
+    assert_eq!(call(&st, "POST", &format!("/backups/{id}/verify"), &sam, None).await.status, StatusCode::OK);
+    st.files.set_ready(false);
+    *st.backups.disk.lock().unwrap() = None;
+    let away = settled(&st, &sam, &id).await;
+    assert_eq!(away.body["state"], SENDING, "{}", away.text);
+    assert!(away.body["error"].as_str().unwrap().contains("not there now"), "{}", away.text);
+    assert!(away.body["steps"].as_array().unwrap().iter().all(|s| s["step"] != "done"), "{}", away.text);
+    st.files.set_ready(true);
+    assert_eq!(call(&st, "POST", &format!("/backups/{id}/verify"), &sam, None).await.status, StatusCode::OK);
+    let done = settled(&st, &sam, &id).await;
+    assert_eq!(done.body["state"], VERIFIED, "{}", done.text);
+    assert_eq!(done.body["error"], "");
+    clean_up(&[&dir]);
+}
+
+// A backup made by hand (the GTA VI repack, by a script: plain files with SHA256SUMS and
+// MD5SUMS) is adopted where it is: every file it lists is read back and checked, nothing in
+// the folder is written, and from then on it has a history and Verify again. A damaged one
+// says which file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_made_by_hand_is_adopted_and_checked_where_it_is() {
+    let root = scratch();
+    let st = test_box(&root);
+    let mom = mom_with_sealed_space(&st).await;
+    let made = |name: &str, damaged: bool| {
+        let dir = root.join("Shared").join(name);
+        std::fs::create_dir_all(dir.join("Redist")).unwrap();
+        let (big, small) = (bytes(40_000, 1), bytes(900, 2));
+        std::fs::write(dir.join("fg-01.bin"), &big).unwrap();
+        std::fs::write(dir.join("Redist").join("a.txt"), &small).unwrap();
+        let sha_small = if damaged { "f".repeat(64) } else { sha_of(&small) };
+        std::fs::write(dir.join("SHA256SUMS"), format!("{} *fg-01.bin\n{sha_small}  Redist/a.txt\n", sha_of(&big))).unwrap();
+        // MD5SUMS covers one of the two: the other's MD5 is read and kept.
+        std::fs::write(dir.join("MD5SUMS"), format!("{}  fg-01.bin\n", md5_of(&big))).unwrap();
+        dir
+    };
+    let dir = made("GTA VI", false);
+    let before: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+    let a = call(&st, "POST", "/backups/adopt", &mom, Some(json!({ "place": "Shared/GTA VI" }))).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.text);
+    let id = a.body["id"].as_str().unwrap().to_string();
+    let done = settled(&st, &mom, &id).await;
+    assert_eq!(done.body["state"], VERIFIED, "{}", done.text);
+    assert_eq!(done.body["report"], "Checked where it is: all 2 files match SHA256SUMS and MD5SUMS, 39.9 KiB.");
+    assert_eq!((done.body["adopted"].as_bool(), done.body["filesTotal"].as_u64()), (Some(true), Some(2)));
+    assert_eq!(done.body["written"]["sha256"], "SHA256SUMS");
+    let after: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(before, after, "nothing was written in the folder");
+    assert!(!std::fs::metadata(dir.join("fg-01.bin")).unwrap().permissions().readonly(), "nor changed");
+    // Hers alone, like any job.
+    assert_eq!(call(&st, "GET", &format!("/backups/{id}"), OWNER, None).await.status, StatusCode::NOT_FOUND);
+    // Verify again checks SHA-256 and the MD5 read for the file MD5SUMS left out.
+    assert_eq!(call(&st, "POST", &format!("/backups/{id}/verify"), &mom, Some(json!({ "again": true }))).await.status, StatusCode::OK);
+    assert_eq!(settled(&st, &mom, &id).await.body["state"], VERIFIED);
+    std::fs::write(dir.join("Redist").join("a.txt"), bytes(900, 3)).unwrap();
+    call(&st, "POST", &format!("/backups/{id}/verify"), &mom, Some(json!({ "again": true }))).await;
+    assert_eq!(settled(&st, &mom, &id).await.body["error"], "Redist/a.txt does not match what was sent and verified (of 1 that do not)");
+
+    // One whose list says otherwise than its files: failed, naming the file.
+    made("Damaged", true);
+    let b = call(&st, "POST", "/backups/adopt", &mom, Some(json!({ "place": "Shared/Damaged" }))).await;
+    let failed = settled(&st, &mom, b.body["id"].as_str().unwrap()).await;
+    assert_eq!(failed.body["state"], FAILED, "{}", failed.text);
+    assert_eq!(failed.body["error"], "Redist/a.txt does not match its SHA-256 in SHA256SUMS (of 1 that do not)");
+    // No SHA256SUMS: nothing to check against.
+    std::fs::create_dir_all(root.join("Shared/Plain")).unwrap();
+    assert_eq!(call(&st, "POST", "/backups/adopt", &mom, Some(json!({ "place": "Shared/Plain" }))).await.status, StatusCode::BAD_REQUEST);
+    // Someone else's space is not hers to check.
+    assert_eq!(call(&st, "POST", "/backups/adopt", &mom, Some(json!({ "place": "People/owner" }))).await.status, StatusCode::FORBIDDEN);
+    clean_up(&[&root]);
 }

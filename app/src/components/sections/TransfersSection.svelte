@@ -19,6 +19,7 @@
   import HostActivity from '../box/HostActivity.svelte';
   import TransferHistory from '../TransferHistory.svelte';
   import BackupJobs from '../BackupJobs.svelte';
+  import FolderPicker from '../FolderPicker.svelte';
 
   const VIEWS = [
     { id: 'all', label: 'Everything', icon: ArrowUpDown },
@@ -196,6 +197,9 @@
     <Notice icon={Inbox} title="NOTHING HERE">Pick a view on the left.</Notice>
   {/if}
 </SectionFrame>
+
+<!-- Backups' "check a backup already on the box" asks which folder here (BackupJobs). -->
+<FolderPicker />
 
 <style>
   /* An upload or download whose bytes are not counted: a bar that keeps moving. */
