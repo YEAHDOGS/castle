@@ -166,6 +166,11 @@ impl Files {
         self.read().folders.get(person).cloned()
     }
 
+    /// The folders under `user/` of people who were removed: no one's now.
+    pub fn retired(&self) -> Vec<String> {
+        self.read().retired.clone()
+    }
+
     pub fn assigned_people(&self) -> Vec<String> {
         self.read().folders.keys().cloned().collect()
     }

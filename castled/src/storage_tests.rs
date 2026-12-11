@@ -65,6 +65,7 @@ fn who(person: &str, admin: bool, master: bool, folder: Option<&str>) -> Who {
         mode: grants::Mode::Read,
         folder: folder.map(str::to_string),
         on_root: folder.is_some(),
+        removed: Vec::new(),
     }
 }
 
@@ -628,5 +629,33 @@ async fn a_type_given_to_the_root_or_a_folder_above_it_does_not_take_everyones_f
     std::fs::rename(&away, &root).unwrap();
     watch_root(&st);
     assert!(st.files.is_ready());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_persons_folder_opens_for_the_owner_alone() {
+    let (dir, st, root, sam, _alex) = box_with_root().await;
+    std::fs::write(root.join("user/alex/Documents/notes.txt"), b"alex's notes").unwrap();
+    let gone = call(&st, "POST", "/people/remove", OWNER_TOKEN, Some(json!({ "id": "alex" }))).await;
+    assert!(gone.status.is_success(), "{}", gone.text);
+    // The Owner sees it at My Drive's top, named as removed, and opens what is in it.
+    let top = call(&st, "GET", "/list?path=", OWNER_TOKEN, None).await;
+    let tile = top.body.as_array().unwrap().iter().find(|n| n["id"] == "user/alex").cloned();
+    assert_eq!(tile.map(|t| t["name"].clone()), Some(json!("alex (removed)")), "{}", top.text);
+    let read = call(&st, "GET", "/file?path=user%2Falex%2FDocuments%2Fnotes.txt", OWNER_TOKEN, None).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.text);
+    assert!(ids(&call(&st, "GET", "/tree", OWNER_TOKEN, None).await.body).contains(&"user/alex/Documents/notes.txt".to_string()));
+    // It stays where it is: the folder itself is not deleted or moved from Castle.
+    assert!(!call(&st, "POST", "/trash", OWNER_TOKEN, Some(json!({ "id": "user/alex" }))).await.status.is_success());
+    // Nobody else: not Sam, and not a newcomer of the same name.
+    let added = call(&st, "POST", "/people/add", OWNER_TOKEN, Some(json!({ "name": "Alex", "password": "first-password-1" }))).await;
+    let id = added.body["person"]["id"].as_str().unwrap().to_string();
+    st.people.set_password(&id, "first-password-1", "alex-password-2").unwrap();
+    let newcomer = sign_in(&st, "Alex", "alex-password-2").await;
+    for bearer in [sam.as_str(), newcomer.as_str()] {
+        let read = call(&st, "GET", "/file?path=user%2Falex%2FDocuments%2Fnotes.txt", bearer, None).await;
+        assert!(!read.status.is_success(), "{}", read.text);
+        assert!(!call(&st, "GET", "/list?path=", bearer, None).await.text.contains("(removed)"));
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
