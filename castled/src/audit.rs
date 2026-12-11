@@ -23,6 +23,13 @@
 //! watching app hears of it. Castle's own changes are written too, quietly: Castle's access
 //! log already says who asked for them.
 //!
+//! A hosted app (Money24) runs under its own account, and systemd starts its services with
+//! that account as their audit id, so the kernel files its work with what signed-in people do.
+//! What it does as itself, with no terminal, in its own account (writing its files, running
+//! its programs) is `app.wrote` and `app.ran`, not `person.*`: it comes all day and is not a
+//! person's doing. What it changes on Castle's drives or setup is not set apart: that is an
+//! alert like anything else's.
+//!
 //! Each file's own records stay in the audit log (20 files of 8 MB, rotated by auditd); an
 //! entry here names at most EXAMPLES of them. Where the audit log was read up to is kept in
 //! the global log's state file, with the file's inode, so a rotation is followed.
@@ -98,6 +105,8 @@ pub struct Event {
     pub uid: u32,
     /// The account it acted as (sudo's root, say).
     pub euid: u32,
+    /// The terminal it ran on ("pts0"), or "(none)".
+    pub tty: String,
     pub comm: String,
     pub exe: String,
     pub cwd: String,
@@ -174,6 +183,7 @@ pub fn parse(text: &str) -> Vec<Event> {
                 event.uid = f.get("uid").and_then(|s| s.parse().ok()).unwrap_or(0);
                 event.euid = f.get("euid").and_then(|s| s.parse().ok()).unwrap_or(event.uid);
                 event.comm = f.get("comm").unwrap_or(&"").to_string();
+                event.tty = f.get("tty").unwrap_or(&"").to_string();
                 event.exe = f.get("exe").unwrap_or(&"").to_string();
             }
             "EXECVE" => {
@@ -269,6 +279,14 @@ fn by_castle(e: &Event, name: &dyn Fn(u32) -> String) -> bool {
     e.auid == NO_LOGIN && (account == CASTLE_ACCOUNT || account.starts_with("castle-"))
 }
 
+/// A hosted app doing its own work: its account is the audit id, the account it runs as and
+/// the one it acts as (no sudo or su to anything else), and there is no terminal (nobody is
+/// typing). `apps` are the hosted apps' accounts (notices.rs).
+fn by_app(e: &Event, name: &dyn Fn(u32) -> String, apps: &[String]) -> bool {
+    let no_terminal = e.tty.is_empty() || e.tty == "(none)";
+    e.auid != NO_LOGIN && e.uid == e.auid && e.euid == e.auid && no_terminal && apps.contains(&name(e.auid))
+}
+
 /// One word of a command line as a person would type it: quoted when it has a space.
 fn shell_word(word: &str) -> String {
     if word.is_empty() {
@@ -292,7 +310,7 @@ fn command_line(e: &Event) -> String {
 
 /// The programs people ran, one line each, word for word, in the order they ran. The same
 /// command run again by the same person in one look is one line with a count.
-fn commands(events: &[&Event], name: &dyn Fn(u32) -> String) -> Vec<Change> {
+fn commands(events: &[&Event], name: &dyn Fn(u32) -> String, action: &'static str) -> Vec<Change> {
     let mut lines: Vec<(String, Change, usize)> = Vec::new();
     for e in events {
         let as_whom = if e.euid != e.uid { format!(" as {}", name(e.euid)) } else { String::new() };
@@ -302,7 +320,7 @@ fn commands(events: &[&Event], name: &dyn Fn(u32) -> String) -> Vec<Change> {
         let key = format!("{head}|{command}|{place}");
         match lines.iter_mut().find(|(k, _, _)| *k == key) {
             Some((_, _, count)) => *count += 1,
-            None => lines.push((key, Change { at: e.at, action: "person.ran", detail: format!("{head}: {command}{place}") }, 1)),
+            None => lines.push((key, Change { at: e.at, action, detail: format!("{head}: {command}{place}") }, 1)),
         }
     }
     let total = lines.len();
@@ -319,24 +337,26 @@ fn commands(events: &[&Event], name: &dyn Fn(u32) -> String) -> Vec<Change> {
         .collect();
     if total > MAX_COMMANDS {
         let at = out.last().map_or(0, |c| c.at);
-        out.push(Change { at, action: "person.ran", detail: format!("…and {} more commands in the same seconds; every one is in the box's audit log ({AUDIT_LOG}).", total - MAX_COMMANDS) });
+        out.push(Change { at, action, detail: format!("…and {} more commands in the same seconds; every one is in the box's audit log ({AUDIT_LOG}).", total - MAX_COMMANDS) });
     }
     out
 }
 
 /// The events gathered into global log lines: one per program, person, kind of change and
 /// folder, in the order they began; and every program a person ran, word for word (commands).
-/// `name` turns a uid into an account name.
-pub fn changes(events: &[Event], name: &dyn Fn(u32) -> String) -> Vec<Change> {
+/// `name` turns a uid into an account name; `apps` are the hosted apps' accounts.
+pub fn changes(events: &[Event], name: &dyn Fn(u32) -> String, apps: &[String]) -> Vec<Change> {
     let (mut ran, rest): (Vec<&Event>, Vec<&Event>) = events.iter().partition(|e| e.key == "castle-person-ran");
     ran.retain(|e| !PASSWORD_CHECKS.contains(&e.exe.as_str()));
-    let mut out = file_changes(&rest, name);
-    out.extend(commands(&ran, name));
+    let (app_ran, person_ran): (Vec<&Event>, Vec<&Event>) = ran.into_iter().partition(|e| by_app(e, name, apps));
+    let mut out = file_changes(&rest, name, apps);
+    out.extend(commands(&person_ran, name, "person.ran"));
+    out.extend(commands(&app_ran, name, "app.ran"));
     out.sort_by_key(|c| c.at);
     out
 }
 
-fn file_changes(events: &[&Event], name: &dyn Fn(u32) -> String) -> Vec<Change> {
+fn file_changes(events: &[&Event], name: &dyn Fn(u32) -> String, apps: &[String]) -> Vec<Change> {
     struct Group {
         at: u64,
         action: &'static str,
@@ -387,7 +407,9 @@ fn file_changes(events: &[&Event], name: &dyn Fn(u32) -> String) -> Vec<Change> 
         if castle_did_it && files.iter().all(|f| f.contains("/.castle/")) {
             continue;
         }
-        let action = action_for(&e.key, castle_did_it);
+        // Only what an app writes outside Castle's drives and setup (the person-wrote watch;
+        // the narrower watches match first) is its own work.
+        let action = if e.key == "castle-person-wrote" && by_app(e, name, apps) { "app.wrote" } else { action_for(&e.key, castle_did_it) };
         let what = verb(e.syscall, created);
         let program = if e.comm.is_empty() { e.exe.clone() } else if e.exe.is_empty() { e.comm.clone() } else { format!("{} ({})", e.comm, e.exe) };
         let head = if e.success {
@@ -530,6 +552,8 @@ type=SYSCALL msg=audit(1765350004.000:45): arch=c000003e syscall=4 success=yes e
             1000 => "sam".into(),
             956 => "castle".into(),
             949 => "castle-torrent".into(),
+            1001 => "money24".into(),
+            1002 => "backupd".into(),
             _ => format!("user {uid}"),
         }
     }
@@ -567,7 +591,7 @@ type=PATH msg=audit(1796290477.960:911): item=1 name="b.apk" nametype=CREATE
 
     #[test]
     fn what_a_person_does_over_ssh_and_sudo_is_written_down() {
-        let said = changes(&parse(BEHIND_CASTLES_BACK), &names);
+        let said = changes(&parse(BEHIND_CASTLES_BACK), &names, &[]);
         let lines: Vec<(&str, &str)> = said.iter().map(|c| (c.action, c.detail.as_str())).collect();
         assert_eq!(
             lines,
@@ -586,13 +610,62 @@ type=PATH msg=audit(1796290477.960:911): item=1 name="b.apk" nametype=CREATE
         assert_eq!(crate::global::level("person.ran"), "notice");
     }
 
+    /// Money24 at work on the box (its services run under systemd's user manager for the
+    /// money24 account, which gives them money24 as their audit id), and the things around it
+    /// that are not its own work.
+    const MONEY24: &str = r#"type=SYSCALL msg=audit(1796300000.100:950): arch=c000003e syscall=257 success=yes exit=21 auid=1001 uid=1001 euid=1001 tty=(none) ses=1 comm="m24d" exe="/home/money24/money24/.run/m24d" key="castle-person-wrote"
+type=CWD msg=audit(1796300000.100:950): cwd="/home/money24/money24"
+type=PATH msg=audit(1796300000.100:950): item=1 name=".run/state.json.tmp" nametype=CREATE
+type=SYSCALL msg=audit(1796300000.200:951): arch=c000003e syscall=257 success=yes exit=22 auid=1001 uid=1001 euid=1001 tty=(none) ses=1 comm="m24d" exe="/home/money24/money24/.run/m24d" key="castle-person-wrote"
+type=PATH msg=audit(1796300000.200:951): item=1 name="/home/money24/money24/.run/prices.json" nametype=CREATE
+type=SYSCALL msg=audit(1796300000.300:952): arch=c000003e syscall=59 success=yes exit=0 auid=1001 uid=1001 euid=1001 tty=(none) ses=1 comm="git" exe="/usr/bin/git" key="castle-person-ran"
+type=EXECVE msg=audit(1796300000.300:952): argc=2 a0="git" a1="fetch"
+type=SYSCALL msg=audit(1796300000.400:953): arch=c000003e syscall=257 success=yes exit=3 auid=1001 uid=1001 euid=1001 tty=(none) ses=1 comm="node" exe="/usr/bin/node" key="castle-drives"
+type=PATH msg=audit(1796300000.400:953): item=1 name="/srv/castle/drives/data/People/owner/report.csv" nametype=CREATE
+type=SYSCALL msg=audit(1796300000.500:954): arch=c000003e syscall=257 success=yes exit=3 auid=1001 uid=0 euid=0 tty=(none) ses=1 comm="tee" exe="/usr/bin/tee" key="castle-person-wrote"
+type=PATH msg=audit(1796300000.500:954): item=1 name="/etc/hosts" nametype=NORMAL
+type=SYSCALL msg=audit(1796300000.600:955): arch=c000003e syscall=257 success=yes exit=3 auid=1001 uid=1001 euid=1001 tty=pts0 ses=7 comm="nano" exe="/usr/bin/nano" key="castle-person-wrote"
+type=PATH msg=audit(1796300000.600:955): item=1 name="/home/money24/.bashrc" nametype=NORMAL
+type=SYSCALL msg=audit(1796300000.700:956): arch=c000003e syscall=257 success=yes exit=3 auid=1000 uid=1000 euid=1000 tty=(none) ses=3 comm="scp" exe="/usr/bin/scp" key="castle-person-wrote"
+type=PATH msg=audit(1796300000.700:956): item=1 name="/tmp/notes.txt" nametype=CREATE
+type=SYSCALL msg=audit(1796300000.800:957): arch=c000003e syscall=257 success=yes exit=3 auid=1002 uid=1002 euid=1002 tty=(none) ses=9 comm="backupd" exe="/usr/local/bin/backupd" key="castle-person-wrote"
+type=PATH msg=audit(1796300000.800:957): item=1 name="/var/tmp/backupd/state" nametype=CREATE
+"#;
+
+    #[test]
+    fn a_hosted_apps_own_work_is_told_apart_from_people_and_from_changes_to_castle() {
+        let apps = ["money24".to_string()];
+        let said = changes(&parse(MONEY24), &names, &apps);
+        let lines: Vec<(&str, &str)> = said.iter().map(|c| (c.action, c.detail.as_str())).collect();
+        assert_eq!(
+            lines,
+            vec![
+                ("app.wrote", "money24 made 2 items in /home/money24/money24/.run, with m24d (/home/money24/money24/.run/m24d): state.json.tmp, prices.json."),
+                ("app.ran", "money24 ran: git fetch."),
+                ("files.changed", "money24 made 1 item in /srv/castle/drives/data/People/owner, with node (/usr/bin/node): report.csv."),
+                ("person.wrote", "root, signed in as money24, wrote to 1 item in /etc, with tee (/usr/bin/tee): hosts."),
+                ("person.wrote", "money24 wrote to 1 item in /home/money24, with nano (/usr/bin/nano): .bashrc."),
+                ("person.wrote", "sam made 1 item in /tmp, with scp (/usr/bin/scp): notes.txt."),
+                ("person.wrote", "backupd made 1 item in /var/tmp/backupd, with backupd (/usr/local/bin/backupd): state."),
+            ],
+            "Money24 writing its own files and running its programs is the app's; Money24 changing Castle's drives stays an alert;              sudo to root from its account, someone typing at a terminal as money24, a person, and an account that is not a hosted app stay people's"
+        );
+        assert_eq!(crate::global::level("app.wrote"), "info");
+        assert_eq!(crate::global::level("files.changed"), "alert");
+        // An entry of an app's says whose it is first, for the alert stream (notices.rs).
+        assert!(said.iter().filter(|c| c.action.starts_with("app.")).all(|c| crate::notices::app_of(&c.detail) == "money24"));
+        // With no hosted apps known, the same work is a person's, as before.
+        let plain = changes(&parse(MONEY24), &names, &[]);
+        assert!(plain.iter().all(|c| !c.action.starts_with("app.")), "{plain:?}");
+    }
+
     #[test]
     fn a_flood_of_commands_is_cut_with_a_count() {
         let mut lines = String::new();
         for i in 0..(MAX_COMMANDS + 7) {
             lines.push_str(&format!("type=SYSCALL msg=audit(1796290000.000:{i}): syscall=59 success=yes auid=1000 uid=1000 euid=1000 comm=\"cc\" exe=\"/usr/bin/cc\" key=\"castle-person-ran\"\ntype=EXECVE msg=audit(1796290000.000:{i}): argc=2 a0=\"cc\" a1=\"f{i}.c\"\n"));
         }
-        let said = changes(&parse(&lines), &names);
+        let said = changes(&parse(&lines), &names, &[]);
         assert_eq!(said.len(), MAX_COMMANDS + 1);
         assert!(said.last().unwrap().detail.starts_with("…and 7 more commands"), "{}", said.last().unwrap().detail);
     }
@@ -602,7 +675,7 @@ type=PATH msg=audit(1796290477.960:911): item=1 name="b.apk" nametype=CREATE
         let events = parse(LOG);
         assert_eq!(events.len(), 5, "the ls has no Castle key");
         assert_eq!(events[1].paths[0].0, "b c.mp3", "a hex name is read back");
-        let said = changes(&events, &names);
+        let said = changes(&events, &names, &[]);
         assert_eq!(said.len(), 3, "the mount of something else is left out");
         assert_eq!(said[0].action, "files.changed");
         assert_eq!(said[0].at, 1765350000100);
@@ -619,7 +692,7 @@ type=PATH msg=audit(1796290477.960:911): item=1 name="b.apk" nametype=CREATE
         for i in 0..12 {
             lines.push_str(&format!("type=SYSCALL msg=audit(1765350000.{i:03}:{}): syscall=87 success={} auid=1000 uid=1000 comm=\"rm\" exe=\"/usr/bin/rm\" key=\"castle-bigship\"\ntype=PATH msg=audit(1765350000.{i:03}:{}): item=1 name=\"/srv/castle/drives/bigship/Videos/x/{i}.mkv\" nametype=DELETE\n", 100 + i, if i < 11 { "yes" } else { "no" }, 100 + i));
         }
-        let said = changes(&parse(&lines), &names);
+        let said = changes(&parse(&lines), &names, &[]);
         assert_eq!(said.len(), 2);
         assert!(said[0].detail.starts_with("sam removed 11 items in BIGSHIP/Videos, with rm (/usr/bin/rm): 0.mkv, 1.mkv, 2.mkv, 3.mkv, 4.mkv and 6 more."), "{}", said[0].detail);
         assert!(said[1].detail.starts_with("sam tried, and was refused: removed 1 item"), "{}", said[1].detail);

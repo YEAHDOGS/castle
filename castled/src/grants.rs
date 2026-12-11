@@ -193,6 +193,8 @@ const CALLS: &[(&str, Need)] = &[
     // Their own account and session.
     ("/hello", Anyone),
     ("/me", Anyone),
+    ("/me/folders", Anyone),
+    ("/me/notices", Anyone),
     ("/session", Anyone),
     ("/session/end", Anyone),
     ("/people", Anyone),
@@ -230,6 +232,18 @@ const CALLS: &[(&str, Need)] = &[
     // as `/host/upload` does, which the start checks.
     ("/upload/parts/start", Storage(Add)),
     ("/upload/parts/{id}", Storage(Add)),
+    // Backup jobs (backups.rs): each person's own, the places they go checked as an upload's.
+    ("/backups", Storage(Read)),
+    ("/backups/fits", Storage(Read)),
+    ("/backups/sample", Storage(Read)),
+    ("/backups/new", Storage(Add)),
+    // A folder already on the box checked against its own SHA256SUMS: it reads, writes nothing.
+    ("/backups/adopt", Storage(Read)),
+    ("/backups/{id}", Storage(Read)),
+    ("/backups/{id}/step", Storage(Add)),
+    ("/backups/{id}/file", Storage(Add)),
+    ("/backups/{id}/verify", Storage(Add)),
+    ("/backups/{id}/cancel", Storage(Add)),
     ("/copy", Storage(Add)),
     ("/convert", Storage(Add)),
     ("/rename", Storage(Change)),
@@ -340,21 +354,35 @@ fn covers(folder: &str, id: &str) -> bool {
 ///
 /// At home, a shared space (`Spaces/<id>`) and administrative storage are left to the box's
 /// own rules (space membership, Master), which are themselves an admin's grant.
+#[cfg(test)]
 pub fn allows(g: &Grants, person: &str, id: &str, mode: Mode, door: bool) -> bool {
+    allows_for(g, person, false, None, id, mode, door)
+}
+
+/// `allows`, on a box with a storage root (storage.rs, `on_root`): `folder` is the person's
+/// folder under it, so `user/<folder>` is their own folder as `People/<id>` is ("home"), and
+/// `shared/` is the castle's shared folder as `Shared/` is, whether or not the person has a
+/// folder yet.
+pub fn allows_for(g: &Grants, person: &str, on_root: bool, folder: Option<&str>, id: &str, mode: Mode, door: bool) -> bool {
     let id = id.trim_matches('/');
     let mut parts = id.split('/');
     let top = parts.next().unwrap_or("");
     let second = parts.next();
-    // The vault's top and the People and Spaces folders themselves: listed, never written.
-    if id.is_empty() || (second.is_none() && (top == crate::PEOPLE_DIR || top == crate::SPACES_DIR)) {
+    let user_top = on_root && top == crate::storage::USER_DIR;
+    let shared_top = top == crate::SHARED_DIR || (on_root && top == crate::storage::SHARED_DIR);
+    // The vault's top and the People and Spaces folders themselves (and `user/`): listed,
+    // never written.
+    if id.is_empty() || (second.is_none() && (top == crate::PEOPLE_DIR || top == crate::SPACES_DIR || user_top)) {
         return mode == Mode::Read;
     }
     let mut level = g.storage.folders.iter().filter(|f| covers(&f.path, id)).map(|f| f.mode).max().unwrap_or(Level::None);
-    if top == crate::SHARED_DIR {
+    if shared_top {
         level = level.max(g.storage.shared);
     } else if top == crate::PEOPLE_DIR && second.is_some_and(|p| p.eq_ignore_ascii_case(person)) {
         level = level.max(g.storage.home);
-    } else if !door && top != crate::PEOPLE_DIR {
+    } else if user_top && second.is_some() && second == folder {
+        level = level.max(g.storage.home);
+    } else if !door && top != crate::PEOPLE_DIR && !user_top {
         return true;
     }
     level >= needed(mode)
@@ -362,17 +390,54 @@ pub fn allows(g: &Grants, person: &str, id: &str, mode: Mode, door: bool) -> boo
 
 /// Whether `id` is a folder on the way to one the grants open (`Shared` when only
 /// `Shared/Photos` is granted): it may be listed, showing only that way, and nothing more.
+#[cfg(test)]
 pub fn on_the_way(g: &Grants, person: &str, id: &str) -> bool {
+    on_the_way_for(g, person, false, None, id)
+}
+
+/// `on_the_way`, on a box with a storage root: the person's own folder is `user/<folder>`
+/// as well, and the shared folder `shared` as well.
+pub fn on_the_way_for(g: &Grants, person: &str, on_root: bool, folder: Option<&str>, id: &str) -> bool {
     let id = id.trim_matches('/');
     let home = format!("{}/{person}", crate::PEOPLE_DIR);
+    let user_home = folder.map(|f| format!("{}/{f}", crate::storage::USER_DIR));
     let mut opened: Vec<&str> = g.storage.folders.iter().filter(|f| f.mode >= Level::Read).map(|f| f.path.as_str()).collect();
     if g.storage.shared >= Level::Read {
         opened.push(crate::SHARED_DIR);
+        if on_root {
+            opened.push(crate::storage::SHARED_DIR);
+        }
     }
     if g.storage.home >= Level::Read {
         opened.push(&home);
+        if let Some(user_home) = &user_home {
+            opened.push(user_home);
+        }
     }
     opened.iter().any(|open| id.is_empty() || open.strip_prefix(id).is_some_and(|rest| rest.starts_with('/')))
+}
+
+/// The same grants with every folder in the vault's `Shared/` named in the storage root's
+/// `shared/` instead (storage.rs): what a folder grant points at once the castle's shared
+/// folder has moved. None when nothing named Shared.
+pub fn moved_to_shared(g: &Grants) -> Option<Grants> {
+    let renamed = |path: &str| -> Option<String> {
+        let rest = path.strip_prefix(crate::SHARED_DIR)?;
+        (rest.is_empty() || rest.starts_with('/')).then(|| format!("{}{rest}", crate::storage::SHARED_DIR))
+    };
+    if !g.storage.folders.iter().any(|f| renamed(&f.path).is_some()) {
+        return None;
+    }
+    let mut out = g.clone();
+    out.storage.folders.clear();
+    for f in &g.storage.folders {
+        let path = renamed(&f.path).unwrap_or_else(|| f.path.clone());
+        match out.storage.folders.iter_mut().find(|o| o.path == path) {
+            Some(same) => same.mode = same.mode.max(f.mode),
+            None => out.storage.folders.push(Folder { path, mode: f.mode }),
+        }
+    }
+    Some(out)
 }
 
 /// Whether `new` removes or lowers any permission that `old` granted (storage or apps).
@@ -390,7 +455,7 @@ pub fn narrowed(old: &Grants, new: &Grants) -> bool {
         }
         let top = f.path.split('/').next().unwrap_or("");
         let mut covered = new.storage.folders.iter().filter(|nf| covers(&nf.path, &f.path)).map(|nf| nf.mode).max().unwrap_or(Level::None);
-        if top == crate::SHARED_DIR {
+        if top == crate::SHARED_DIR || top == crate::storage::SHARED_DIR {
             covered = covered.max(new.storage.shared);
         }
         if covered < f.mode {
@@ -484,6 +549,23 @@ impl Store {
         let mut kept = self.kept.lock().map_err(|_| "grants are busy".to_string())?;
         kept.insert(person.to_string(), grants);
         self.save(&kept)
+    }
+
+    /// Every kept grant that names a folder in the vault's `Shared/` now names it in the
+    /// storage root's `shared/` (`moved_to_shared`). Answers how many people's grants changed.
+    pub fn move_to_shared(&self) -> Result<usize, String> {
+        let mut kept = self.kept.lock().map_err(|_| "grants are busy".to_string())?;
+        let mut changed = 0;
+        for grants in kept.values_mut() {
+            if let Some(moved) = moved_to_shared(grants) {
+                *grants = moved;
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.save(&kept)?;
+        }
+        Ok(changed)
     }
 
     pub fn remove(&self, person: &str) -> Result<(), String> {
@@ -605,6 +687,9 @@ mod tests {
         assert_eq!(need_of("/wallet/items"), Some(Section("wallet")));
         assert_eq!(need_of("/transfers"), Some(Section("transfers")));
         assert_eq!(need_of("/transfers/verify"), Some(Admin));
+        assert_eq!(need_of("/backups"), Some(Storage(Read)));
+        assert_eq!(need_of("/backups/new"), Some(Storage(Add)));
+        assert_eq!(need_of("/backups/0a1b/verify"), Some(Storage(Add)));
         assert_eq!(need_of("/door/apps/decide"), Some(Admin));
         assert_eq!(need_of("/doorway"), None);
         assert_eq!(need_of("/nothing"), None);

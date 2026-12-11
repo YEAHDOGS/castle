@@ -4,7 +4,9 @@
   "description": "enables the default permissions",
   "windows": [
     "main",
-    "widget"
+    "widget",
+    "uploads",
+    "tray"
   ],
   "permissions": [
     "core:default",

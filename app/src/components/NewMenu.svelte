@@ -4,17 +4,17 @@
      to listen on the window too, which heard the very click that opened it and closed it
      again at once.) -->
 <script>
-  import { FolderPlus, FileUp, FolderUp } from '@lucide/svelte';
+  import { FolderPlus, FileUp, FolderUp, ShieldCheck } from '@lucide/svelte';
   import { scale, fade } from 'svelte/transition';
   import { store } from '../lib/store.svelte.js';
   import { pop, reducedMotion } from '../lib/motion.js';
   import { SHOWCASE, refused } from '../lib/showcase.js';
   import { portal } from '../lib/portal.js';
 
-  let { onclose, anchor = null, pickFiles, pickFolder } = $props();
+  let { onclose, anchor = null, pickFiles, pickFolder, pickBackup = null } = $props();
 
   const GAP = 6;
-  const MENU_HEIGHT = 150; // three rows and their padding, near enough to choose a side
+  const MENU_HEIGHT = 190; // up to four rows and their padding, near enough to choose a side
   // Where the menu goes: its right edge on the button's, under it or above it.
   let place = $state(spot());
   function spot() {
@@ -32,14 +32,17 @@
     if (SHOWCASE) return refused(); // no file picker in the read-only demo
     if (kind === 'folder') store.newFolder();
     else if (kind === 'file') pickFiles?.();
+    else if (kind === 'backup') pickBackup?.();
     else pickFolder?.();
   }
 
-  const ROWS = [
+  const ROWS = $derived([
     { kind: 'folder', label: 'New folder', hint: 'CTRL+SHIFT+N', icon: FolderPlus },
     { kind: 'file', label: 'Upload files', hint: '', icon: FileUp },
     { kind: 'dir', label: 'Upload folder', hint: '', icon: FolderUp },
-  ];
+    // On a box: a folder backed up or copied, checked on the box file by file (BackupDialog).
+    ...(pickBackup ? [{ kind: 'backup', label: 'Back up a folder', hint: '', icon: ShieldCheck }] : []),
+  ]);
 </script>
 
 <svelte:window onresize={() => (place = spot())} />

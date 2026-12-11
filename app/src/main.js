@@ -16,9 +16,18 @@ window.addEventListener('pageshow', (event) => {
 const target = document.getElementById('app')
 
 // ?widget=1 is the monitor (lib/monitor.js): a small window with the box's numbers and
-// nothing else, so the shell and its sections are never loaded for it.
+// nothing else, so the shell and its sections are never loaded for it. ?uploads=1 is the
+// desktop app's Uploads & Downloads window (components/UploadsPage.svelte), and ?tray=1 the
+// popup above its tray icon (components/TrayPage.svelte), the same way.
+const asked = new URLSearchParams(location.search)
+const uploadsPage = asked.get('uploads') === '1'
+const trayPage = asked.get('tray') === '1'
 const app = isMonitorPage()
   ? import('./components/monitor/MonitorPage.svelte').then(({ default: MonitorPage }) => mount(MonitorPage, { target }))
+  : trayPage
+  ? import('./components/TrayPage.svelte').then(({ default: TrayPage }) => mount(TrayPage, { target }))
+  : uploadsPage
+  ? import('./components/UploadsPage.svelte').then(({ default: UploadsPage }) => mount(UploadsPage, { target }))
   : Promise.all([import('./App.svelte'), import('./lib/input.svelte.js')]).then(([{ default: App }, { installInput }]) => {
       // The keyboard and controllers, before anything mounts, so the app's own navigation
       // listens on the window after every section's handlers (see lib/input.svelte.js).

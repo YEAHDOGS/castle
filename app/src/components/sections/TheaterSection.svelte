@@ -613,7 +613,9 @@
   }
 
   const parentOf = (path) => {
-    const trimmed = path.replace(/[\\/]+$/, '');
+    let end = path.length;
+    while (end && (path[end - 1] === '/' || path[end - 1] === '\\')) end--;
+    const trimmed = path.slice(0, end);
     const cut = Math.max(trimmed.lastIndexOf('\\'), trimmed.lastIndexOf('/'));
     if (cut < 0) return '';
     const up = trimmed.slice(0, cut);

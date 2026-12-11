@@ -33,6 +33,7 @@
   import ConnectModal from './components/ConnectModal.svelte';
   import Toasts from './components/Toasts.svelte';
   import DropZone from './components/DropZone.svelte';
+  import BackupDialog from './components/BackupDialog.svelte';
   import TransfersPanel from './components/TransfersPanel.svelte';
   import MusicBar from './components/MusicBar.svelte';
   import DownloadBar from './components/DownloadBar.svelte';
@@ -93,7 +94,9 @@
     const stopShares = watchForShares();
     const stopBack = watchBack();
     // The monitor's Screen and Terminal buttons land here (lib/monitor.js).
-    const stopMonitor = listenForMonitor((view) => {
+    const stopMonitor = listenForMonitor((view, section) => {
+      // The tray popup's Open Castle (Home), All transfers and All settings.
+      if (section) return shell.setSection(section);
       if (!view) return;
       shell.setSection('home');
       shell.focus = { section: 'home', view };
@@ -146,6 +149,7 @@
   <Toasts />
   <JoinPrompt />
   <DropZone />
+  <BackupDialog />
   <TransfersPanel />
   <UpdateNotice />
   <YourPassword />

@@ -13,7 +13,8 @@
 //! Who sees what. Everyone sees their own. The owner also sees everyone else's, except the
 //! people who turned that off for themselves ("keep my transfers from the owner"); that only
 //! hides them from the owner's view, it removes nothing. The choice is kept beside the
-//! history.
+//! history. A transfer marked `mine_only` (the files of a backup job, backups.rs) is seen by
+//! the person who made it and nobody else, the owner included, whatever that choice is.
 //!
 //! Where a file went is written two ways: `place`, as Castle shows it (a vault path such as
 //! `Shared/Photos/beach.jpg`, a path on the box's drives, or the bucket), and `disk`, the full
@@ -86,6 +87,12 @@ pub struct Start {
     /// Files sent together (a folder dropped on the app) share a batch and its name.
     pub batch: String,
     pub batch_name: String,
+    /// Seen by its person alone, the owner included (a backup job's files).
+    pub mine_only: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// One finished transfer, as the history keeps it.
@@ -109,6 +116,9 @@ pub struct Record {
     pub size: Option<u64>,
     pub batch: String,
     pub batch_name: String,
+    /// Left out of a line when false, so lines written before it hash as they did.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mine_only: bool,
     pub started: u64,
     /// When it ended, ms since 1970 by the box's clock.
     pub at: u64,
@@ -143,6 +153,8 @@ pub struct LiveRow {
     pub batch: String,
     pub batch_name: String,
     pub started: u64,
+    #[serde(skip)]
+    pub mine_only: bool,
 }
 
 struct Live {
@@ -254,6 +266,7 @@ impl Transfers {
             batch: clean(&start.batch).chars().take(64).collect(),
             batch_name: clean(&start.batch_name),
             size: start.size,
+            mine_only: start.mine_only,
         };
         if let Ok(mut live) = self.live.lock() {
             live.insert(id.clone(), Live { kind, start, started: now_ms(), bytes: bytes.clone() });
@@ -296,6 +309,7 @@ impl Transfers {
             size: start.size,
             batch: start.batch,
             batch_name: start.batch_name,
+            mine_only: start.mine_only,
             started,
             at: now_ms(),
             error: clean(error),
@@ -317,22 +331,22 @@ impl Transfers {
         }
     }
 
-    /// Whether `viewer` may see what `person` moved.
-    fn may_see(&self, viewer: &Viewer, person: &str, private: &BTreeSet<String>) -> bool {
-        person.eq_ignore_ascii_case(viewer.person) || (viewer.is_owner() && !private.contains(&person.to_ascii_lowercase()))
+    /// Whether `viewer` may see what `person` moved. `mine_only`: its person alone.
+    fn may_see(&self, viewer: &Viewer, person: &str, mine_only: bool, private: &BTreeSet<String>) -> bool {
+        person.eq_ignore_ascii_case(viewer.person) || (!mine_only && viewer.is_owner() && !private.contains(&person.to_ascii_lowercase()))
     }
 
     /// What `viewer` may see: what is moving now, and a page of the history, newest first.
     /// `extra` is what is moving that this module does not hold (the box's own downloads).
     pub fn view(&self, viewer: &Viewer, ask: &Ask, extra: Vec<LiveRow>) -> View {
         let private = self.private.lock().map(|p| p.clone()).unwrap_or_default();
-        let wanted = |person: &str| self.may_see(viewer, person, &private) && (ask.person.is_empty() || person.eq_ignore_ascii_case(&ask.person));
+        let wanted = |person: &str, mine_only: bool| self.may_see(viewer, person, mine_only, &private) && (ask.person.is_empty() || person.eq_ignore_ascii_case(&ask.person));
         let mut running: Vec<LiveRow> = self
             .live
             .lock()
             .map(|live| {
                 live.iter()
-                    .filter(|(_, l)| wanted(&l.start.person))
+                    .filter(|(_, l)| wanted(&l.start.person, l.start.mine_only))
                     .map(|(id, l)| LiveRow {
                         id: id.clone(),
                         kind: l.kind,
@@ -347,18 +361,19 @@ impl Transfers {
                         batch: l.start.batch.clone(),
                         batch_name: l.start.batch_name.clone(),
                         started: l.started,
+                        mine_only: l.start.mine_only,
                     })
                     .collect()
             })
             .unwrap_or_default();
-        running.extend(extra.into_iter().filter(|r| wanted(&r.person)));
+        running.extend(extra.into_iter().filter(|r| wanted(&r.person, r.mine_only)));
         running.sort_by(|a, b| b.started.cmp(&a.started).then_with(|| a.name.cmp(&b.name)));
 
         let limit = ask.limit.unwrap_or(100).clamp(1, MAX_PAGE);
         let mut history = Vec::new();
         let mut more = false;
         scan_back(&self.file, |r| {
-            if ask.before.is_some_and(|b| r.seq >= b) || !wanted(&r.person) {
+            if ask.before.is_some_and(|b| r.seq >= b) || !wanted(&r.person, r.mine_only) {
                 return true;
             }
             if history.len() == limit {
@@ -553,6 +568,29 @@ mod tests {
         // The owner can narrow to one person.
         let ask = Ask { person: "mom".into(), ..Ask::default() };
         assert_eq!(names(again.view(&Viewer { person: "owner" }, &ask, Vec::new())), ["a.jpg"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // A backup job's files are their person's alone: the owner does not see them, while the
+    // ordinary rule (the owner sees others' unless they opt out) stays as it was.
+    #[test]
+    fn a_mine_only_transfer_is_seen_by_its_person_alone() {
+        let dir = temp_dir("mine");
+        let hub = Transfers::open(dir.clone()).unwrap();
+        hub.begin(Kind::Upload, start("mom", "ordinary.jpg")).done();
+        let live = hub.begin(Kind::Upload, Start { mine_only: true, ..start("mom", "fg-01.bin") });
+        let names = |v: &View| v.history.iter().map(|r| r.name.clone()).chain(v.running.iter().map(|r| r.name.clone())).collect::<Vec<_>>();
+        let owner = hub.view(&Viewer { person: "owner" }, &Ask::default(), Vec::new());
+        assert_eq!(names(&owner), ["ordinary.jpg"], "the owner sees the ordinary one, not the job's file under way");
+        let mom = hub.view(&Viewer { person: "mom" }, &Ask::default(), Vec::new());
+        assert_eq!(names(&mom), ["ordinary.jpg", "fg-01.bin"]);
+        live.done();
+        assert_eq!(names(&hub.view(&Viewer { person: "owner" }, &Ask { person: "mom".into(), ..Ask::default() }, Vec::new())), ["ordinary.jpg"]);
+        assert_eq!(names(&hub.view(&Viewer { person: "mom" }, &Ask::default(), Vec::new())), ["fg-01.bin", "ordinary.jpg"]);
+        // Old lines (without the mark) still check, and the chain holds.
+        assert!(hub.verify().intact);
+        let text = std::fs::read_to_string(dir.join(LOG_FILE)).unwrap();
+        assert_eq!(text.matches("mineOnly").count(), 1, "only the marked line carries the mark");
         let _ = std::fs::remove_dir_all(dir);
     }
 

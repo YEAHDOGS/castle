@@ -1,4 +1,4 @@
-<!-- FolderPicker: "where to?" for a move or a copy. It starts in the folder you are in and
+<!-- FolderPicker: "where to?" for a move, a copy, a download or a backup. It starts in the folder you are in and
      walks like Storage does: tap a folder to go in, the arrow to go up, up from the top to
      the list of places (My Drive and each drive of the computer). Every folder shows its
      type, and the button at the bottom works only where new things may be put: never in a
@@ -24,8 +24,12 @@
 
   // 'download': where a download goes, on the computer the box runs on (Links and Downloads).
   const downloading = $derived(picker?.mode === 'download');
-  const title = $derived(picker?.mode === 'move' ? 'MOVE TO' : downloading ? 'DOWNLOAD TO' : 'COPY TO');
-  const verb = $derived(picker?.mode === 'move' ? 'MOVE HERE' : downloading ? 'DOWNLOAD HERE' : 'COPY HERE');
+  // 'backup': where a dropped folder is backed up or copied to (components/BackupDialog.svelte).
+  const backingUp = $derived(picker?.mode === 'backup');
+  // Another question about a folder on the computer (Settings > Storage: the storage root)
+  // brings its own words.
+  const title = $derived(picker?.title || (picker?.mode === 'move' ? 'MOVE TO' : downloading ? 'DOWNLOAD TO' : backingUp ? 'BACK UP TO' : 'COPY TO'));
+  const verb = $derived(picker?.verb || (picker?.mode === 'move' ? 'MOVE HERE' : downloading ? 'DOWNLOAD HERE' : backingUp ? 'PUT IT IN HERE' : 'COPY HERE'));
   // A move stays on one side for now: within My Drive, or within the computer.
   const sameSideOnly = $derived(picker?.mode === 'move');
   const fromHost = $derived(!!picker && (picker.mode === 'download' || isHostId(picker.ids[0])));
@@ -33,9 +37,11 @@
   // Not into itself, and not into the folder it is already in (a move there does nothing).
   const intoItself = $derived(!!picker && at !== PLACES && picker.ids.some((id) => at === id || at.startsWith(`${id}/`) || at.startsWith(`${id}\\`)));
   const alreadyHere = $derived(!!picker && picker.mode === 'move' && at === store.cwd.id);
-  const allowed = $derived(at !== PLACES && rule.add && !intoItself && !alreadyHere);
+  // `any`: a folder is picked to be looked at, not put into (a backup checked where it is), so
+  // a sealed one will do; My Drive's top is not a folder of anyone's.
+  const allowed = $derived(at !== PLACES && (picker?.any ? at !== ROOT : rule.add) && !intoItself && !alreadyHere);
   const why = $derived(
-    at === PLACES ? 'CHOOSE A PLACE' : intoItself ? 'A FOLDER CANNOT GO INSIDE ITSELF' : alreadyHere ? 'IT IS ALREADY HERE' : !rule.add ? 'THIS FOLDER IS SEALED' : rule.rule === 'add' ? 'THIS FOLDER ONLY TAKES NEW FILES: A COPY STAYS FOR GOOD' : '',
+    at === PLACES ? 'CHOOSE A PLACE' : picker?.any ? (at === ROOT ? 'OPEN THE FOLDER TO CHECK' : '') : intoItself ? 'A FOLDER CANNOT GO INSIDE ITSELF' : alreadyHere ? 'IT IS ALREADY HERE' : !rule.add ? 'THIS FOLDER IS SEALED' : rule.rule === 'add' ? 'THIS FOLDER ONLY TAKES NEW FILES: A COPY STAYS FOR GOOD' : '',
   );
 
   const places = $derived.by(() => {
@@ -82,7 +88,7 @@
   // Opens where you are; the bucket and the drive list are not places to drop into.
   $effect(() => {
     if (!picker) return;
-    const here = picker.mode === 'download' ? picker.start || PLACES : store.browsing && !isBucketId(store.cwd.id) && store.cwd.id !== HOST_ROOT ? store.cwd.id : fromHost ? PLACES : ROOT;
+    const here = picker.mode === 'download' || picker.mode === 'backup' || picker.mode === 'adopt' ? picker.start || PLACES : store.browsing && !isBucketId(store.cwd.id) && store.cwd.id !== HOST_ROOT ? store.cwd.id : fromHost ? PLACES : ROOT;
     open(here);
   });
 </script>

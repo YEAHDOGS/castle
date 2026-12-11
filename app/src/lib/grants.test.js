@@ -68,6 +68,15 @@ test('Storage: the places granted, in order, each with its mode', () => {
   assert.deepEqual(storagePlaces({ storage: { home: 'write' } }, ''), []);
 });
 
+test('Storage: with a storage root, Shared and the home folder are the root’s', () => {
+  const files = { home: 'user/sam', shared: 'shared', private: 'People/p-sam' };
+  const places = storagePlaces({ storage: { shared: 'read', home: 'write', folders: [{ path: 'shared', mode: 'write' }] } }, 'p-sam', files);
+  assert.deepEqual(places, [
+    { id: 'shared', name: 'Shared', mode: 'read', kind: 'shared' },
+    { id: 'user/sam', name: 'My files', mode: 'write', kind: 'home' },
+  ]);
+});
+
 test('the folder rule is narrowed by the place it is in', () => {
   const rule = { rule: 'open', add: true, change: true };
   const places = storagePlaces({ storage: { shared: 'read', home: 'write' } }, 'ada');

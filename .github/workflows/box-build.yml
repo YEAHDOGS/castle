@@ -31,6 +31,9 @@ jobs:
         working-directory: castled
         run: |
           rustup toolchain install stable --profile minimal
+          cargo test --release --locked storage
+          cargo test --release --locked host::tests
+          cargo test --release --locked people::tests
           cargo build --release --locked
 
       - name: Web app

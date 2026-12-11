@@ -20,6 +20,8 @@ import { SHOWCASE, readOnly } from './showcase.js';
 import { isDesktopApp, readBox } from './box.js';
 import { AppWindow } from '@lucide/svelte';
 import { isHeld, visibleSections, storagePlaces, cleanGrants, appKey } from './grants.js';
+import { cleanFiles } from './storage-root.js';
+import { demoFiles } from './demo.js';
 import { openOutside } from './outside.js';
 import { CLOUD_URL } from './cloud.js';
 
@@ -202,6 +204,8 @@ class Shell {
       this.access = null;
       store.member = false;
       store.places = null;
+      // The demo shows a storage root too (lib/demo.js), so its tiles can be seen without a box.
+      store.files = store.isDemo ? cleanFiles(demoFiles(this.user)) : null;
       this.peopleKnown = true;
       return;
     }
@@ -226,10 +230,14 @@ class Shell {
     }
     this.peopleKnown = true;
     store.member = !this.isAdmin;
+    // A box with a storage root (lib/storage-root.js): My Drive's top is the person's eight
+    // folders and Shared, and their Private space has its own row.
+    store.files = cleanFiles(access && typeof access === 'object' ? access.files : null);
     // Held to permissions: Storage shows the places that were given, and opens in the first.
-    store.places = this.held ? storagePlaces(this.access?.grants, this.me?.id || '') : null;
-    // Storage opens in the person's own folder (Documents, Music, Pictures, ...), not the vault's top.
-    store.myFolder = this.me && !store.isDemo && !this.held ? { id: `People/${this.me.id}`, name: this.me.name || 'My files' } : null;
+    store.places = this.held ? storagePlaces(this.access?.grants, this.me?.id || '', store.files) : null;
+    // Storage opens in the person's own folder (Documents, Music, Pictures, ...), not the vault's
+    // top; with a storage root, My Drive's top is already theirs.
+    store.myFolder = this.me && !store.isDemo && !this.held && !store.files ? { id: `People/${this.me.id}`, name: this.me.name || 'My files' } : null;
     alerts.follow(adapter, this.isAdmin);
     door.follow(this.isAdmin);
     torrentNotices.follow(adapter, this.isAdmin);
@@ -237,7 +245,7 @@ class Shell {
     // It was off while nobody was known; the drives and the bucket follow what the box says now.
     await store.loadMaster();
     this.landOnAllowed();
-    const opensElsewhere = store.places ? store.places.length > 0 : !!store.myFolder;
+    const opensElsewhere = store.places ? store.places.length > 0 : !!store.myFolder || !!store.files;
     if (opensElsewhere && store.view === 'drive' && store.path.length === 1) {
       store.path = store.homeTrail();
       try {
