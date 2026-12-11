@@ -659,3 +659,71 @@ async fn a_removed_persons_folder_opens_for_the_owner_alone() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_does_not_start_while_the_roots_drive_is_away() {
+    let (dir, st, root, _sam, _alex) = box_with_root().await;
+    let next = dir.join("next");
+    let text = |p: &Path| p.to_string_lossy().to_string();
+    let untouched = |st: &Shared| {
+        assert_eq!(st.files.root(), Some(root.clone()));
+        assert!(st.files.closed_copies().is_empty() && !st.files.is_moving());
+        assert!(!next.exists(), "nothing is made in the new place");
+    };
+    // Known to be away (the half-minute look found it gone).
+    st.files.set_ready(false);
+    let answer = call(&st, "POST", "/storage/root", OWNER_TOKEN, Some(json!({ "path": text(&next), "move": true }))).await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE, "{}", answer.text);
+    untouched(&st);
+    // Gone since the last look: the old root is looked at again before anything is copied.
+    st.files.set_ready(true);
+    let away = dir.join("away");
+    std::fs::rename(&root, &away).unwrap();
+    let answer = call(&st, "POST", "/storage/root", OWNER_TOKEN, Some(json!({ "path": text(&next), "move": true }))).await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.text);
+    untouched(&st);
+    std::fs::rename(&away, &root).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn storage_settings_written_at_once_from_several_places_are_all_kept() {
+    let dir = scratch();
+    std::fs::create_dir_all(dir.join("files")).unwrap();
+    let file = dir.join(storage::STATE_FILE);
+    let files = std::sync::Arc::new(storage::Files::load(file.clone(), None).unwrap());
+    files.set_root(dir.join("files"), None).unwrap();
+    let people: Vec<(String, String)> = (0..6).map(|n| (format!("p{n}"), format!("P{n}"))).collect();
+    std::thread::scope(|s| {
+        let f = files.clone();
+        s.spawn(move || {
+            for n in 0..40 {
+                f.set_hidden("p0", "Games", n % 2 == 0).unwrap();
+            }
+        });
+        let f = files.clone();
+        let people = people.clone();
+        s.spawn(move || {
+            for _ in 0..40 {
+                f.ensure_all(&people).unwrap();
+            }
+        });
+        let f = files.clone();
+        let dir = dir.clone();
+        s.spawn(move || {
+            for n in 0..40 {
+                f.set_target(&dir.join(format!("target-{n}"))).unwrap();
+                f.end_target(None).unwrap();
+            }
+            f.set_target(&dir.join("last")).unwrap();
+        });
+    });
+    // What is on the disk is what the box holds: no write put back an older copy.
+    let read = storage::Files::load(file, None).unwrap();
+    assert_eq!(read.root(), files.root());
+    assert_eq!(read.assigned_people(), files.assigned_people());
+    assert_eq!(read.assigned_people().len(), 6);
+    assert_eq!(read.hidden_of("p0"), files.hidden_of("p0"));
+    assert_eq!(read.closed_copies(), vec![dir.join("last")]);
+    let _ = std::fs::remove_dir_all(dir);
+}
