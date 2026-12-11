@@ -555,3 +555,48 @@ async fn a_read_back_waits_for_a_root_move() {
     assert_eq!(done.body["state"], VERIFIED, "{}", done.text);
     clean_up(&[&dir]);
 }
+
+// The box going away mid-job (unreachable, or restarted and forgetting the upload under way)
+// is waited out, not failed: the run ends "waiting", the box's job is still sending with no
+// failed step, and the next run carries on and verifies it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_box_that_goes_away_mid_job_is_waited_for_not_failed() {
+    let root = scratch();
+    let src = scratch().join("Away");
+    let device = scratch();
+    let st = test_box(&root);
+    repack(&src, false);
+    let base = serve(&st).await;
+    let file = state_file(&device, &base, &src, "Shared");
+
+    let (first, _) = send(&file, OWNER, quick(Some(150_000))).await;
+    assert!(first.is_ok());
+    // The box restarts (its uploads in pieces are forgotten) and cannot be reached for a while.
+    st.parts.sweep(Duration::ZERO);
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let nowhere = format!("http://{}", gone.local_addr().unwrap());
+    drop(gone);
+    let mut kept = State::load(&file).unwrap();
+    kept.box_url = nowhere;
+    kept.save(&file).unwrap();
+    let (second, said) = send(&file, OWNER, quick(None)).await;
+    assert!(second.is_ok(), "{second:?}");
+    assert!(said.iter().any(|l| l["event"] == "waiting"), "{said:?}");
+    let kept = State::load(&file).unwrap();
+    assert_eq!(kept.outcome, "waiting");
+    assert!(kept.error.contains("could not be reached"), "{}", kept.error);
+    let job = call(&st, "GET", &format!("/backups/{}", kept.job), OWNER, None).await;
+    assert_eq!(job.body["state"], SENDING, "the job is not failed: {}", job.text);
+    assert!(job.body["steps"].as_array().unwrap().iter().all(|s| s["state"] != "failed"), "{}", job.text);
+
+    // Back again: the file the box forgot is begun again, and the job is verified.
+    let mut kept = State::load(&file).unwrap();
+    kept.box_url = base.clone();
+    kept.save(&file).unwrap();
+    let (third, said) = send(&file, OWNER, quick(None)).await;
+    third.unwrap_or_else(|e| panic!("{e}: {said:?}"));
+    let kept = State::load(&file).unwrap();
+    assert_eq!(kept.outcome, "verified", "{}", kept.error);
+    assert_eq!(settled(&st, OWNER, &kept.job).await.body["state"], VERIFIED);
+    clean_up(&[&root, src.parent().unwrap(), &device]);
+}

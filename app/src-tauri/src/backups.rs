@@ -267,6 +267,9 @@ fn heard(app: &tauri::AppHandle, local: &str, event: Value) {
       #[cfg(desktop)]
       let _ = show(app);
     }
+    Some("waiting") => {
+      crate::tray_says(app, &format!("Castle: {name} waits for the box and carries on by itself: {}", event["error"].as_str().unwrap_or_default()));
+    }
     Some("failed") => {
       crate::tray_says(app, &format!("Castle: the backup of {name} failed: {}", event["error"].as_str().unwrap_or_default()));
       #[cfg(desktop)]
@@ -321,6 +324,15 @@ pub fn backup_local(app: tauri::AppHandle) -> Result<Vec<LocalJob>, String> {
   for path in entries {
     let Some(local) = path.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| valid_local(s)) else { continue };
     let Some(s) = read_state(&path) else { continue };
+    // Looked at but never started (the dialog was closed): not a job. Kept a day in case the
+    // dialog is still open, then removed.
+    if s["box"].as_str().unwrap_or_default().is_empty() {
+      let old = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > Duration::from_secs(24 * 60 * 60));
+      if old {
+        let _ = std::fs::remove_file(&path);
+      }
+      continue;
+    }
     let text = |k: &str| s[k].as_str().unwrap_or_default().to_string();
     out.push(LocalJob {
       sending: running.contains(&local),
@@ -392,8 +404,10 @@ pub fn keep_going(app: tauri::AppHandle) {
   loop {
     if let Ok(jobs) = backup_local(app.clone()) {
       for job in jobs {
+        // A job waiting for the box may not have reached it yet at all (no job id): it is
+        // carried on the same way, and starts on the box when the box answers.
         let unfinished = matches!(job.outcome.as_str(), "running" | "waiting" | "stopped");
-        if unfinished && !job.sending && !job.job.is_empty() {
+        if unfinished && !job.sending {
           let _ = launch(&app, &job.local);
         }
       }
