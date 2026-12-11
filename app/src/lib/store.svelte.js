@@ -33,7 +33,7 @@ import { addTransfers, updateTransfer, clearEnded } from './transfers.js';
 import { fromPicked, planFolders, folderOf, batchName } from './dropped.js';
 import { SHOWCASE, REFUSED, onRefused, refused } from './showcase.js';
 import { insideNote } from './inside-search.js';
-import { tileRank, cleanHidden } from './storage-root.js';
+import { tileRank, cleanHidden, sharedItems, sharedRank } from './storage-root.js';
 
 export const VIEWS = ['drive', 'computer', 'bucket', 'shared', 'recent', 'starred', 'trash'];
 export const SORT_KEYS = ['name', 'size', 'modified'];
@@ -684,6 +684,8 @@ class DriveStore {
 
   compareNodes(a, b) {
     if (this.view === 'recent') return b.modified - a.modified;
+    // Shared, in one place: the shared folder, the spaces, the links, then the rest.
+    if (this.view === 'shared' && sharedRank(a) !== sharedRank(b)) return sharedRank(a) - sharedRank(b);
     // My Drive's top under a storage root: the eight folders and Shared keep their own order.
     const ra = tileRank(a);
     const rb = tileRank(b);
@@ -839,7 +841,7 @@ class DriveStore {
     } else if (this.view === 'drive') {
       items = await this.adapter.listChildren(this.cwd.id);
     } else if (this.view === 'shared') {
-      items = (await this.adapter.all()).filter((n) => n.shared && !n.trashed);
+      items = await this.sharedView();
     } else if (this.view === 'recent') {
       items = await this.adapter.recent(20);
     } else if (this.view === 'starred') {
@@ -848,6 +850,34 @@ class DriveStore {
       items = (await this.adapter.all()).filter((n) => n.trashed);
     }
     return items;
+  }
+
+  /**
+   * Shared, in one place: the castle's shared folder, the shared spaces this person is in,
+   * and what they shared by link (storage-root.js sharedItems). Only what the box lets them
+   * open is in `all()`, so nothing of a space they are not in can show.
+   */
+  async sharedView() {
+    const adapter = this.adapter;
+    const [nodes, links, spaces] = await Promise.all([
+      adapter.all(),
+      typeof adapter.shares === 'function' ? adapter.shares().catch(() => []) : [],
+      this.files ? this.files.spaces || [] : this.spacesOf(adapter),
+    ]);
+    if (adapter !== this.adapter) return [];
+    const shared = this.files?.shared || (adapter.isBox ? 'Shared' : null);
+    return sharedItems(nodes, { shared, spaces, links: (Array.isArray(links) ? links : []).map((l) => l?.id).filter((id) => typeof id === 'string') });
+  }
+
+  /** The shared spaces on a box without a storage root, from /spaces: [{ id: 'Spaces/<id>', name }]. */
+  async spacesOf(adapter) {
+    if (typeof adapter.spaces !== 'function') return [];
+    try {
+      const list = await adapter.spaces();
+      return (Array.isArray(list) ? list : []).filter((s) => typeof s?.id === 'string').map((s) => ({ id: `Spaces/${s.id}`, name: s.name || s.id }));
+    } catch {
+      return [];
+    }
   }
 
   /** What this person starred, from the box (each person's own, on every device), the
@@ -1026,7 +1056,6 @@ class DriveStore {
     await this.refresh();
   }
 
-  /** The Owner marks a folder as a system folder for everyone (view only, under System files), or unmarks it. */
   /** Hides one of the eight folders from My Drive's top, or shows it again (storage-root.js). */
   async setFolderHidden(name, hidden) {
     if (!this.files || typeof this.adapter.hideFolder !== 'function') return;
@@ -1040,6 +1069,7 @@ class DriveStore {
     await this.refresh();
   }
 
+  /** The Owner marks a folder as a system folder for everyone (view only, under System files), or unmarks it. */
   async markSystem(node, on) {
     if (!isHostId(node?.id) || typeof this.adapter.hostSystemMark !== 'function') return;
     try {
@@ -1137,6 +1167,17 @@ class DriveStore {
     // From search or Starred: open a computer folder at its own place, trail and all.
     if (node.kind === 'folder' && isHostId(node.id) && (this.query.trim() || this.view === 'starred')) {
       await this.openHost(hostPath(node.id));
+      return;
+    }
+    // The Shared tile at My Drive's top opens Shared, in one place (sharedView).
+    if (node.kind === 'folder' && node.tile === 'shared' && this.view === 'drive' && this.path.length === 1 && !this.query.trim() && !this.places) {
+      await this.setView('shared');
+      return;
+    }
+    // From Shared: a vault folder (the shared folder, a space) opens under My Drive, not under the
+    // trail of whatever was open before.
+    if (node.kind === 'folder' && !isHostId(node.id) && !isBucketId(node.id) && this.view === 'shared' && !this.places) {
+      await this.openBeside(node.id, node.name);
       return;
     }
     if (node.kind === 'folder') {

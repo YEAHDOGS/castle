@@ -202,7 +202,7 @@ class Shell {
       store.member = false;
       store.places = null;
       // The demo shows a storage root too (lib/demo.js), so its tiles can be seen without a box.
-      store.files = store.isDemo ? demoFiles(this.user) : null;
+      store.files = store.isDemo ? cleanFiles(demoFiles(this.user)) : null;
       this.peopleKnown = true;
       return;
     }

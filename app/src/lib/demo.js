@@ -6,7 +6,7 @@
 // type, a new state), add it to this file so the case stays covered.
 
 import { svgThumb } from './adapter.js';
-import { FOLDERS } from './storage-root.js';
+import { FOLDERS, canHide } from './storage-root.js';
 
 const DEMO_PATH = '/demo';
 const ROOT = 'root';
@@ -51,10 +51,51 @@ function rootTiles(prefix, folder, now) {
   ];
 }
 
+/** The demo's shared space: in the vault, as a box keeps them, for every person but a guest. */
+const DEMO_SPACE = { id: 'Spaces/beach-trip', name: 'Beach trip' };
+
 /** Where the demo's storage root keeps this person's things, as the box's /me says it. */
 export function demoFiles(person = null) {
   const prefix = prefixOf(person);
-  return { home: null, shared: `${prefix}shared`, private: person?.role === 'Guest' ? null : `${prefix}private` };
+  const guest = person?.role === 'Guest';
+  return {
+    home: null,
+    shared: `${prefix}shared`,
+    private: guest ? null : `${prefix}private`,
+    backups: guest ? null : `${prefix}backups`,
+    hidden: [],
+    spaces: guest ? [] : [{ id: `${DEMO_SPACE.id}${prefix ? `-${prefix.slice(0, -1)}` : ''}`, name: DEMO_SPACE.name }],
+  };
+}
+
+/** The demo space's folder and a file in it, for one person's prefix (see demoFiles). */
+function spaceNodes(prefix, now) {
+  const id = `${DEMO_SPACE.id}${prefix ? `-${prefix.slice(0, -1)}` : ''}`;
+  const base = { kind: 'file', mime: '', size: 0, modified: now - 3 * DAY, starred: false, trashed: false, shared: false };
+  return [
+    { ...base, id, name: 'beach-trip', parentId: 'Spaces', kind: 'folder' },
+    { ...base, id: `${id}/sunset.jpg`, name: 'sunset.jpg', parentId: id, mime: 'image/jpeg', size: 2.4 * MB, thumb: svgThumb('SUNSET.JPG', PHOTO_TINTS[0][0], PHOTO_TINTS[0][1]) },
+  ];
+}
+
+/**
+ * Hide and show the eight folders at My Drive's top in the demo, as a box does per person
+ * (castled /me/folders): nothing is removed, search still finds what is in them.
+ */
+export function demoHiding(adapter) {
+  const hidden = new Set();
+  const listChildren = adapter.listChildren.bind(adapter);
+  adapter.listChildren = async (id) => {
+    const kids = await listChildren(id);
+    return id === ROOT ? kids.filter((n) => !(canHide(n) && hidden.has(n.name))) : kids;
+  };
+  adapter.hideFolder = async (name, hide) => {
+    if (!FOLDERS.includes(name)) throw new Error('Only the eight folders at the top can be hidden');
+    if (hide) hidden.add(name);
+    else hidden.delete(name);
+    return { hidden: FOLDERS.filter((f) => hidden.has(f)) };
+  };
+  return adapter;
 }
 
 /** True when the app was opened at /demo (with or without a trailing slash). */
@@ -101,6 +142,9 @@ export function demoNodes(person = null) {
     // ---- Private: the encrypted space in the vault, opened from its own row ----
     folder('private', 'Private', VAULT, { modified: now - 1 * DAY }),
     node('private-note', 'passport-scan.pdf', 'private', { mime: 'application/pdf', size: 1.2 * MB, modified: now - 8 * DAY }),
+
+    // ---- A shared space this person is in: its own row, and in Shared ----
+    ...spaceNodes('', now),
 
     // ---- Projects: previews, nesting three deep ----
     folder('castle', 'Castle', 'projects', { modified: now - 3 * HOUR }),
@@ -169,6 +213,7 @@ function personalNodes(person) {
     ...tiles.filter((t) => t.tile !== 'shared'),
     ...shared,
     dir('private', 'Private', VAULT, { modified: now - 2 * DAY }),
+    ...spaceNodes(`${tag}-`, now),
     file('secret', 'diary.txt', `${tag}-private`, { mime: 'text/plain', size: 40, text: `${person.name}'s Private space: only they open it.\n` }),
     dir('docs', `${person.name}'s documents`, `${tag}-documents`, { modified: now - 3 * HOUR }),
     file('notes', 'notes.txt', `${tag}-docs`, { mime: 'text/plain', size: 64, modified: now - 3 * HOUR, starred: true, text: `Private to ${person.name}. Nobody else on the box can open this.\n` }),

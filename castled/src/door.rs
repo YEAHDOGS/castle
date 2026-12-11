@@ -439,6 +439,23 @@ impl Door {
         self.kept.lock().map(|kept| kept.members.iter().map(|(c, l)| (c.clone(), l.clone())).collect()).unwrap_or_default()
     }
 
+    /// Everyone on this box the door lets in, by their id here.
+    pub(crate) fn locals(&self) -> Vec<String> {
+        self.kept.lock().map(|kept| kept.members.values().cloned().collect()).unwrap_or_default()
+    }
+
+    /// `local` was taken off this box: the door no longer leads anyone to them. Asked to come
+    /// in again, they are a new member, with nothing of the old one's.
+    pub(crate) fn forget_local(&self, local: &str) -> Result<(), String> {
+        let mut kept = self.kept.lock().map_err(|_| "the door's list is busy".to_string())?;
+        let before = kept.members.len();
+        kept.members.retain(|_, id| id != local);
+        if kept.members.len() == before {
+            return Ok(());
+        }
+        self.save(&kept)
+    }
+
     pub(crate) fn remember(&self, cloud_person: &str, local: Option<&str>) -> Result<(), String> {
         let mut kept = self.kept.lock().map_err(|_| "the door's list is busy".to_string())?;
         match local {
@@ -1007,7 +1024,9 @@ pub async fn decide(State(st): State<Shared>, Extension(who): Extension<crate::W
         .ok_or_else(ApiError::not_found)?;
     let name = request.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
     let owner_link = request.get("role").and_then(|r| r.as_str()) == Some("owner");
-    let mut local = door.member(&b.person);
+    // A member who was since taken off this box is no one here now (people.rs: their id is
+    // never given again): approving them again makes a new member.
+    let mut local = door.member(&b.person).filter(|id| st.people.get(id).is_some());
     if b.approve && owner_link {
         if let Some(g) = override_grants {
             let old = st.grants.of(&who.person, true);
@@ -1027,8 +1046,15 @@ pub async fn decide(State(st): State<Shared>, Extension(who): Extension<crate::W
         let id = made.map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
         let preset = request.get("invite").and_then(|i| i.as_str()).and_then(|i| door.preset(i)).and_then(|p| p.grants);
         let chosen = override_grants.or(preset).unwrap_or_else(grants::Grants::door_default);
-        st.grants.set(&id, chosen).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        door.remember(&b.person, Some(&id)).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let joined = st.grants.set(&id, chosen).and_then(|_| door.remember(&b.person, Some(&id)));
+        if let Err(why) = joined {
+            // Not let in after all: the new member is taken off again, their id never used again.
+            if let Err(undo) = crate::remove_person(&st, &id) {
+                eprintln!("[castled] door: {id} was made but not let in ({why}), and could not be taken off again: {undo}");
+            }
+            crate::homes_changed(&st);
+            return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, why));
+        }
         crate::homes_changed(&st);
         local = Some(id);
     } else if b.approve {
@@ -1077,16 +1103,16 @@ fn add_member(st: &crate::AppState, name: &str) -> Result<String, String> {
         return Err(crate::MOVING.into());
     }
     let password = random_hex(32);
-    let person = tries.iter().find_map(|n| st.people.add(n, &password, people::MEMBER).ok()).ok_or("no free name was left for the new member")?;
-    std::fs::create_dir_all(st.root.join(crate::PEOPLE_DIR).join(&person.id)).map_err(|_| "their folder could not be made".to_string())?;
-    st.files.ensure_person(&person.id, &person.name)?;
-    crate::homes::ensure(&person.id, &crate::people_drives(st));
-    if let Some(layout) = &st.layout {
-        for (path, why) in layout.provision_person(&person.id).problems {
-            eprintln!("[castled] storage layout: {} {why}", path.display());
+    // A name that is someone's now, or cannot be a name, goes on to the next; anything else
+    // (the people file, a folder that could not be made) is the answer.
+    for name in &tries {
+        match crate::add_person(st, name, &password, people::MEMBER) {
+            Ok(person) => return Ok(person.id),
+            Err(why) if people::name_refused(&why) => continue,
+            Err(why) => return Err(why),
         }
     }
-    Ok(person.id)
+    Err("no free name was left for the new member".into())
 }
 
 /// `GET /door/page`: the castle's base page at castle.dogs.red, as the box last set it.
@@ -1467,6 +1493,10 @@ async fn enter(State(st): State<Shared>, headers: HeaderMap, Extension(visitor):
             return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], expired_page(&door)).into_response();
         }
     };
+    if st.people.get(&local).is_none() {
+        st.global.note("door.refused", &format!("a ticket for {local}, who is no longer on this box, was refused from {from}"));
+        return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], expired_page(&door)).into_response();
+    }
     let device = browser_device(&headers);
     let Ok(started) = st.sessions.start_door(&device, &local) else {
         return refuse(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
@@ -1504,6 +1534,10 @@ async fn enter_app(State(st): State<Shared>, headers: HeaderMap, Extension(visit
             return refuse(StatusCode::FORBIDDEN, "that sign-in has expired: sign in to Castle again");
         }
     };
+    if st.people.get(&local).is_none() {
+        st.global.note("door.refused", &format!("an app ticket for {local}, who is no longer on this box, was refused from {from}"));
+        return refuse(StatusCode::FORBIDDEN, "that sign-in has expired: sign in to Castle again");
+    }
     let device = if b.device.trim().is_empty() { format!("Castle app, {}", browser_device(&headers)) } else { b.device.clone() };
     let Ok(started) = st.sessions.start_door(&device, &local) else {
         return refuse(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
@@ -1815,6 +1849,32 @@ mod tests {
             door.remember(cloud, Some(local)).unwrap();
         }
         (door, dir)
+    }
+
+    // A door member taken off the box: the door no longer leads to them, and someone let in
+    // again under the same name is a new member, with a new id and nothing of the old one's.
+    #[test]
+    fn a_removed_door_member_let_in_again_is_someone_new() {
+        let (door, dir) = door_with(&[("cloud-sam", "sam"), ("cloud-pat", "pat")]);
+        door.forget_local("sam").unwrap();
+        let exp = now_secs() + 60;
+        assert_eq!(door.check_ticket(&mint_test_ticket(&[7u8; 32], "home", "cloud-sam", "aaaaaaaaaaaaaaaa", exp, false), TicketKind::Browser), Err(Refused::NotMember));
+        assert_eq!(door.locals(), vec!["pat".to_string()]);
+        let _ = std::fs::remove_dir_all(dir);
+
+        let dir = crate::wallet::tests::scratch();
+        let st = crate::wallet::tests::test_box(&dir.join("vault"));
+        let first = add_member(&st, "Alex Smith").unwrap();
+        assert_eq!(first, "alex-smith");
+        std::fs::write(st.root.join(crate::PEOPLE_DIR).join(&first).join("note.txt"), b"theirs").unwrap();
+        crate::remove_person(&st, &first).unwrap();
+        let again = add_member(&st, "Alex Smith").unwrap();
+        assert_eq!(again, "alex-smith-2");
+        assert!(!st.root.join(crate::PEOPLE_DIR).join(&again).join("note.txt").exists());
+        assert_eq!(st.people.get(&again).unwrap().login, "alex-smith");
+        // A name someone has now goes on to the next: their first name.
+        assert_eq!(st.people.get(&add_member(&st, "Alex Smith").unwrap()).unwrap().name, "Alex");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

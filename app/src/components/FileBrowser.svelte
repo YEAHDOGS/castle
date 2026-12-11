@@ -15,6 +15,7 @@
   import { fly } from 'svelte/transition';
   import { flip } from 'svelte/animate';
   import { store } from '../lib/store.svelte.js';
+  import { shell } from '../lib/shell.svelte.js';
   import { isHostId, hostPath } from '../lib/computer.js';
   import { handleDriveKey } from '../lib/keys.js';
   import { fmtSize, fmtDate } from '../lib/format.js';
@@ -55,6 +56,16 @@
 
   // My Drive's top: the folders of the eight this person hid, each a tap from coming back.
   const hiddenHere = $derived(store.view === 'drive' && store.path.length === 1 && !store.query && typeof store.adapter.hideFolder === 'function' ? store.files?.hidden || [] : []);
+
+  // Inside the person's Backups (storage-root.js): the ways Castle already backs things up,
+  // a tap away. Each opens its own section, and only the ones this person has.
+  const BACKUP_WAYS = [
+    { section: 'comms', label: 'PHONE TEXTS AND CALLS', title: 'Comms: import a backup of your phone, email or chats' },
+    { section: 'contacts', label: 'CONTACTS', title: 'Contacts: bring in a phone, Google or iCloud backup, or a copy kept before a change', focus: { view: 'backup' } },
+    { section: 'settings', label: 'THE BOX ITSELF', title: 'Settings > Updates and backup: sealed copies of the vault', focus: { group: 'updates' }, admin: true },
+  ];
+  const inBackups = $derived(store.view === 'drive' && !store.query && !!store.files?.backups && store.cwd?.id === store.files.backups);
+  const backupWays = $derived(inBackups ? BACKUP_WAYS.filter((w) => (!w.admin || shell.isAdmin) && shell.sections.some((s) => s.id === w.section)) : []);
 
   function iconFor(node) {
     const tile = tileOf(node);
@@ -203,6 +214,20 @@
   <div class="grid">
   {#key viewKey}
     <div class="min-w-0" style="grid-area: 1 / 1" in:fly={viewSwap(swapDir)} out:fly={viewSwapOut(swapDir)}>
+      {#if backupWays.length}
+        <div class="mb-4 flex flex-wrap items-center gap-2 border border-backups/30 px-3 py-2.5" role="presentation" onclick={(e) => e.stopPropagation()}>
+          <DatabaseBackup class="h-4 w-4 shrink-0 text-backups" strokeWidth={1.75} />
+          <span class="micro mr-1 text-backups">ALSO BACKED UP IN CASTLE</span>
+          {#each backupWays as way (way.section)}
+            <button
+              type="button"
+              class="expo t-hover micro border border-hairline px-2 py-1 text-text-dim transition-colors hover:border-backups/60 hover:text-white"
+              title={way.title}
+              onclick={() => shell.openWith(way.section, way.focus || {})}
+            >{way.label}</button>
+          {/each}
+        </div>
+      {/if}
       {#if store.items.length === 0}
         {#if store.canClimb}
           <div class="mb-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6">

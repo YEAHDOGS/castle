@@ -190,8 +190,10 @@ impl Rules {
         if carried.is_empty() {
             return Ok(0);
         }
-        marks.extend(carried.iter().cloned());
-        save_marks(file, &marks)?;
+        let mut next = marks.clone();
+        next.extend(carried.iter().cloned());
+        save_marks(file, &next)?;
+        *marks = next;
         Ok(carried.len())
     }
 

@@ -628,8 +628,11 @@
       <StorageRootPanel from={source} />
       {#if storage}
       <section class="glass mb-4 p-5">
-        <h2 class="flex items-center gap-2 text-[15px] font-bold text-white"><HardDrive class="h-4 w-4 text-chiral" />Where Castle keeps everything</h2>
+        <h2 class="flex items-center gap-2 text-[15px] font-bold text-white"><HardDrive class="h-4 w-4 text-chiral" />Where the vault lives</h2>
         <p class="mt-1 break-all font-mono text-[12px] text-bridge">{storage.current}</p>
+        <p class="mt-2 text-[12px] leading-relaxed text-text-dim">
+          Castle's own state, everyone's Private space and the shared spaces. Once a storage root is chosen (above), everyone's folders and Shared live there instead.
+        </p>
         {#if storage.missing}
           <p class="mt-2 text-[13px] leading-relaxed text-bridge">The place chosen before, “{storage.missing}”, was not there when the box started (is the drive plugged in?), so it is using the folder above. Plug the drive in and restart the box, or choose a place below.</p>
         {/if}
@@ -653,7 +656,7 @@
             {/each}
           </ul>
           <p class="mt-3 text-[12px] leading-relaxed text-text-dim">
-            Each drive given to the box is a place. Choosing one restarts Castle there; nothing is moved or deleted, and every device stays connected. To add a drive, name it in the box's .env file (docker-box.env.example shows how).
+            Each drive given to the box is a place. Choosing one restarts Castle with its vault there; nothing is moved or deleted (the storage root stays where it is), and every device stays connected. To add a drive, name it in the box's .env file (docker-box.env.example shows how).
           </p>
         {:else}
           <p class="mt-3 text-[12px] leading-relaxed text-text-dim">

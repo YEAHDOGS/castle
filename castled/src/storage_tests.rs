@@ -248,6 +248,46 @@ async fn the_trash_on_the_root_is_kept_on_its_own_drive() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn shared_trash_from_before_root_setup_restores_into_current_shared_storage() {
+    let (dir, st, root, _, _) = box_with_root().await;
+    let key = random_hex(16);
+    let slot = trash_dir(&st).join(&key);
+    std::fs::create_dir_all(&slot).unwrap();
+    std::fs::write(slot.join("photo.jpg"), b"old shared photo").unwrap();
+    std::fs::write(trash_dir(&st).join(format!("{key}.json")),
+        json!({ "path": "Shared/Deleted folder/photo.jpg", "deleted": 1 }).to_string()).unwrap();
+    let answer = call(&st, "POST", "/restore", OWNER_TOKEN, Some(json!({ "id": format!("trash:{key}") }))).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
+    assert_eq!(answer.body["id"], "shared/photo.jpg");
+    assert_eq!(std::fs::read(root.join("shared/photo.jpg")).unwrap(), b"old shared photo");
+    assert!(!st.root.join("Shared/photo.jpg").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupted_reference_update_is_retried_after_the_root_switch() {
+    let (dir, st, old, _, _) = box_with_root().await;
+    let next = dir.join("next");
+    std::fs::create_dir_all(&next).unwrap();
+    let pins = st.root.join(META_DIR).join(home::PINS_FILE);
+    let place = old.join("shared").join("Music");
+    st.stars.toggle("owner", stars::Place::Host, &host::text_of(&place)).unwrap();
+    st.files.set_root(next.clone(), Some(old.clone())).unwrap();
+    let state_file = st.root.join(META_DIR).join(storage::STATE_FILE);
+    assert_eq!(storage::Files::load(state_file.clone(), None).unwrap().pending_carry(), Some((old.clone(), next.clone())));
+    std::fs::write(&pins, b"unreadable pin list").unwrap();
+    assert!(finish_storage_move(&st).is_err());
+    assert!(st.files.pending_carry().is_some());
+    std::fs::write(&pins, json!({"owner":{"links":{"Music":host::text_of(&place)}}}).to_string()).unwrap();
+    finish_storage_move(&st).unwrap();
+    assert!(storage::Files::load(state_file, None).unwrap().pending_carry().is_none());
+    assert!(st.stars.mine("owner").host.contains(&host::text_of(&next.join("shared").join("Music"))));
+    assert_eq!(PathBuf::from(&home::read_pins(&pins)["owner"].links["Music"]), next.join("shared").join("Music"));
+    assert!(finish_storage_move(&st).is_ok());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_new_person_gets_the_eight_folders_at_once() {
     let (dir, st, root, _sam, _alex) = box_with_root().await;
     let added = call(&st, "POST", "/people/add", OWNER_TOKEN, Some(json!({ "name": "Ana María", "password": "first-password-1" }))).await;
@@ -383,6 +423,76 @@ async fn the_owner_alone_sets_and_moves_the_root_and_bad_places_are_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_folder_of_everyones_folders_is_never_taken_whole_and_a_removed_persons_folder_is_no_ones() {
+    let (dir, st, root, sam, alex) = box_with_root().await;
+    std::fs::write(root.join("user/alex/Documents/secret.txt"), b"alex's").unwrap();
+    // Listed, but not downloaded or copied whole: that would carry everyone's folders along.
+    for bearer in [sam.as_str(), OWNER_TOKEN] {
+        for id in ["user", "People", "Spaces"] {
+            let zip = call(&st, "POST", "/download", bearer, Some(json!({ "ids": [id], "zip": true }))).await;
+            assert_eq!(zip.status, StatusCode::FORBIDDEN, "{id}: {}", zip.text);
+        }
+        let copy = call(&st, "POST", "/copy", bearer, Some(json!({ "ids": ["user"], "target": "shared" }))).await;
+        assert_eq!(copy.status, StatusCode::FORBIDDEN, "{}", copy.text);
+    }
+    let listed = call(&st, "GET", "/tree", &sam, None).await;
+    assert_eq!(listed.status, StatusCode::OK);
+    // Alex keeps a star, a private file and a device signed in; then Alex is removed.
+    st.stars.toggle("alex", stars::Place::Vault, "user/alex/Documents/secret.txt").unwrap();
+    std::fs::write(st.root.join(PEOPLE_DIR).join("alex/diary.txt"), b"alex's diary").unwrap();
+    let gone = call(&st, "POST", "/people/remove", OWNER_TOKEN, Some(json!({ "id": "alex" }))).await;
+    assert!(gone.status.is_success(), "{}", gone.text);
+    assert!(st.files.folder_of("alex").is_none() && st.people.was_removed("alex"));
+    assert_eq!(call(&st, "GET", "/tree", &alex, None).await.status, StatusCode::UNAUTHORIZED, "their devices are signed out");
+    // A newcomer called Alex: the same name and login, a new id, and nothing of the old Alex's.
+    let added = call(&st, "POST", "/people/add", OWNER_TOKEN, Some(json!({ "name": "Alex", "password": "first-password-1" }))).await;
+    assert!(added.status.is_success(), "{}", added.text);
+    let id = added.body["person"]["id"].as_str().unwrap().to_string();
+    assert_eq!((id.as_str(), &added.body["person"]["login"], &added.body["person"]["name"]), ("alex-2", &json!("alex"), &json!("Alex")));
+    assert!(st.stars.mine(&id).vault.is_empty(), "no stars of the old Alex's");
+    assert!(st.root.join(PEOPLE_DIR).join(&id).is_dir() && !st.root.join(PEOPLE_DIR).join(&id).join("diary.txt").exists());
+    let folder = st.files.folder_of(&id).unwrap();
+    assert_ne!(folder, "alex", "the old folder is no one's");
+    assert_eq!(std::fs::read(root.join("user/alex/Documents/secret.txt")).unwrap(), b"alex's", "and it stays on the disk");
+    // They sign in with the name, as the old Alex did, and choose their own password.
+    st.people.set_password(&id, "first-password-1", "alex-password-2").unwrap();
+    let newcomer = sign_in(&st, "Alex", "alex-password-2").await;
+    let me = call(&st, "GET", "/me", &newcomer, None).await;
+    assert_eq!(me.body["person"]["id"], json!(id));
+    assert_eq!(me.body["files"]["home"], json!(format!("user/{folder}")));
+    assert_eq!(me.body["files"]["private"], json!(format!("People/{id}")));
+    for old in ["user/alex/Documents/secret.txt", "People/alex/diary.txt"] {
+        let read = call(&st, "GET", &format!("/file?path={}", old.replace('/', "%2F")), &newcomer, None).await;
+        assert!(!read.status.is_success(), "{old}: {}", read.text);
+    }
+    let starred = call(&st, "GET", "/starred", &newcomer, None).await;
+    assert!(!starred.text.contains("secret.txt"), "{}", starred.text);
+    // A folder made for someone that could not be finished: they are taken off again, and
+    // their id with them; the name is free for a second try.
+    st.files.set_ready(false);
+    assert!(add_person(&st, "Jamie", "first-password-1", people::MEMBER).is_err());
+    st.files.set_ready(true);
+    assert!(st.people.get("jamie").is_none() && st.people.was_removed("jamie"));
+    let jamie = add_person(&st, "Jamie", "first-password-1", people::MEMBER).unwrap();
+    assert_eq!((jamie.id.as_str(), jamie.login.as_str()), ("jamie-2", "jamie"));
+    // A box that removed people before removed ids were kept: their People/ folder is what is
+    // left. It is not given out, at start or before.
+    std::fs::create_dir_all(st.root.join(PEOPLE_DIR).join("robin")).unwrap();
+    assert_eq!(add_person(&st, "Robin", "first-password-1", people::MEMBER).unwrap().id, "robin-2");
+    std::fs::create_dir_all(st.root.join(PEOPLE_DIR).join("casey")).unwrap();
+    retire_leftover_people(&st);
+    assert!(st.people.was_removed("casey") && !st.people.was_removed("sam") && !st.people.was_removed("robin-2"));
+    std::fs::remove_dir_all(st.root.join(PEOPLE_DIR).join("casey")).unwrap();
+    assert_eq!(add_person(&st, "Casey", "first-password-1", people::MEMBER).unwrap().id, "casey-2", "the id stays kept once its folder is gone");
+    // A box that removed someone before folders were retired retires theirs at start.
+    st.files.assign("left", "Left").unwrap();
+    let ids: Vec<String> = st.people.list().into_iter().map(|p| p.id).collect();
+    st.files.retire_others(&ids).unwrap();
+    assert!(st.files.folder_of("left").is_none() && st.files.folder_of("sam").is_some() && st.files.folder_of(&id).is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn while_a_move_runs_changes_wait_and_its_target_stays_closed_even_after_a_stop() {
     let (dir, st, root, sam, _alex) = box_with_root().await;
     // A move under way: a change waits (409), a read does not.
@@ -400,14 +510,14 @@ async fn while_a_move_runs_changes_wait_and_its_target_stays_closed_even_after_a
     // The box stopped mid-move: at the next start the partial copy is an old copy, kept
     // closed and listed for the Owner to delete.
     let file = st.root.join(META_DIR).join(storage::STATE_FILE);
-    let again = storage::Files::open(file.clone(), None);
+    let again = storage::Files::open(file.clone(), None).unwrap();
     assert_eq!(again.old(), vec![target.clone()]);
     assert_eq!(again.root(), Some(root.clone()));
     // A move called off before it copied anything leaves no old copy behind.
     again.set_target(&dir.join("nothing")).unwrap();
     again.end_target(None).unwrap();
     assert!(!again.closed_copies().contains(&dir.join("nothing")));
-    assert_eq!(storage::Files::open(file, None).old(), vec![target]);
+    assert_eq!(storage::Files::open(file, None).unwrap().old(), vec![target]);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -431,5 +541,29 @@ async fn a_person_hides_the_folders_they_do_not_use_and_search_still_finds_them(
     let shown = call(&st, "POST", "/me/folders", &sam, Some(json!({ "name": "Games", "hidden": false }))).await;
     assert_eq!(shown.body["hidden"], json!([]));
     assert!(ids(&call(&st, "GET", "/list?path=", &sam, None).await.body).contains(&"user/sam/Games".to_string()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_space_still_reaches_its_members_alone_once_there_is_a_root() {
+    let (dir, st, _root, sam, alex) = box_with_root().await;
+    let made = call(&st, "POST", "/spaces/add", &sam, Some(json!({ "name": "Trip", "members": ["owner"] }))).await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text);
+    std::fs::write(st.root.join("Spaces/trip/beach.jpg"), b"jpg").unwrap();
+    // My Drive's top is still the eight and Shared: the space is not listed there.
+    assert!(!ids(&call(&st, "GET", "/list?path=", &sam, None).await.body).iter().any(|id| id.starts_with("Spaces")));
+    // Its members find it, and what is in it, in search and Recent, and /me names it.
+    for bearer in [sam.as_str(), OWNER_TOKEN] {
+        let tree = ids(&call(&st, "GET", "/tree", bearer, None).await.body);
+        assert!(tree.contains(&"Spaces/trip".to_string()) && tree.contains(&"Spaces/trip/beach.jpg".to_string()), "{tree:?}");
+        assert_eq!(call(&st, "GET", "/me", bearer, None).await.body["files"]["spaces"], json!([{ "id": "Spaces/trip", "name": "Trip" }]));
+    }
+    // Alex is not a member: nothing of it, anywhere.
+    let tree = ids(&call(&st, "GET", "/tree", &alex, None).await.body);
+    assert!(!tree.iter().any(|id| id.starts_with("Spaces")), "{tree:?}");
+    assert_eq!(call(&st, "GET", "/me", &alex, None).await.body["files"]["spaces"], json!([]));
+    assert_eq!(call(&st, "GET", "/list?path=Spaces%2Ftrip", &alex, None).await.status, StatusCode::FORBIDDEN);
+    let found = call(&st, "GET", "/find/text?q=jpg", &alex, None).await;
+    assert!(!found.text.contains("Spaces/trip"), "{}", found.text);
     let _ = std::fs::remove_dir_all(dir);
 }

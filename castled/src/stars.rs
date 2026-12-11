@@ -122,14 +122,21 @@ impl Stars {
     /// `from` (and everything in it) is now at `to`, for everyone who starred it; gone when
     /// `to` is None.
     pub fn moved(&self, place: Place, from: &str, to: Option<&str>) -> std::io::Result<()> {
+        self.moved_if(place, from, to, &|_| true)
+    }
+
+    /// `moved`, for the stars `carry` picks by what follows `from` in them ("" for `from`
+    /// itself, "/a.jpg" for one in it): the others stay as they are.
+    pub fn moved_if(&self, place: Place, from: &str, to: Option<&str>, carry: &dyn Fn(&str) -> bool) -> std::io::Result<()> {
         let mut people = self.people.lock().map_err(|_| std::io::Error::other("stars are unavailable"))?;
+        let mut next = people.clone();
         let mut changed = false;
-        for mine in people.values_mut() {
+        for mine in next.values_mut() {
             let list = match place {
                 Place::Vault => &mut mine.vault,
                 Place::Host => &mut mine.host,
             };
-            let hit: Vec<String> = list.iter().filter(|s| is_under(s, from)).cloned().collect();
+            let hit: Vec<String> = list.iter().filter(|s| is_under(s, from) && carry(&s[from.len()..])).cloned().collect();
             for old in hit {
                 list.remove(&old);
                 if let Some(to) = to {
@@ -138,7 +145,11 @@ impl Stars {
                 changed = true;
             }
         }
-        if changed { self.save(&people) } else { Ok(()) }
+        if changed {
+            self.save(&next)?;
+            *people = next;
+        }
+        Ok(())
     }
 
     /// The file, for a test or a report.

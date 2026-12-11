@@ -191,21 +191,22 @@ impl Job {
         });
         let mut ended = (DONE, String::new());
         for item in items {
-            let Some(name) = item.file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
-            let made = if self.exact.is_some() { target.join(&name) } else { target.join(crate::free_name(target, &name)) };
+            let Some(os_name) = item.file_name() else { continue };
+            let name = os_name.to_string_lossy();
+            let made = if self.exact.is_some() { target.join(os_name) } else { target.join(crate::free_name(target, &name)) };
             let mut made_it = false;
             let copied = match std::fs::symlink_metadata(&made) {
                 // Never written over, and never taken away: it was there before.
                 Ok(_) => Err(Halt::Failed(std::io::Error::from(std::io::ErrorKind::AlreadyExists))),
                 Err(_) => self.copy_tree(item, &made, &mut made_it),
             };
-            if copied.is_ok() {
+            if made_it {
                 if let Some(list) = &self.exact {
                     list.lock().unwrap_or_else(|e| e.into_inner()).push(made.clone());
                 }
             }
             if let Err(halt) = copied {
-                if made_it {
+                if made_it && self.exact.is_none() {
                     remove_unfinished(&made);
                 }
                 ended = match halt {

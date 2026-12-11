@@ -20,7 +20,7 @@
 
   async function load(source) {
     if (!source || typeof source.storageRoot !== 'function') {
-      view = null;
+      if (source === from) view = null;
       return;
     }
     try {
@@ -31,23 +31,41 @@
     }
   }
 
+  // Another box (or the demo, or nobody): nothing said about the last one is kept, its move
+  // is not followed here, and a question still open about it goes nowhere.
   $effect(() => {
-    load(from);
+    const source = from;
+    view = null;
+    jobId = '';
+    busy = false;
+    load(source);
   });
 
-  // While a move runs, look again every few seconds: the box switches when the copy is checked.
+  // While a move runs, look again every few seconds: the box switches when the copy is
+  // checked. The timer belongs to the box it was started for, and stops with it.
+  // Whether to keep asking: a boolean, so each fresh answer does not start the timer over.
+  const polling = $derived(!!view?.moving || !!jobId);
   $effect(() => {
-    if (!view?.moving && !jobId) return;
+    const source = from;
+    const following = jobId;
+    if (!source || !polling) return;
+    let stopped = false;
     const timer = setInterval(async () => {
-      await load(from);
-      const job = store.jobs.find((j) => j.id === jobId);
-      if (jobId && job && job.state !== 'running') {
+      await load(source);
+      if (stopped || source !== from || !following || jobId !== following) return;
+      const job = store.jobs.find((j) => j.id === following);
+      if (job && job.state !== 'running') {
         if (job.state === 'done') store.toast(`Everyone's files now live in ${view?.root}`);
         else store.toast(job.error || 'The move did not finish: nothing was switched');
         jobId = '';
+      } else if (!job && view && !view.moving) {
+        jobId = ''; // the box no longer knows the job and nothing is moving: stop asking
       }
     }, POLL_MS);
-    return () => clearInterval(timer);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
   });
 
   const job = $derived(jobId ? store.jobs.find((j) => j.id === jobId) : null);
@@ -60,15 +78,26 @@
   }
 
   async function choose(path) {
-    if (!path || !from) return;
+    const source = from;
+    if (!path || !source) return;
     const moving = !!view?.root;
     const question = moving
       ? `Move everyone's files from ${view.root} to ${path}? Castle copies everything there in the background, checks that every file arrived, and only then switches. The old copy stays where it is until you remove it.`
-      : `Keep everyone's files in ${path} from now on? Castle makes each person's folders there (user/<name>: Documents, Music, Videos, Pictures, Games, Projects, Downloads, Backups) and shared/. Castle's own state and everyone's Private space stay in the vault.`;
+      : `Keep everyone's files in ${path} from now on? Castle makes each person's folders there (user/<name>: Documents, Music, Videos, Pictures, Games, Projects, Downloads, Backups) and shared/.
+
+` +
+        `Nothing in the vault is moved by this. From now on My Drive shows the new folders, which start empty, and Shared opens the new shared folder: ` +
+        `what is in the vault's Shared folder, its Backups and any loose files at its top stay in the vault, out of sight, until they are moved over ` +
+        `with "castled storage migrate-old" on the box (it prints a plan first; --apply runs with Castle stopped).
+
+` +
+        `Castle's own state, everyone's Private space and the shared spaces stay in the vault and keep working.`;
     if (!(await ask(question, { yes: moving ? 'Move them' : 'Use this folder' }))) return;
+    if (source !== from) return; // the box changed while the question was open
     busy = true;
     try {
-      const answer = await from.storageRootSet(path, moving);
+      const answer = await source.storageRootSet(path, moving);
+      if (source !== from) return;
       if (answer?.root) view = answer.root;
       if (answer?.job?.id) {
         jobId = answer.job.id;
@@ -78,19 +107,21 @@
         store.toast(`Everyone's files now live in ${answer?.root?.root || path}`);
       }
     } catch (err) {
-      store.toast(err?.message || 'That folder could not be used');
+      if (source === from) store.toast(err?.message || 'That folder could not be used');
     } finally {
-      busy = false;
+      if (source === from) busy = false;
     }
   }
 
   async function forget(path) {
+    const source = from;
     const question = `Stop listing the old copy at ${path}? Nothing on the disk is removed: delete it from This computer when you are sure the move is good.`;
-    if (!(await ask(question, { yes: 'Stop listing it' }))) return;
+    if (!source || !(await ask(question, { yes: 'Stop listing it' })) || source !== from) return;
     try {
-      view = await from.storageRootForget(path);
+      const next = await source.storageRootForget(path);
+      if (source === from) view = next;
     } catch (err) {
-      store.toast(err?.message || 'That could not be changed');
+      if (source === from) store.toast(err?.message || 'That could not be changed');
     }
   }
 </script>

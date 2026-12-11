@@ -3,8 +3,8 @@
      all of them, with the box, layout and sort controls beside it. -->
 <script>
   import { onMount } from 'svelte';
-  import { HardDrive, Users, History, Star, Trash2, Monitor, Usb, Disc3, MemoryStick, Cloud, ChevronDown, Folder, FolderLock, Lock } from '@lucide/svelte';
-  import { railFor } from '../../lib/storage-root.js';
+  import { HardDrive, Users, History, Star, Trash2, Monitor, Usb, Disc3, MemoryStick, Cloud, ChevronDown, Folder, FolderLock, Lock, DatabaseBackup, UsersRound } from '@lucide/svelte';
+  import { railFor, SPACE_ROW } from '../../lib/storage-root.js';
   import { attachShortcuts } from '../../lib/keys.js';
   import { store } from '../../lib/store.svelte.js';
   import { fmtSize } from '../../lib/format.js';
@@ -39,15 +39,25 @@
 
   const driveIcon = (drive) => (drive.kind === 'optical' ? Disc3 : drive.bus === 'SD' || drive.bus === 'MMC' ? MemoryStick : Usb);
 
-  // With a storage root (lib/storage-root.js) the Private space has its own row under My
-  // Drive, and Shared opens the castle's shared folder.
+  // With a storage root (lib/storage-root.js) the Private space and Backups have their own
+  // rows under My Drive, and each shared space the person is in its own row under Shared,
+  // which opens Shared in one place (the shared folder, the spaces, the share links).
   const PRIVATE_VIEW = { id: 'private', label: 'Private', short: 'Private', icon: Lock, indent: true };
+  const BACKUPS_VIEW = { id: 'backups', label: 'Backups', short: 'Backups', icon: DatabaseBackup, indent: true };
   // This computer and Bucket appear only on a backend that has them (a box, not the demo).
   const offered = $derived.by(() => {
     const list = VIEWS.filter((v) => (v.id !== 'computer' || store.computer) && (v.id !== 'bucket' || store.bucket));
-    if (!store.files?.private) return list;
-    const at = list.findIndex((v) => v.id === 'drive');
-    return [...list.slice(0, at + 1), PRIVATE_VIEW, ...list.slice(at + 1)];
+    const files = store.files;
+    if (!files) return list;
+    const underDrive = [files.private && PRIVATE_VIEW, files.backups && !files.hidden?.includes('Backups') && BACKUPS_VIEW].filter(Boolean);
+    const spaces = (files.spaces || []).map((s) => ({ id: SPACE_ROW + s.id, label: s.name, short: s.name, icon: UsersRound, indent: true }));
+    const out = [];
+    for (const v of list) {
+      out.push(v);
+      if (v.id === 'drive') out.push(...underDrive);
+      if (v.id === 'shared') out.push(...spaces);
+    }
+    return out;
   });
   const inBucket = $derived(store.view === 'bucket' && !!store.bucket?.connected);
 
@@ -77,6 +87,7 @@
   const active = $derived.by(() => {
     if (held && store.view === 'drive') return PLACE_ITEM + (store.path[0]?.id || '');
     if (store.view === 'drive') return railFor(store.files, store.path);
+    if (store.view === 'shared') return 'shared';
     if (store.view !== 'computer') return store.view;
     const top = store.path[1]?.id;
     const drive = store.computer?.drives.find((d) => d.removable && hostId(d.path) === top);
@@ -88,8 +99,11 @@
     if (id.startsWith(PLACE_ITEM)) store.openPlace(id.slice(PLACE_ITEM.length));
     else if (id.startsWith(DRIVE_ITEM)) store.openHost(id.slice(DRIVE_ITEM.length));
     else if (id === 'private' && store.files?.private) store.openBeside(store.files.private, 'Private');
-    else if (id === 'shared' && store.files) store.openBeside(store.files.shared, 'Shared');
-    else store.setView(id);
+    else if (id === 'backups' && store.files?.backups) store.openBeside(store.files.backups, 'Backups');
+    else if (id.startsWith(SPACE_ROW)) {
+      const space = store.files?.spaces?.find((s) => SPACE_ROW + s.id === id);
+      if (space) store.openBeside(space.id, space.name);
+    } else store.setView(id);
   }
 
   // The phone's list of views: closed until its row is tapped, and Back closes it.

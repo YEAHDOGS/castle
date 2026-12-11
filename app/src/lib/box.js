@@ -16,7 +16,7 @@
 // app, which then drops everything it was showing (store.svelte.js, lostSession).
 
 import { StorageAdapter, LocalStorageAdapter } from './adapter.js';
-import { isDemoRoute, demoNodes, demoComputer } from './demo.js';
+import { isDemoRoute, demoNodes, demoComputer, demoHiding } from './demo.js';
 import { HOST_ROOT, isHostId, hostPath, hostId } from './computer.js';
 import { isBucketId, bucketKey, bucketId } from './bucket.js';
 import { SHOWCASE, readOnly } from './showcase.js';
@@ -2606,6 +2606,7 @@ export function fixedDemoAdapter(person = null) {
   const computer = demoComputer();
   const adapter = new LocalStorageAdapter({ nodes: [...demoNodes(person), ...computer.nodes], computer });
   adapter.isDemo = true;
+  demoHiding(adapter); // hide and show the eight folders at the top, as a box does
   return readOnly(adapter); // the showcase build: look, don't touch (see showcase.js)
 }
 

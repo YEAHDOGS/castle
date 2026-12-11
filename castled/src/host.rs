@@ -374,14 +374,31 @@ impl Host {
         closed.iter().any(|c| is_within(c, path) || is_within(c, &real) || is_within(&Self::real(c), &real)) || self.layout.as_ref().is_some_and(|l| l.holds_private(path))
     }
 
+    /// A destructive operation must not cross or remove an actual mount, including
+    /// bind mounts and drives mounted inside a selected folder.
+    pub(crate) fn guard_mounts(path: &Path) -> ApiResult<()> {
+        if is_top(path) {
+            return Err(refused("A drive itself cannot be deleted, renamed or moved."));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let real = Self::real(path);
+            let table = std::fs::read_to_string("/proc/self/mountinfo")?;
+            let holds_mount = table.lines().filter_map(|line| line.split(' ').nth(4))
+                .any(|field| Path::new(&crate::storage::unescape(field)).starts_with(&real));
+            if holds_mount {
+                return Err(refused("This folder is or contains a mounted drive."));
+            }
+        }
+        Ok(())
+    }
+
     /// For delete, rename and move: refuses a drive itself and the folders the vault is in.
     /// `forever`: a delete that leaves nothing behind (an old storage root may go that way, never
     /// renamed, moved or sent to a bin, where everyone's folders in it would open to anyone).
     fn guard_structure(&self, path: &Path, forever: bool) -> ApiResult<()> {
         self.guard(path)?;
-        if is_top(path) {
-            return Err(refused("A drive itself cannot be deleted, renamed or moved."));
-        }
+        Self::guard_mounts(path)?;
         if is_within(&self.vault, path) || is_within(&self.vault, &Self::real(path)) {
             return Err(refused("The Castle vault is in this folder, so it stays where it is."));
         }
@@ -669,8 +686,25 @@ impl Host {
         })
     }
 
-    pub fn delete(&self, path: &Path) -> ApiResult<()> {
-        self.guard_structure(path, true)?;
+    pub fn delete(&self, path: &Path, owner: bool) -> ApiResult<()> {
+        let roots = self.roots();
+        let real = Self::real(path);
+        // A retired root may be the mount itself. Its two protected containers
+        // can be discarded individually without granting anyone read access.
+        let retired_container = roots.iter().skip(1).any(|old|
+            [crate::storage::USER_DIR, crate::storage::TRASH_DIR].iter().any(|name| old.join(name) == real));
+        if retired_container {
+            if !owner || roots.first().is_some_and(|active| is_within(active, &real) || is_within(&real, active))
+                || is_within(&self.vault, &real) || is_within(&real, &self.vault) || path.is_symlink() {
+                return Err(refused("Only the Owner can discard a retired storage folder."));
+            }
+            Self::guard_mounts(path)?;
+        } else {
+            if roots.iter().skip(1).any(|old| is_within(old, &real) && (!owner || old != &real)) {
+                return Err(refused("Select the old storage folder itself as the Owner to delete it."));
+            }
+            self.guard_structure(path, true)?;
+        }
         self.rules.may_change(path)?;
         remove(path)?;
         Ok(())
@@ -813,7 +847,7 @@ mod tests {
         assert!(host.rename(&photo, "renamed.jpg").is_err());
         assert!(host.move_to(&photo, &dir.join("open")).is_err(), "moving out would remove it");
         assert!(host.recycle(&photo).is_err());
-        assert!(host.delete(&dir.join("archive/album")).is_err());
+        assert!(host.delete(&dir.join("archive/album"), true).is_err());
         assert_eq!(std::fs::read(&photo).unwrap(), b"jpg");
 
         // Copying out of it is reading; copying into it is not allowed.
@@ -826,13 +860,13 @@ mod tests {
         assert!(host.mkdir(&dir.join("inbox"), "2026").is_ok());
         assert!(host.move_to(&dir.join("open/loose.txt"), &dir.join("inbox")).is_ok());
         assert!(host.rename(&dir.join("inbox/kept.txt"), "changed.txt").is_err());
-        assert!(host.delete(&dir.join("inbox/loose.txt")).is_err());
+        assert!(host.delete(&dir.join("inbox/loose.txt"), true).is_err());
         assert!(host.move_to(&dir.join("inbox/kept.txt"), &dir.join("open")).is_err());
 
         // Open: all hands.
         std::fs::write(dir.join("open/a.txt"), b"a").unwrap();
         assert!(host.rename(&dir.join("open/a.txt"), "b.txt").is_ok());
-        assert!(host.delete(&dir.join("open/b.txt")).is_ok());
+        assert!(host.delete(&dir.join("open/b.txt"), true).is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -879,7 +913,7 @@ mod tests {
         assert!(host.list(&private).is_err());
         assert!(host.readable_file(&private.join("token")).is_err());
         assert!(host.mkdir(&private, "x").is_err());
-        assert!(host.delete(&private).is_err());
+        assert!(host.delete(&private, true).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -899,10 +933,10 @@ mod tests {
         assert!(host.readable_file(&root.join("user/sam/Documents/a.txt")).is_err());
         assert!(host.list(&old.join("user/sam")).is_err(), "an old copy's folders too");
         assert!(host.list(&root.join("shared/Music")).is_ok(), "shared opens as it does in My Drive");
-        assert!(host.delete(&root.join("shared/Music")).is_err());
-        assert!(host.delete(&root.join("shared")).is_err());
-        assert!(host.delete(&root).is_err());
-        assert!(host.delete(&dir.join("big")).is_err(), "what holds the root");
+        assert!(host.delete(&root.join("shared/Music"), true).is_err());
+        assert!(host.delete(&root.join("shared"), true).is_err());
+        assert!(host.delete(&root, true).is_err());
+        assert!(host.delete(&dir.join("big"), true).is_err(), "what holds the root");
         assert!(host.rename(&root, "elsewhere").is_err());
         // The old copy is never renamed, moved or sent to a bin; only deleted forever.
         assert!(host.rename(&old, "elsewhere").is_err());
@@ -915,7 +949,10 @@ mod tests {
             assert!(host.copy_plan(std::slice::from_ref(&whole), &open).is_err(), "{}", whole.display());
         }
         assert!(host.copy_plan(&[root.join("shared/Music")], &open).is_ok(), "what is inside shared copies");
-        host.delete(&old).unwrap();
+        assert!(host.delete(&old.join("user"), false).is_err());
+        host.delete(&old.join("user"), true).unwrap();
+        assert!(root.join("user/sam/Documents/a.txt").is_file());
+        host.delete(&old, true).unwrap();
         assert!(!old.exists());
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -924,11 +961,11 @@ mod tests {
     fn the_vault_and_drives_cannot_be_pulled_out_from_under_the_box() {
         let dir = scratch();
         let host = host_at(&dir);
-        assert!(host.delete(&dir.join("vault")).is_err());
-        assert!(host.delete(&dir).is_err(), "the folder holding the vault");
+        assert!(host.delete(&dir.join("vault"), true).is_err());
+        assert!(host.delete(&dir, true).is_err(), "the folder holding the vault");
         assert!(host.rename(&dir.join("vault"), "elsewhere").is_err());
         let top = if cfg!(windows) { PathBuf::from("C:\\") } else { PathBuf::from("/") };
-        assert!(host.delete(&top).is_err());
+        assert!(host.delete(&top, true).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -949,7 +986,7 @@ mod tests {
         let listed = host.list(&dir.join("Work")).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].size, 5);
-        host.delete(&dir.join("Work")).unwrap();
+        host.delete(&dir.join("Work"), true).unwrap();
         assert!(!dir.join("Work").exists());
         let _ = std::fs::remove_dir_all(dir);
     }

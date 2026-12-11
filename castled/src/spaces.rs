@@ -216,6 +216,32 @@ impl Spaces {
         Ok(ended)
     }
 
+    /// Links to `from` (or to a file in it) open the same file at `to` now, or end when `to`
+    /// is None. Only those `carry` picks, by what follows `from` in their id ("" for `from`
+    /// itself, "/a.jpg" for one in it). Who made each, and so who it opens for, is kept.
+    pub fn moved_if(&self, from: &str, to: Option<&str>, carry: &dyn Fn(&str) -> bool) -> Result<(), String> {
+        let under = |id: &str| id == from || id.strip_prefix(from).is_some_and(|rest| rest.starts_with('/'));
+        let mut kept = self.lock()?;
+        let mut links = Vec::with_capacity(kept.links.len());
+        let mut changed = false;
+        for mut link in kept.links.iter().cloned() {
+            if under(&link.id) && carry(&link.id[from.len()..]) {
+                changed = true;
+                match to {
+                    Some(to) => link.id = format!("{to}{}", &link.id[from.len()..]),
+                    None => continue,
+                }
+            }
+            links.push(link);
+        }
+        if changed {
+            let next = Kept { spaces: kept.spaces.clone(), links };
+            self.save(&next)?;
+            *kept = next;
+        }
+        Ok(())
+    }
+
     /// Ends every link someone made (their account was removed).
     pub fn unshare_all_of(&self, person: &str) {
         if let Ok(mut kept) = self.lock() {
