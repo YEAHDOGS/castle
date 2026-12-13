@@ -297,8 +297,11 @@ class DriveStore {
   }
 
   /**
-   * In the desktop app: connect to the box the app runs on this computer. Skipped on
-   * /demo, in a browser, and when this device already remembers a different box.
+   * In the desktop app: sign in again to the box the app runs on this computer, when that is
+   * the box this device already remembers. A device that remembers no box opens on Welcome,
+   * as castle.dogs.red does (sign in with a Castle account); the box on this computer is then
+   * reached through the Local box emergency sign-in, and Automation Stable runs machines on it
+   * from inside any castle. Skipped on /demo, in a browser, and for any other remembered box.
    * @returns {Promise<boolean>} true when it connected
    */
   async connectLocalBox() {
@@ -309,7 +312,7 @@ class DriveStore {
     let box = null;
     try {
       box = await localBox();
-      if (this.boxUrl && this.boxUrl !== box.url) return false;
+      if (this.boxUrl !== box.url) return false;
       if (localStorage.getItem(STAY_OUT_KEY) === box.url || localStorage.getItem(WELCOME_KEY)) return false;
       await this.connect(box.url, box.token, { quiet: true });
       return true;
