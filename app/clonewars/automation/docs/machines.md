@@ -160,6 +160,11 @@ The port is the box's own. The secret lets the run report to its own results and
 else, and it stops working when the run ends. If the box cannot be reached, the reports are
 kept on the machine in `~/castle-results.ndjson` and the run carries on.
 
+On a Linux box with a plain Docker engine (not Docker Desktop), `host.docker.internal` does
+not exist and the box's `127.0.0.1` cannot be reached from a container. The box then listens
+on Docker's bridge as well, for run reports only (`CASTLE_REPORT_BIND=172.17.0.1:8787`, see
+castled's README), which is the `172.17.0.1` line above.
+
 ## When a run never gets going
 
 | You see | Look at |
