@@ -4,7 +4,7 @@
      runs before it. -->
 <script>
   import { untrack } from 'svelte';
-  import { TrendingDown, TrendingUp, CircleAlert, CircleCheck, LoaderCircle, Image, ScrollText, Table } from '@lucide/svelte';
+  import { TrendingDown, TrendingUp, CircleAlert, CircleCheck, LoaderCircle, Image, ScrollText, Table, FileText, Download } from '@lucide/svelte';
   import { BTN } from '../../lib/clones-ui.js';
   import Sparkline from './Sparkline.svelte';
 
@@ -26,6 +26,10 @@
   let openSet = $state('');
   let showAll = $state(false);
   let showLog = $state(false);
+  let showPages = $state(false);
+  /** A kept page open in the viewer: its name and HTML (shown in a frame with no scripts). */
+  let page = $state(null);
+  let pageProblem = $state('');
 
   const latest = $derived(results?.runs?.[0]);
   /** Re-read when the newest run moves on: a new run, a new line, a new status. */
@@ -60,6 +64,27 @@
     if (value == null) return '';
     if (typeof value === 'number') return Number.isInteger(value) ? String(value) : value.toFixed(2);
     return String(value);
+  }
+  const size = (n) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+
+  async function openPage(run, p) {
+    pageProblem = '';
+    try {
+      page = { name: p.name, html: await source.cloneResultPage(`${run.id}/${p.n}`) };
+    } catch (err) {
+      pageProblem = err?.message || 'That page could not be read';
+    }
+  }
+
+  /** Saves the open page as an .html file on this device. */
+  function savePage() {
+    if (!page) return;
+    const url = URL.createObjectURL(new Blob([page.html], { type: 'text/html' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${page.name.replace(/[^\w.-]+/g, '-').slice(0, 100) || 'page'}.html`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
   }
   const isLink = (v) => typeof v === 'string' && /^https?:\/\//.test(v);
 </script>
@@ -134,6 +159,27 @@
       {/if}
     {/if}
 
+    {#if latest?.pages?.length && source.cloneResultPage}
+      <div class="mt-4">
+        <button type="button" class="micro flex items-center gap-2 text-text-faint hover:text-white" aria-expanded={showPages} onclick={() => (showPages = !showPages)}>
+          <FileText class="h-3.5 w-3.5" /> PAGES KEPT · {latest.pages.length}
+        </button>
+        {#if showPages}
+          <ul class="mt-2 max-h-80 divide-y divide-hairline/60 overflow-auto border border-hairline text-[12px]">
+            {#each latest.pages as p (p.n)}
+              <li>
+                <button type="button" class="flex w-full items-center justify-between gap-3 p-2 text-left text-text-dim hover:bg-white/5 hover:text-white" onclick={() => openPage(latest, p)}>
+                  <span class="truncate">{p.name}</span>
+                  <span class="micro shrink-0 text-text-faint">{size(p.bytes)}</span>
+                </button>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+        {#if pageProblem}<p class="mt-1 text-[12px] text-chiral">{pageProblem}</p>{/if}
+      </div>
+    {/if}
+
     {#each results.datasets as d (d.name)}
       {@const open = openSet === d.name || (openSet === '' && d === results.datasets[0])}
       <div class="mt-4">
@@ -190,6 +236,18 @@
     {/if}
   {/if}
 </section>
+
+{#if page}
+  <div class="fixed inset-0 z-50 flex flex-col bg-black/90 p-3 sm:p-6" role="dialog" aria-modal="true" aria-label={page.name}>
+    <div class="mb-2 flex items-center gap-2">
+      <p class="min-w-0 flex-1 truncate text-[13px] text-white">{page.name}</p>
+      <button type="button" class={BTN} onclick={savePage}><Download class="h-3.5 w-3.5" /> SAVE</button>
+      <button type="button" class={BTN} onclick={() => (page = null)}>CLOSE</button>
+    </div>
+    <!-- Another site's HTML: sandboxed, so none of its scripts run and it reaches nothing of Castle. -->
+    <iframe title={page.name} sandbox="" srcdoc={page.html} class="min-h-0 w-full flex-1 border border-hairline bg-white"></iframe>
+  </div>
+{/if}
 
 {#if bigShot}
   <button type="button" class="fixed inset-0 z-50 grid place-items-center bg-black/85 p-6" aria-label="Close the picture" onclick={() => (bigShot = '')}>

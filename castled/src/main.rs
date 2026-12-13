@@ -3121,6 +3121,28 @@ async fn clones_result_shot(State(st): State<Shared>, Query(q): Query<PathQuery>
     Ok(res)
 }
 
+/// A page a run kept (`save page as`), sent as a file to save, never shown as a page of the
+/// box: it is another site's HTML. The app shows it in a sandboxed frame from its text.
+async fn clones_result_page(State(st): State<Shared>, Query(q): Query<PathQuery>) -> ApiResult<Response> {
+    let (name, bytes) = tokio::task::spawn_blocking(move || match st.clones.read().ok().and_then(|slot| slot.clone()) {
+        Some(clones) => clones.result_page(&q.path).map_err(|msg| ApiError(StatusCode::NOT_FOUND, msg)),
+        None => Err(ApiError(StatusCode::NOT_FOUND, "this box was not started with --clonewars".into())),
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))??;
+    let file: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).take(100).collect();
+    let mut res = Response::new(Body::from(bytes));
+    let headers = res.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=86400"));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{}.html\"", if file.is_empty() { "page".into() } else { file })) {
+        headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+    Ok(res)
+}
+
 /// A Castle script reporting from inside its machine: steps, rows, tracked values, pictures,
 /// and how it ended. It carries its run's own secret (`Authorization: Run <secret>`), which
 /// opens nothing but that run's results, so this route needs no box token.
@@ -3142,7 +3164,12 @@ async fn clones_report(State(st): State<Shared>, headers: HeaderMap, body: axum:
             st.security.note_denied("/clones/report");
             return Err(ApiError(StatusCode::UNAUTHORIZED, clones::REFUSED.into()));
         }
-        clones.report(&token, &report(&body)?).map(Json).map_err(|msg| ApiError(StatusCode::CONFLICT, msg))
+        let mut answer = clones.report(&token, &report(&body)?).map_err(|msg| ApiError(StatusCode::CONFLICT, msg))?;
+        // A run waiting for a person: the global log says so, and the owner's phone rings.
+        if let Some(said) = answer.as_object_mut().and_then(|o| o.remove("notify")) {
+            st.global.note("stable.waiting", said.as_str().unwrap_or_default());
+        }
+        Ok(Json(answer))
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
@@ -6241,6 +6268,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/clones/script/check", post(clones_script_check))
         .route("/clones/results", get(clones_results))
         .route("/clones/results/shot", get(clones_result_shot))
+        .route("/clones/results/page", get(clones_result_page))
         .route("/arcade/enable", post(arcade_enable))
         .route("/clones/automation/save", post(clones_automation_save))
         .route("/clones/automation/delete", post(clones_automation_delete))

@@ -3,6 +3,7 @@
 
 import { store } from './store.svelte.js';
 import { alerts } from './alerts.svelte.js';
+import { stableWaiting } from './stable-waiting.svelte.js';
 import { door } from './door.svelte.js';
 import { torrentNotices } from './torrents.svelte.js';
 import { SECTIONS, DEFAULT_SECTION, sectionById } from './sections.js';
@@ -231,6 +232,7 @@ class Shell {
     // Storage opens in the person's own folder (Documents, Music, Pictures, ...), not the vault's top.
     store.myFolder = this.me && !store.isDemo && !this.held ? { id: `People/${this.me.id}`, name: this.me.name || 'My files' } : null;
     alerts.follow(adapter, this.isAdmin);
+    stableWaiting.follow(adapter, this.isAdmin);
     door.follow(this.isAdmin);
     torrentNotices.follow(adapter, this.isAdmin);
     // Master (store.master): whether this device may open the box's administrative storage.

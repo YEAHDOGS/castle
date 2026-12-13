@@ -8,7 +8,8 @@
 
   /** onact(call, doneMessage) runs a box call and resolves true when it worked. local: the bot's
       machine runs on this computer. android: it is an Android machine. */
-  let { source, automation, bot, busy, onact, local = false, android = false } = $props();
+  /** control: open the screen in Take Control now (a waiting run's ANSWER IT); oncontrolled once done. */
+  let { source, automation, bot, busy, onact, local = false, android = false, control = false, oncontrolled = () => {} } = $props();
 
   const CONFIRM_MS = 4000;
   const CLEAR = ' '; // a single space tells the box to forget a saved value
@@ -121,6 +122,6 @@
     <pre bind:this={logEl} class="mt-3 h-44 overflow-auto border border-hairline bg-black/60 p-3 font-mono text-[11px] leading-relaxed text-text-dim" aria-live="polite">{bot.log.length ? bot.log.join('\n') : 'Nothing yet. Press Start and the launch appears here line by line.'}</pre>
   {/if}
   {#if bot.state === 'running' && source.cloneScreen}
-    <VmScreen {source} id={bot.key} controllable={bot.controllable} {local} {android} name={bot.name} />
+    <VmScreen {source} id={bot.key} controllable={bot.controllable} {local} {android} name={bot.name} {control} {oncontrolled} />
   {/if}
 </section>

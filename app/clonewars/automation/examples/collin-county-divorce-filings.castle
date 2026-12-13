@@ -1,0 +1,63 @@
+castle 1
+# Collin County divorce filings. Opens Collin County's public court records, searches the civil
+# and family cases filed on the last business day, keeps the day's list, then opens every
+# divorce case in a tab of its own and keeps that page too: its lead attorneys and its
+# financial information. Turn on "Run every day" in its rules to have it each morning.
+#
+# The court's site asks for a security check before a search ("Complete the security check
+# before continuing", then a picture puzzle). Castle does not answer it: the run waits, your
+# phone rings ("needs you"), and you open the bot's screen, take control, press Begin and pick
+# the pictures. The run goes on by itself the moment the check is gone. The same goes for a
+# check shown later, on any case page.
+#
+# The site is read at about a person's pace: a few seconds between case pages, and when it
+# says it is busy or asks this browser to slow down, the run waits longer before it asks again.
+#
+# The search shows the first 200 cases of a day at most. When a day has 200, the run says so:
+# the list is cut, and the cases past 200 need the county's paid records instead.
+
+website portal-txcollin.tylertech.cloud/PublicAccess/default.aspx
+
+element civil and family records = text "Civil & Family Case Records"
+element security check           = text "Complete the security check"
+element picture puzzle           = iframe[src*="captcha"], iframe[title*="challenge"], iframe[src*="challenge"]
+element date filed               = label "Date Filed"
+element open cases               = label "Open"
+element filed on or after        = #DateFiledOnAfter, input[name="DateFiledOnAfter"]
+element filed on or before       = #DateFiledOnBefore, input[name="DateFiledOnBefore"]
+element search button            = #SearchSubmit, input[type="submit"][value="Search"]
+list cases                       = tr:has(a[href*="CaseDetail.aspx"])
+  field case number = a[href*="CaseDetail.aspx"]
+  field link        = a[href*="CaseDetail.aspx"] @href
+  field style       = td:nth-child(2)
+  field filed       = td:nth-child(3)
+  field type        = td:nth-child(4)
+
+pause whenever security check is shown "Collin County wants its security check. Open this bot's screen, take control, press Begin and pick the pictures."
+pause whenever picture puzzle is shown "Collin County shows its picture puzzle. Open this bot's screen, take control and pick the pictures."
+
+click civil and family records
+click date filed
+check open cases
+type "{last business day}" into filed on or after
+type "{last business day}" into filed on or before
+click search button
+wait for cases
+read cases
+save page as "cases filed {last business day}"
+screenshot "the cases filed {last business day}"
+fail if cases is empty "The search found no cases filed {last business day}: see the screenshot."
+
+count cases as cases found
+post cases to castle as "cases filed"
+
+keep cases where type has "divorce"
+count cases as divorces found
+post cases to castle as "divorce cases"
+open each cases link and save
+
+python:
+    if v["cases found"] >= 200:
+        run.say("The search showed 200 cases, the most it shows: the day had more, and those past 200 are not in this run.")
+
+say "{cases found} cases filed {last business day}, {divorces found} of them divorces. Every divorce case page is kept with the results."

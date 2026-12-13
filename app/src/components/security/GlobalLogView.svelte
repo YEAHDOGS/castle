@@ -37,6 +37,7 @@
     'box.power-lost': 'Went down without shutting down',
     'castle.started': 'Castle started',
     'castle.stopping': 'Castle stopped',
+    'stable.waiting': 'An automation needs you',
     'network.lost': 'Network lost',
     'network.back': 'Network back',
     'network.reconnect': 'Reconnecting',

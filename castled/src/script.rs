@@ -52,6 +52,9 @@ const UNITS: [(&str, &str); 18] = [
     ("pound", "pound"), ("pounds", "pound"), ("ounces", "ounce"),
     ("grams", "gram"), ("kilograms", "kilogram"), ("items", "item"),
 ];
+/// Values every script has from the start (the library sets them, see castle/__init__.py):
+/// dates as a court or a form writes them, MM/DD/YYYY.
+const BUILT_IN_VALUES: [&str; 2] = ["today", "last business day"];
 /// Keys `press` knows by a friendly name; anything else goes to the browser as it is.
 const KEYS: [(&str, &str); 14] = [
     ("enter", "Enter"), ("return", "Enter"), ("tab", "Tab"), ("escape", "Escape"), ("esc", "Escape"),
@@ -351,6 +354,9 @@ pub fn compile(src: &str) -> Result<Compiled, Vec<Diagnostic>> {
         return Err(vec![Diagnostic { line: 1, message: format!("a script can be {} KB at most", MAX_SCRIPT_BYTES / 1024) }]);
     }
     let mut scope = Scope::default();
+    for name in BUILT_IN_VALUES {
+        scope.values.insert(name.to_string());
+    }
     let mut out = Out { lines: Vec::new(), errors: Vec::new(), datasets: Vec::new(), tracked: Vec::new(), fields: Vec::new() };
     let lines: Vec<&str> = src.lines().collect();
     let mut i = 0;
@@ -888,10 +894,52 @@ fn statement(n: usize, text: &str, toks: &[Tok], scope: &mut Scope, out: &mut Ou
             };
             out.step(n, text, &[format!("run.fail_if_empty(v.get({}), run.text({}))", py(&name), py(&message))]);
         }
+        // check <element> / uncheck <element>: a checkbox or a radio button, left as asked.
+        "check" | "uncheck" => {
+            if !scope.need_web(n, out) {
+                return Ok(());
+            }
+            let target = el(scope, rest)?;
+            let on = if verb == "check" { "True" } else { "False" };
+            out.step(n, text, &[format!("run.web.check(ELEMENTS[{}], {on})", py(&target))]);
+        }
+        // save page as "<name>": the page as it is now, kept with the run's results.
+        "save" => {
+            if !(word_is(toks, 1, "page") && word_is(toks, 2, "as")) {
+                return Err("write it as: save page as \"a name for it\"".into());
+            }
+            let name = match &toks[3..] {
+                [Tok::Text(name)] if !name.trim().is_empty() => name.clone(),
+                _ => return Err("put the page's name in quotes: save page as \"the search results\"".into()),
+            };
+            if !scope.need_web(n, out) {
+                return Ok(());
+            }
+            out.step(n, text, &[format!("run.save_page(run.text({}))", py(&name))]);
+        }
+        // open each <list> <field> and save: every row's link in a tab of its own, one after the
+        // other at a person's pace, each page kept with the results under the row's first field.
+        "open" => {
+            if !word_is(toks, 1, "each") {
+                return Err("write it as: open each <list> <link field> and save".into());
+            }
+            let after = &toks[2..];
+            let (list, used) = read_list(scope, after)?;
+            let (field, fused) = field_of(scope, &list, &after[used..])?;
+            let tail = words_of(&after[used + fused..]).unwrap_or_default().join(" ");
+            if tail != "and save" {
+                return Err(format!("write it as: open each {list} {field} and save"));
+            }
+            if !scope.need_web(n, out) {
+                return Ok(());
+            }
+            let label = scope.list(&list).and_then(|l| l.fields.first()).map(|f| f.0.clone()).unwrap_or_default();
+            out.step(n, text, &[format!("run.open_each(v[{}], {}, {})", py(&list), py(&field), py(&label))]);
+        }
         "" => return Err("a step is missing".into()),
         other => {
             return Err(format!(
-                "Castle does not know \"{other}\". Steps start with: website, go to, type, click, press, wait, scroll, read, keep, drop, measure, divide, multiply, sort, average, sum, min, max, median, lowest, highest, count, post, track, say, screenshot, fail if, pause whenever, fail whenever, python:"
+                "Castle does not know \"{other}\". Steps start with: website, go to, type, click, press, wait, scroll, read, keep, drop, measure, divide, multiply, sort, average, sum, min, max, median, lowest, highest, count, post, track, say, screenshot, check, uncheck, save page as, open each, fail if, pause whenever, fail whenever, python:"
             ))
         }
     }
@@ -1084,6 +1132,20 @@ fail if x is empty
         assert!(c.python.contains("run.web.guard(ELEMENTS[\"check\"], run.text(\"the page shows check\"), pause=False)"));
         assert!(errors("website a.com\npause whenever nothing is shown\n")[0].message.contains("declare it first"));
         assert!(errors("element c = #c\npause whenever c is shown\n")[0].message.contains("say which website first"));
+    }
+
+    #[test]
+    fn pages_are_saved_and_each_link_opened_in_its_own_tab() {
+        let src = "website a.com\nelement open box = label \"Open\"\nlist cases = tr\n  field case = a\n  field link = a @href\ncheck open box\nuncheck open box\nsave page as \"cases filed {last business day}\"\nread cases\nopen each cases link and save\n";
+        let c = compile(src).unwrap();
+        assert!(c.python.contains("run.web.check(ELEMENTS[\"open box\"], True)"));
+        assert!(c.python.contains("run.web.check(ELEMENTS[\"open box\"], False)"));
+        assert!(c.python.contains("run.save_page(run.text(\"cases filed {last business day}\"))"));
+        assert!(c.python.contains("run.open_each(v[\"cases\"], \"link\", \"case\")"));
+        assert!(errors("website a.com\nlist cases = tr\n  field link = a @href\nopen each cases link and save\n")[0].message.contains("read cases first"));
+        assert!(errors("website a.com\nlist cases = tr\n  field link = a @href\nread cases\nopen each cases link\n")[0].message.contains("and save"));
+        assert!(errors("website a.com\nsave page as\n")[0].message.contains("in quotes"));
+        assert!(compile("say \"{today} and {last business day}\"\n").is_ok());
     }
 
     #[test]

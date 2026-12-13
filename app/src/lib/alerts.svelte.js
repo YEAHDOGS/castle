@@ -212,6 +212,9 @@ class Alerts {
         door.load();
       } else if (data?.action === 'download.finished' || data?.action === 'download.failed') {
         store.toast(data.detail, 6000);
+      } else if (data?.action === 'stable.waiting') {
+        // An automation waits for a person (a site's security check): open its screen to answer it.
+        store.toast(data.detail, 15000);
       }
     }
   }

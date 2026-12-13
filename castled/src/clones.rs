@@ -74,6 +74,8 @@ const PROJECT_ZIP: &str = "project.zip";
 const TRUSTED_HOSTS: [&str; 4] = ["github.com", "gitlab.com", "codeberg.org", "bitbucket.org"];
 const WALMART_ID: &str = "walmart-motor-oil";
 const WALMART_SCRIPT: &str = include_str!("../../app/clonewars/automation/examples/walmart-motor-oil.castle");
+const COLLIN_ID: &str = "collin-county-divorce-filings";
+const COLLIN_SCRIPT: &str = include_str!("../../app/clonewars/automation/examples/collin-county-divorce-filings.castle");
 /// The castle library and its runner, inside the clonewars folder.
 const LIBRARY_DIR: &str = "automation/castle";
 /// What a script run brings with it into the machine.
@@ -578,9 +580,29 @@ fn walmart() -> AutomationDef {
     }
 }
 
+/// The third example: a Castle script that reads Collin County's public court records each
+/// business day and keeps every new divorce case's page. A person answers the court site's
+/// security check from the bot's screen; the run waits for it and the owner's phone rings.
+fn collin() -> AutomationDef {
+    AutomationDef {
+        id: COLLIN_ID.into(),
+        name: "Collin County Divorce Filings".into(),
+        description: "Searches Collin County's court records for the cases filed on the last business day and keeps every divorce case's page: its lead attorneys and financial information. You answer the site's security check from your phone.".into(),
+        target: "container-debian".into(),
+        memory_gb: 4,
+        cores: 2,
+        screen: "1440x900".into(),
+        stop_after_minutes: 60,
+        builtin: true,
+        script: COLLIN_SCRIPT.replace("\r\n", "\n"),
+        bots: vec![Bot { id: MAIN_BOT.into(), name: "Records reader".into(), values: HashMap::new() }],
+        ..Default::default()
+    }
+}
+
 /// The examples every box has. They can be changed, not removed.
 fn builtins() -> Vec<AutomationDef> {
-    vec![penguin(), walmart()]
+    vec![penguin(), walmart(), collin()]
 }
 
 /// "HH:MM" on a 24-hour clock, as (hour, minute).
@@ -1925,6 +1947,18 @@ impl Clones {
                 let png = base64_decode(body["png"].as_str().unwrap_or_default()).ok_or("a picture is a base64 PNG")?;
                 results.shot(&run.id, &text("label", 120), &png)?;
             }
+            "page" => {
+                let html = base64_decode(body["html"].as_str().unwrap_or_default()).ok_or("a page is base64 HTML")?;
+                let kept = results.page(&run.id, text("name", 120).trim(), &html)?;
+                return Ok(json!({ "ok": true, "kept": kept }));
+            }
+            // The script waits for a person (a security check, say). The box's global log says so,
+            // and the owner's phone rings with it (main.rs, clones_report).
+            "waiting" => {
+                let name = self.automation(&run.automation).map(|a| a.name).unwrap_or_else(|_| run.automation.clone());
+                let message = text("message", 400);
+                return Ok(json!({ "ok": true, "notify": format!("{name} needs you: {message}") }));
+            }
             kind @ ("finish" | "fail") => {
                 let failed = kind == "fail";
                 let ended = results.end(&run, if failed { "failed" } else { "done" }, failed.then_some(line), &text("said", 400), &text("message", 1000))?;
@@ -1966,6 +2000,11 @@ impl Clones {
 
     pub fn result_shot(&self, path: &str) -> ClonesResult<Vec<u8>> {
         self.results()?.shot_bytes(path)
+    }
+
+    /// A page a run kept: its name and its HTML.
+    pub fn result_page(&self, path: &str) -> ClonesResult<(String, Vec<u8>)> {
+        self.results()?.page_bytes(path)
     }
 
     /// A run whose machine is no longer up never said how it ended: it is ended here.
@@ -2476,18 +2515,18 @@ mod tests {
     }
 
     #[test]
-    fn every_box_has_both_examples_and_keeps_its_own_changes() {
+    fn every_box_has_every_example_and_keeps_its_own_changes() {
         let dir = std::env::temp_dir().join(format!("castle-clones-builtins-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let clones = Clones::new(dir.clone(), dir.join("log"), true);
         let ids: Vec<String> = clones.all_automations().into_iter().map(|a| a.id).collect();
-        assert_eq!(ids, ["penguin", WALMART_ID]);
-        // A list saved before the Walmart example existed gets it, after what it had.
+        assert_eq!(ids, ["penguin", WALMART_ID, COLLIN_ID]);
+        // A list saved before the newer examples existed gets them, after what it had.
         let mut mine = penguin();
         mine.description = "changed".into();
         save(&clones.automations_file(), &vec![mine, AutomationDef { id: "mine".into(), ..Default::default() }]).unwrap();
         let all = clones.all_automations();
-        assert_eq!(all.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["penguin", WALMART_ID, "mine"]);
+        assert_eq!(all.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["penguin", WALMART_ID, COLLIN_ID, "mine"]);
         assert_eq!(all[0].description, "changed");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2498,6 +2537,16 @@ mod tests {
         assert!(w.builtin && w.setup.is_empty() && w.source.is_empty());
         let compiled = script::compile(&w.script).unwrap();
         assert!(compiled.web && compiled.fields.is_empty());
+    }
+
+    #[test]
+    fn the_collin_county_example_is_a_script_that_compiles() {
+        let c = collin();
+        assert!(c.builtin && c.setup.is_empty() && c.source.is_empty() && c.target == "container-debian");
+        let compiled = script::compile(&c.script).unwrap();
+        assert!(compiled.web && compiled.fields.is_empty());
+        assert!(compiled.python.contains("run.open_each(v[\"cases\"], \"link\", \"case number\")"));
+        assert_eq!(compiled.datasets, ["cases filed", "divorce cases"]);
     }
 
     #[test]

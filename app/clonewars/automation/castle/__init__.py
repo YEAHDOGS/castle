@@ -20,6 +20,7 @@ import urllib.error
 import urllib.request
 from contextlib import contextmanager
 
+from .days import last_business_day, today
 from .data import average, divide, drop, highest, keep, lowest, max, measure, median, min, multiply, number, sort, sum, unique  # noqa: F401
 
 RUN_FILE = "castle-run.json"
@@ -29,6 +30,9 @@ REPORT_TRIES = 3
 MAX_ROWS = 2000
 MAX_LOG_LINE = 2000
 SPOOL = os.path.expanduser("~/castle-results.ndjson")
+# "save page as" and "open each ... and save": the most one page may be, and one run may keep.
+MAX_PAGE_BYTES = 5 * 1024 * 1024
+MAX_PAGES = 500
 
 
 def _now():
@@ -74,7 +78,8 @@ class Run:
 
     def __init__(self, info):
         self.info = info
-        self.values = {}
+        # Values every script has from the start (BUILT_IN_VALUES in castled/src/script.rs).
+        self.values = {"today": today(), "last business day": last_business_day()}
         self.web = None
         self.line = 0
         self.said = ""
@@ -82,6 +87,7 @@ class Run:
         self.base = None
         self.token = info.get("token", "")
         self.shots = 0
+        self.pages = 0
         self.last_said = ""
 
     # ---- talking to the box ----
@@ -128,6 +134,8 @@ class Run:
         print(f"[castle] waiting for you: {message}", flush=True)
         self._send({"kind": "step", "line": self.line, "said": f"waiting for you: {message}"[:400]})
         self._send({"kind": "log", "line": self.line, "text": f"waiting for you: {message}"[:MAX_LOG_LINE]})
+        # The box tells the owner's phone: someone has to answer what the page asks.
+        self._send({"kind": "waiting", "line": self.line, "message": str(message)[:400]})
 
     # ---- steps ----
 
@@ -209,6 +217,38 @@ class Run:
         png = self.web.screenshot()
         self.shots += 1
         self._send({"kind": "shot", "label": label or f"picture {self.shots}", "png": base64.b64encode(png).decode("ascii")})
+
+    def save_page(self, name, html=None):
+        """Keeps a page (the browser's page as it is now, unless given) with the run's results."""
+        if html is None:
+            if self.web is None:
+                raise StepFailed("there is no browser page to save yet")
+            html = self.web.page_html()
+        data = html.encode("utf-8")
+        if len(data) > MAX_PAGE_BYTES:
+            self.say(f"{name}: the page is over {MAX_PAGE_BYTES // (1024 * 1024)} MB, so only its start is kept")
+            data = data[:MAX_PAGE_BYTES]
+        if self.pages >= MAX_PAGES:
+            self.say(f"{name}: not kept, this run already kept {MAX_PAGES} pages")
+            return
+        self.pages += 1
+        self._send({"kind": "page", "name": str(name)[:120], "html": base64.b64encode(data).decode("ascii")})
+        print(f"[castle] saved the page {name}", flush=True)
+
+    def open_each(self, rows, field, label_field=""):
+        """Opens every row's link in a tab of its own and keeps each page, at a person's pace.
+        The list's own page stays where it is, so nothing has to be searched again."""
+        if self.web is None:
+            raise StepFailed("there is no browser to open links in yet")
+        links = [r for r in (rows or []) if isinstance(r, dict) and r.get(field)]
+        if not links:
+            self.say(f"no {field} to open")
+            return
+        for i, row in enumerate(links, 1):
+            name = str(row.get(label_field) or row.get(field))
+            html = self.web.open_in_tab(row[field])
+            self.save_page(name, html)
+            self.say(f"saved {name} ({i} of {len(links)})")
 
     def fail_if_empty(self, value, message):
         if value is None or value == "" or (isinstance(value, (list, dict)) and not value):

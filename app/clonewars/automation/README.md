@@ -45,7 +45,7 @@ has a **Try this script** button that starts a new automation from it.
 | **[Cookbook](docs/cookbook.md)** | Finding selectors, searching, price per unit, more than one page, pop-ups, robot checks, debugging a failed run. |
 | **[Machines and browsers](docs/machines.md)** | Container or VM, what gets installed, the browser, Firefox and Chrome, Dockerfiles, how runs reach the box. |
 | **[Results and the daily update](docs/results.md)** | What is kept, how the update in words is worked out, daily runs, the database. |
-| **[Examples](examples/)** | Whole scripts: [Walmart motor oil](examples/walmart-motor-oil.castle), [bookshop prices](examples/books-mystery-prices.castle), [signing in](examples/quotes-sign-in.castle). |
+| **[Examples](examples/)** | Whole scripts: [Walmart motor oil](examples/walmart-motor-oil.castle), [bookshop prices](examples/books-mystery-prices.castle), [signing in](examples/quotes-sign-in.castle), [Collin County divorce filings](examples/collin-county-divorce-filings.castle) (saves pages, opens each case in its own tab, waits for you at a security check). |
 
 ## Writing one in five lines
 

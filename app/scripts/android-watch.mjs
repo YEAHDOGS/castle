@@ -190,15 +190,18 @@ class ${RECEIVER} : BroadcastReceiver() {
 class ${SERVICE} : Service() {
   companion object {
     @Volatile var running = false
-    // Five kinds of notification, as the phone's settings list them: Sign-ins, Network (the box going
-    // away and coming back, and the watcher's own line), Downloads, Updates, and the Global log
-    // (everything else that happens on the box, as it happens).
+    // Six kinds of notification, as the phone's settings list them: Sign-ins, Network (the box going
+    // away and coming back, and the watcher's own line), Downloads, Updates, the Global log
+    // (everything else that happens on the box, as it happens), and Automation Stable (a run that
+    // waits for you, such as a site's security check).
     private const val NETWORK = "castle-network"
     private const val DOWNLOADS = "castle-downloads"
     private const val UPDATES = "castle-updates"
     private const val GLOBAL = "castle-global-log"
     private const val SIGNINS = "castle-sign-ins"
-    /** The kinds earlier versions made; taken away so only the five above are listed. */
+    private const val STABLE = "castle-stable"
+    private const val STABLE_ID = 7600
+    /** The kinds earlier versions made; taken away so only the six above are listed. */
     private val OLD_CHANNELS = listOf("castle-watch", "castle-alerts", "castle-torrents", "castle-torrent-progress")
     private const val GLOBAL_ID = 7500
     private const val UPDATE_ID = 7501
@@ -405,6 +408,8 @@ class ${SERVICE} : Service() {
           action == "download.failed" -> post(DOWNLOADS, 7400 + (json.optInt("seq") % 100), "Download failed", detail, android.R.drawable.stat_sys_warning)
           // The person's own download notices (watchTorrents) already say these.
           action.startsWith("torrent.") -> {}
+          // An automation waits for a person (a site's security check): it rings, high, until answered.
+          action == "stable.waiting" -> post(STABLE, STABLE_ID, "Automation Stable needs you", detail, android.R.drawable.stat_notify_more)
           action.startsWith("update.") -> post(UPDATES, UPDATE_ID, updateTitle(action), detail, android.R.drawable.stat_sys_download_done)
           action.startsWith("network.") -> post(NETWORK, 7310, networkTitle(action), detail, if (action == "network.lost") android.R.drawable.stat_sys_warning else android.R.drawable.stat_notify_sync)
           // Money24 writing its own files (m24d under /var and its home) is routine; the log keeps
@@ -767,6 +772,9 @@ class ${SERVICE} : Service() {
     })
     nm.createNotificationChannel(NotificationChannel(GLOBAL, "Global log", NotificationManager.IMPORTANCE_DEFAULT).apply {
       description = "Everything else that happens on the box as it happens: commands people run, files changed, Castle's setup."
+    })
+    nm.createNotificationChannel(NotificationChannel(STABLE, "Automation Stable", NotificationManager.IMPORTANCE_HIGH).apply {
+      description = "An automation is waiting for you: a site's security check to answer from the bot's screen, say."
     })
     nm.createNotificationChannel(NotificationChannel(SIGNINS, "Sign-ins", NotificationManager.IMPORTANCE_HIGH).apply {
       description = "Someone signed in to the box, any account, admin too: SSH, its lock screen, desktop or console, sudo, su or polkit. Refused tries too. Each one rings."

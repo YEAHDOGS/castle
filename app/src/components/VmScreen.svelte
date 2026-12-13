@@ -14,8 +14,14 @@
       container, so a live viewer can be opened on it. local: the machine runs on this computer, where
       that viewer's address works. android: it is an Android machine (phone buttons, not keys).
       name: what to call it. */
-  let { source, id, controllable = false, local = false, android = false, name = 'the machine' } = $props();
+  let { source, id, controllable = false, local = false, android = false, name = 'the machine', control = false, oncontrolled = () => {} } = $props();
   let controlling = $state(false);
+  // Asked to open in Take Control (a run waiting for a person): once, then the caller is told.
+  $effect(() => {
+    if (!control) return;
+    controlling = true;
+    oncontrolled();
+  });
   const viewer = $derived(controllable && local && typeof source.cloneLive === 'function');
   const drivable = $derived(typeof source.cloneInput === 'function');
   /** The full-screen view drives the machine through the box: its picture and /clones/input. */

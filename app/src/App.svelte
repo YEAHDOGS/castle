@@ -49,6 +49,7 @@
   import UpdateNotice from './components/UpdateNotice.svelte';
   import YourPassword from './components/YourPassword.svelte';
   import JoinPrompt from './components/JoinPrompt.svelte';
+  import StableCall from './components/StableCall.svelte';
   import Welcome from './components/Welcome.svelte';
   import { isDesktopApp } from './lib/box.js';
   import { sectionById } from './lib/sections.js';
@@ -145,6 +146,7 @@
   <AskDialog />
   <Toasts />
   <JoinPrompt />
+  <StableCall />
   <DropZone />
   <TransfersPanel />
   <UpdateNotice />

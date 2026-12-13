@@ -444,10 +444,12 @@ machine alone.
 | `POST /clones/script/check` `{script}` | Compiles a script without running it: `{ok, problems: [{line, message}], python, web, datasets, tracked, fields}`. |
 | `GET /clones/results?path=<id>` | An automation's runs (status, the line it is on or failed at, its pictures), the rows each dataset holds after its newest post, its tracked values over 180 days, the newest run's log, and the update in words. |
 | `GET /clones/results/shot?path=<run>/<n>` | One picture a run took, as PNG. |
+| `GET /clones/results/page?path=<run>/<n>` | One page a run kept (`save page as`, `open each ... and save`), sent as a file (`Content-Disposition: attachment`, sandboxed): it is another site's HTML, never shown as a page of the box. |
 | `POST /clones/report` | **No box token.** A script reporting from inside its machine, with `Authorization: Run <secret>`: the secret Castle wrote into that run's `castle-run.json`, kept only as a hash. It opens that one run's results until the run ends, and nothing else. The machine reaches the box as `host.docker.internal` (container) or `10.0.2.2` (QEMU), so this one route skips the check that the request names this computer. |
 
 A script run's results are in `<vault>/.castle/clones/results.db` (SQLite: runs, rows,
-tracked values, log lines, the daily schedule) and its pictures in `shots/` beside it.
+tracked values, log lines, the daily schedule) and its pictures in `shots/` and its kept pages in `pages/` beside it. A run that waits for a
+person writes `stable.waiting` in the global log, which rings the owner's phone.
 
 "Running" means a QEMU process is using that automation's disk in this clonewars folder,
 whoever started it.

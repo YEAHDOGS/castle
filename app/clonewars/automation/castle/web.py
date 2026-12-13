@@ -9,6 +9,7 @@ forms: text "Search", label "Search", placeholder "Search Walmart" and title "Se
 """
 
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -29,6 +30,13 @@ PAUSE_LOOK_S = 2
 # While waiting for something to show, the guards are looked at this often.
 LOOK_MS = 1_000
 SCROLL_PAUSE = 0.6
+# "open each": the pause between one page and the next, picked anew each time, so a run reads
+# a site at about a person's pace and never all at once.
+TAB_PAUSE_S = (4.0, 9.0)
+# A site that says "slow down" (429) or "busy" (503, 502, 504): wait this long, then ask again.
+# Still saying it after the last wait, the run ends and says so; it never asks faster.
+SLOW_DOWN_WAITS_S = (30, 90, 240, 600)
+SLOW_DOWN = {429, 502, 503, 504}
 SCROLL_MAX = 60
 # CASTLE_BROWSER_PROFILE and CASTLE_HEADLESS=1 are for trying a script outside a machine.
 PROFILE = os.environ.get("CASTLE_BROWSER_PROFILE") or os.path.expanduser("~/.castle/browser")
@@ -90,8 +98,62 @@ class Browser:
         self.guards = []
 
     def go(self, url):
-        self.page.goto(url, wait_until="domcontentloaded")
+        self._polite_goto(self.page, url)
         self._settle()
+
+    def _polite_goto(self, page, url):
+        """Opens an address. When the site answers that it is busy or that this browser asks too
+        often, the run waits (longer each time) and asks again, and says so in the log. It never
+        hides who is asking: the same browser, the same address, only slower."""
+        from . import StepFailed
+
+        for attempt, pause in enumerate((0, *SLOW_DOWN_WAITS_S)):
+            if pause:
+                self.run.say(f"the site asked this browser to slow down; waiting {pause} seconds before asking again")
+                time.sleep(pause)
+            response = page.goto(url, wait_until="domcontentloaded")
+            status = response.status if response is not None else 200
+            if status not in SLOW_DOWN:
+                return response
+        raise StepFailed(f"the site kept saying it is busy or that this browser asks too often (HTTP {status}). Try again later.")
+
+    def check(self, selector, on=True):
+        """Ticks a checkbox or picks a radio button (or unticks one), only if it is not already."""
+        box = self._one(selector)
+        try:
+            if box.is_checked() != on:
+                box.set_checked(on)
+        except Exception:  # noqa: BLE001 - a styled box that is not an input: a click toggles it
+            box.click()
+        self._settle()
+
+    def page_html(self):
+        """The page as the browser has it now, with the address it came from at the top."""
+        return f"<!-- saved by Castle from {self.page.url} -->\n" + self.page.content()
+
+    def open_in_tab(self, url):
+        """Opens a link in a new tab, waits for it, and gives back its page. The tab is closed
+        after; the page the run was on stays as it was. While the tab is open the watches
+        ("pause whenever") look at it, so a check shown there waits for a person too."""
+        time.sleep(random.uniform(*TAB_PAUSE_S))
+        main = self.page
+        tab = self.context.new_page()
+        self.page = tab
+        try:
+            self._polite_goto(tab, url)
+            self._settle()
+            self.check_guards()
+            return self.page_html()
+        finally:
+            self.page = main
+            try:
+                tab.close()
+            except Exception:  # noqa: BLE001 - a tab that already went
+                pass
+            try:
+                main.bring_to_front()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _settle(self):
         try:

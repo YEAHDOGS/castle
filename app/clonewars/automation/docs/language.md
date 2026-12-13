@@ -39,6 +39,9 @@ click search button                               click
 press enter  /  press enter in search box         a key
 wait for results  /  wait 5 seconds               until it shows, or for a while
 scroll down  /  scroll to the bottom              scroll once, or until the page stops growing
+check open box  /  uncheck open box               tick a checkbox or pick a radio button, or untick it
+save page as "the results"                        the page's HTML, kept with the run
+open each results link and save                   every row's link in its own tab, each page kept
 
 read results                                      every item into rows
 read heading as page title                        one element's text into a value
@@ -167,6 +170,13 @@ braces, which are filled in when the step runs:
   in*. Each bot has its own value, and secret ones are never shown again after they are
   saved. Castle refuses to start a script whose fields the automation does not have.
 
+Every script also has two values from the start, written as a court or a form writes a
+date (MM/DD/YYYY):
+
+- **`{today}`**: the machine's date.
+- **`{last business day}`**: the weekday before today that was not a US federal holiday (as
+  observed) or the day after Thanksgiving. On a Monday it is the Friday before.
+
 How values are written into text:
 
 | Value | Written as |
@@ -232,6 +242,44 @@ Keys by name: `enter` (or `return`), `tab`, `escape` (or `esc`), `space`, `backs
 `delete`, `up`, `down`, `left`, `right`, `page up`, `page down`. Any other word goes to the
 browser as a key name, so `press F5` and `press Control+A` work. Without `in`, the key goes
 to whatever has focus.
+
+#### `check <element>` and `uncheck <element>`
+
+```text
+element open cases = label "Open"
+check open cases
+```
+
+Ticks a checkbox or picks a radio button, only if it is not already (`uncheck` unticks it).
+A box drawn by the site that is not a real checkbox gets a click instead.
+
+#### `save page as "<name>"`
+
+```text
+save page as "cases filed {last business day}"
+```
+
+Keeps the page's HTML, as the browser has it now, with the run's results under that name
+(**Pages** on the run in the Stable). Open it there, or save it as a file to read with your
+own tools. Up to 500 pages a run, 5 MB each.
+
+#### `open each <list> <field> and save`
+
+```text
+list cases = tr:has(a[href*="CaseDetail"])
+  field case number = a
+  field link        = a @href
+read cases
+open each cases link and save
+```
+
+Opens every row's link, one after the other, each in a new tab, and keeps that page the way
+`save page as` does, named after the row's first field (here its case number). The tab
+closes after, so the page with the list stays where it was and nothing is searched again.
+It waits a few seconds between pages, at about a person's pace, and a `pause whenever` check
+shown on one of those pages waits for a person too. When the site answers that it is busy or
+that this browser asks too often (HTTP 429 or 503), the run waits 30 seconds, then longer
+each time, and ends saying so if the site still says it after 10 minutes.
 
 #### `wait for <element or list>`
 
@@ -464,7 +512,9 @@ pause whenever robot check is shown "Open this bot's screen, take control, and a
 From this line to the end of the script, before every step and while any step waits: when
 the page shows the element, the run waits for a person. Clones shows **waiting for you**
 and the message on the run. Open the bot's screen, **take control** (a container) or use the
-VM's window, deal with it, and the run goes on by itself once the element is gone. After 10
+VM's window, deal with it, and the run goes on by itself once the element is gone. The box
+also writes it in the global log, so the Castle app on the owner's phone rings with it
+(**needs you**). After 10
 minutes with nobody, the run fails.
 
 Put it near the top, right after the declarations. This is how Castle deals with robot

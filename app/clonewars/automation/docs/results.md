@@ -84,6 +84,7 @@ something else.
 |---|---|
 | `GET /api/v1/clones/results?path=<automation id>` | the runs, each dataset's newest rows, the tracked values over 180 days, the newest run's log, and the update |
 | `GET /api/v1/clones/results/shot?path=<run>/<n>` | one picture, as PNG |
+| `GET /api/v1/clones/results/page?path=<run>/<n>` | one page a run kept (`save page as`), as an HTML file to save |
 | `POST /api/v1/clones/script/check` with `{"script": "..."}` | compiles a script without running it: its problems, or the Python it becomes |
 
 **From the file**, read-only, with any SQLite tool. The tables:

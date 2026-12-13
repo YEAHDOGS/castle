@@ -28,6 +28,7 @@
   import LaunchDialog from '../clones/LaunchDialog.svelte';
   import AutomationEditor from '../clones/AutomationEditor.svelte';
   import ResultsPanel from '../clones/ResultsPanel.svelte';
+  import { stableWaiting } from '../../lib/stable-waiting.svelte.js';
   /** The guide carries the language's pages and a Markdown reader: loaded when it is opened. */
   const loadGuide = () => import('../clones/ScriptGuide.svelte');
 
@@ -90,6 +91,19 @@
     }),
   );
   let confirming = $state(''); // id of the thing whose delete button was pressed once
+
+  // ANSWER IT on a waiting automation (StableCall): its card, with the bot's screen in Take Control.
+  let calledAt = 0; // the call already acted on: the view moves once per ANSWER IT, never again
+  $effect(() => {
+    const call = stableWaiting.call;
+    if (!call || call.at === calledAt || !automations.some((a) => a.id === call.automation)) return; // acted on once the list is read
+    calledAt = call.at;
+    view = 'automations';
+    requestAnimationFrame(() => document.getElementById(`automation-${call.automation}`)?.scrollIntoView({ block: 'start', behavior: 'smooth' }));
+    // A bot whose screen never shows (it stopped meanwhile) does not keep the call.
+    setTimeout(() => stableWaiting.call?.at === call.at && (stableWaiting.call = null), 30_000);
+  });
+  const calledBot = (a, bot) => stableWaiting.call?.automation === a.id && stableWaiting.call?.bot === bot.id;
 
   // ---- Where machines run ----
 
@@ -575,7 +589,7 @@
     </div>
     <div class="space-y-4">
       {#each automations as a (a.id)}
-        <article class="hud-corners glass">
+        <article class="hud-corners glass scroll-mt-4" id="automation-{a.id}">
           <header class="flex flex-wrap items-center gap-3 border-b border-hairline px-5 py-4">
             <span class="grid h-10 w-10 shrink-0 place-items-center border border-chiral/60 bg-chiral-dim">
               {#if a.kind === 'script'}<FileCode class="h-5 w-5 text-chiral" strokeWidth={1.5} />{:else}<Bot class="h-5 w-5 text-chiral" strokeWidth={1.5} />{/if}
@@ -610,7 +624,7 @@
             {/if}
             <div class="grid gap-3 {a.bots.length > 1 ? 'xl:grid-cols-2' : ''}">
               {#each a.bots as bot (bot.id)}
-                <BotPanel {source} automation={a} {bot} {busy} onact={actAutomation} local={mode === 'here'} android={lab.targets.find((t) => t.id === a.target)?.family === 'android'} />
+                <BotPanel {source} automation={a} {bot} {busy} onact={actAutomation} control={calledBot(a, bot)} oncontrolled={() => (stableWaiting.call = null)} local={mode === 'here'} android={lab.targets.find((t) => t.id === a.target)?.family === 'android'} />
               {/each}
             </div>
             <button disabled={busy} class="{BTN} mt-3" onclick={() => actAutomation(() => source.cloneBotSave(a.id, '', '', {}), 'Bot added')}>

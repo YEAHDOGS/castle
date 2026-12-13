@@ -1197,6 +1197,12 @@ export class HttpAdapter extends StorageAdapter {
     return URL.createObjectURL(await res.blob());
   }
 
+  /** @returns {Promise<string>} the HTML of a page a run kept ("<run>/<n>"), as text */
+  async cloneResultPage(path) {
+    const res = await this.call(`/clones/results/page?path=${encodeURIComponent(path)}`);
+    return res.text();
+  }
+
   // ---- Network: the box's own connection ----
 
   async network() {

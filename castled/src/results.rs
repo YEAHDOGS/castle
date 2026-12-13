@@ -24,6 +24,9 @@ const MAX_ROWS: i64 = 20_000;
 /// Most pictures one run keeps.
 const MAX_SHOTS: i64 = 30;
 pub const MAX_SHOT_BYTES: usize = 6 * 1024 * 1024;
+/// Most pages one run keeps (`save page as`, `open each ... and save`), and how big each may be.
+const MAX_PAGES: i64 = 500;
+pub const MAX_PAGE_BYTES: usize = 5 * 1024 * 1024;
 /// Runs the overview lists.
 const RUNS_SHOWN: i64 = 30;
 /// Rows of each dataset the overview carries.
@@ -42,6 +45,7 @@ pub type ResultsResult<T> = Result<T, String>;
 pub struct Results {
     db: Mutex<Connection>,
     shots: PathBuf,
+    pages: PathBuf,
 }
 
 /// The run a report belongs to.
@@ -68,6 +72,7 @@ fn local_day(at_ms: i64) -> NaiveDate {
 impl Results {
     pub fn open(dir: &Path) -> ResultsResult<Self> {
         std::fs::create_dir_all(dir.join("shots")).map_err(fail)?;
+        std::fs::create_dir_all(dir.join("pages")).map_err(fail)?;
         let conn = Connection::open(dir.join("results.db")).map_err(fail)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
@@ -85,10 +90,11 @@ impl Results {
              CREATE TABLE IF NOT EXISTS logs (run TEXT NOT NULL, at INTEGER NOT NULL, line INTEGER NOT NULL, text TEXT NOT NULL);
              CREATE INDEX IF NOT EXISTS logs_by_run ON logs(run, at);
              CREATE TABLE IF NOT EXISTS shots (run TEXT NOT NULL, n INTEGER NOT NULL, at INTEGER NOT NULL, label TEXT NOT NULL, PRIMARY KEY (run, n));
+             CREATE TABLE IF NOT EXISTS pages (run TEXT NOT NULL, n INTEGER NOT NULL, at INTEGER NOT NULL, name TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY (run, n));
              CREATE TABLE IF NOT EXISTS schedule (automation TEXT PRIMARY KEY, last_day TEXT NOT NULL);",
         )
         .map_err(fail)?;
-        Ok(Self { db: Mutex::new(conn), shots: dir.join("shots") })
+        Ok(Self { db: Mutex::new(conn), shots: dir.join("shots"), pages: dir.join("pages") })
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -184,6 +190,38 @@ impl Results {
         std::fs::read(self.shot_file(run, n)).map_err(|_| "no such picture".into())
     }
 
+    /// A web page a run kept (HTML as the browser had it). Kept as a file; the database knows
+    /// its name. Past MAX_PAGES a run's pages are not kept, and the run is told.
+    pub fn page(&self, run: &str, name: &str, html: &[u8]) -> ResultsResult<bool> {
+        if html.len() > MAX_PAGE_BYTES {
+            return Err("a page must be under 5 MB".into());
+        }
+        let db = self.db();
+        let n: i64 = db.query_row("SELECT COALESCE(MAX(n), 0) + 1 FROM pages WHERE run = ?1", params![run], |r| r.get(0)).map_err(fail)?;
+        if n > MAX_PAGES {
+            return Ok(false);
+        }
+        std::fs::write(self.page_file(run, n), html).map_err(fail)?;
+        db.execute("INSERT INTO pages (run, n, at, name, bytes) VALUES (?1, ?2, ?3, ?4, ?5)", params![run, n, now_ms(), name, html.len() as i64]).map_err(fail)?;
+        Ok(true)
+    }
+
+    fn page_file(&self, run: &str, n: i64) -> PathBuf {
+        self.pages.join(format!("{run}-{n}.html"))
+    }
+
+    /// A page a run kept, by "<run>/<n>": its name and its bytes.
+    pub fn page_bytes(&self, path: &str) -> ResultsResult<(String, Vec<u8>)> {
+        let (run, n) = path.split_once('/').ok_or("no such page")?;
+        let n: i64 = n.parse().map_err(|_| "no such page")?;
+        if run.is_empty() || !run.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err("no such page".into());
+        }
+        let name: String = self.db().query_row("SELECT name FROM pages WHERE run = ?1 AND n = ?2", params![run, n], |r| r.get(0)).map_err(|_| "no such page")?;
+        let bytes = std::fs::read(self.page_file(run, n)).map_err(|_| "no such page")?;
+        Ok((name, bytes))
+    }
+
     /// Ends a run that has not ended: `done`, `failed` or `stopped`. True when this call ended
     /// it. A run that finished well gets its update written.
     pub fn end(&self, run: &RunRef, status: &str, line: Option<i64>, said: &str, message: &str) -> ResultsResult<bool> {
@@ -241,6 +279,13 @@ impl Results {
             let mut shots = db.prepare("SELECT n, label FROM shots WHERE run = ?1 ORDER BY n").map_err(fail)?;
             let list: Vec<Value> = shots.query_map(params![id], |r| Ok(json!({ "n": r.get::<_, i64>(0)?, "label": r.get::<_, String>(1)? }))).map_err(fail)?.flatten().collect();
             run["shots"] = json!(list);
+            let mut pages = db.prepare("SELECT n, name, bytes FROM pages WHERE run = ?1 ORDER BY n").map_err(fail)?;
+            let list: Vec<Value> = pages
+                .query_map(params![id], |r| Ok(json!({ "n": r.get::<_, i64>(0)?, "name": r.get::<_, String>(1)?, "bytes": r.get::<_, i64>(2)? })))
+                .map_err(fail)?
+                .flatten()
+                .collect();
+            run["pages"] = json!(list);
             let rows: i64 = db.query_row("SELECT COUNT(*) FROM rows WHERE run = ?1", params![id], |r| r.get(0)).map_err(fail)?;
             run["rows"] = json!(rows);
         }
@@ -329,8 +374,15 @@ impl Results {
         for (run, n) in files {
             let _ = std::fs::remove_file(self.shot_file(&run, n));
         }
+        let mut stmt = db.prepare("SELECT run, n FROM pages WHERE run IN (SELECT id FROM runs WHERE automation = ?1)").map_err(fail)?;
+        let files: Vec<(String, i64)> = stmt.query_map(params![automation], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.flatten().collect();
+        for (run, n) in files {
+            let _ = std::fs::remove_file(self.page_file(&run, n));
+        }
+        drop(stmt);
         db.execute_batch("BEGIN").map_err(fail)?;
         for sql in [
+            "DELETE FROM pages WHERE run IN (SELECT id FROM runs WHERE automation = ?1)",
             "DELETE FROM shots WHERE run IN (SELECT id FROM runs WHERE automation = ?1)",
             "DELETE FROM logs WHERE run IN (SELECT id FROM runs WHERE automation = ?1)",
             "DELETE FROM rows WHERE automation = ?1",
