@@ -77,7 +77,8 @@ class Browser:
         args = ["--no-first-run", "--no-default-browser-check", "--start-maximized", "--disable-blink-features=AutomationControlled"]
         if _in_container():
             # A container has no user namespaces for Chromium's own sandbox; Docker's is the sandbox.
-            args.append("--no-sandbox")
+            # --test-type keeps Chromium from laying a warning bar about that over every page.
+            args += ["--no-sandbox", "--test-type"]
         os.makedirs(PROFILE, exist_ok=True)
         options = dict(headless=False, args=args, no_viewport=True, locale="en-US")
         if os.environ.get("CASTLE_HEADLESS") == "1":

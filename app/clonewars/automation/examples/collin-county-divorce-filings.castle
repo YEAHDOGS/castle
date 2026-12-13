@@ -19,7 +19,7 @@ castle 1
 website portal-txcollin.tylertech.cloud/PublicAccess/default.aspx
 
 element civil and family records = text "Civil & Family Case Records"
-element security check           = text "Complete the security check"
+element security check           = text "confirm you are human"
 element picture puzzle           = iframe[src*="captcha"], iframe[title*="challenge"], iframe[src*="challenge"]
 element date filed               = label "Date Filed"
 element open cases               = label "Open"
