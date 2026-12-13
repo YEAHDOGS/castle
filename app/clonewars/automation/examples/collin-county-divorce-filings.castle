@@ -26,12 +26,16 @@ element open cases               = label "Open"
 element filed on or after        = #DateFiledOnAfter, input[name="DateFiledOnAfter"]
 element filed on or before       = #DateFiledOnBefore, input[name="DateFiledOnBefore"]
 element search button            = #SearchSubmit, input[type="submit"][value="Search"]
+# A row of the results: case number, citation number, style, filed date over the court,
+# type over the status.
 list cases                       = tr:has(a[href*="CaseDetail.aspx"])
   field case number = a[href*="CaseDetail.aspx"]
   field link        = a[href*="CaseDetail.aspx"] @href
-  field style       = td:nth-child(2)
-  field filed       = td:nth-child(3)
-  field type        = td:nth-child(4)
+  field style       = td:nth-child(3)
+  field filed       = td:nth-child(4) > div:nth-child(1)
+  field court       = td:nth-child(4) > div:nth-child(2)
+  field type        = td:nth-child(5) > div:nth-child(1)
+  field status      = td:nth-child(5) > div:nth-child(2)
 
 pause whenever security check is shown "Collin County wants its security check. Open this bot's screen, take control, press Begin and pick the pictures."
 pause whenever picture puzzle is shown "Collin County shows its picture puzzle. Open this bot's screen, take control and pick the pictures."
