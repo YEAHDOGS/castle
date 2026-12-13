@@ -388,6 +388,9 @@ class ${SERVICE} : Service() {
           action.startsWith("torrent.") -> {}
           action.startsWith("update.") -> post(UPDATES, UPDATE_ID, updateTitle(action), detail, android.R.drawable.stat_sys_download_done)
           action.startsWith("network.") -> post(NETWORK, 7310, networkTitle(action), detail, if (action == "network.lost") android.R.drawable.stat_sys_warning else android.R.drawable.stat_notify_sync)
+          // Money24 writing its own files (m24d under /var and its home) is routine; the log keeps
+          // it, the phone stays quiet. A refused write (person.wrote.refused) still rings.
+          action == "person.wrote" && detail.startsWith("money24 ") -> {}
           else -> globalLog(action, detail)
         }
       }
