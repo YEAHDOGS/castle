@@ -514,6 +514,11 @@ fn signin_detail(l: &access::Login) -> String {
         },
         "su" if refused => format!("{} was refused su {}.", l.user, l.method),
         "su" => format!("{} switched account {}.", l.user, l.method),
+        "unlock" if refused => format!("{} typed a wrong password at the box's lock screen.", l.user),
+        "unlock" => format!("{} unlocked the box's screen ({}).", l.user, l.method),
+        "polkit" => format!("{} gave their password to act as admin (polkit).", l.user),
+        "vnc" => format!("{} signed in to the box's screen over VNC.", l.user),
+        "other" => format!("{} gave their password to {}.", l.user, l.method),
         kind => {
             let from = if l.from.is_empty() { String::new() } else { format!(" on {}", l.from) };
             if refused { format!("{} was refused at the {kind}{from}.", l.user) } else { format!("{} signed in at the {kind}{from}.", l.user) }
@@ -580,6 +585,11 @@ mod tests {
         let bad = line("sudo", "sam : 3 incorrect password attempts ; TTY=pts/0 ; PWD=/home/sam ; USER=root ; COMMAND=/usr/bin/ls", 7_000_000);
         assert_eq!(journal_event(&bad).unwrap().1, "signin.sudo.refused");
         assert_eq!(level("signin.sudo.refused"), "warn");
+        // The box's PAM hook: the Screen's lock screen, unlocked; and a wrong password there.
+        let unlock = line("castle-signin", "ok service=swaylock user=sam tty=- rhost=- ruser=-", 7_500_000);
+        assert_eq!(journal_event(&unlock).unwrap(), (7_500, "signin.unlock".to_string(), "sam unlocked the box's screen (swaylock).".to_string()));
+        let wrong = line("swaylock", "pam_unix(swaylock:auth): authentication failure; logname= uid=1000 euid=1000 tty= ruser= rhost=  user=sam", 7_600_000);
+        assert_eq!(journal_event(&wrong).unwrap().1, "signin.unlock.refused");
         // A new logind session repeats the SSH line before it.
         assert_eq!(journal_event(&line("systemd-logind", "New session 12 of user sam.", 8_000_000)), None);
         // Lines that are not about anything here are skipped.

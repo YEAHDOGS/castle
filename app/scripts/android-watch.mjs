@@ -25,7 +25,7 @@
 //      removed, has a tracker removed by the guard, reaches its connection limit (with a
 //      "Raise to N" button that raises it on the box from the notification), or when Mullvad
 //      goes down or comes back. Only the torrents this person started.
-//      Sign-ins (SSH, the box's desktop or console, sudo, su, and refused tries)
+//      Sign-ins (SSH, the box's lock screen, desktop or console, sudo, su, polkit, and refused tries)
 //      ring one by one on their own Sign-ins channel. Settings > Notifications (owner only)
 //      sends which kinds ring through window.CastleWatch.setNotify; Money24 writing its own
 //      files is off there by default.
@@ -411,7 +411,7 @@ class ${SERVICE} : Service() {
           // it, the phone stays quiet unless Settings > Notifications turns it on. A refused
           // write (person.wrote.refused) is not routine and goes on as usual.
           action == "person.wrote" && detail.startsWith("money24 ") -> if (notifyOn("notify.money24", false)) globalLog(action, detail)
-          // Someone got in (SSH, the box's desktop or console, sudo, su), or was
+          // Someone got in (SSH, the box's lock screen, desktop or console, sudo, su, polkit), or was
           // refused: each one rings, never folded into the Global log's every-15-seconds ring.
           action.startsWith("signin.") && action != "signin.session" -> signIn(action, detail)
           else -> if (notifyOn("notify.global", true)) globalLog(action, detail)
@@ -508,6 +508,10 @@ class ${SERVICE} : Service() {
     "signin.su" -> "su"
     "signin.console" -> "Console sign-in"
     "signin.desktop" -> "Desktop sign-in"
+    "signin.unlock" -> "Box screen unlocked"
+    "signin.polkit" -> "Admin password given"
+    "signin.vnc" -> "VNC sign-in"
+    "signin.other" -> "Password accepted on the box"
     else -> if (action.endsWith(".refused")) globalTitle(action.removeSuffix(".refused")) + " refused" else action
   }
 
@@ -522,7 +526,7 @@ class ${SERVICE} : Service() {
   private fun signIn(action: String, detail: String) {
     val refused = action.endsWith(".refused")
     val kind = action.removeSuffix(".refused")
-    val admin = kind == "signin.sudo" || kind == "signin.su"
+    val admin = kind == "signin.sudo" || kind == "signin.su" || kind == "signin.polkit"
     val on = when {
       refused -> notifyOn("notify.refused", true)
       admin -> notifyOn("notify.admin", true)
@@ -765,7 +769,7 @@ class ${SERVICE} : Service() {
       description = "Everything else that happens on the box as it happens: commands people run, files changed, Castle's setup."
     })
     nm.createNotificationChannel(NotificationChannel(SIGNINS, "Sign-ins", NotificationManager.IMPORTANCE_HIGH).apply {
-      description = "Someone signed in to the box, any account, admin too: SSH, its desktop or console, sudo or su. Refused tries too. Each one rings."
+      description = "Someone signed in to the box, any account, admin too: SSH, its lock screen, desktop or console, sudo, su or polkit. Refused tries too. Each one rings."
     })
   }
 

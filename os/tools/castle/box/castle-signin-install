@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# castle-signin-install: puts castle-signin-hook in the box's sign-in stack, or takes it out.
+# Run as root. Running it twice changes nothing.
+#
+#   castle-signin-install            install /opt/castle/bin/castle-signin-hook and add its line
+#   castle-signin-install --remove   take the line out again (the hook file stays, unused)
+#   castle-signin-install --status   say whether the line is there, changing nothing
+#
+# The line goes into /etc/pam.d/system-auth right after
+#   auth  required  pam_faillock.so  authsucc
+# which Arch's pambase reaches only when the password was right (a wrong one ends the stack at
+# "pam_faillock.so authfail" with default=die). The old file is kept as system-auth.castle-backup.
+# pacman keeps the edited file on a pambase update and writes system-auth.pacnew beside it.
+
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+PAM=/etc/pam.d/system-auth
+HOOK=/opt/castle/bin/castle-signin-hook
+HERE=$(cd "$(dirname "$0")" && pwd)
+LINE="auth       optional                    pam_exec.so          quiet $HOOK"
+
+has_line() { grep -qF "$HOOK" "$PAM"; }
+
+case "${1:-}" in
+  --status)
+    if has_line; then echo "on: $PAM runs $HOOK after an accepted password"; else echo "off: $PAM has no castle-signin line"; fi
+    exit 0 ;;
+  --remove)
+    if has_line; then
+      cp -a "$PAM" "$PAM.castle-backup"
+      grep -vF "$HOOK" "$PAM.castle-backup" > "$PAM.castle-new"
+      chmod 0644 "$PAM.castle-new"
+      mv "$PAM.castle-new" "$PAM"
+      echo "removed the castle-signin line from $PAM"
+    else
+      echo "nothing to remove"
+    fi
+    exit 0 ;;
+  "") ;;
+  *) echo "usage: castle-signin-install [--status|--remove]" >&2; exit 2 ;;
+esac
+
+[ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+[ -x /usr/lib/security/pam_exec.so ] || [ -f /usr/lib/security/pam_exec.so ] || { echo "pam_exec.so is missing" >&2; exit 1; }
+
+install -D -o root -g root -m 0755 "$HERE/castle-signin-hook" "$HOOK"
+
+if has_line; then
+  echo "already on: $PAM runs $HOOK"
+  exit 0
+fi
+
+# Only after the success-only line; a file shaped otherwise is not guessed at.
+if [ "$(grep -cE '^auth[[:space:]]+required[[:space:]]+pam_faillock\.so[[:space:]]+authsucc' "$PAM")" != 1 ]; then
+  echo "$PAM has no single 'pam_faillock.so authsucc' line; not changed. Add this after the line that runs only on success:" >&2
+  echo "  $LINE" >&2
+  exit 1
+fi
+
+cp -a "$PAM" "$PAM.castle-backup"
+awk -v line="$LINE" '{ print } /^auth[[:space:]]+required[[:space:]]+pam_faillock\.so[[:space:]]+authsucc/ { print line }' "$PAM.castle-backup" > "$PAM.castle-new"
+chmod 0644 "$PAM.castle-new"
+mv "$PAM.castle-new" "$PAM"
+echo "on: $PAM runs $HOOK after an accepted password (old file: $PAM.castle-backup)"

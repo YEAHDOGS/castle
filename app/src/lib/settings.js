@@ -84,8 +84,8 @@ export const SETTINGS = [
 
   // ---- look and feel ----
   // ---- notifications (the phone app's watcher reads these: alerts.svelte.js sends them) ----
-  { id: 'notify.signins', group: 'notify', where: 'device', type: 'toggle', default: true, live: true, label: 'Sign-ins on the box', help: 'Someone got in, any account, admin too: SSH, the box\'s desktop sign-in, its console. Every one rings.' },
-  { id: 'notify.admin', group: 'notify', where: 'device', type: 'toggle', default: true, live: true, label: 'Someone becomes admin', help: 'sudo or su on the box. Every one rings.' },
+  { id: 'notify.signins', group: 'notify', where: 'device', type: 'toggle', default: true, live: true, label: 'Sign-ins on the box', help: 'Someone got in, any account, admin too: SSH, the box\'s lock screen (Box > Screen), its desktop or console. Every one rings.' },
+  { id: 'notify.admin', group: 'notify', where: 'device', type: 'toggle', default: true, live: true, label: 'Someone becomes admin', help: 'sudo, su or a polkit password on the box. Every one rings.' },
   { id: 'notify.refused', group: 'notify', where: 'device', type: 'toggle', default: true, live: true, label: 'Refused sign-ins', help: 'A wrong password or a refused key, at any of the doors above.' },
   { id: 'notify.global', group: 'notify', where: 'device', type: 'toggle', default: true, live: true, label: 'Everything else in the global log', help: 'Commands run, files changed, Castle\'s setup: one notification that keeps the newest few.' },
   { id: 'notify.money24', group: 'notify', where: 'device', type: 'toggle', default: false, live: true, label: 'Money24 writing its own files', help: 'Money24 saving its data on the box. Routine, so off; the global log keeps it either way.' },

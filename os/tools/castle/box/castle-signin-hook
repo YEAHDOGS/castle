@@ -1,0 +1,23 @@
+#!/bin/sh
+# castle-signin-hook: one journal line each time the box accepts a password, whatever asked for it.
+#
+# pam_exec runs this from /etc/pam.d/system-auth (castle-signin-install puts the line there), on
+# the line after pam_faillock's "authsucc": a wrong password stops the stack before it, so this
+# only ever runs after the password was right. It covers everything that signs in through
+# system-auth: Box > Screen's lock screen (swaylock), the console and Box > Terminal (login), sudo,
+# polkit, a desktop sign-in. castled reads the line (castled/src/access.rs, "castle-signin") into
+# Security > Access and the global log, and the phone app rings for it.
+#
+# It never sees the password (no expose_authtok), never fails a sign-in (the PAM line is
+# "optional", and this always exits 0), and gives up after two seconds if the journal is stuck.
+#
+#   journalctl -t castle-signin     what it wrote
+
+clean() {  # keeps a PAM value to one short word: no spaces, nothing that could fake a field
+  printf '%s' "${1:--}" | /usr/bin/tr -c 'A-Za-z0-9._:/@-' '_' | /usr/bin/cut -c1-64
+}
+
+/usr/bin/timeout 2 /usr/bin/logger -t castle-signin -- \
+  "ok service=$(clean "$PAM_SERVICE") user=$(clean "$PAM_USER") tty=$(clean "$PAM_TTY") rhost=$(clean "$PAM_RHOST") ruser=$(clean "$PAM_RUSER")" \
+  2>/dev/null
+exit 0

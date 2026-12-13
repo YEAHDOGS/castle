@@ -1092,7 +1092,9 @@ const HISTORY_LINES: usize = 50;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 const COMMAND_POLL: Duration = Duration::from_millis(50);
 /// The programs whose journal lines are about signing in.
-pub(crate) const LOGIN_SOURCES: [&str; 9] = ["sshd", "sshd-session", "sudo", "su", "login", "systemd-logind", "sddm-helper", "lightdm", "gdm-password]"];
+/// castle-signin is the box's own PAM hook (os/tools/castle/box/castle-signin-hook): one line for
+/// every password the system accepted, whatever asked for it (the Screen's lock, polkit, ...).
+pub(crate) const LOGIN_SOURCES: [&str; 11] = ["sshd", "sshd-session", "sudo", "su", "login", "systemd-logind", "sddm-helper", "lightdm", "gdm-password]", "castle-signin", "swaylock"];
 const NO_JOURNAL: &str = "The castle account cannot read the system journal. On the box run: sudo usermod -aG systemd-journal castle, then restart castled.";
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1102,7 +1104,7 @@ pub struct Login {
     pub at: u64,
     /// Accepted (true) or refused (false).
     pub ok: bool,
-    /// ssh, sudo, su, console, desktop or session.
+    /// ssh, sudo, su, console, desktop, session, unlock (a lock screen), polkit, vnc or other.
     pub kind: &'static str,
     pub user: String,
     /// The address it came from, or the terminal.
@@ -1310,6 +1312,31 @@ pub fn parse_login(source: &str, message: &str) -> Option<Login> {
                 return Some(login(true, kind, user.split('(').next().unwrap_or(user), "", "password"));
             }
             None
+        }
+        "castle-signin" => {
+            // castle-signin-hook, run by pam_exec only after the password was accepted:
+            // "ok service=swaylock user=alex tty=:0 rhost=- ruser=-". Anyone can write a line under
+            // this name with logger, so a false one can be made up; a real one cannot be hidden.
+            let rest = m.strip_prefix("ok ")?;
+            let field = |key: &str| match pam_field(rest, key) {
+                "-" => "",
+                value => value,
+            };
+            let service = field("service");
+            let kind = match service {
+                // Their own lines say these already, with more (the command, the address).
+                "sshd" | "sudo" | "su" | "su-l" | "login" | "sddm" | "lightdm" | "gdm-password" | "" => return None,
+                "swaylock" | "kde" | "kscreensaver" | "hyprlock" | "gtklock" | "xscreensaver" | "i3lock" => "unlock",
+                "polkit-1" => "polkit",
+                "wayvnc" => "vnc",
+                _ => "other",
+            };
+            let from = if field("rhost").is_empty() { field("tty") } else { field("rhost") };
+            Some(login(true, kind, field("user"), from, service))
+        }
+        "swaylock" => {
+            // pam_unix(swaylock:auth): authentication failure; logname= uid=1000 euid=1000 tty= ruser= rhost=  user=alex
+            m.contains(":auth): authentication failure").then(|| login(false, "unlock", pam_field(m, "user"), "", "wrong password"))
         }
         "systemd-logind" => {
             // New session 12 of user alex.
@@ -1600,6 +1627,15 @@ mod tests {
         assert!(su.ok);
         let console = parse_login("login", "FAILED LOGIN 1 FROM tty1 FOR alex, Authentication failure").unwrap();
         assert_eq!((console.ok, console.user.as_str(), console.from.as_str()), (false, "alex", "tty1"));
+        let unlock = parse_login("castle-signin", "ok service=swaylock user=alex tty=- rhost=- ruser=-").unwrap();
+        assert_eq!((unlock.ok, unlock.kind, unlock.user.as_str(), unlock.from.as_str(), unlock.method.as_str()), (true, "unlock", "alex", "", "swaylock"));
+        let polkit = parse_login("castle-signin", "ok service=polkit-1 user=alex tty=- rhost=- ruser=alex").unwrap();
+        assert_eq!(polkit.kind, "polkit");
+        assert!(parse_login("castle-signin", "ok service=sudo user=alex tty=/dev/pts/1 rhost=- ruser=alex").is_none(), "sudo says it itself");
+        assert!(parse_login("castle-signin", "something else").is_none());
+        let wrong = parse_login("swaylock", "pam_unix(swaylock:auth): authentication failure; logname= uid=1000 euid=1000 tty= ruser= rhost=  user=alex").unwrap();
+        assert_eq!((wrong.ok, wrong.kind, wrong.user.as_str()), (false, "unlock", "alex"));
+        assert!(parse_login("swaylock", "unlocked").is_none());
         let session = parse_login("systemd-logind", "New session 12 of user alex.").unwrap();
         assert_eq!((session.user.as_str(), session.method.as_str()), ("alex", "session 12"));
         let line = r#"{"MESSAGE":"Accepted password for alex from 10.0.0.2 port 1 ssh2","SYSLOG_IDENTIFIER":"sshd","__REALTIME_TIMESTAMP":"1764500000000000"}"#;
