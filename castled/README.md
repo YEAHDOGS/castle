@@ -451,6 +451,10 @@ A script run's results are in `<vault>/.castle/clones/results.db` (SQLite: runs,
 tracked values, log lines, the daily schedule) and its pictures in `shots/` and its kept pages in `pages/` beside it. A run that waits for a
 person writes `stable.waiting` in the global log, which rings the owner's phone.
 
+On a Linux box with a Docker engine, a container cannot reach the box's `127.0.0.1`. Set
+`CASTLE_REPORT_BIND` to Docker's bridge address and the box's port (`172.17.0.1:8787`): castled
+then also listens there, for `POST /api/v1/clones/report` only, retrying until the bridge is up.
+
 "Running" means a QEMU process is using that automation's disk in this clonewars folder,
 whoever started it.
 

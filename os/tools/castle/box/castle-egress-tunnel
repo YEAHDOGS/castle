@@ -6,5 +6,21 @@
 # drop-in on tailscaled.service) and after the firewall table is loaded, and rewrites the
 # one rule. If it cannot, Tailscale loses its own outgoing connections and nothing else
 # changes: the table never falls open.
-nft flush chain inet castle_egress tailscale_out 2>/dev/null || exit 0
-nft add rule inet castle_egress tailscale_out socket cgroupv2 level 2 "system.slice/tailscaled.service" counter accept 2>/dev/null || exit 0
+# The Automation Stable's Docker engine gets the same, in its own chain, when it runs (it is
+# optional: a box without Docker has an empty chain). Called as "castle-egress-tunnel docker"
+# from docker.service, it rewrites only that one.
+fill() {
+    nft flush chain inet castle_egress "$1" 2>/dev/null || return 0
+    if systemctl is-active --quiet "$2"; then
+        nft add rule inet castle_egress "$1" socket cgroupv2 level 2 "system.slice/$2" counter accept 2>/dev/null || return 0
+    fi
+}
+case "${1:-}" in
+    docker) fill docker_out docker.service ;;
+    *)
+        nft flush chain inet castle_egress tailscale_out 2>/dev/null || exit 0
+        nft add rule inet castle_egress tailscale_out socket cgroupv2 level 2 "system.slice/tailscaled.service" counter accept 2>/dev/null || exit 0
+        fill docker_out docker.service
+        ;;
+esac
+exit 0

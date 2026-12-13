@@ -11,6 +11,11 @@
 #                              else its service sends (sign-in, relays, its HTTPS certificate),
 #                              matched by its control group in the "tailscale_out" chain, which
 #                              castle-egress-tunnel fills whenever tailscaled starts
+#   dockerd                    the Automation Stable's Docker engine, matched by its control group in
+#                              the "docker_out" chain (castle-egress-tunnel fills it when docker
+#                              starts): it fetches the images Stable machines are built from. The
+#                              machines' own traffic is forwarded, not sent by this computer, so
+#                              this table does not see it
 #   castle-tether              the relay that carries docked phones' traffic (castle-phones.service):
 #                              what a docked phone reaches, it reaches as this account
 #   castle-torrent             NOTHING, not even name lookups: it reaches only loopback, where
@@ -31,6 +36,9 @@ table inet castle_egress {
     chain tailscale_out {
     }
 
+    chain docker_out {
+    }
+
     chain output {
         type filter hook output priority filter + 10; policy drop;
 
@@ -46,6 +54,7 @@ table inet castle_egress {
         meta skuid "castle-tether" counter accept
         meta mark & 0x00ff0000 == 0x00080000 counter accept
         jump tailscale_out
+        jump docker_out
 
         meta l4proto { tcp, udp } th dport 53 accept
         udp dport 123 accept

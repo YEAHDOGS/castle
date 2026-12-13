@@ -3143,6 +3143,38 @@ async fn clones_result_page(State(st): State<Shared>, Query(q): Query<PathQuery>
     Ok(res)
 }
 
+/// Run reports from the Stable's containers on a Linux box, on Docker's bridge address
+/// (CASTLE_REPORT_BIND, like 172.17.0.1:8787): POST /api/v1/clones/report and nothing else, each
+/// report opened by its run's own secret. The bridge may come up after the box: tried again
+/// every RETRY until it binds.
+async fn serve_reports(state: Shared, bind: String) {
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(15);
+    let Ok(addr) = bind.parse::<SocketAddr>() else {
+        eprintln!("[castled] CASTLE_REPORT_BIND is not an address and port: {bind}");
+        return;
+    };
+    let app = Router::new()
+        .route(CLONES_REPORT_PATH, post(clones_report).layer(DefaultBodyLimit::max(CLONES_REPORT_MAX)))
+        .with_state(state);
+    let mut said = false;
+    loop {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => {
+                eprintln!("[castled] run reports from the Stable's containers on {addr}");
+                let _ = axum::serve(listener, app).await;
+                return;
+            }
+            Err(e) => {
+                if !said {
+                    eprintln!("[castled] run reports cannot listen on {addr} yet ({e}); trying again every {} s", RETRY.as_secs());
+                    said = true;
+                }
+                tokio::time::sleep(RETRY).await;
+            }
+        }
+    }
+}
+
 /// A Castle script reporting from inside its machine: steps, rows, tracked values, pictures,
 /// and how it ended. It carries its run's own secret (`Authorization: Run <secret>`), which
 /// opens nothing but that run's results, so this route needs no box token.
@@ -6942,6 +6974,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // join requests (door.rs).
     tokio::spawn(door::serve(state.clone(), heard.clone()));
     tokio::spawn(door::watch_requests(state.clone()));
+    // On a Linux box the Stable's containers cannot reach the box's 127.0.0.1; this one route
+    // listens on Docker's bridge for them (CASTLE_REPORT_BIND), and nothing else does.
+    if let Ok(bind) = std::env::var("CASTLE_REPORT_BIND") {
+        tokio::spawn(serve_reports(state.clone(), bind));
+    }
     // With each connection's address, for the access log.
     let app = router(state, cfg.web).into_make_service_with_connect_info::<SocketAddr>();
     let server = axum::serve(listener, app).with_graceful_shutdown(signal);
