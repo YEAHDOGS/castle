@@ -2,9 +2,13 @@ import { mount } from 'svelte'
 import './app.css'
 import { applyTheme } from './lib/theme.svelte.js'
 import { isMonitorPage } from './lib/monitor.js'
+import { keepLinksOutside } from './lib/outside.js'
 
 // This device's theme, before the first paint, so the app never flashes the default colours.
 applyTheme()
+
+// In the apps, a link to another site opens in the browser, never in place of Castle.
+keepLinksOutside()
 
 // Back (or Forward) can bring the page back whole from the browser's memory, files and all,
 // without asking anyone: after Sign out that would show Storage again. A page brought back

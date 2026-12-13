@@ -265,6 +265,28 @@ fn open_castle_page(url: String) -> Result<(), String> {
   Ok(())
 }
 
+/// True for an https address of any site, made only of characters an address is made of.
+fn is_web_page(url: &str) -> bool {
+  url.len() <= CASTLE_PAGE_MAX
+    && url.starts_with("https://")
+    && url.len() > "https://".len()
+    && url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&'()*+,;=%".contains(&b))
+}
+
+/// Opens another site's page in the person's own browser, never in the app's window: a
+/// link in an automation's results (app/src/lib/outside.js, openLink). https only.
+#[tauri::command]
+fn open_web_page(url: String) -> Result<(), String> {
+  if !is_web_page(&url) {
+    return Err("Only https pages open in the browser.".to_string());
+  }
+  if cfg!(mobile) {
+    return Err("This device opens pages another way.".to_string());
+  }
+  open_in_browser(&url);
+  Ok(())
+}
+
 fn stop_child(child: &mut Option<Child>) {
   if let Some(mut c) = child.take() {
     let _ = c.kill();
@@ -880,7 +902,7 @@ pub fn run() {
     .manage(Tunnel::default())
     .manage(MonitorState::default())
     .manage(ServerState::default())
-    .invoke_handler(tauri::generate_handler![local_box, open_castle_page, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable])
+    .invoke_handler(tauri::generate_handler![local_box, open_castle_page, open_web_page, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable])
     .on_window_event(|_window, _event| {
       #[cfg(desktop)]
       on_window_event(_window, _event);
@@ -971,5 +993,14 @@ mod tests {
       assert!(!is_castle_page(bad), "{bad}");
     }
     assert!(!is_castle_page(&format!("https://c.dogs.red/{}", "a".repeat(CASTLE_PAGE_MAX))));
+  }
+
+  #[test]
+  fn other_sites_open_in_the_browser_only_over_https() {
+    assert!(is_web_page("https://portal-txcollin.tylertech.cloud/PublicAccess/CaseDetail.aspx?CaseID=2638471"));
+    for bad in ["http://example.com/", "https://", "file:///C:/Windows/System32/calc.exe", "https://a.example/x y", "https://a.example/\" & calc", "javascript:alert(1)", ""] {
+      assert!(!is_web_page(bad), "{bad}");
+    }
+    assert!(!is_web_page(&format!("https://a.example/{}", "a".repeat(CASTLE_PAGE_MAX))));
   }
 }

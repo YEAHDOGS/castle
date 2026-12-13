@@ -25,8 +25,9 @@
      it (its awake state comes from there), or { id, name } of a clone. onclose: closes the view. -->
 <script>
   import { onMount, onDestroy } from 'svelte';
-  import { X, Smartphone, Monitor, ChevronLeft, Circle, Square, Power, Volume1, Volume2, LockOpen, Keyboard, Sun, Unplug, ListTree, RefreshCw, CornerDownLeft, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, ArrowRightToLine } from '@lucide/svelte';
+  import { X, Smartphone, Monitor, ChevronLeft, Circle, Square, Power, Volume1, Volume2, LockOpen, Keyboard, Sun, Unplug, ListTree, RefreshCw, CornerDownLeft, Delete, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, ArrowRightToLine, ZoomOut } from '@lucide/svelte';
   import { backStep } from '../../lib/back.js';
+  import { Zoom } from '../../lib/zoom.svelte.js';
 
   let { source, phone, onclose, desktop = false } = $props();
   const thing = $derived(desktop ? 'machine' : 'phone');
@@ -58,6 +59,8 @@
   let ripples = $state([]); // { id, x, y, kind } in the view's pixels
   let wokeAt = $state(0);
   let area; // the element the picture is fitted in
+  // Two fingers pinch and move the picture; one finger stays a click or a drag on the machine.
+  const zoom = new Zoom();
   let input; // the hidden text box a phone's keyboard types into
   let wordsOpen = $state(false);
   let words = $state(null); // { app, items, more } as the box last read the screen
@@ -205,8 +208,9 @@
   /** A pointer's place on the phone, in its pixels; `inside` false on the bars around the picture. */
   function onPhone(e, clamp = false) {
     const f = fitted();
-    let x = (e.clientX - f.rect.left - f.left) / f.scale;
-    let y = (e.clientY - f.rect.top - f.top) / f.scale;
+    const on = zoom.toContent(e.clientX, e.clientY, f.rect);
+    let x = (on.x - f.left) / f.scale;
+    let y = (on.y - f.top) / f.scale;
     const inside = x >= 0 && y >= 0 && x < f.w && y < f.h;
     if (clamp || inside) {
       x = Math.min(f.w - 1, Math.max(0, Math.round(x)));
@@ -228,6 +232,14 @@
 
   function down(e) {
     lastPointer = e.pointerType;
+    // A second finger makes it a pinch: the first one's touch is dropped, nothing is sent.
+    if (e.pointerType === 'touch' && zoom.down(e, area.getBoundingClientRect())) {
+      e.preventDefault();
+      area.setPointerCapture?.(e.pointerId);
+      clearTimeout(touch?.timer);
+      touch = null;
+      return;
+    }
     if (!frame || (e.pointerType === 'mouse' && e.button !== 0)) return;
     const at = onPhone(e);
     if (!at.inside) return;
@@ -246,6 +258,7 @@
   }
 
   function move(e) {
+    if (e.pointerType === 'touch' && zoom.move(e, area.getBoundingClientRect())) return e.preventDefault();
     if (!touch || e.pointerId !== touch.id) return;
     e.preventDefault();
     if (!touch.moved && Math.hypot(e.clientX - touch.client.x, e.clientY - touch.client.y) < TAP_MOVE) return;
@@ -256,6 +269,7 @@
   }
 
   function up(e) {
+    if (e.pointerType === 'touch') zoom.up(e);
     if (!touch || e.pointerId !== touch.id) return;
     const t = touch;
     touch = null;
@@ -291,6 +305,7 @@
   let wheelTimer;
   function wheel(e) {
     if (!frame) return;
+    if (zoom.wheel(e, area.getBoundingClientRect())) return;
     e.preventDefault();
     const at = onPhone(e, true);
     wheelAt = at;
@@ -412,6 +427,11 @@
       {(phone.name || (desktop ? 'The machine' : 'Android phone')).toUpperCase()}
       <span class="text-text-faint">· {frame && !problem ? `${rate.toFixed(1)} PICTURES A SECOND` : problem ? 'NOT ANSWERING' : 'ASKING FOR ITS SCREEN'}</span>
     </p>
+    {#if zoom.zoomed}
+      <button class="expo t-hover micro flex h-9 shrink-0 items-center gap-1.5 border border-chiral/60 px-2.5 font-bold text-chiral hover:bg-chiral-dim" onclick={() => zoom.reset()} title="Back to the whole screen">
+        <ZoomOut class="h-4 w-4" />{zoom.z.toFixed(1)}×
+      </button>
+    {/if}
     <button class="expo t-hover micro flex h-9 items-center gap-2 border border-hairline px-3 font-bold text-white hover:border-chiral/60" onclick={onclose}>
       <X class="h-4 w-4" /> DONE
     </button>
@@ -424,7 +444,7 @@
     style="touch-action: none"
     tabindex="-1"
     role="application"
-    aria-label={desktop ? "The machine's screen: click, hold for the right button, drag or scroll" : "The phone's screen: tap, hold or swipe on it"}
+    aria-label={desktop ? "The machine's screen: click, hold for the right button, drag or scroll; pinch with two fingers to zoom" : "The phone's screen: tap, hold or swipe on it; pinch with two fingers to zoom"}
     onpointerdown={down}
     onpointermove={move}
     onpointerup={up}
@@ -433,7 +453,7 @@
     onwheel={wheel}
   >
     {#if frame}
-      <img src={frame} alt="" draggable="false" class="pointer-events-none block h-full w-full object-contain" />
+      <img src={frame} alt="" draggable="false" class="pointer-events-none block h-full w-full object-contain" style={zoom.style} />
     {:else}
       <p class="micro absolute inset-0 grid place-items-center p-10 text-center {problem ? 'text-chiral' : 'text-text-faint'}">{problem || `ASKING THE ${thing.toUpperCase()} FOR ITS SCREEN`}</p>
     {/if}

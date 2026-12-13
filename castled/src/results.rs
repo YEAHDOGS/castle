@@ -368,6 +368,17 @@ impl Results {
 
     /// Everything an automation left, for when it is removed.
     pub fn forget(&self, automation: &str) -> ResultsResult<()> {
+        self.wipe(automation, true)
+    }
+
+    /// Clears what an automation's runs found (runs, rows, values, logs, pictures, kept pages)
+    /// and keeps the automation. The day it last ran on its schedule stays, so clearing never
+    /// makes a daily run start again the same day.
+    pub fn clear(&self, automation: &str) -> ResultsResult<()> {
+        self.wipe(automation, false)
+    }
+
+    fn wipe(&self, automation: &str, schedule: bool) -> ResultsResult<()> {
         let db = self.db();
         let mut stmt = db.prepare("SELECT run, n FROM shots WHERE run IN (SELECT id FROM runs WHERE automation = ?1)").map_err(fail)?;
         let files: Vec<(String, i64)> = stmt.query_map(params![automation], |r| Ok((r.get(0)?, r.get(1)?))).map_err(fail)?.flatten().collect();
@@ -390,6 +401,9 @@ impl Results {
             "DELETE FROM runs WHERE automation = ?1",
             "DELETE FROM schedule WHERE automation = ?1",
         ] {
+            if !schedule && sql.contains("schedule") {
+                continue;
+            }
             db.execute(sql, params![automation]).map_err(fail)?;
         }
         db.execute_batch("COMMIT").map_err(fail)
@@ -580,6 +594,26 @@ mod tests {
         assert!(results.by_token("hash1").unwrap().finished);
         results.forget("oil").unwrap();
         assert_eq!(results.overview("oil").unwrap()["runs"], json!([]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_keeps_the_automation_s_schedule_day() {
+        let dir = std::env::temp_dir().join(format!("castle-results-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let results = Results::open(&dir).unwrap();
+        results.begin("r1", "court", "main", "hash1", "start").unwrap();
+        let run = results.by_token("hash1").unwrap();
+        results.rows(&run, "cases", &[json!({ "case number": "429-1" })]).unwrap();
+        assert!(results.page("r1", "429-1", b"<p>kept</p>").unwrap());
+        let file = results.page_file("r1", 1);
+        assert!(file.is_file());
+        results.set_last_scheduled("court", "2026-12-13").unwrap();
+        results.clear("court").unwrap();
+        assert_eq!(results.overview("court").unwrap()["runs"], json!([]));
+        assert_eq!(results.overview("court").unwrap()["datasets"], json!([]));
+        assert!(!file.exists(), "the kept page's file goes too");
+        assert_eq!(results.last_scheduled("court").as_deref(), Some("2026-12-13"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

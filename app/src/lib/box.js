@@ -1129,6 +1129,11 @@ export class HttpAdapter extends StorageAdapter {
   }
 
   /** @returns the automations that are left */
+  /** Clears what an automation's runs found (rows, pictures, kept pages, logs); the automation stays. */
+  async cloneClearResults(id) {
+    return (await this.post('/clones/results/clear', { id })).json();
+  }
+
   async cloneAutomationDelete(id) {
     return (await this.post('/clones/automation/delete', { id })).json();
   }

@@ -635,6 +635,11 @@ export class DemoClones {
     return { ok: true, problems: [], python: '# The demo has no box, so nothing is compiled here.\n# On a real box this is the Python the script becomes.\n' };
   }
 
+  async cloneClearResults(id) {
+    if (id === 'walmart-motor-oil') this.results = { runs: [], datasets: [], metrics: [], log: [], update: '' };
+    return { ok: true };
+  }
+
   async cloneResults(id) {
     if (id === 'walmart-motor-oil') return structuredClone(this.results);
     return { runs: [], datasets: [], metrics: [], log: [], update: '' };

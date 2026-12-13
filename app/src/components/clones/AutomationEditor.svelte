@@ -5,7 +5,7 @@
      library), or a project of its own with tasks to run in order. On Android the tasks are
      commands for the phone's own shell, and the project's APKs are installed. -->
 <script>
-  import { X, Plus, Trash2, Save, Sparkles } from '@lucide/svelte';
+  import { X, Plus, Trash2, Save, Sparkles, Eraser } from '@lucide/svelte';
   import { untrack } from 'svelte';
   import { INPUT, BTN, BTN_PRIMARY, LABEL, words } from '../../lib/clones-ui.js';
   import ScriptEditor from './ScriptEditor.svelte';
@@ -13,7 +13,20 @@
   /** initial: the automation being changed, or null for a new one. targets: the catalogue.
       examples: the built-in automations, to start a new one from. check: the box's script check. */
   /** draft: { name, script, fields } for a new automation started from a script in the guide. */
-  let { initial, draft = null, targets, examples = [], busy, check, onsave, onclose } = $props();
+  let { initial, draft = null, targets, examples = [], busy, check, onsave, onclose, onclear = null } = $props();
+  // Clear its results: asked twice, the second tap within a few seconds.
+  let clearAsked = $state(false);
+  let clearing = $state(false);
+  function clearResults() {
+    if (!clearAsked) {
+      clearAsked = true;
+      setTimeout(() => (clearAsked = false), 4000);
+      return;
+    }
+    clearAsked = false;
+    clearing = true;
+    Promise.resolve(onclear()).finally(() => (clearing = false));
+  }
 
   const KINDS = [
     { id: 'script', label: 'CASTLE SCRIPT', help: 'Written here, step by step. Castle turns it into a Python project, brings the castle library, and keeps what it finds in its database.' },
@@ -272,5 +285,15 @@
     </div>
 
     <button type="submit" disabled={busy || !form.name.trim()} class="{BTN_PRIMARY} w-full"><Save class="h-4 w-4" /> {initial ? 'SAVE CHANGES' : 'CREATE AUTOMATION'}</button>
+
+    {#if initial && onclear}
+      <div class="border-t border-hairline pt-4">
+        <p class={LABEL}>ITS DATA</p>
+        <p class="mb-2 text-[13px] leading-relaxed text-text-dim">Clears every run, the rows they found, their pictures, the pages they kept and what the script said. The automation, its script and its bots stay.</p>
+        <button type="button" disabled={busy || clearing} class="{BTN} w-full {clearAsked ? 'border-chiral/70 text-chiral' : ''}" onclick={clearResults}>
+          <Eraser class="h-3.5 w-3.5" /> {clearing ? 'CLEARING' : clearAsked ? 'TAP AGAIN TO CLEAR IT ALL' : 'CLEAR ITS RESULTS'}
+        </button>
+      </div>
+    {/if}
   </form>
 </div>

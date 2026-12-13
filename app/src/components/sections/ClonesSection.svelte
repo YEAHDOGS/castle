@@ -293,6 +293,9 @@
   const applyLab = (result) => (lab = result);
   const actAutomation = (call, done) => act(call, done, applyAutomation);
 
+  /** The editor's Clear its results: the list is read again, so its card shows no runs. */
+  const clearResults = (id) => act(() => source.cloneClearResults(id), 'Its results are cleared', () => refresh());
+
   async function launch(body) {
     const ok = await act(() => source.cloneMachineStart(body), 'Starting the machine', applyLab);
     if (!ok) return;
@@ -683,5 +686,5 @@
   <LaunchDialog target={picked} machines={lab.machines.filter((m) => m.target === picked.id && m.kind !== 'temporary')} {busy} onstart={launch} onclose={() => (picked = null)} />
 {/if}
 {#if editing}
-  <AutomationEditor initial={editing.initial} draft={editing.draft} targets={lab.targets} examples={automations.filter((a) => a.builtin)} check={(script) => source.cloneScriptCheck(script)} {busy} onsave={saveAutomation} onclose={() => (editing = null)} />
+  <AutomationEditor initial={editing.initial} draft={editing.draft} targets={lab.targets} examples={automations.filter((a) => a.builtin)} check={(script) => source.cloneScriptCheck(script)} {busy} onsave={saveAutomation} onclose={() => (editing = null)} onclear={editing.initial ? () => clearResults(editing.initial.id) : null} />
 {/if}

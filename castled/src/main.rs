@@ -3332,6 +3332,15 @@ async fn clones_automation_delete(State(st): State<Shared>, Json(b): Json<IdBody
     clones_call(st, move |c| c.delete_automation(&b.id)).await
 }
 
+async fn clones_results_clear(State(st): State<Shared>, Json(b): Json<IdBody>) -> ClonesJson {
+    let id = b.id.clone();
+    let done = clones_call(st.clone(), move |c| c.clear_results(&b.id)).await;
+    if done.is_ok() {
+        st.security.record("clones.results.cleared", &id);
+    }
+    done
+}
+
 async fn clones_bot_save(State(st): State<Shared>, Json(b): Json<clones::BotBody>) -> ClonesJson {
     clones_call(st, move |c| c.save_bot(b)).await
 }
@@ -6304,6 +6313,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/arcade/enable", post(arcade_enable))
         .route("/clones/automation/save", post(clones_automation_save))
         .route("/clones/automation/delete", post(clones_automation_delete))
+        .route("/clones/results/clear", post(clones_results_clear))
         .route("/clones/bot/save", post(clones_bot_save))
         .route("/clones/bot/delete", post(clones_bot_delete))
         .route("/clones/machines", get(clones_machines))

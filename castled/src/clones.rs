@@ -1602,6 +1602,18 @@ impl Clones {
         Ok(self.list())
     }
 
+    /// Clears what an automation's runs found and keeps the automation (the editor's Clear its
+    /// results). Not while a bot runs: its run is still reporting into what would be cleared.
+    pub fn clear_results(&self, id: &str) -> ClonesResult<Value> {
+        self.require_loopback()?;
+        let a = self.automation(id)?;
+        if a.bots.iter().any(|b| matches!(self.state_of(&self.bot_unit(&a, b)), "running" | "launching")) {
+            return Err("stop its bots first: a running bot is still writing its results".into());
+        }
+        self.results()?.clear(id).map_err(|e| e.to_string())?;
+        Ok(json!({ "ok": true }))
+    }
+
     /// Adds a bot (empty `bot`) or changes one. An empty value keeps what was saved; a
     /// value of a single space clears it, so the field falls back to the project's `.env`.
     pub fn save_bot(&self, b: BotBody) -> ClonesResult<Value> {

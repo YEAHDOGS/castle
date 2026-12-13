@@ -6,7 +6,8 @@
      address is that computer's own. -->
 <script>
   import { onDestroy } from 'svelte';
-  import { Monitor, Maximize2, Minimize2, MousePointer2 } from '@lucide/svelte';
+  import { Monitor, Maximize2, Minimize2, MousePointer2, ZoomOut } from '@lucide/svelte';
+  import { Zoom } from '../lib/zoom.svelte.js';
   import LiveScreen from './LiveScreen.svelte';
   import PhoneScreen from './clones/PhoneScreen.svelte';
 
@@ -37,6 +38,19 @@
   let frame = $state(null); // object URL of the newest picture
   let problem = $state('');
   let large = $state(false);
+  // Pinch to zoom on the picture; zoomed in, one finger (or the mouse) moves it.
+  const zoom = new Zoom({ onePan: true });
+  let pictureBox = $state();
+  const boxRect = () => pictureBox.getBoundingClientRect();
+  function zoomDown(e) {
+    if (zoom.down(e, boxRect())) {
+      e.preventDefault();
+      pictureBox.setPointerCapture?.(e.pointerId);
+    }
+  }
+  function zoomMove(e) {
+    if (zoom.move(e, boxRect())) e.preventDefault();
+  }
   let seenAt = $state(0);
 
   // The card re-reads its automation every couple of seconds and hands the same id down
@@ -105,9 +119,14 @@
         <MousePointer2 class="h-3.5 w-3.5" /> TAKE CONTROL
       </button>
     {/if}
+    {#if zoom.zoomed}
+      <button class="expo t-hover micro flex h-8 items-center gap-1.5 border border-chiral/60 px-2.5 font-bold text-chiral hover:bg-chiral-dim" onclick={() => zoom.reset()} title="Back to the whole screen">
+        <ZoomOut class="h-3.5 w-3.5" />{zoom.z.toFixed(1)}×
+      </button>
+    {/if}
     <button
       class="expo t-hover micro flex h-8 items-center gap-1.5 border border-hairline px-2.5 font-bold text-white transition-colors hover:border-chiral/60"
-      onclick={() => (large = !large)}
+      onclick={() => { large = !large; zoom.reset(); }}
       aria-pressed={large}
     >
       {#if large}<Minimize2 class="h-3.5 w-3.5" /> SMALLER{:else}<Maximize2 class="h-3.5 w-3.5" /> LARGER{/if}
@@ -115,7 +134,23 @@
   </div>
   <div class="expo t-ui grid place-items-center overflow-hidden border border-hairline bg-black transition-all {large ? 'max-h-[80dvh]' : 'max-h-[26rem]'}">
     {#if frame}
-      <img src={frame} alt="The virtual machine's screen" draggable="false" class="h-auto max-w-full object-contain {large ? 'max-h-[80dvh]' : 'max-h-[26rem]'}" />
+      <!-- The picture box is exactly the picture's size, so the zoom's coordinates are the picture's.
+           Unzoomed, one finger still scrolls the page; zoomed, it moves the picture. -->
+      <div
+        bind:this={pictureBox}
+        class="relative overflow-hidden"
+        style="touch-action: {zoom.zoomed ? 'none' : 'pan-x pan-y'}"
+        role="img"
+        aria-label="The machine's screen: pinch to zoom"
+        onpointerdown={zoomDown}
+        onpointermove={zoomMove}
+        onpointerup={(e) => zoom.up(e)}
+        onpointercancel={(e) => zoom.up(e)}
+        onwheel={(e) => zoom.wheel(e, boxRect())}
+        ondblclick={() => zoom.reset()}
+      >
+        <img src={frame} alt="The virtual machine's screen" draggable="false" class="pointer-events-none block h-auto max-w-full object-contain select-none {large ? 'max-h-[80dvh]' : 'max-h-[26rem]'}" style={zoom.style} />
+      </div>
     {:else}
       <p class="micro p-10 text-text-faint">{problem || 'ASKING THE MACHINE FOR ITS SCREEN'}</p>
     {/if}
@@ -124,7 +159,7 @@
     {#if problem && frame}
       <span class="text-chiral">{problem}.</span> Showing the last picture, from {new Date(seenAt).toLocaleTimeString()}.
     {:else if viewer || drivable}
-      A new picture about once a second. This view only watches: Take control to {android ? 'tap and type on' : 'click and type in'} it.
+      A new picture about once a second; pinch to zoom. This view only watches: Take control to {android ? 'tap and type on' : 'click and type in'} it.
     {:else}
       A new picture about once a second. This view only watches: to click or type, use the machine's own window.
     {/if}

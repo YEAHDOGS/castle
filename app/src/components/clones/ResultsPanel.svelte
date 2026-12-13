@@ -7,6 +7,7 @@
   import { TrendingDown, TrendingUp, CircleAlert, CircleCheck, LoaderCircle, Image, ScrollText, Table, FileText, Download } from '@lucide/svelte';
   import { BTN } from '../../lib/clones-ui.js';
   import Sparkline from './Sparkline.svelte';
+  import { openLink } from '../../lib/outside.js';
 
   let { source, automation } = $props();
 
@@ -87,6 +88,11 @@
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
   }
   const isLink = (v) => typeof v === 'string' && /^https?:\/\//.test(v);
+  /** The page the newest run kept for this row (named after one of its values: a case number), if any. */
+  const keptFor = (row) => latest?.pages?.find((p) => Object.values(row).some((v) => typeof v === 'string' && v === p.name));
+  /** A site's own address can need the session the run had (a court's case page sends anyone
+      else to its home page), so the page the run kept comes first, and the site's opens outside. */
+  let linkNote = $state('');
 </script>
 
 <section class="min-w-0 border border-hairline bg-black/30 p-3 sm:p-4" aria-label="Results">
@@ -197,7 +203,13 @@
                   <tr class="border-t border-hairline/60 text-text-dim">
                     {#each d.columns as c (c)}
                       <td class="max-w-[24rem] truncate p-2 {typeof row[c] === 'number' ? 'text-right font-mono text-white' : ''}" title={cell(row[c])}>
-                        {#if isLink(row[c])}<a class="text-bridge underline" href={row[c]} target="_blank" rel="noreferrer noopener">open</a>{:else}{cell(row[c])}{/if}
+                        {#if isLink(row[c])}
+                          {@const kept = keptFor(row)}
+                          <span class="flex items-center gap-3 whitespace-nowrap">
+                            {#if kept && source.cloneResultPage}<button type="button" class="text-white underline" onclick={() => openPage(latest, kept)} title="The page as the run saw it">kept page</button>{/if}
+                            <button type="button" class="text-bridge underline" title={row[c]} onclick={() => { linkNote = 'Opened in your browser. A site that wants its own check (a court portal) may show its home page there instead: the kept page is what the run saw.'; openLink(row[c]); }}>site ↗</button>
+                          </span>
+                        {:else}{cell(row[c])}{/if}
                       </td>
                     {/each}
                   </tr>
@@ -205,6 +217,7 @@
               </tbody>
             </table>
           </div>
+          {#if linkNote}<p class="micro mt-2 text-text-faint">{linkNote.toUpperCase()}</p>{/if}
           {#if d.rows.length > ROWS_SHOWN}
             <button type="button" class="{BTN} mt-2" onclick={() => (showAll = !showAll)}>{showAll ? 'FEWER ROWS' : `ALL ${d.rows.length} ROWS`}</button>
           {/if}

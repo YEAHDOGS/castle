@@ -37,3 +37,56 @@ export async function openOutside(url) {
   window.open(url, '_blank', 'noopener'); // answers null with noopener even when the tab opened
   return true;
 }
+
+/** True for an address another site lives at: https, and nothing but address characters. */
+export const isWebPage = (url) => typeof url === 'string' && url.length <= 2048 && /^https:\/\/[^\s"'<>\\]+$/.test(url);
+
+/**
+ * Opens any https page (a court's case page, a store's product) in the person's own browser:
+ * the phone's (Chrome, or whatever it uses for links), the computer's default one, or a new
+ * tab. Never inside the app, where another site would take the app's own window over.
+ */
+export async function openLink(url) {
+  if (!isWebPage(url) || typeof window === 'undefined') return false;
+  if (window.CastleShell?.open) {
+    try {
+      window.CastleShell.open(url);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (isDesktopApp()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('open_web_page', { url });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  window.open(url, '_blank', 'noopener');
+  return true;
+}
+
+/**
+ * In the apps, a link to another site opens in the browser, wherever in Castle it is: the
+ * Android app's web view would otherwise load it in place of Castle, with no way back. In a
+ * browser a link with target=_blank already opens a tab, so nothing changes there.
+ */
+export function keepLinksOutside() {
+  if (typeof window === 'undefined' || !(window.CastleShell?.open || isDesktopApp())) return;
+  document.addEventListener(
+    'click',
+    (e) => {
+      if (e.defaultPrevented || e.button !== 0) return;
+      const a = e.target instanceof Element ? e.target.closest('a[href]') : null;
+      if (!a || a.hasAttribute('download')) return;
+      const url = a.href;
+      if (!/^https?:/i.test(url) || new URL(url).origin === location.origin) return;
+      e.preventDefault();
+      openLink(url);
+    },
+    true,
+  );
+}
