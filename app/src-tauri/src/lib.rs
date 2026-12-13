@@ -218,8 +218,13 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Opens a web page in the person's own browser, with no console window.
 fn open_in_browser(url: &str) {
+  // Not explorer.exe on Windows: given a long address, or one with & or ? in it (the Castle
+  // sign-in page), it opens a File Explorer window instead of the browser. The URL protocol
+  // handler hands the address to the default browser whatever it holds.
   let mut command = if cfg!(windows) {
-    Command::new("explorer.exe")
+    let mut c = Command::new("rundll32.exe");
+    c.arg("url.dll,FileProtocolHandler");
+    c
   } else if cfg!(target_os = "macos") {
     Command::new("open")
   } else {
