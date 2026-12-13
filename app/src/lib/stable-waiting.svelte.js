@@ -12,7 +12,7 @@ class StableWaiting {
   waiting = $state([]);
   /** The bot the person asked to answer: ClonesSection opens its screen in Take Control. */
   call = $state(null);
-  /** Runs the person put aside (LATER): not offered again. */
+  /** Runs answered or put aside (LATER): not offered again while that wait lasts. */
   #later = new Set();
   #source = null;
   #timer = 0;
@@ -41,9 +41,12 @@ class StableWaiting {
     try {
       const list = await source.clones();
       const automations = Array.isArray(list) ? list : list?.automations || [];
-      this.waiting = automations
-        .map((a) => ({ a, run: a.latest?.run }))
-        .filter(({ run }) => run && run.status === 'running' && String(run.said || '').startsWith(WAITING) && !this.#later.has(run.id))
+      const now = automations.map((a) => ({ a, run: a.latest?.run })).filter(({ run }) => run && run.status === 'running' && String(run.said || '').startsWith(WAITING));
+      // A run that is no longer waiting is forgotten here, so its next wait is offered again.
+      const still = new Set(now.map(({ run }) => run.id));
+      for (const id of this.#later) if (!still.has(id)) this.#later.delete(id);
+      this.waiting = now
+        .filter(({ run }) => !this.#later.has(run.id))
         .map(({ a, run }) => ({ id: a.id, name: a.name, bot: run.bot, run: run.id, message: String(run.said).slice(WAITING.length).replace(/^:\s*/, '') }));
     } catch {
       /* no Stable on this box, or not reachable just now */

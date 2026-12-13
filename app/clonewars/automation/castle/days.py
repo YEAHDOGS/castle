@@ -3,8 +3,9 @@
 Both are written as a court or a form writes them, MM/DD/YYYY. A business day is a weekday
 that is not a US federal holiday (as observed: one on a Saturday is kept the Friday before,
 one on a Sunday the Monday after) or the day after Thanksgiving, which Texas counties and
-most courts also close for. CASTLE_TODAY=YYYY-MM-DD pretends today is another day, for trying
-a script against a day that has passed.
+most courts also close for. Today is the box's date, which Castle writes into the run's ticket
+(a container's own clock is on UTC, a day ahead in the evening). CASTLE_TODAY=YYYY-MM-DD
+pretends today is another day, for trying a script against a day that has passed.
 """
 
 import datetime
@@ -13,11 +14,10 @@ import os
 FORMAT = "%m/%d/%Y"
 
 
-def _today():
-    pretend = os.environ.get("CASTLE_TODAY", "").strip()
-    if pretend:
+def _today(box_day=None):
+    for given in (os.environ.get("CASTLE_TODAY", ""), box_day or ""):
         try:
-            return datetime.date.fromisoformat(pretend)
+            return datetime.date.fromisoformat(given.strip())
         except ValueError:
             pass
     return datetime.date.today()
@@ -64,13 +64,13 @@ def is_business_day(day):
     return day.weekday() < 5 and day not in holidays(day.year)
 
 
-def last_business_day(of=None):
+def last_business_day(of=None, box_day=None):
     """The business day before today (or before `of`)."""
-    day = (of or _today()) - datetime.timedelta(days=1)
+    day = (of or _today(box_day)) - datetime.timedelta(days=1)
     while not is_business_day(day):
         day -= datetime.timedelta(days=1)
     return day.strftime(FORMAT)
 
 
-def today():
-    return _today().strftime(FORMAT)
+def today(box_day=None):
+    return _today(box_day).strftime(FORMAT)

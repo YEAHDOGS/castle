@@ -33,6 +33,8 @@ SPOOL = os.path.expanduser("~/castle-results.ndjson")
 # "save page as" and "open each ... and save": the most one page may be, and one run may keep.
 MAX_PAGE_BYTES = 5 * 1024 * 1024
 MAX_PAGES = 500
+# A run waiting for a person rings the phone at most this often.
+CALL_EVERY_S = 60
 
 
 def _now():
@@ -79,7 +81,8 @@ class Run:
     def __init__(self, info):
         self.info = info
         # Values every script has from the start (BUILT_IN_VALUES in castled/src/script.rs).
-        self.values = {"today": today(), "last business day": last_business_day()}
+        box_day = info.get("today")
+        self.values = {"today": today(box_day), "last business day": last_business_day(box_day=box_day)}
         self.web = None
         self.line = 0
         self.said = ""
@@ -89,6 +92,7 @@ class Run:
         self.shots = 0
         self.pages = 0
         self.last_said = ""
+        self.last_call = 0.0
 
     # ---- talking to the box ----
 
@@ -134,8 +138,11 @@ class Run:
         print(f"[castle] waiting for you: {message}", flush=True)
         self._send({"kind": "step", "line": self.line, "said": f"waiting for you: {message}"[:400]})
         self._send({"kind": "log", "line": self.line, "text": f"waiting for you: {message}"[:MAX_LOG_LINE]})
-        # The box tells the owner's phone: someone has to answer what the page asks.
-        self._send({"kind": "waiting", "line": self.line, "message": str(message)[:400]})
+        # The box tells the owner's phone: someone has to answer what the page asks. Once a
+        # minute at most, so a check shown on page after page rings once, not each time.
+        if time.time() - self.last_call >= CALL_EVERY_S:
+            self.last_call = time.time()
+            self._send({"kind": "waiting", "line": self.line, "message": str(message)[:400]})
 
     # ---- steps ----
 

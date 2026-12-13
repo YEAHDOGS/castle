@@ -1736,7 +1736,10 @@ impl Clones {
             _ => &["10.0.2.2", "host.docker.internal"],
         };
         let urls: Vec<String> = hosts.iter().map(|h| format!("http://{h}:{port}")).collect();
-        let ticket = json!({ "run": id, "token": token, "urls": urls, "automation": a.id, "bot": bot.id, "web": compiled.web });
+        // The box's own date: a container's clock runs on UTC, so in the evening it is already
+        // tomorrow there. {today} and {last business day} are worked out from this one.
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let ticket = json!({ "run": id, "token": token, "urls": urls, "automation": a.id, "bot": bot.id, "web": compiled.web, "today": today });
         std::fs::write(project.join(RUN_FILE), serde_json::to_vec_pretty(&ticket).unwrap_or_default()).map_err(write_fail)?;
         results.begin(&id, &a.id, &bot.id, &sha256_hex(&token), trigger)?;
 
