@@ -91,8 +91,8 @@
 </script>
 
 <div class="mt-4">
-  <div class="mb-2 flex items-center gap-3">
-    <p class="micro flex flex-1 items-center gap-2 text-text-faint">
+  <div class="mb-2 flex flex-wrap items-center gap-2 sm:gap-3">
+    <p class="micro flex min-w-[10rem] flex-1 items-center gap-2 text-text-faint">
       <Monitor class="h-3.5 w-3.5" /> THE MACHINE'S SCREEN
       {#if frame && !problem}<span class="flex items-center gap-1.5 text-live"><span class="h-1.5 w-1.5 animate-pulse rounded-full bg-current"></span> LIVE</span>{/if}
     </p>

@@ -206,14 +206,24 @@ class Browser:
                 loc.wait_for(state="visible", timeout=LOOK_MS if self.guards else WAIT_MS)
                 return loc
             except PageTimeout:
-                if not self.guards or time.time() >= deadline:
+                if not self.guards:
                     raise
+                if time.time() >= deadline:
+                    raise PageTimeout(f"waited {WAIT_MS // 1000} seconds for {selector} and it never showed")
 
     def type(self, selector, text):
         box = self._one(selector)
         box.click()
         box.fill("")
         box.press_sequentially(text, delay=TYPE_DELAY_MS)
+        # A field that rewrites what is typed (a date mask, a length limit that moves the
+        # cursor) can end up holding something else: then the value is set as a whole.
+        try:
+            if box.input_value() != text:
+                self.run.say(f"the field did not keep what was typed ({box.input_value()!r}); setting it to {text!r}. The field: {box.evaluate('e => e.outerHTML')[:300]}")
+                box.fill(text)
+        except Exception:  # noqa: BLE001 - not a text field (a contenteditable): leave it as typed
+            pass
 
     def click(self, selector):
         self._one(selector).click()

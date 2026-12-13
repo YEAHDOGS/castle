@@ -49,14 +49,14 @@
   });
 </script>
 
-<section class="border border-hairline bg-black/30 p-4">
+<section class="min-w-0 border border-hairline bg-black/30 p-3 sm:p-4">
   <header class="mb-3 flex flex-wrap items-center gap-3">
     <input
       value={name || bot.name}
       oninput={(e) => (name = e.currentTarget.value)}
       aria-label="Bot name"
       spellcheck="false"
-      class="min-w-0 flex-1 border-b border-transparent bg-transparent text-[15px] font-bold text-white hover:border-hairline focus:border-chiral/60 focus:outline-none"
+      class="w-0 min-w-[9rem] flex-1 border-b border-transparent bg-transparent text-[15px] font-bold text-white hover:border-hairline focus:border-chiral/60 focus:outline-none"
     />
     {#if bot.engine === 'container'}<span class="micro text-text-faint">CONTAINER</span>{:else if bot.engine === 'emulator'}<span class="micro text-text-faint">OWN PHONE</span>{:else if bot.ownDisk}<span class="micro text-text-faint">OWN DISK</span>{/if}
     <p class="micro flex items-center gap-2 {STATE_TONE[bot.state]}" role="status">

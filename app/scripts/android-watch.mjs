@@ -133,6 +133,16 @@ class CastleWatchBridge(private val activity: MainActivity) {
     CastleWatch.prefs(activity).edit().putString("notify", json).apply()
   }
 
+  /** When the phone last rang with "Automation Stable needs you" (0: not since asked), once:
+      the app opens that run's screen when it comes to the front soon after. */
+  @JavascriptInterface
+  fun takeStableCall(): Long {
+    val p = CastleWatch.prefs(activity)
+    val at = p.getLong("stableCall", 0)
+    if (at > 0) p.edit().remove("stableCall").apply()
+    return at
+  }
+
   @JavascriptInterface
   fun isOff(): Boolean = CastleWatch.prefs(activity).getBoolean("off", false)
 
@@ -409,7 +419,10 @@ class ${SERVICE} : Service() {
           // The person's own download notices (watchTorrents) already say these.
           action.startsWith("torrent.") -> {}
           // An automation waits for a person (a site's security check): it rings, high, until answered.
-          action == "stable.waiting" -> post(STABLE, STABLE_ID, "Automation Stable needs you", detail, android.R.drawable.stat_notify_more)
+          action == "stable.waiting" -> {
+            prefs(this).edit().putLong("stableCall", System.currentTimeMillis()).apply()
+            post(STABLE, STABLE_ID, "Automation Stable needs you", detail, android.R.drawable.stat_notify_more)
+          }
           action.startsWith("update.") -> post(UPDATES, UPDATE_ID, updateTitle(action), detail, android.R.drawable.stat_sys_download_done)
           action.startsWith("network.") -> post(NETWORK, 7310, networkTitle(action), detail, if (action == "network.lost") android.R.drawable.stat_sys_warning else android.R.drawable.stat_notify_sync)
           // Money24 writing its own files (m24d under /var and its home) is routine; the log keeps

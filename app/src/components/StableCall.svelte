@@ -8,6 +8,9 @@
   import { shell } from '../lib/shell.svelte.js';
   import { reducedMotion, DUR, expoOut } from '../lib/motion.js';
 
+  // A tap on the phone's "needs you" notification answers by itself: the Stable, that run's screen.
+  stableWaiting.onAnswer(() => shell.setSection('clones'));
+
   const motion = () => (reducedMotion() ? { duration: 0 } : { duration: DUR.UI, easing: expoOut, y: -12, opacity: 0 });
 </script>
 

@@ -89,7 +89,7 @@
   const isLink = (v) => typeof v === 'string' && /^https?:\/\//.test(v);
 </script>
 
-<section class="border border-hairline bg-black/30 p-4" aria-label="Results">
+<section class="min-w-0 border border-hairline bg-black/30 p-3 sm:p-4" aria-label="Results">
   {#if problem}
     <p class="text-[13px] text-text-dim">{problem}</p>
   {:else if !results}

@@ -6,6 +6,8 @@
 
 const LOOK_MS = 20_000;
 const WAITING = 'waiting for you';
+/** A ring this recent opens the run by itself when the app comes to the front (the tap on it). */
+const CALL_FRESH_MS = 10 * 60_000;
 
 class StableWaiting {
   /** [{ id, name, bot, run, message }] for every automation whose newest run waits for a person. */
@@ -33,6 +35,19 @@ class StableWaiting {
   }
 
   #listening = false;
+  /** Opens the Stable (set by StableCall, which has the shell). */
+  #go = null;
+  onAnswer(go) {
+    this.#go = go;
+  }
+
+  #rang() {
+    try {
+      return Number(window.CastleWatch?.takeStableCall?.() || 0);
+    } catch {
+      return 0;
+    }
+  }
 
   async look() {
     const source = this.#source;
@@ -48,6 +63,12 @@ class StableWaiting {
       this.waiting = now
         .filter(({ run }) => !this.#later.has(run.id))
         .map(({ a, run }) => ({ id: a.id, name: a.name, bot: run.bot, run: run.id, message: String(run.said).slice(WAITING.length).replace(/^:\s*/, '') }));
+      // The phone rang ("needs you") and the app came to the front: straight to that run's screen.
+      const rang = this.#rang();
+      if (rang && Date.now() - rang < CALL_FRESH_MS && this.waiting.length) {
+        this.answer(this.waiting[0]);
+        this.#go?.();
+      }
     } catch {
       /* no Stable on this box, or not reachable just now */
     } finally {

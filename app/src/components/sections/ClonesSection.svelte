@@ -589,7 +589,7 @@
     </div>
     <div class="space-y-4">
       {#each automations as a (a.id)}
-        <article class="hud-corners glass scroll-mt-4" id="automation-{a.id}">
+        <article class="hud-corners glass min-w-0 scroll-mt-4" id="automation-{a.id}">
           <header class="flex flex-wrap items-center gap-3 border-b border-hairline px-5 py-4">
             <span class="grid h-10 w-10 shrink-0 place-items-center border border-chiral/60 bg-chiral-dim">
               {#if a.kind === 'script'}<FileCode class="h-5 w-5 text-chiral" strokeWidth={1.5} />{:else}<Bot class="h-5 w-5 text-chiral" strokeWidth={1.5} />{/if}
@@ -615,7 +615,7 @@
               </button>
             {/if}
           </header>
-          <div class="p-5">
+          <div class="min-w-0 p-3 sm:p-5">
             {#if a.kind === 'script'}
               <div class="mb-4"><ResultsPanel {source} automation={a} /></div>
             {/if}
