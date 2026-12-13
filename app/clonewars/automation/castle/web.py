@@ -200,6 +200,13 @@ class Browser:
 
     def read_list(self, selector, fields):
         """One row per item: each field is the text (or attribute) of the first match inside it."""
+        # Wait for the first item to show. A page that has just come back from a pause for a
+        # person (Walmart's robot check) shows grey placeholders for a few seconds before its
+        # listings, and reading then finds none. Nothing within the wait: the list is empty.
+        try:
+            self._one(selector)
+        except PageTimeout:
+            pass
         rows = []
         for item in locate(self.page, selector).all():
             row = {}
