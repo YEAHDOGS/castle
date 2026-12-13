@@ -11,9 +11,12 @@
 # from docker.service, it rewrites only that one.
 fill() {
     nft flush chain inet castle_egress "$1" 2>/dev/null || return 0
-    if systemctl is-active --quiet "$2"; then
-        nft add rule inet castle_egress "$1" socket cgroupv2 level 2 "system.slice/$2" counter accept 2>/dev/null || return 0
-    fi
+    # From the service's own ExecStartPost it is still "activating", not "active" yet.
+    case "$(systemctl show -p ActiveState --value "$2" 2>/dev/null)" in
+        active|activating) ;;
+        *) return 0 ;;
+    esac
+    nft add rule inet castle_egress "$1" socket cgroupv2 level 2 "system.slice/$2" counter accept 2>/dev/null || return 0
 }
 case "${1:-}" in
     docker) fill docker_out docker.service ;;
