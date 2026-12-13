@@ -356,6 +356,11 @@ impl Global {
         self.record.verify()
     }
 
+    /// One entry, by its number.
+    pub fn entry(&self, seq: u64) -> Option<Event> {
+        self.record.entries(usize::MAX).into_iter().find(|e| e.seq == seq).map(Event::from)
+    }
+
     pub fn hello(&self) -> Hello {
         let recent = self.entries(RECENT_IN_HELLO, None).into_iter().filter(|e| e.group == "box" || e.group == "castle").collect();
         Hello { boot: self.boot.clone(), booted_at: self.booted_at, castle_started_at: self.started_at, recent }

@@ -14,6 +14,8 @@
 //!   castle-person-ran    every program a signed-in person runs, as any account, with its
 //!                        command line
 //!   castle-person-wrote  every file a signed-in person writes anywhere on the box
+//!   castle-person-exit   how each program a signed-in person ran ended (exit_group's status);
+//!                        not written to the global log, read by runs.rs for a sign-in's commands
 //!
 //! auditd writes /var/log/audit/audit.log, readable by the castle group. Castle reads what is
 //! new every LOOK_EVERY, gathers the records of one program doing one kind of thing in one
@@ -76,7 +78,7 @@ const SIGN_IN_HELPERS: [&str; 10] = [
     "/usr/sbin/unix_chkpwd",
 ];
 /// PAM's password check, run by sudo and su each time: part of the sign-in, not a command.
-const PASSWORD_CHECKS: [&str; 2] = ["/usr/bin/unix_chkpwd", "/usr/sbin/unix_chkpwd"];
+pub(crate) const PASSWORD_CHECKS: [&str; 2] = ["/usr/bin/unix_chkpwd", "/usr/sbin/unix_chkpwd"];
 
 /// Where the audit log was read up to.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
@@ -105,6 +107,14 @@ pub struct Event {
     pub paths: Vec<(String, String)>,
     /// The command line of a program that was run (the EXECVE record), word by word.
     pub argv: Vec<String>,
+    pub pid: u32,
+    pub ppid: u32,
+    /// The login session it belongs to (the kernel's audit session id).
+    pub ses: u32,
+    /// The system call's first argument, as auditd wrote it (hex): exit_group's status.
+    pub a0: String,
+    /// What the system call returned (a negative errno when it failed).
+    pub exit: i64,
 }
 
 /// One line for the global log.
@@ -116,7 +126,7 @@ pub struct Change {
 }
 
 /// `key=value` pairs of one record; values may be "quoted". Stops at the enriched part (\x1d).
-fn fields(line: &str) -> BTreeMap<&str, &str> {
+pub(crate) fn fields(line: &str) -> BTreeMap<&str, &str> {
     let line = line.split('\u{1d}').next().unwrap_or("");
     let mut out = BTreeMap::new();
     let mut rest = line;
@@ -150,7 +160,7 @@ fn name_of(raw: &str, quoted: bool) -> String {
 }
 
 /// `audit(1765350000.123:456)` -> (ms, serial).
-fn stamp(line: &str) -> Option<(u64, u64)> {
+pub(crate) fn stamp(line: &str) -> Option<(u64, u64)> {
     let inside = line.split("msg=audit(").nth(1)?.split(')').next()?;
     let (time, serial) = inside.split_once(':')?;
     let (secs, millis) = time.split_once('.').unwrap_or((time, "0"));
@@ -175,6 +185,11 @@ pub fn parse(text: &str) -> Vec<Event> {
                 event.euid = f.get("euid").and_then(|s| s.parse().ok()).unwrap_or(event.uid);
                 event.comm = f.get("comm").unwrap_or(&"").to_string();
                 event.exe = f.get("exe").unwrap_or(&"").to_string();
+                event.pid = f.get("pid").and_then(|s| s.parse().ok()).unwrap_or(0);
+                event.ppid = f.get("ppid").and_then(|s| s.parse().ok()).unwrap_or(0);
+                event.ses = f.get("ses").and_then(|s| s.parse().ok()).unwrap_or(NO_LOGIN);
+                event.a0 = f.get("a0").unwrap_or(&"").to_string();
+                event.exit = f.get("exit").and_then(|s| s.parse().ok()).unwrap_or(0);
             }
             "EXECVE" => {
                 // argc=3 a0="install" a1="-m" a2=2F746D70... (hex when the word has a space or
@@ -280,7 +295,7 @@ fn shell_word(word: &str) -> String {
     word.to_string()
 }
 
-fn command_line(e: &Event) -> String {
+pub(crate) fn command_line(e: &Event) -> String {
     let words: Vec<String> = if e.argv.is_empty() { vec![if e.exe.is_empty() { e.comm.clone() } else { e.exe.clone() }] } else { e.argv.iter().map(|w| shell_word(w)).collect() };
     let line = words.join(" ");
     if line.chars().count() <= MAX_COMMAND_CHARS {
@@ -328,7 +343,9 @@ fn commands(events: &[&Event], name: &dyn Fn(u32) -> String) -> Vec<Change> {
 /// folder, in the order they began; and every program a person ran, word for word (commands).
 /// `name` turns a uid into an account name.
 pub fn changes(events: &[Event], name: &dyn Fn(u32) -> String) -> Vec<Change> {
-    let (mut ran, rest): (Vec<&Event>, Vec<&Event>) = events.iter().partition(|e| e.key == "castle-person-ran");
+    // How each program ended is for a sign-in's own list of commands (runs.rs), not a line here.
+    let events: Vec<&Event> = events.iter().filter(|e| e.key != "castle-person-exit").collect();
+    let (mut ran, rest): (Vec<&Event>, Vec<&Event>) = events.into_iter().partition(|e| e.key == "castle-person-ran");
     ran.retain(|e| !PASSWORD_CHECKS.contains(&e.exe.as_str()));
     let mut out = file_changes(&rest, name);
     out.extend(commands(&ran, name));

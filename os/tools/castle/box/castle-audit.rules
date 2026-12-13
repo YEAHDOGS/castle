@@ -38,5 +38,9 @@
 ## covered here (their audit id is unset); what they do to the drives and the setup is, above.
 -a always,exit -F arch=b64 -S execve,execveat -F auid!=unset -k castle-person-ran
 -a always,exit -F arch=b32 -S execve,execveat -F auid!=unset -k castle-person-ran
+## How each of those programs ended: exit_group's first argument is the exit status. Castle
+## lists a sign-in's commands with it (Global log, tap a sign-in; castled/src/runs.rs).
+-a always,exit -F arch=b64 -S exit_group -F auid!=unset -k castle-person-exit
+-a always,exit -F arch=b32 -S exit_group -F auid!=unset -k castle-person-exit
 -a always,exit -F arch=b64 -F perm=wa -F auid!=unset -k castle-person-wrote
 -a always,exit -F arch=b32 -F perm=wa -F auid!=unset -k castle-person-wrote

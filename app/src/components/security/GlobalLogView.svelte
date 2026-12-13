@@ -8,8 +8,10 @@
 <script>
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
-  import { RefreshCw, Link2, Power, PlugZap, Wifi, WifiOff, LogIn, Package, Castle as CastleIcon, BellRing, BellOff, FilePen, SquareTerminal } from '@lucide/svelte';
+  import { RefreshCw, Link2, Power, PlugZap, Wifi, WifiOff, LogIn, Package, Castle as CastleIcon, BellRing, BellOff, FilePen, SquareTerminal, ChevronDown, ChevronRight, LoaderCircle } from '@lucide/svelte';
   import ChainBreaks from './ChainBreaks.svelte';
+  import SessionRunList from './SessionRunList.svelte';
+  import SessionRunsPage from './SessionRunsPage.svelte';
   import { store } from '../../lib/store.svelte.js';
   import { alerts } from '../../lib/alerts.svelte.js';
   import { viewIn } from '../../lib/motion.js';
@@ -75,6 +77,28 @@
   let verifying = $state(false);
 
   const entries = $derived(data?.entries || []);
+
+  // A sign-in that got in opens to the commands of its session (castled/src/runs.rs): the first
+  // few here, all of them on their own page.
+  const FIRST_RUNS = 5;
+  const opensRuns = (e) => e.action.startsWith('signin.') && !e.action.endsWith('.refused') && e.action !== 'signin.session';
+  let openSeq = $state(0);
+  let sessions = $state({}); // seq -> { loading } | { error } | SessionRuns
+  let fullPage = $state(null); // { entry, session }
+  async function toggleRuns(e) {
+    if (openSeq === e.seq) {
+      openSeq = 0;
+      return;
+    }
+    openSeq = e.seq;
+    // Shown at once if read before, then read again: the session may still be going.
+    if (!sessions[e.seq] || sessions[e.seq].error) sessions[e.seq] = { loading: true };
+    try {
+      sessions[e.seq] = await source.globalSession(e.seq);
+    } catch (err) {
+      sessions[e.seq] = { error: err?.message || 'The commands could not be read' };
+    }
+  }
   const clock = (ms) => new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const day = (ms) => new Date(ms).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
   /** The time alone today, the day and time before that: short enough for a tile. */
@@ -238,15 +262,54 @@
         </li>
       {:else}
         {@const Icon = iconOf(row.e)}
-        <li class="grid grid-cols-[4.5rem_1rem_1fr] items-start gap-2 border-b border-hairline-faint px-2 py-2 last:border-0 sm:grid-cols-[6rem_1rem_14rem_1fr] sm:gap-3">
-          <span class="pt-0.5 font-mono text-[12px] tabular-nums text-text-dim">{clock(row.e.at)}</span>
-          <span class="mt-1.5 inline-block h-2 w-2 {DOTS[row.e.level] || DOTS.info}" title={row.e.level}></span>
-          <span class="flex min-w-0 items-center gap-2 text-[13px] {row.e.action === 'box.shutdown' ? 'text-white' : row.e.action === 'castle.stopping' ? 'text-chiral' : TONES[row.e.level] || TONES.info}">
-            <Icon class="h-3.5 w-3.5 shrink-0" /><span class="truncate">{label(row.e)}</span>
-          </span>
-          <span class="col-span-3 min-w-0 break-words text-[13px] text-white/80 sm:col-span-1">{row.e.detail}</span>
+        {@const opens = opensRuns(row.e) && !!source.globalSession}
+        {@const isOpen = opens && openSeq === row.e.seq}
+        <li class="border-b border-hairline-faint last:border-0">
+          <svelte:element
+            this={opens ? 'button' : 'div'}
+            onclick={opens ? () => toggleRuns(row.e) : undefined}
+            aria-expanded={opens ? isOpen : undefined}
+            class="grid w-full grid-cols-[4.5rem_1rem_1fr] items-start gap-2 px-2 py-2 text-left sm:grid-cols-[6rem_1rem_14rem_1fr] sm:gap-3 {opens ? 't-hover hover:bg-white/[0.03]' : ''}"
+          >
+            <span class="pt-0.5 font-mono text-[12px] tabular-nums text-text-dim">{clock(row.e.at)}</span>
+            <span class="mt-1.5 inline-block h-2 w-2 {DOTS[row.e.level] || DOTS.info}" title={row.e.level}></span>
+            <span class="flex min-w-0 items-center gap-2 text-[13px] {row.e.action === 'box.shutdown' ? 'text-white' : row.e.action === 'castle.stopping' ? 'text-chiral' : TONES[row.e.level] || TONES.info}">
+              <Icon class="h-3.5 w-3.5 shrink-0" /><span class="truncate">{label(row.e)}</span>
+              {#if opens}{#if isOpen}<ChevronDown class="h-3.5 w-3.5 shrink-0 text-text-faint" />{:else}<ChevronRight class="h-3.5 w-3.5 shrink-0 text-text-faint" />{/if}{/if}
+            </span>
+            <span class="col-span-3 min-w-0 break-words text-[13px] text-white/80 sm:col-span-1">{row.e.detail}</span>
+          </svelte:element>
+          {#if isOpen}
+            {@const s = sessions[row.e.seq]}
+            <div class="mx-2 mb-3 border-l-2 border-chiral/40 pl-3">
+              {#if !s || s.loading}
+                <p class="micro flex items-center gap-2 py-2 text-text-faint"><LoaderCircle class="h-3.5 w-3.5 animate-spin" />READING THE BOX'S AUDIT RECORDS</p>
+              {:else if s.error}
+                <p class="py-2 text-[12px] text-chiral">{s.error}</p>
+              {:else if !s.found}
+                <p class="py-2 text-[12px] text-text-dim">{s.note}</p>
+              {:else if !s.total}
+                <p class="py-2 text-[12px] text-text-dim">No programs were run in this session.{s.note ? ` ${s.note}` : ''}</p>
+              {:else}
+                <p class="micro pt-1 text-text-faint">
+                  {s.total} {s.total === 1 ? 'COMMAND' : 'COMMANDS'} · <span class="text-live">{s.succeeded} WORKED</span> · <span class={s.failed ? 'text-red-400' : ''}>{s.failed} FAILED</span>{s.exitsRecorded ? '' : ' · EXIT CODES NOT RECORDED THEN'}
+                </p>
+                <SessionRunList runs={s.runs.slice(0, FIRST_RUNS)} user={s.user} />
+                <button
+                  class="expo t-hover micro mt-1 flex h-9 items-center gap-2 border border-hairline px-3 font-bold text-white hover:border-chiral/60"
+                  onclick={() => (fullPage = { entry: row.e, session: s })}
+                >
+                  {s.total > FIRST_RUNS ? `SHOW ALL ${s.total}` : 'OPEN ON ITS OWN PAGE'}<ChevronRight class="h-3.5 w-3.5" />
+                </button>
+              {/if}
+            </div>
+          {/if}
         </li>
       {/if}
     {/each}
   </ol>
+{/if}
+
+{#if fullPage}
+  <SessionRunsPage entry={fullPage.entry} session={fullPage.session} title={`${label(fullPage.entry)} · ${clock(fullPage.entry.at)}`} onclose={() => (fullPage = null)} />
 {/if}

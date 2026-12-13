@@ -16,6 +16,7 @@
 //!     never leaves half a file where a whole one is expected.
 
 mod breaks;
+mod runs;
 mod access;
 mod audit;
 mod stars;
@@ -4038,6 +4039,22 @@ async fn global_verify(State(st): State<Shared>) -> ApiResult<Json<security::Ver
     security_call(st, |st| Ok(st.global.verify())).await
 }
 
+#[derive(Deserialize)]
+struct SessionQuery {
+    seq: u64,
+}
+
+/// What a sign-in in the global log ran: every command of its session, with how each ended (runs.rs).
+async fn global_session(State(st): State<Shared>, Query(q): Query<SessionQuery>) -> ApiResult<Json<runs::SessionRuns>> {
+    security_call(st, move |st| {
+        let entry = st.global.entry(q.seq).ok_or_else(|| "There is no such entry in the global log.".to_string())?;
+        let ask = runs::Ask::from_entry(&entry.action, &entry.detail, entry.at).ok_or_else(|| "Only a sign-in that got in has commands to list.".to_string())?;
+        let records = runs::read_records(&runs::audit_text(ask.at.saturating_sub(15 * 60_000)));
+        Ok(runs::session_runs(&ask, &records, &runs::uids(), &audit::account_names()))
+    })
+    .await
+}
+
 /// `/alerts`: a stream (text/event-stream) that stays open while an app watches the box.
 /// It opens with `hello` (this boot, when it began, the latest box and Castle entries), then
 /// sends every new global log entry as `entry`, a `ping` every STREAM_PING so a dead line is
@@ -6320,6 +6337,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/security/logins", get(access::logins))
         .route("/security/global", get(global_list))
         .route("/security/global/verify", post(global_verify))
+        .route("/security/global/session", get(global_session))
         .route("/alerts", get(alerts_stream))
         .route("/downloads", get(downloads_overview))
         .route("/transfers", get(transfers_view))

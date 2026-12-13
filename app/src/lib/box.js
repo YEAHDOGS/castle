@@ -1380,6 +1380,11 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/security/global/verify', { method: 'POST' })).json();
   }
 
+  /** What a sign-in in the global log ran: its session's commands and how each ended. */
+  async globalSession(seq) {
+    return (await this.call(`/security/global/session?seq=${encodeURIComponent(seq)}`)).json();
+  }
+
   // ---- Links and Downloads: the box downloads for people (castled/src/downloads.rs) ----
 
   async downloads() {
