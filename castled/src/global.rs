@@ -396,7 +396,7 @@ fn system_stopping() -> Option<&'static str> {
     (state.trim() == "stopping").then_some("shutting down")
 }
 
-fn journal_boots() -> Option<Vec<Boot>> {
+pub(crate) fn journal_boots() -> Option<Vec<Boot>> {
     let mut cmd = access::quiet("journalctl");
     cmd.args(["--list-boots", "-o", "json", "--no-pager"]);
     let (out, _) = access::run_bounded(cmd).ok()?;
@@ -410,7 +410,7 @@ pub fn parse_boots(text: &str) -> Option<Vec<Boot>> {
 }
 
 /// Whether a past boot ended with a clean shutdown. None when the journal cannot be read.
-fn ended_cleanly(boot: &str) -> Option<bool> {
+pub(crate) fn ended_cleanly(boot: &str) -> Option<bool> {
     if boot.is_empty() || !boot.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }

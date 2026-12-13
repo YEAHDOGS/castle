@@ -89,6 +89,11 @@ pub struct Verdict {
     pub head: String,
     /// The first entry that does not follow from the one before it.
     pub broken_at: Option<u64>,
+    /// Every break, oldest first, each with its likeliest cause.
+    pub breaks: Vec<crate::breaks::Break>,
+    /// Every break is a power cut matched to the box's journal.
+    pub explained: bool,
+    pub summary: String,
 }
 
 struct Chain {
@@ -115,24 +120,68 @@ fn read_entries(file: &Path) -> Vec<Result<Entry, ()>> {
 }
 
 fn verify_file(file: &Path) -> Verdict {
+    use crate::breaks;
+    let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let text = std::fs::read(file).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let mut prev = GENESIS.to_string();
+    let mut expected = 0u64;
     let mut count = 0u64;
-    let mut broken_at = None;
-    for (index, line) in read_entries(file).into_iter().enumerate() {
-        let expected_seq = index as u64 + 1;
-        count = expected_seq;
-        let follows = match &line {
-            Ok(e) => e.seq == expected_seq && e.prev == prev && e.hash == entry_hash(e.seq, e.at, &e.action, &e.detail, &e.prev),
-            Err(()) => false,
-        };
-        if !follows && broken_at.is_none() {
-            broken_at = Some(expected_seq);
-        }
-        if let Ok(e) = line {
-            prev = e.hash;
+    let mut last_at = 0u64;
+    let mut found: Vec<breaks::Break> = Vec::new();
+    let mut waiting: Vec<usize> = Vec::new();
+    for (line, raw) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        expected += 1;
+        count += 1;
+        match serde_json::from_str::<Entry>(raw) {
+            Ok(e) => {
+                let kind = if e.hash != entry_hash(e.seq, e.at, &e.action, &e.detail, &e.prev) {
+                    Some(breaks::CHANGED)
+                } else if e.prev != prev {
+                    Some(breaks::RELINKED)
+                } else if e.seq != expected {
+                    Some(breaks::RENUMBERED)
+                } else {
+                    None
+                };
+                if let Some(kind) = kind {
+                    waiting.push(found.len());
+                    found.push(breaks::found(expected, &name, line + 1, kind, last_at));
+                } else {
+                    for i in waiting.drain(..) {
+                        found[i].after = e.at;
+                    }
+                }
+                last_at = e.at;
+                // Carry on from what is there, so one break is reported once.
+                expected = e.seq;
+                prev = e.hash;
+            }
+            Err(_) => {
+                waiting.push(found.len());
+                found.push(breaks::found(expected, &name, line + 1, breaks::damage(raw), last_at));
+                // A damaged line usually still ends with its own fingerprint: the next line follows from that.
+                let (seq, hash) = breaks::salvage(raw);
+                if let Some(seq) = seq {
+                    expected = seq;
+                }
+                if let Some(hash) = hash {
+                    prev = hash;
+                }
+            }
         }
     }
-    Verdict { intact: broken_at.is_none(), entries: count, head: prev, broken_at }
+    Verdict { intact: found.is_empty(), entries: count, head: prev, broken_at: found.first().map(|b| b.seq), breaks: found, explained: false, summary: String::new() }
+}
+
+/// Each break's likeliest cause, from the box's journal.
+fn explained(mut verdict: Verdict) -> Verdict {
+    if verdict.breaks.is_empty() {
+        return verdict;
+    }
+    crate::breaks::explain_from_journal(&mut verdict.breaks);
+    verdict.explained = verdict.breaks.iter().all(|b| b.likely == "power");
+    verdict.summary = crate::breaks::summary(&verdict.breaks);
+    verdict
 }
 
 impl Security {
@@ -222,8 +271,11 @@ impl Security {
     }
 
     pub fn verify(&self) -> Verdict {
-        let _guard = self.chain.lock();
-        verify_file(&self.file)
+        let verdict = {
+            let _guard = self.chain.lock();
+            verify_file(&self.file)
+        };
+        explained(verdict)
     }
 }
 
@@ -328,7 +380,8 @@ pub fn checks(security: &Security, posture: &Posture) -> Vec<Check> {
         if verdict.intact {
             check("record", "Activity record", "ok", format!("{} entries, every one follows from the one before", verdict.entries))
         } else {
-            check("record", "Activity record", "warn", format!("Broken at entry {}: it was changed or damaged", verdict.broken_at.unwrap_or(0)))
+            // Power cuts the journal accounts for leave the record trustworthy; anything else wants a look.
+            check("record", "Activity record", if verdict.explained { "ok" } else { "warn" }, verdict.summary.clone())
         },
         if denied == 0 {
             check("denied", "Refused calls", "ok", "No call with a wrong token in the last 24 hours")

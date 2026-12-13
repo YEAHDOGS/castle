@@ -9,6 +9,7 @@
   import { fly } from 'svelte/transition';
   import { ask } from '../../lib/ask.svelte.js';
   import { ShieldCheck, ScrollText, KeyRound, ScanSearch, Hammer, Check, TriangleAlert, Minus, CircleHelp, RefreshCw, Play, Link2, Radar, MonitorSmartphone, LogOut, History, Footprints, MonitorCog, Globe } from '@lucide/svelte';
+  import ChainBreaks from '../security/ChainBreaks.svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { itemIn, viewIn } from '../../lib/motion.js';
@@ -146,7 +147,7 @@
     verifying = true;
     try {
       verdict = await source.securityVerify();
-      store.toast(verdict.intact ? `Record intact: ${verdict.entries} entries` : `Record broken at entry ${verdict.brokenAt}`);
+      store.toast(verdict.intact ? `Record intact: ${verdict.entries} entries` : `Record: ${verdict.summary || `broken at entry ${verdict.brokenAt}`}`);
     } catch (err) {
       store.toast(err?.message || 'Could not check the record');
     } finally {
@@ -278,13 +279,14 @@
         {:else if view === 'activity'}
           <div class="glass flex flex-wrap items-center gap-x-6 gap-y-3 p-4">
             <div class="min-w-0 flex-1">
-              <p class="micro flex items-center gap-2 {record?.intact ? 'text-live' : 'text-chiral'}">
+              <p class="micro flex items-center gap-2 {record?.intact ? 'text-live' : record?.explained ? 'text-chiral' : 'text-red-400'}">
                 <Link2 class="h-3.5 w-3.5" />
-                {record ? (record.intact ? `INTACT · ${record.entries} ENTRIES` : `BROKEN AT ENTRY ${record.brokenAt}`) : 'READING'}
+                {record ? (record.intact ? `INTACT · ${record.entries} ENTRIES` : `${record.entries} ENTRIES CHECKED`) : 'READING'}
               </p>
               <p class="mt-1 truncate font-mono text-[12px] text-text-dim" title="The newest entry's fingerprint">
                 {record?.head || ''}
               </p>
+              <ChainBreaks verdict={record} />
             </div>
             <button
               disabled={verifying}

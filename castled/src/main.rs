@@ -15,6 +15,7 @@
 //!   * Uploads stream to a temp file and are renamed into place, so a dropped connection
 //!     never leaves half a file where a whole one is expected.
 
+mod breaks;
 mod access;
 mod audit;
 mod stars;

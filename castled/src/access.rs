@@ -55,6 +55,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use crate::breaks;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -571,7 +572,12 @@ impl Access {
                 text.push('\n');
                 index += 1;
             }
-            let written = std::fs::OpenOptions::new().create(true).append(true).open(self.day_file(&day)).and_then(|mut f| f.write_all(text.as_bytes()));
+            let written = std::fs::OpenOptions::new().create(true).append(true).open(self.day_file(&day)).and_then(|mut f| {
+                f.write_all(text.as_bytes())?;
+                // To the disk now (once a batch, every 30 seconds at most), so a power cut loses
+                // what came after the last batch, not a line left half in memory (breaks.rs).
+                f.sync_data()
+            });
             if let Err(e) = written {
                 eprintln!("[castled] could not write the access log: {e}");
             }
@@ -751,29 +757,65 @@ impl Access {
         let mut prev = pruned.as_ref().map(|p| p.hash.clone()).unwrap_or_else(|| GENESIS.into());
         let mut expected = pruned.as_ref().map(|p| p.seq).unwrap_or(0);
         let mut verdict = Verdict { intact: true, pruned_before: expected, head: prev.clone(), ..Verdict::default() };
+        // The last good entry's time, and the breaks still waiting for the next one's.
+        let mut last_at = 0u64;
+        let mut waiting: Vec<usize> = Vec::new();
         for (_, file) in day_files(&self.dir) {
             verdict.files += 1;
             let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            for (line, entry) in read_lines(&file).into_iter().enumerate() {
+            let text = std::fs::read(&file).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            for (line, raw) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
                 expected += 1;
                 verdict.entries += 1;
-                let follows = match &entry {
-                    Ok(e) => e.seq == expected && e.prev == prev && e.hash == e.digest(),
-                    Err(()) => false,
-                };
-                if !follows && verdict.intact {
-                    verdict.intact = false;
-                    verdict.broken_at = Some(expected);
-                    verdict.broken_file = Some(name.clone());
-                    verdict.broken_line = Some(line + 1);
-                }
-                if let Ok(e) = entry {
-                    // Carry on from what is there, so one break is reported once, not for every line after it.
-                    expected = e.seq;
-                    prev = e.hash;
+                match serde_json::from_str::<Entry>(raw) {
+                    Ok(e) => {
+                        let kind = if e.hash != e.digest() {
+                            Some(breaks::CHANGED)
+                        } else if e.prev != prev {
+                            Some(breaks::RELINKED)
+                        } else if e.seq != expected {
+                            Some(breaks::RENUMBERED)
+                        } else {
+                            None
+                        };
+                        if let Some(kind) = kind {
+                            waiting.push(verdict.breaks.len());
+                            verdict.breaks.push(breaks::found(expected, &name, line + 1, kind, last_at));
+                        } else {
+                            for i in waiting.drain(..) {
+                                verdict.breaks[i].after = e.at;
+                            }
+                        }
+                        last_at = e.at.max(e.last);
+                        // Carry on from what is there, so one break is reported once, not for every line after it.
+                        expected = e.seq;
+                        prev = e.hash;
+                    }
+                    Err(_) => {
+                        waiting.push(verdict.breaks.len());
+                        verdict.breaks.push(breaks::found(expected, &name, line + 1, breaks::damage(raw), last_at));
+                        // A damaged line usually still ends with its own fingerprint: the next line follows from that.
+                        let (seq, hash) = breaks::salvage(raw);
+                        if let Some(seq) = seq {
+                            expected = seq;
+                        }
+                        if let Some(hash) = hash {
+                            prev = hash;
+                        }
+                    }
                 }
             }
         }
+        if let Some(first) = verdict.breaks.first() {
+            verdict.intact = false;
+            verdict.broken_at = Some(first.seq);
+            verdict.broken_file = Some(first.file.clone());
+            verdict.broken_line = Some(first.line);
+        }
+        drop(_guard);
+        breaks::explain_from_journal(&mut verdict.breaks);
+        verdict.explained = !verdict.breaks.is_empty() && verdict.breaks.iter().all(|b| b.likely == "power");
+        verdict.summary = if verdict.breaks.is_empty() { String::new() } else { breaks::summary(&verdict.breaks) };
         verdict.head = prev;
         verdict
     }
@@ -976,6 +1018,11 @@ pub struct Verdict {
     pub broken_at: Option<u64>,
     pub broken_file: Option<String>,
     pub broken_line: Option<usize>,
+    /// Every break, oldest first, each with its likeliest cause.
+    pub breaks: Vec<breaks::Break>,
+    /// Every break is a power cut matched to the box's journal.
+    pub explained: bool,
+    pub summary: String,
 }
 
 const CSV_HEADER: &str = "seq,time,count,last,method,path,query,status,ms,bytes,peer,client,tailnet_login,tailnet_name,agent,caller,session,device,person,note,hash\n";
@@ -1422,6 +1469,34 @@ mod tests {
         assert!(!verdict.intact);
         assert_eq!(verdict.broken_at, Some(2));
         assert_eq!(verdict.broken_line, Some(1));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_line_lost_to_a_power_cut_is_one_break_and_the_chain_goes_on() {
+        let dir = temp_dir("power");
+        let log = Access::open(dir.clone()).unwrap();
+        for (i, path) in ["/a", "/b", "/c", "/d"].into_iter().enumerate() {
+            log.record(hit(path, 404, now_ms() + i as u64));
+        }
+        log.flush();
+        let (_, file) = day_files(&dir).pop().unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        // What ext4 gives back after the power goes: the line's start is zero bytes, its end survives.
+        let lines: Vec<String> = text.lines().enumerate().map(|(i, l)| if i == 1 { format!("{}{}", "\0".repeat(40), &l[40..]) } else { l.to_string() }).collect();
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+        let verdict = log.verify();
+        assert!(!verdict.intact);
+        assert_eq!(verdict.breaks.len(), 1, "the lines after it follow from the fingerprint it still carries: {verdict:?}");
+        assert_eq!((verdict.breaks[0].seq, verdict.breaks[0].line, verdict.breaks[0].kind), (2, 2, breaks::UNWRITTEN));
+        assert!(verdict.breaks[0].before > 0 && verdict.breaks[0].after >= verdict.breaks[0].before);
+        // A changed line further on is its own break, and never put down to the power.
+        let changed = std::fs::read_to_string(&file).unwrap().replacen("\"path\":\"/d\"", "\"path\":\"/x\"", 1);
+        std::fs::write(&file, changed).unwrap();
+        let verdict = log.verify();
+        assert_eq!(verdict.breaks.len(), 2, "{verdict:?}");
+        assert_eq!((verdict.breaks[1].kind, verdict.breaks[1].likely), (breaks::CHANGED, "tamper"));
+        assert!(!verdict.explained);
         let _ = std::fs::remove_dir_all(dir);
     }
 

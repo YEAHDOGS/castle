@@ -6,6 +6,7 @@
   import { untrack } from 'svelte';
   import { fly, fade } from 'svelte/transition';
   import { Search, Download, Link2, RefreshCw, LogIn, ShieldX, X, ChevronDown } from '@lucide/svelte';
+  import ChainBreaks from './ChainBreaks.svelte';
   import { store } from '../../lib/store.svelte.js';
   import { viewIn } from '../../lib/motion.js';
   import { fmtSize } from '../../lib/format.js';
@@ -133,7 +134,7 @@
     verifying = true;
     try {
       verdict = await source.accessVerify();
-      store.toast(verdict.intact ? `Access log intact: ${num(verdict.entries)} entries` : `Access log broken at entry ${verdict.brokenAt}`);
+      store.toast(verdict.intact ? `Access log intact: ${num(verdict.entries)} entries` : `Access log: ${verdict.summary || `broken at entry ${verdict.brokenAt}`}`);
     } catch (err) {
       store.toast(err?.message || 'Could not check the access log');
     } finally {
@@ -384,16 +385,17 @@
 
 <div class="glass mt-3 flex flex-wrap items-center gap-x-6 gap-y-3 p-4">
   <div class="min-w-0 flex-1 basis-60">
-    <p class="micro flex items-center gap-2 {verdict ? (verdict.intact ? 'text-live' : 'text-chiral') : 'text-text-faint'}">
+    <p class="micro flex items-center gap-2 {verdict ? (verdict.intact ? 'text-live' : verdict.explained ? 'text-chiral' : 'text-red-400') : 'text-text-faint'}">
       <Link2 class="h-3.5 w-3.5" />
       {#if !verdict}
         NOT CHECKED YET
       {:else if verdict.intact}
         INTACT · {num(verdict.entries)} ENTRIES IN {verdict.files} {verdict.files === 1 ? 'FILE' : 'FILES'}
       {:else}
-        BROKEN AT ENTRY {verdict.brokenAt} ({verdict.brokenFile}, LINE {verdict.brokenLine})
+        {verdict.breaks?.length || 1} {(verdict.breaks?.length || 1) === 1 ? 'BREAK' : 'BREAKS'} · {num(verdict.entries)} ENTRIES CHECKED
       {/if}
     </p>
+    <ChainBreaks {verdict} />
     {#if verdict}
       <p class="mt-1 truncate font-mono text-[12px] text-text-dim" title="The newest entry's fingerprint">{verdict.head}</p>
       {#if verdict.prunedBefore}<p class="micro mt-1 text-text-faint">ENTRIES BEFORE {verdict.prunedBefore + 1} WERE DELETED BY AGE OR SIZE</p>{/if}

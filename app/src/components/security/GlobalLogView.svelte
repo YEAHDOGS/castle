@@ -9,6 +9,7 @@
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
   import { RefreshCw, Link2, Power, PlugZap, Wifi, WifiOff, LogIn, Package, Castle as CastleIcon, BellRing, BellOff, FilePen, SquareTerminal } from '@lucide/svelte';
+  import ChainBreaks from './ChainBreaks.svelte';
   import { store } from '../../lib/store.svelte.js';
   import { alerts } from '../../lib/alerts.svelte.js';
   import { viewIn } from '../../lib/motion.js';
@@ -143,7 +144,7 @@
     verifying = true;
     try {
       verdict = await source.globalVerify();
-      store.toast(verdict.intact ? `Global log intact: ${verdict.entries} entries` : `Global log broken at entry ${verdict.brokenAt}`);
+      store.toast(verdict.intact ? `Global log intact: ${verdict.entries} entries` : `Global log: ${verdict.summary || `broken at entry ${verdict.brokenAt}`}`);
     } catch (err) {
       store.toast(err?.message || 'Could not check the global log');
     } finally {
@@ -212,9 +213,10 @@
     </button>
   </div>
   {#if verdict}
-    <p class="micro mt-2 {verdict.intact ? 'text-live' : 'text-red-400'}">
-      {verdict.intact ? `INTACT · ${verdict.entries} ENTRIES · HEAD ${verdict.head.slice(0, 12)}` : `BROKEN AT ENTRY ${verdict.brokenAt}`}
+    <p class="micro mt-2 {verdict.intact ? 'text-live' : verdict.explained ? 'text-chiral' : 'text-red-400'}">
+      {verdict.intact ? `INTACT · ${verdict.entries} ENTRIES · HEAD ${verdict.head.slice(0, 12)}` : `${verdict.entries} ENTRIES CHECKED`}
     </p>
+    <ChainBreaks {verdict} />
   {/if}
 </div>
 
