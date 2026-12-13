@@ -48,6 +48,13 @@ pub struct Break {
     /// The outage it fell in, when there was one (ms; 0 otherwise).
     pub down: u64,
     pub up: u64,
+    /// Entries the numbering skips here.
+    pub missing: u64,
+    /// Times castled said it could not write this log between the entries either side, and
+    /// the first and last of them (ms).
+    pub failed_writes: u64,
+    pub failed_from: u64,
+    pub failed_to: u64,
 }
 
 /// A time the box went down without shutting down: the journal's last line, and the next boot's first.
@@ -99,6 +106,17 @@ fn outage_for(b: &Break, outages: &[Outage]) -> Option<Outage> {
 /// the box's local time for the sentences.
 pub fn explain(breaks: &mut [Break], outages: &[Outage], journal_from: u64, clock: &dyn Fn(u64) -> String) {
     for b in breaks.iter_mut() {
+        if b.failed_writes > 0 && !power_like(b.kind) {
+            let span = if b.missing > 0 { format!("the {} entries in between ({} to {})", b.missing, b.seq, b.seq + b.missing - 1) } else { "the entries in between".to_string() };
+            b.likely = "lost";
+            b.cause = format!(
+                "Never written: castled could not write this log {} times between {} and {} (its folder was gone, as when the drive it is on drops off), and {span} never reached the disk. Castle kept counting them then; it no longer does. Nothing was changed.",
+                b.failed_writes,
+                clock(b.failed_from),
+                clock(b.failed_to)
+            );
+            continue;
+        }
         let outage = outage_for(b, outages);
         if let Some(o) = outage {
             b.down = o.down;
@@ -171,10 +189,36 @@ pub fn local_clock(ms: u64) -> String {
     }
 }
 
-/// Every break explained, as the logs' verify calls give it.
-pub fn explain_from_journal(breaks: &mut [Break]) {
+/// How many times castled said `marker` between two times (ms), and the first and last.
+fn failed_writes(marker: &str, from: u64, to: u64) -> (u64, u64, u64) {
+    let mut cmd = crate::access::quiet("journalctl");
+    cmd.args(["-t", "castled", "-o", "json", "--no-pager", "--output-fields=MESSAGE", &format!("--since=@{}", from / 1000), &format!("--until=@{}", to / 1000 + 60)]);
+    let Ok((out, _)) = crate::access::run_bounded(cmd) else { return (0, 0, 0) };
+    let mut found = (0, 0, 0);
+    for line in out.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        if !v.get("MESSAGE").and_then(|m| m.as_str()).is_some_and(|m| m.contains(marker)) {
+            continue;
+        }
+        let at = v.get("__REALTIME_TIMESTAMP").and_then(|t| t.as_str()).and_then(|t| t.parse::<u64>().ok()).map(|us| us / 1000).unwrap_or(0);
+        found.0 += 1;
+        found.1 = if found.1 == 0 { at } else { found.1.min(at) };
+        found.2 = found.2.max(at);
+    }
+    found
+}
+
+/// Every break explained, as the logs' verify calls give it. `marker` is what castled prints when
+/// it cannot write this log, for the breaks where entries were never written.
+pub fn explain_from_journal(breaks: &mut [Break], marker: Option<&str>) {
     if breaks.is_empty() {
         return;
+    }
+    if let Some(marker) = marker {
+        for b in breaks.iter_mut().filter(|b| matches!(b.kind, RELINKED | RENUMBERED) && b.before > 0) {
+            let to = if b.after == 0 { b.before } else { b.after };
+            (b.failed_writes, b.failed_from, b.failed_to) = failed_writes(marker, b.before, to);
+        }
     }
     let (outages, journal_from) = outages_near(breaks);
     explain(breaks, &outages, journal_from, &local_clock);
@@ -183,11 +227,14 @@ pub fn explain_from_journal(breaks: &mut [Break]) {
 /// A short line for a check: "2 breaks, both from power cuts" and the like.
 pub fn summary(breaks: &[Break]) -> String {
     let power = breaks.iter().filter(|b| b.likely == "power").count();
+    let lost = breaks.iter().filter(|b| b.likely == "lost").count();
     let tamper = breaks.iter().filter(|b| b.likely == "tamper").count();
     let n = breaks.len();
     let s = if n == 1 { "" } else { "s" };
     if power == n {
         format!("{n} break{s}, {}; the chain holds everywhere else", if n == 1 { "from a power cut" } else { "all from power cuts" })
+    } else if power + lost == n {
+        format!("{n} break{s}: {power} from power cuts, {lost} where entries were never written; nothing changed, the chain holds everywhere else")
     } else if tamper > 0 {
         format!("{n} break{s}, {tamper} not from a power cut: an entry was changed, removed or added")
     } else {
@@ -230,6 +277,13 @@ mod tests {
         assert!(breaks[1].cause.contains("another computer"), "{}", breaks[1].cause);
         assert_eq!(breaks[2].likely, "unknown", "power-cut damage with no outage then is suspect");
         assert_eq!(summary(&breaks[..1]), "1 break, from a power cut; the chain holds everywhere else");
+        // The log's drive gone: castled said it could not write, so the skipped entries were lost, not removed.
+        let mut lost = vec![Break { after: 9_000_000, missing: 166, failed_writes: 8, failed_from: 8_100_000, failed_to: 8_900_000, ..found(5810, "access-2026-12-03.jsonl", 4548, RELINKED, 8_000_000) }];
+        explain(&mut lost, &outages, 0, &clock);
+        assert_eq!(lost[0].likely, "lost");
+        assert!(lost[0].cause.contains("8 times") && lost[0].cause.contains("166 entries in between (5810 to 5975)"), "{}", lost[0].cause);
+        let both = [breaks[0].clone(), lost[0].clone()];
+        assert!(summary(&both).contains("1 from power cuts, 1 where entries were never written"), "{}", summary(&both));
         assert!(summary(&breaks).contains("1 not from a power cut"));
     }
 }

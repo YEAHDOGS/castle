@@ -5,7 +5,7 @@
   after it, so this is a timeline, not a single "broken" line.
 -->
 <script>
-  import { Zap, ShieldAlert, CircleHelp } from '@lucide/svelte';
+  import { Zap, ShieldAlert, CircleHelp, HardDriveDownload } from '@lucide/svelte';
 
   /** verdict: a log's chain check ({ intact, breaks, explained, summary, ... }). */
   let { verdict } = $props();
@@ -21,6 +21,7 @@
   };
   const LOOK = {
     power: { icon: Zap, tone: 'text-chiral', border: 'border-chiral/40', label: 'POWER CUT' },
+    lost: { icon: HardDriveDownload, tone: 'text-chiral', border: 'border-chiral/40', label: 'NEVER WRITTEN' },
     tamper: { icon: ShieldAlert, tone: 'text-red-400', border: 'border-red-400/50', label: 'LOOKS CHANGED' },
     unknown: { icon: CircleHelp, tone: 'text-bridge', border: 'border-hairline', label: 'NOT EXPLAINED' },
   };
@@ -41,7 +42,7 @@
             <span class="text-white">{when(b.before || b.after)}</span>
             <span class="text-text-faint">ENTRY {b.seq} · {b.file}, LINE {b.line}</span>
           </p>
-          <p class="mt-1.5 text-[13px] font-semibold text-white">{KINDS[b.kind] || b.kind}</p>
+          <p class="mt-1.5 text-[13px] font-semibold text-white">{b.likely === 'lost' ? `${b.missing || 'Some'} entries never written` : KINDS[b.kind] || b.kind}</p>
           <p class="mt-0.5 text-[12px] leading-relaxed text-text-dim">{b.cause}</p>
           {#if b.down}
             <p class="micro mt-1.5 text-text-faint">BOX DOWN {when(b.down)} → BACK {when(b.up)}</p>

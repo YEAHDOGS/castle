@@ -178,8 +178,8 @@ fn explained(mut verdict: Verdict) -> Verdict {
     if verdict.breaks.is_empty() {
         return verdict;
     }
-    crate::breaks::explain_from_journal(&mut verdict.breaks);
-    verdict.explained = verdict.breaks.iter().all(|b| b.likely == "power");
+    crate::breaks::explain_from_journal(&mut verdict.breaks, None);
+    verdict.explained = verdict.breaks.iter().all(|b| b.likely == "power" || b.likely == "lost");
     verdict.summary = crate::breaks::summary(&verdict.breaks);
     verdict
 }

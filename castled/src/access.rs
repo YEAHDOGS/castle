@@ -397,6 +397,23 @@ struct Disk {
     pruned_on: String,
     addresses: HashMap<String, Sighting>,
     addresses_changed: bool,
+    /// Calls that could not be written (the log's drive gone, say), from when to when, and why.
+    /// The chain is not moved on for them; a note says so once writing works again.
+    lost: u64,
+    lost_from: u64,
+    lost_to: u64,
+    lost_why: String,
+}
+
+/// One sealed line waiting to be appended, with the chain as it was before it.
+struct Sealed {
+    day: String,
+    text: String,
+    seq_before: u64,
+    head_before: String,
+    /// The calls it stands for (0 for a note).
+    calls: u64,
+    at: u64,
 }
 
 pub struct Access {
@@ -456,7 +473,7 @@ impl Access {
             (None, None) => (0, GENESIS.to_string()),
         };
         let addresses = std::fs::read_to_string(dir.join(ADDRESSES_FILE)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        let disk = Disk { seq, head, day: String::new(), day_bytes: 0, total_bytes, pruned_on: String::new(), addresses, addresses_changed: false };
+        let disk = Disk { seq, head, day: String::new(), day_bytes: 0, total_bytes, pruned_on: String::new(), addresses, addresses_changed: false, lost: 0, lost_from: 0, lost_to: 0, lost_why: String::new() };
         let access = Self { dir, pending: Mutex::default(), disk: Mutex::new(disk), wake: tokio::sync::Notify::new() };
         if let Ok(mut disk) = access.disk.lock() {
             access.prune(&mut disk, now_ms());
@@ -517,21 +534,36 @@ impl Access {
             Ok(mut p) => (std::mem::take(&mut p.entries), std::mem::take(&mut p.dropped)),
             Err(_) => return,
         };
-        if batch.is_empty() && dropped == 0 {
+        if batch.is_empty() && dropped == 0 && disk.lost == 0 {
             return;
         }
         let now = now_ms();
-        let mut lines: Vec<(String, String)> = Vec::with_capacity(batch.len() + 2); // (day, line)
+        let mut lines: Vec<Sealed> = Vec::with_capacity(batch.len() + 3);
         let mut unwritten = 0u64;
-        let seal = |disk: &mut Disk, mut entry: Entry, lines: &mut Vec<(String, String)>| {
+        let seal = |disk: &mut Disk, mut entry: Entry, lines: &mut Vec<Sealed>, calls: u64| {
+            let (seq_before, head_before) = (disk.seq, disk.head.clone());
             entry.seq = disk.seq + 1;
             entry.prev = disk.head.clone();
             entry.hash = entry.digest();
-            let Ok(line) = serde_json::to_string(&entry) else { return };
+            let Ok(text) = serde_json::to_string(&entry) else { return };
             disk.seq = entry.seq;
             disk.head = entry.hash.clone();
-            lines.push((day_of(entry.at), line));
+            lines.push(Sealed { day: day_of(entry.at), text, seq_before, head_before, calls, at: entry.at });
         };
+        // Calls lost while the log could not be written, said before anything new.
+        let lost_before = (disk.lost, disk.lost_from, disk.lost_to);
+        let lost_note = (disk.lost > 0).then(|| {
+            let note = format!(
+                "{} calls from {} to {} were not written: {}. The chain goes on from the last entry that was.",
+                disk.lost,
+                breaks::local_clock(disk.lost_from),
+                breaks::local_clock(disk.lost_to),
+                disk.lost_why
+            );
+            seal(&mut disk, box_note(note), &mut lines, 0);
+            (disk.lost, disk.lost_from, disk.lost_to) = (0, 0, 0);
+            lines.len() - 1
+        });
         for entry in batch {
             let day = day_of(entry.at);
             if disk.day != day {
@@ -549,26 +581,28 @@ impl Access {
                 disk.addresses_changed = true;
             }
             let before = lines.len();
-            seal(&mut disk, entry, &mut lines);
-            if let Some((_, line)) = lines.get(before) {
-                let written = line.len() as u64 + 1;
+            let calls = u64::from(entry.count);
+            seal(&mut disk, entry, &mut lines, calls);
+            if let Some(line) = lines.get(before) {
+                let written = line.text.len() as u64 + 1;
                 disk.day_bytes += written;
                 disk.total_bytes += written;
             }
         }
         if dropped > 0 {
-            seal(&mut disk, box_note(format!("{dropped} calls came too fast to itemise and were only counted")), &mut lines);
+            seal(&mut disk, box_note(format!("{dropped} calls came too fast to itemise and were only counted")), &mut lines, 0);
         }
         if unwritten > 0 {
-            seal(&mut disk, box_note(format!("{unwritten} calls not written: the log reached its size limit")), &mut lines);
+            seal(&mut disk, box_note(format!("{unwritten} calls not written: the log reached its size limit")), &mut lines, 0);
         }
         // One append per day file in the batch.
         let mut index = 0;
         while index < lines.len() {
-            let day = lines[index].0.clone();
+            let start = index;
+            let day = lines[index].day.clone();
             let mut text = String::new();
-            while index < lines.len() && lines[index].0 == day {
-                text.push_str(&lines[index].1);
+            while index < lines.len() && lines[index].day == day {
+                text.push_str(&lines[index].text);
                 text.push('\n');
                 index += 1;
             }
@@ -580,6 +614,20 @@ impl Access {
             });
             if let Err(e) = written {
                 eprintln!("[castled] could not write the access log: {e}");
+                // Nothing from here on reached the disk: the chain goes back to the last line that
+                // did, so the next one written follows from it, and the calls are counted as lost.
+                disk.seq = lines[start].seq_before;
+                disk.head = lines[start].head_before.clone();
+                if lost_note.is_some_and(|i| i >= start) {
+                    (disk.lost, disk.lost_from, disk.lost_to) = lost_before;
+                }
+                for l in lines[start..].iter().filter(|l| l.calls > 0) {
+                    disk.lost += l.calls;
+                    disk.lost_from = if disk.lost_from == 0 { l.at } else { disk.lost_from.min(l.at) };
+                    disk.lost_to = disk.lost_to.max(l.at);
+                }
+                disk.lost_why = if e.kind() == std::io::ErrorKind::NotFound { "the log's folder was not there (its drive gone?)".to_string() } else { format!("the disk refused them ({e})") };
+                break;
             }
         }
         if disk.addresses_changed {
@@ -780,7 +828,8 @@ impl Access {
                         };
                         if let Some(kind) = kind {
                             waiting.push(verdict.breaks.len());
-                            verdict.breaks.push(breaks::found(expected, &name, line + 1, kind, last_at));
+                            let missing = if kind == breaks::CHANGED { 0 } else { e.seq.saturating_sub(expected) };
+                            verdict.breaks.push(breaks::Break { missing, ..breaks::found(expected, &name, line + 1, kind, last_at) });
                         } else {
                             for i in waiting.drain(..) {
                                 verdict.breaks[i].after = e.at;
@@ -813,8 +862,8 @@ impl Access {
             verdict.broken_line = Some(first.line);
         }
         drop(_guard);
-        breaks::explain_from_journal(&mut verdict.breaks);
-        verdict.explained = !verdict.breaks.is_empty() && verdict.breaks.iter().all(|b| b.likely == "power");
+        breaks::explain_from_journal(&mut verdict.breaks, Some("could not write the access log"));
+        verdict.explained = !verdict.breaks.is_empty() && verdict.breaks.iter().all(|b| b.likely == "power" || b.likely == "lost");
         verdict.summary = if verdict.breaks.is_empty() { String::new() } else { breaks::summary(&verdict.breaks) };
         verdict.head = prev;
         verdict
@@ -1497,6 +1546,30 @@ mod tests {
         assert_eq!(verdict.breaks.len(), 2, "{verdict:?}");
         assert_eq!((verdict.breaks[1].kind, verdict.breaks[1].likely), (breaks::CHANGED, "tamper"));
         assert!(!verdict.explained);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn calls_that_cannot_be_written_do_not_move_the_chain_and_are_said_once_writing_works() {
+        let dir = temp_dir("gone");
+        let away = dir.with_extension("away");
+        let log = Access::open(dir.clone()).unwrap();
+        log.record(hit("/a", 404, now_ms()));
+        log.flush();
+        // The drive drops off: the folder is not there for two batches.
+        std::fs::rename(&dir, &away).unwrap();
+        log.record(hit("/b", 404, now_ms()));
+        log.flush();
+        log.record(hit("/c", 404, now_ms()));
+        log.flush();
+        std::fs::rename(&away, &dir).unwrap();
+        log.record(hit("/d", 404, now_ms()));
+        let verdict = log.verify();
+        assert!(verdict.intact, "the next line follows from the last one written: {verdict:?}");
+        let (_, file) = day_files(&dir).pop().unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text.lines().count(), 3, "{text}");
+        assert!(text.contains("2 calls from ") && text.contains("were not written: the log's folder was not there"), "{text}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
