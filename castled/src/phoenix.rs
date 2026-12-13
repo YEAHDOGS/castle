@@ -19,9 +19,14 @@
 //! standalone app keeps (%APPDATA%\Phoenix\phoenix.config.json), so the app list is the
 //! same in both.
 //!
-//! The engine is Windows PowerShell, so a box on Linux has no Phoenix. Scanning is allowed
-//! from any device; deleting files, saving the list and making an answer file (which takes
-//! account passwords) only from the computer the box runs on.
+//! On Windows the engine is Windows PowerShell. A box on Linux runs Phoenix's Linux twin,
+//! `scripts/engine/phoenix.py` (Python 3, standard library only, same commands and events):
+//! it cleans Android phones on USB and makes the set-up script; cleaning "this PC" and the
+//! answer file (a .NET generator) stay on Windows, and the status says so. Either engine
+//! runs only while a command does, so Phoenix holds no memory between uses.
+//!
+//! Scanning is allowed from any device; deleting files, saving the list and making an
+//! answer file (which takes account passwords) only from the computer the box runs on.
 
 use std::{
     path::{Path, PathBuf},
@@ -59,10 +64,16 @@ pub fn find() -> Option<PathBuf> {
 
 /// Why Phoenix cannot run here, in words for the app, or the folder it runs from.
 fn kit() -> PhoenixResult<PathBuf> {
-    if !cfg!(windows) {
-        return Err("Phoenix sets up and cleans Windows PCs, and its engine is Windows PowerShell. This box runs on Linux, so it has none.".into());
+    let kit = find().ok_or_else(|| "Phoenix is not on this computer. In Castle's folder, run: git submodule update --init app/phoenix".to_string())?;
+    if !cfg!(windows) && !linux_engine(&kit).is_file() {
+        return Err("This copy of Phoenix has no Linux engine (scripts/engine/phoenix.py). Update app/phoenix.".into());
     }
-    find().ok_or_else(|| "Phoenix is not on this computer. In Castle's folder, run: git submodule update --init app/phoenix".to_string())
+    Ok(kit)
+}
+
+/// Phoenix's engine for a Linux host.
+fn linux_engine(kit: &Path) -> PathBuf {
+    kit.join("scripts").join("engine").join("phoenix.py")
 }
 
 /// adb, when Castle's own Android tools are installed (Clones puts them there). Without it
@@ -72,6 +83,11 @@ fn adb(kit: &Path) -> Option<PathBuf> {
     let data = std::env::var_os("CASTLE_CLONEWARS_DATA").map(PathBuf::from).or_else(|| kit.parent().map(|app| app.join("data").join("clonewars")))?;
     let path = data.join("android-sdk").join("platform-tools").join(name);
     path.is_file().then_some(path)
+}
+
+/// Whether a program of that name is on the PATH (the Linux engine finds adb there too).
+fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
 }
 
 /// Phoenix's answer-file generator, which is built, not checked in: the copy that runs may
@@ -84,9 +100,18 @@ fn unattend_exe() -> Option<PathBuf> {
     candidates().into_iter().map(|dir| dir.join("app").join("unattend").join("bin").join("phoenix-unattend.exe")).find(|exe| exe.is_file())
 }
 
-/// The config every copy of Phoenix shares.
+/// The config every copy of Phoenix shares: %APPDATA%\Phoenix on Windows, and where the
+/// Linux engine looks on Linux ($XDG_CONFIG_HOME/Phoenix, else ~/.config/Phoenix).
 fn config_path() -> Option<PathBuf> {
-    std::env::var_os("PHOENIX_CONFIG").map(PathBuf::from).or_else(|| std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Phoenix").join("phoenix.config.json")))
+    if let Some(path) = std::env::var_os("PHOENIX_CONFIG") {
+        return Some(PathBuf::from(path));
+    }
+    let dir = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    };
+    dir.map(|d| d.join("Phoenix").join("phoenix.config.json"))
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -106,17 +131,27 @@ fn run(kit: &Path, work: &Path, command: &str, args: &Value) -> PhoenixResult<Va
     std::fs::create_dir_all(work).map_err(|e| format!("Castle could not make its work folder: {e}"))?;
     let args_path = work.join(format!("args-{}.json", crate::random_hex(8)));
     std::fs::write(&args_path, serde_json::to_vec(args).map_err(|e| e.to_string())?).map_err(|e| format!("Castle could not write the engine's arguments: {e}"))?;
-    let mut cmd = Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
-        .arg(kit.join("scripts").join("engine").join("phoenix.ps1"))
-        .arg(command)
-        .arg("-ArgsPath")
-        .arg(&args_path)
-        // Started from PowerShell 7, the box carries its module path, and Windows PowerShell
-        // then cannot find its own commands (Get-FileHash). Without it, it uses its default.
-        .env_remove("PSModulePath");
-    if let Some(exe) = unattend_exe() {
-        cmd.env("PHOENIX_UNATTEND_EXE", exe);
+    let mut cmd;
+    if cfg!(windows) {
+        cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(kit.join("scripts").join("engine").join("phoenix.ps1"))
+            .arg(command)
+            .arg("-ArgsPath")
+            .arg(&args_path)
+            // Started from PowerShell 7, the box carries its module path, and Windows PowerShell
+            // then cannot find its own commands (Get-FileHash). Without it, it uses its default.
+            .env_remove("PSModulePath");
+        if let Some(exe) = unattend_exe() {
+            cmd.env("PHOENIX_UNATTEND_EXE", exe);
+        }
+    } else {
+        // -I: no PYTHON* variables, no user site folder; -B: no .pyc beside a read-only kit.
+        cmd = Command::new("python3");
+        cmd.args(["-I", "-B"]).arg(linux_engine(kit)).arg(command).arg("--args-path").arg(&args_path);
+        if let Some(path) = config_path() {
+            cmd.env("PHOENIX_CONFIG", path);
+        }
     }
     cmd
         .stdin(Stdio::null())
@@ -129,7 +164,7 @@ fn run(kit: &Path, work: &Path, command: &str, args: &Value) -> PhoenixResult<Va
     }
     let output = cmd.output();
     let _ = std::fs::remove_file(&args_path);
-    let output = output.map_err(|e| format!("Windows PowerShell did not start: {e}"))?;
+    let output = output.map_err(|e| if cfg!(windows) { format!("Windows PowerShell did not start: {e}") } else { format!("Python 3 did not start (Phoenix's Linux engine needs it): {e}") })?;
     let text = String::from_utf8_lossy(&output.stdout);
     let result = text
         .lines()
@@ -176,7 +211,11 @@ impl Phoenix {
         match kit() {
             Err(reason) => json!({ "available": false, "reason": reason }),
             Ok(kit) => match run(&kit, &self.work, "version", &json!({})) {
-                Ok(v) => json!({ "available": true, "folder": kit, "engine": v["engineVersion"], "isAdmin": v["isAdmin"], "os": v["os"], "android": adb(&kit).is_some() }),
+                // pc: whether "this PC" can be cleaned; answerFile: whether one can be made here.
+                // Both are Windows only; a Linux box cleans phones and makes the set-up script.
+                Ok(v) => json!({ "available": true, "folder": kit, "engine": v["engineVersion"], "isAdmin": v["isAdmin"], "os": v["os"],
+                    "host": if cfg!(windows) { "windows" } else { "linux" }, "pc": cfg!(windows), "answerFile": cfg!(windows),
+                    "android": adb(&kit).is_some() || (!cfg!(windows) && on_path("adb")) }),
                 Err(reason) => json!({ "available": false, "reason": reason }),
             },
         }
@@ -333,6 +372,9 @@ impl Phoenix {
     /// the answer file is handed back and not kept.
     pub fn answer_file(&self, admin_password: &str, user_password: &str) -> PhoenixResult<Value> {
         let kit = kit()?;
+        if !cfg!(windows) {
+            return Err("Answer files are made by Phoenix on Windows (its generator is a .NET program). This box runs Linux: make it in Castle or Phoenix on a Windows PC.".into());
+        }
         if admin_password.is_empty() || admin_password.len() > 127 || user_password.len() > 127 {
             return Err("The administrator needs a password, up to 127 characters.".into());
         }
@@ -389,6 +431,25 @@ mod tests {
         std::fs::create_dir_all(dir.join("config").join("clean")).unwrap();
         assert!(looks_like_phoenix(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On Linux the box runs Phoenix's Python engine, when the submodule is checked out.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_linux_box_runs_the_python_engine() {
+        if find().is_none_or(|kit| !linux_engine(&kit).is_file()) {
+            eprintln!("app/phoenix is not checked out here; skipped");
+            return;
+        }
+        let work = std::env::temp_dir().join(format!("castle-phoenix-linux-{}", std::process::id()));
+        let status = Phoenix { work: work.clone() }.status();
+        assert_eq!(status["available"], true, "{status}");
+        assert_eq!(status["host"], "linux");
+        assert_eq!(status["pc"], false);
+        assert_eq!(status["answerFile"], false);
+        let err = Phoenix { work: work.clone() }.answer_file("pw", "").unwrap_err();
+        assert!(err.contains("Windows"), "{err}");
+        let _ = std::fs::remove_dir_all(&work);
     }
 
     #[test]

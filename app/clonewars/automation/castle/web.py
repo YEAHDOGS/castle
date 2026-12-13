@@ -24,6 +24,8 @@ WAIT_MS = 30_000
 # How long "fail if <element> is shown" looks before it decides the page is fine.
 SHOWN_WAIT_MS = 2_500
 TYPE_DELAY_MS = 45
+# How long a field gets to rewrite itself after the cursor leaves it (a date mask's blur handler).
+FIELD_SETTLE_MS = 400
 # "pause whenever": how long a person has to answer what the page asks, and how often to look.
 PAUSE_MAX_S = 10 * 60
 PAUSE_LOOK_S = 2
@@ -217,13 +219,35 @@ class Browser:
         box.fill("")
         box.press_sequentially(text, delay=TYPE_DELAY_MS)
         # A field that rewrites what is typed (a date mask, a length limit that moves the
-        # cursor) can end up holding something else: then the value is set as a whole.
+        # cursor) can end up holding something else, and some only do it when the cursor
+        # leaves the field. So each try leaves the field before it is checked: typed, then
+        # set as a whole, then set with no key events at all. A field that keeps none of
+        # them ends the run, because a search on the wrong value gives wrong results quietly.
         try:
-            if box.input_value() != text:
-                self.run.say(f"the field did not keep what was typed ({box.input_value()!r}); setting it to {text!r}. The field: {box.evaluate('e => e.outerHTML')[:300]}")
-                box.fill(text)
+            kept = self._left(box)
         except Exception:  # noqa: BLE001 - not a text field (a contenteditable): leave it as typed
-            pass
+            return
+        if kept == text:
+            return
+        self.run.say(f"the field did not keep what was typed ({kept!r}); setting it to {text!r}. The field: {box.evaluate('e => e.outerHTML')[:300]}")
+        box.fill(text)
+        kept = self._left(box)
+        if kept == text:
+            return
+        self.run.say(f"the field changed it again ({kept!r}); setting it without key presses")
+        box.evaluate("(e, t) => { e.value = t; e.dispatchEvent(new Event('change', { bubbles: true })); }", text)
+        self.page.wait_for_timeout(FIELD_SETTLE_MS)
+        kept = box.input_value()
+        if kept != text:
+            from . import StepFailed
+
+            raise StepFailed(f"the field will not keep {text!r}: it ends up as {kept!r}. Take control and type it, or change how the script fills it.")
+
+    def _left(self, box):
+        """Leaves the field the way a person does (its blur and change handlers run), and returns what it holds then."""
+        box.evaluate("e => e.blur()")
+        self.page.wait_for_timeout(FIELD_SETTLE_MS)
+        return box.input_value()
 
     def click(self, selector):
         self._one(selector).click()

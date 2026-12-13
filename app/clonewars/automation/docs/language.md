@@ -224,6 +224,11 @@ type "{EMAIL}" into email
 Clicks the element, clears it, and types the text a key at a time, the way a person would.
 Waits up to 30 seconds for the element to show.
 
+Then it leaves the field and checks what the field kept, because some fields rewrite what is
+typed (a date field that adds its own slashes, or reformats when the cursor leaves). If the
+text did not stay, it sets the value as a whole, then without key presses; if the field
+still will not keep it, the run fails there instead of searching on the wrong value.
+
 #### `click <element>`
 
 Clicks it, then gives the page up to 15 seconds to finish loading. Waits up to 30 seconds for

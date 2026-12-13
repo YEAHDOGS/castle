@@ -31,7 +31,7 @@
   // Another section can open one too (a deployment's step does, through shell.openWith).
   const asked = shell.focus?.section === 'phoenix' && shell.focus.view ? shell.focus.view : new URLSearchParams(location.search).get('view');
   let view = $state(VIEWS.some((v) => v.id === asked) ? asked : 'pc');
-  let status = $state(null); // { available, reason, isAdmin, android, canChange }, null until read
+  let status = $state(null); // { available, reason, isAdmin, android, canChange, host, pc, answerFile }, null until read
   let problem = $state('');
 
   // The cleaner. One scan per place: 'windows', or 'android:<serial>'.
@@ -266,7 +266,10 @@
       if (!from) return;
       from.phoenixStatus().then(
         (next) => {
-          if (from === source) status = next;
+          if (from !== source) return;
+          status = next;
+          // A Linux box cleans phones, not itself: open there unless a link asked for a view.
+          if (next?.pc === false && view === 'pc' && asked !== 'pc') view = 'phone';
         },
         (err) => {
           if (from === source) problem = err?.message || 'Phoenix could not be read';
@@ -289,7 +292,7 @@
       lastClean = null;
       serial = '';
       if (which === 'phone') findPhones(from);
-      else runScan(from, 'windows', '');
+      else if (status.pc !== false) runScan(from, 'windows', '');
     });
   });
 
@@ -426,7 +429,12 @@
   {:else if !status.available}
     <Notice icon={Flame} title="PHOENIX IS NOT ON THIS BOX">{status.reason}</Notice>
   {:else if view === 'pc'}
-    {#if scanProblem}
+    {#if status.pc === false}
+      <Notice icon={Monitor} title="THIS BOX RUNS LINUX">
+        Phoenix cleans a Windows PC from that PC, in Castle or the Phoenix app there. Here it cleans Android phones plugged into the box, and makes the set-up for a fresh Windows PC.
+        <button class="micro expo t-hover mx-auto mt-4 flex h-9 items-center gap-1.5 border border-hairline px-3 text-text-dim hover:border-white/30 hover:text-white" onclick={() => (view = 'phone')}><Smartphone class="h-3.5 w-3.5" />CLEAN A PHONE</button>
+      </Notice>
+    {:else if scanProblem}
       <Notice icon={CircleAlert} title="THE SCAN DID NOT FINISH">{scanProblem}</Notice>
     {:else if !scan}
       <p class="micro flex items-center gap-2 text-text-faint" aria-live="polite"><LoaderCircle class="h-3.5 w-3.5 animate-spin" />LOOKING. NOTHING IS DELETED BY LOOKING. A FULL PC TAKES ABOUT 20 SECONDS.</p>
@@ -579,6 +587,12 @@
           </button>
         </div>
 
+        {#if status.answerFile === false}
+        <div class="flex flex-col border border-hairline p-4">
+          <h2 class="micro flex items-center gap-2 text-white"><Usb class="h-4 w-4 text-text-dim" />AN ANSWER FILE, FOR A PC BEING WIPED</h2>
+          <p class="mt-2 text-[13px] leading-relaxed text-text-dim">Answer files are made on Windows: Phoenix's generator is a Windows program, and this box runs Linux. Save the list here, then make the file in Castle or Phoenix on a Windows PC. The script above works from here.</p>
+        </div>
+        {:else}
         <form class="flex flex-col border border-hairline p-4" onsubmit={(e) => { e.preventDefault(); getAnswerFile(); }}>
           <h2 class="micro flex items-center gap-2 text-white"><Usb class="h-4 w-4 text-text-dim" />AN ANSWER FILE, FOR A PC BEING WIPED</h2>
           <p class="mt-2 text-[13px] leading-relaxed text-text-dim">Put autounattend.xml on a USB stick beside the Windows installer. Windows then installs with no questions, <strong class="font-medium text-white">erasing the first disk</strong>, makes these accounts, and runs the script above at the first logon.</p>
@@ -610,6 +624,7 @@
           </button>
           {#if !canChange}<p class="micro mt-2 text-bridge">ONLY IN CASTLE ON THE COMPUTER THE BOX RUNS ON, SO PASSWORDS NEVER CROSS THE NETWORK.</p>{/if}
         </form>
+        {/if}
       </section>
 
       <div class="flex items-center gap-3">
