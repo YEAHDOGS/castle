@@ -136,12 +136,19 @@ pub fn read_records(text: &str) -> Records {
     }
     for e in audit::parse(text) {
         match e.key.as_str() {
-            "castle-person-ran" if !audit::PASSWORD_CHECKS.contains(&e.exe.as_str()) => records.ran.push(e),
+            "castle-person-ran" if !audit::PASSWORD_CHECKS.contains(&e.exe.as_str()) && !sign_in_hook(&e) => records.ran.push(e),
             "castle-person-exit" => records.exits.push(e),
             _ => {}
         }
     }
     records
+}
+
+/// castle-signin-hook and its helpers (the box's PAM hook, run on every accepted password): part
+/// of signing in, like the password check, not something the person ran.
+fn sign_in_hook(e: &Event) -> bool {
+    let line = e.argv.join(" ");
+    line.contains("castle-signin") || line == "/usr/bin/tr -c A-Za-z0-9._:/@- _" || line == "/usr/bin/cut -c1-64"
 }
 
 /// The audit text that may hold a session from `since` (ms) on: the files written since then, oldest first.
@@ -196,8 +203,10 @@ fn refused(errno: i64) -> String {
 }
 
 /// The session's commands, in order, with how each ended.
-/// `exits_on`: whether the box recorded how programs ended during this session.
-fn runs_of(records: &Records, chosen: &[&Event], name: &dyn Fn(u32) -> String, session_end: u64, exits_on: bool) -> Vec<Run> {
+/// How programs ended is known from the first exit the records hold (when the rule was loaded,
+/// or as far back as the audit files go).
+fn runs_of(records: &Records, chosen: &[&Event], name: &dyn Fn(u32) -> String, session_end: u64) -> Vec<Run> {
+    let exits_since = records.exits.iter().map(|x| x.at).min();
     // Exits by pid, in time order: a program ends with the first exit of its pid after it starts,
     // unless the same process ran another program first (exec replaces it).
     let mut exits: HashMap<u32, Vec<&Event>> = HashMap::new();
@@ -242,7 +251,7 @@ fn runs_of(records: &Records, chosen: &[&Event], name: &dyn Fn(u32) -> String, s
                     run.ended = r;
                     run.outcome = "Became the next program it started (exec)".into();
                 }
-                (None, None) if !exits_on => run.outcome = "Started; how it ended was not recorded then".into(),
+                (None, None) if exits_since.is_none_or(|t| e.at < t) => run.outcome = "Started; how it ended was not recorded then".into(),
                 (None, None) if session_end > 0 => run.outcome = "Ended without an exit code: stopped by a signal, or with the session".into(),
                 (None, None) => run.outcome = "Still running, or stopped by a signal".into(),
             }
@@ -311,11 +320,10 @@ pub fn session_runs(ask: &Ask, records: &Records, uid_of: &dyn Fn(&str) -> Optio
         }
     }
     out.found = true;
-    // Recorded when the box has exits from before the session, or any from the session itself.
-    out.exits_recorded = records.exits.iter().any(|x| x.at <= out.began || x.ses == out.ses);
+    out.exits_recorded = records.exits.iter().map(|x| x.at).min().is_some_and(|t| t <= out.began);
     out.total = chosen.len();
     chosen.truncate(MAX_RUNS);
-    out.runs = runs_of(records, &chosen, name, out.ended, out.exits_recorded);
+    out.runs = runs_of(records, &chosen, name, out.ended);
     out.succeeded = out.runs.iter().filter(|r| r.exit_code == Some(0)).count();
     out.failed = out.runs.iter().filter(|r| !r.started || r.exit_code.is_some_and(|c| c != 0)).count();
     out
@@ -341,7 +349,8 @@ mod tests {
     use super::*;
 
     // An SSH session (ses=12) by sam (uid 1000): bash, ls, a missing command, sudo with a child, then a close.
-    const LOG: &str = r#"type=USER_START msg=audit(1765350000.000:1): pid=900 uid=0 auid=1000 ses=12 msg='op=PAM:session_open grantors=pam_unix acct="sam" exe="/usr/lib/ssh/sshd-session" hostname=10.0.0.2 addr=10.0.0.2 terminal=ssh res=success'
+    const LOG: &str = r#"type=SYSCALL msg=audit(1765349990.000:0): arch=c000003e syscall=231 success=yes exit=0 a0=0 ppid=1 pid=50 auid=1001 uid=1001 euid=1001 ses=3 comm="true" exe="/usr/bin/true" key="castle-person-exit"
+type=USER_START msg=audit(1765350000.000:1): pid=900 uid=0 auid=1000 ses=12 msg='op=PAM:session_open grantors=pam_unix acct="sam" exe="/usr/lib/ssh/sshd-session" hostname=10.0.0.2 addr=10.0.0.2 terminal=ssh res=success'
 type=SYSCALL msg=audit(1765350001.000:2): arch=c000003e syscall=59 success=yes exit=0 a0=55 ppid=900 pid=901 auid=1000 uid=1000 euid=1000 ses=12 comm="bash" exe="/usr/bin/bash" key="castle-person-ran"
 type=EXECVE msg=audit(1765350001.000:2): argc=1 a0="-bash"
 type=CWD msg=audit(1765350001.000:2): cwd="/home/sam"
@@ -400,6 +409,11 @@ type=USER_END msg=audit(1765350030.000:10): pid=900 uid=0 auid=1000 ses=12 msg='
         assert_eq!(meaning(137), "Ended by signal 9 (exit 137)");
         let mut no_exits = read_records(LOG);
         no_exits.exits.clear();
+        // The hook that writes the sign-in down is not listed as something the person ran.
+        let hook = read_records("type=SYSCALL msg=audit(1765350001.000:2): arch=c000003e syscall=59 success=yes exit=0 a0=55 ppid=900 pid=901 auid=1000 uid=0 euid=0 ses=12 comm=\"sh\" exe=\"/usr/bin/bash\" key=\"castle-person-ran\"
+type=EXECVE msg=audit(1765350001.000:2): argc=2 a0=\"/bin/sh\" a1=\"/opt/castle/bin/castle-signin-hook\"
+");
+        assert!(hook.ran.is_empty());
         let ask = Ask::from_entry("signin.ssh", "sam signed in over SSH from 10.0.0.2 (publickey).", 1_765_350_000_400).unwrap();
         let s = session_runs(&ask, &no_exits, &uid_of, &names);
         assert!(!s.exits_recorded);
