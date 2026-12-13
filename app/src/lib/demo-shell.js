@@ -1410,6 +1410,24 @@ export class DemoSecurity {
     return { intact: true, entries: demoGlobal().length, head: demoHash(99), brokenAt: null };
   }
 
+  /** A pretend sign-in's session: a few commands, one that failed, one refused. */
+  async globalSession() {
+    const at = Date.now() - 40 * MINUTE;
+    const run = (offset, command, exitCode, extra = {}) => ({
+      at: at + offset * 1000, pid: 4100 + offset, ppid: 4100, asWhom: 'sam', command, cwd: '/home/sam', started: true, refused: '',
+      exitCode, ended: at + offset * 1000 + 300, outcome: exitCode === 0 ? 'Succeeded' : `Failed (exit ${exitCode})`, ...extra,
+    });
+    const runs = [
+      run(1, 'ls -la', 0),
+      run(4, 'systemctl status castle', 0),
+      run(9, 'grep -r token /etc/castle', 2, { outcome: 'Failed: used wrongly (exit 2)' }),
+      run(15, 'nosuch', null, { started: false, refused: 'No such file or program', outcome: 'No such file or program', ended: 0 }),
+      run(20, 'sudo journalctl -u castle -n 50', 0, { asWhom: 'root' }),
+      run(31, 'df -h', 0),
+    ];
+    return { found: true, note: '', user: 'sam', from: '100.64.0.5', ses: 12, began: at, ended: at + 35_000, exitsRecorded: true, total: runs.length, runs, succeeded: 4, failed: 2 };
+  }
+
   async securityRotate() {
     this.tokenMadeAt = Date.now();
     this.devices = this.devices.filter((d) => d.current);
