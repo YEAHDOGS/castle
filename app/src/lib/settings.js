@@ -6,7 +6,7 @@
 // live:  true when changing it does something today. Settings without it are saved now
 //        and wait for the feature that will read them; the screen says so on each one.
 
-import { Cable, Server, Users, HardDrive, Gamepad2, Clapperboard, Boxes, BrainCircuit, Globe, Palette, RefreshCw, Puzzle } from '@lucide/svelte';
+import { Cable, Server, Users, HardDrive, Gamepad2, Clapperboard, Boxes, BrainCircuit, Globe, Palette, RefreshCw, Puzzle, Bell } from '@lucide/svelte';
 
 export const SETTING_GROUPS = [
   { id: 'addons', label: 'Add-ons', icon: Puzzle, blurb: 'The outside software Castle uses: install it, sign in to it, see that it works.' },
@@ -19,6 +19,7 @@ export const SETTING_GROUPS = [
   { id: 'clones', label: 'Automation Stable', icon: Boxes, blurb: 'Defaults for machines and automations.' },
   { id: 'ai', label: 'AI', icon: BrainCircuit, blurb: 'Where models run and how long they stay loaded.' },
   { id: 'network', label: 'Network', icon: Globe, blurb: 'DNS, ad blocking and how the connection is measured.' },
+  { id: 'notify', label: 'Notifications', icon: Bell, blurb: 'What rings on your phone. The Owner\'s alone; email and text come later.' },
   { id: 'look', label: 'Look and feel', icon: Palette, blurb: 'How Castle behaves on this device.' },
   { id: 'updates', label: 'Updates and backup', icon: RefreshCw, blurb: 'Keeping the box current and its data safe.' },
 ];
@@ -82,6 +83,13 @@ export const SETTINGS = [
   { id: 'changes.folders', group: 'storage', where: 'box', type: 'text', default: '', live: true, label: 'Watch for changes', help: 'Folders on the box to compare every night, separated by ";". Empty watches the vault and every drive it may live on. Security > What changed shows the reports.', placeholder: '/srv/castle/drives/bigship; /srv/castle/drives/data' },
 
   // ---- look and feel ----
+  // ---- notifications (the phone app's watcher reads these: alerts.svelte.js sends them) ----
+  { id: 'notify.signins', group: 'notify', where: 'device', type: 'toggle', default: true, live: true, label: 'Sign-ins on the box', help: 'Someone got in, any account, admin too: SSH, the box\'s desktop sign-in, its console. Every one rings.' },
+  { id: 'notify.admin', group: 'notify', where: 'device', type: 'toggle', default: true, live: true, label: 'Someone becomes admin', help: 'sudo or su on the box. Every one rings.' },
+  { id: 'notify.refused', group: 'notify', where: 'device', type: 'toggle', default: true, live: true, label: 'Refused sign-ins', help: 'A wrong password or a refused key, at any of the doors above.' },
+  { id: 'notify.global', group: 'notify', where: 'device', type: 'toggle', default: true, live: true, label: 'Everything else in the global log', help: 'Commands run, files changed, Castle\'s setup: one notification that keeps the newest few.' },
+  { id: 'notify.money24', group: 'notify', where: 'device', type: 'toggle', default: false, live: true, label: 'Money24 writing its own files', help: 'Money24 saving its data on the box. Routine, so off; the global log keeps it either way.' },
+
   { id: 'look.motion', group: 'look', where: 'device', type: 'choice', default: 'full', live: true, label: 'Motion', help: 'Reduced turns off animations and transitions.', options: [choice('full', 'Full'), choice('reduced', 'Reduced')] },
   { id: 'look.startSection', group: 'look', where: 'device', type: 'choice', default: 'last', live: true, label: 'Open Castle in', help: 'The section shown when the app starts.', options: [choice('last', 'Where I left off'), choice('storage', 'Storage'), choice('ai', 'AI'), choice('arcade', 'Arcade'), choice('theater', 'Theater'), choice('comms', 'Comms'), choice('contacts', 'Contacts'), choice('links', 'Links'), choice('clones', 'Automation Stable'), choice('network', 'Network')] },
   { id: 'look.wheelInvert', group: 'look', where: 'device', type: 'toggle', default: false, live: true, label: 'Reverse the wheel', help: 'Turns the section wheel the other way when you scroll.' },

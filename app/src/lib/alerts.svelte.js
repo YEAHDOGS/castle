@@ -11,6 +11,8 @@
 import { store } from './store.svelte.js';
 import { heardEntry, heardLog } from './outage.js';
 import { door } from './door.svelte.js';
+import { prefs } from './prefs.svelte.js';
+import { SETTINGS } from './settings.js';
 
 const API_BASE = '/api/v1';
 /** No answer for this long while nothing was announced: the box stopped answering. */
@@ -69,6 +71,7 @@ class Alerts {
       // The phone's watcher runs by itself; it stays off only if the person turned it off.
       try {
         if (!watcher.isOff()) watcher.start(adapter.url, adapter.session);
+        this.sendNotify();
         this.phone = watcher.running();
       } catch {
         this.phone = false;
@@ -103,6 +106,19 @@ class Alerts {
       this.phone = watcher.running();
     } catch {
       this.phone = false;
+    }
+  }
+
+  /** Settings > Notifications, to the phone's watcher (it reads them for each entry). */
+  sendNotify() {
+    const watcher = native();
+    if (!watcher?.setNotify) return; // not the phone app, or one from before the switches
+    const chosen = {};
+    for (const s of SETTINGS) if (s.group === 'notify') chosen[s.id] = !!prefs.get(s.id);
+    try {
+      watcher.setNotify(JSON.stringify(chosen));
+    } catch {
+      /* the watcher keeps what it had */
     }
   }
 

@@ -25,15 +25,19 @@
 //      removed, has a tracker removed by the guard, reaches its connection limit (with a
 //      "Raise to N" button that raises it on the box from the notification), or when Mullvad
 //      goes down or comes back. Only the torrents this person started.
-//      Every other global log entry (commands people ran on the box, files changed, sign-ins,
+//      Sign-ins (SSH, the box's desktop or console, sudo, su, and refused tries)
+//      ring one by one on their own Sign-ins channel. Settings > Notifications (owner only)
+//      sends which kinds ring through window.CastleWatch.setNotify; Money24 writing its own
+//      files is off there by default.
+//      Every other global log entry (commands people ran on the box, files changed,
 //      Castle's setup) goes to one Global log notification that lists the newest few and
 //      rings at most every 15 seconds; update-window results and network changes get their own.
-//      The phone's settings list four kinds, and nothing in them says "torrent": Network (the
+//      The phone's settings list five kinds, and nothing in them says "torrent": Network (the
 //      box going and coming back, and the silent watching line), Downloads (notices and
-//      silent progress bars), Updates, and Global log.
+//      silent progress bars), Updates, Global log, and Sign-ins.
 //      Android may ask once whether Castle may post notifications (Android 13 and later).
 //   2. window.CastleWatch for the page (app/src/lib/alerts.svelte.js): start(box, session),
-//      stop(byPerson), isOff(), running(). Stopped by the person (the notification's Stop, or
+//      stop(byPerson), setNotify(json), isOff(), running(). Stopped by the person (the notification's Stop, or
 //      the switch in Security > Global log), it stays off until they turn it on again.
 //      Signing out stops it and forgets the session.
 //   3. A receiver that starts it again after the phone restarts or the app is updated.
@@ -118,6 +122,17 @@ class CastleWatchBridge(private val activity: MainActivity) {
     activity.stopService(Intent(activity, CastleWatch::class.java))
   }
 
+  /** Settings > Notifications: which kinds ring, as JSON ({"notify.signins": true, ...}). */
+  @JavascriptInterface
+  fun setNotify(json: String) {
+    try {
+      JSONObject(json)
+    } catch (e: Exception) {
+      return
+    }
+    CastleWatch.prefs(activity).edit().putString("notify", json).apply()
+  }
+
   @JavascriptInterface
   fun isOff(): Boolean = CastleWatch.prefs(activity).getBoolean("off", false)
 
@@ -175,17 +190,20 @@ class ${RECEIVER} : BroadcastReceiver() {
 class ${SERVICE} : Service() {
   companion object {
     @Volatile var running = false
-    // Four kinds of notification, as the phone's settings list them: Network (the box going
+    // Five kinds of notification, as the phone's settings list them: Sign-ins, Network (the box going
     // away and coming back, and the watcher's own line), Downloads, Updates, and the Global log
     // (everything else that happens on the box, as it happens).
     private const val NETWORK = "castle-network"
     private const val DOWNLOADS = "castle-downloads"
     private const val UPDATES = "castle-updates"
     private const val GLOBAL = "castle-global-log"
-    /** The kinds earlier versions made; taken away so only the four above are listed. */
+    private const val SIGNINS = "castle-sign-ins"
+    /** The kinds earlier versions made; taken away so only the five above are listed. */
     private val OLD_CHANNELS = listOf("castle-watch", "castle-alerts", "castle-torrents", "castle-torrent-progress")
     private const val GLOBAL_ID = 7500
     private const val UPDATE_ID = 7501
+    /** Sign-ins each get their own notification, numbered from here. */
+    private const val SIGNIN_ID = 7600
     /** The Global log rings at most this often; entries between rings join the one notification. */
     private const val GLOBAL_RING_MS = 15_000L
     /** How many of the newest entries the Global log notification lists. */
@@ -235,6 +253,7 @@ class ${SERVICE} : Service() {
   /** The Global log notification's newest lines, newest first, and when it last rang. */
   private val globalLines = ArrayDeque<String>()
   private var globalRangAt = 0L
+  private var signinCount = 0
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -389,9 +408,13 @@ class ${SERVICE} : Service() {
           action.startsWith("update.") -> post(UPDATES, UPDATE_ID, updateTitle(action), detail, android.R.drawable.stat_sys_download_done)
           action.startsWith("network.") -> post(NETWORK, 7310, networkTitle(action), detail, if (action == "network.lost") android.R.drawable.stat_sys_warning else android.R.drawable.stat_notify_sync)
           // Money24 writing its own files (m24d under /var and its home) is routine; the log keeps
-          // it, the phone stays quiet. A refused write (person.wrote.refused) still rings.
-          action == "person.wrote" && detail.startsWith("money24 ") -> {}
-          else -> globalLog(action, detail)
+          // it, the phone stays quiet unless Settings > Notifications turns it on. A refused
+          // write (person.wrote.refused) is not routine and goes on as usual.
+          action == "person.wrote" && detail.startsWith("money24 ") -> if (notifyOn("notify.money24", false)) globalLog(action, detail)
+          // Someone got in (SSH, the box's desktop or console, sudo, su), or was
+          // refused: each one rings, never folded into the Global log's every-15-seconds ring.
+          action.startsWith("signin.") && action != "signin.session" -> signIn(action, detail)
+          else -> if (notifyOn("notify.global", true)) globalLog(action, detail)
         }
       }
     }
@@ -486,6 +509,28 @@ class ${SERVICE} : Service() {
     "signin.console" -> "Console sign-in"
     "signin.desktop" -> "Desktop sign-in"
     else -> if (action.endsWith(".refused")) globalTitle(action.removeSuffix(".refused")) + " refused" else action
+  }
+
+  /** Settings > Notifications, as the page last sent them (setNotify); unset kinds keep their default. */
+  private fun notifyOn(key: String, default: Boolean): Boolean = try {
+    val saved = JSONObject(prefs(this).getString("notify", null) ?: "{}")
+    if (saved.has(key)) saved.optBoolean(key, default) else default
+  } catch (e: Exception) {
+    default
+  }
+
+  private fun signIn(action: String, detail: String) {
+    val refused = action.endsWith(".refused")
+    val kind = action.removeSuffix(".refused")
+    val admin = kind == "signin.sudo" || kind == "signin.su"
+    val on = when {
+      refused -> notifyOn("notify.refused", true)
+      admin -> notifyOn("notify.admin", true)
+      else -> notifyOn("notify.signins", true)
+    }
+    if (!on) return
+    signinCount = (signinCount + 1) % 50
+    post(SIGNINS, SIGNIN_ID + signinCount, globalTitle(action), detail, if (refused) android.R.drawable.stat_sys_warning else android.R.drawable.ic_lock_idle_lock)
   }
 
   /** One notification that keeps the newest few entries; it rings at most every GLOBAL_RING_MS. */
@@ -717,7 +762,10 @@ class ${SERVICE} : Service() {
       description = "The box's update window: updated, failed, rolled back, restarted."
     })
     nm.createNotificationChannel(NotificationChannel(GLOBAL, "Global log", NotificationManager.IMPORTANCE_DEFAULT).apply {
-      description = "Everything else that happens on the box as it happens: commands people run, files changed, sign-ins, Castle's setup."
+      description = "Everything else that happens on the box as it happens: commands people run, files changed, Castle's setup."
+    })
+    nm.createNotificationChannel(NotificationChannel(SIGNINS, "Sign-ins", NotificationManager.IMPORTANCE_HIGH).apply {
+      description = "Someone signed in to the box, any account, admin too: SSH, its desktop or console, sudo or su. Refused tries too. Each one rings."
     })
   }
 

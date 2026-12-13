@@ -19,6 +19,7 @@
   import AppsPanel from '../settings/AppsPanel.svelte';
   import GrantsEditor from '../settings/GrantsEditor.svelte';
   import { door } from '../../lib/door.svelte.js';
+  import { alerts } from '../../lib/alerts.svelte.js';
   import MasterSwitch from '../MasterSwitch.svelte';
   import { tour } from '../tour/tour.svelte.js';
   import { THEMES, COLOR_PARTS, currentTheme, customColors, themeColors, pickTheme, setColor } from '../../lib/theme.svelte.js';
@@ -32,7 +33,10 @@
 
   // A member sees only their own account and this device's look; the box's settings are an admin's.
   const MEMBER_GROUPS = ['people', 'look'];
-  const groups = $derived(shell.isAdmin ? SETTING_GROUPS : SETTING_GROUPS.filter((g) => MEMBER_GROUPS.includes(g.id)));
+  // Notifications are the Owner's: what rings on their phone about the whole box.
+  const groups = $derived(
+    (shell.isAdmin ? SETTING_GROUPS : SETTING_GROUPS.filter((g) => MEMBER_GROUPS.includes(g.id))).filter((g) => g.id !== 'notify' || shell.me?.id === 'owner'),
+  );
   let group = $state(shell.isAdmin ? SETTING_GROUPS[0].id : 'people');
   // Opened to a part of Settings from elsewhere (Downloads' "Add-ons" link, say).
   $effect(() => {
@@ -235,6 +239,7 @@
     if (setting.where === 'device') {
       prefs.set(setting.id, value);
       if (setting.id === 'storage.fileView') store.setViewMode(value);
+      if (setting.group === 'notify') alerts.sendNotify();
       return;
     }
     const before = boxValues[setting.id];
@@ -717,6 +722,18 @@
         <button class="micro expo t-hover shrink-0 border border-chiral/60 px-3 py-2 font-bold text-chiral transition-colors hover:bg-chiral hover:text-black" onclick={showTour}>
           SHOW THE TUTORIAL AGAIN
         </button>
+      </section>
+    {/if}
+
+    {#if group === 'notify'}
+      <section class="glass mb-6 p-5">
+        <h2 class="text-[15px] font-bold text-white">Where these ring</h2>
+        <p class="mt-1 text-[13px] leading-relaxed text-text-dim">
+          {alerts.onPhone
+            ? 'On this phone, through the Castle app, even when it is closed. Sign-ins have their own kind in the phone\'s settings and ring one by one.'
+            : 'On the phone where you set them, in the Castle app. Open Settings > Notifications there; this device keeps its own copy.'}
+          Email and text come later.
+        </p>
       </section>
     {/if}
 
