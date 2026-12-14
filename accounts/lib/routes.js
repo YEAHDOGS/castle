@@ -376,8 +376,20 @@ export async function castleInvite({ request, env, params, next }) {
     return withSessionCookie(castlePage({ castle, page: doc, state: 'ended', person }), session);
   }
 
-  if (!invite?.live) return castlePage({ castle, page: doc, state: 'ended' });
   const here = `/${castle.name}/invite?k=${encodeURIComponent(key)}`;
+  if (!invite?.live) {
+    // A used invite: the person it let in may be the one opening it, on another device or
+    // from the email they kept. Signing in brings them back here, and so into the castle.
+    const back = signInBlock({
+      clerk,
+      ctx: { castle: castle.name, invite: key },
+      here,
+      title: 'Welcome back',
+      subtitle: `to open ${castle.title || castle.name}`,
+      accent: accentOf(doc),
+    });
+    return castlePage({ castle, page: doc, state: 'ended', signIn: clerk ? back : null });
+  }
   const signIn = signInBlock({
     clerk,
     ctx: { castle: castle.name, invite: key },

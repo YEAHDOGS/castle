@@ -26,8 +26,11 @@ test('grants are made whole, and anything not understood gives less', () => {
 });
 
 test('presets: named, compared regardless of order, copied fresh', () => {
-  assert.equal(presetOf(DEFAULT_GRANTS), 'shared');
-  assert.equal(presetOf({ storage: { shared: 'write', home: 'write' }, apps: ['calendar', 'theater', 'storage'] }), 'family');
+  assert.equal(presetOf(DEFAULT_GRANTS), 'member');
+  assert.equal(presetOf({ storage: { shared: 'write' }, apps: ['storage'] }), 'shared');
+  assert.equal(presetOf({ storage: { shared: 'write', home: 'write' }, apps: ['calendar', 'theater', 'contacts', 'comms', 'storage'] }), 'family');
+  // What an invite gives by default never includes Theater: that shows the castle's libraries.
+  assert.ok(!DEFAULT_GRANTS.apps.includes('theater'));
   assert.equal(presetOf({ storage: { shared: 'write' }, apps: ['storage', 'ai'] }), 'custom');
   assert.ok(sameGrants({ apps: ['a', 'b'] }, { apps: ['b', 'a'] }));
   const copy = presetGrants('look');
@@ -45,23 +48,35 @@ test('who is held: members, and every door session, the Owner included', () => {
 
 test('sections: only those granted, the same wherever they are opened from', () => {
   assert.deepEqual(ids(visibleSections(SECTIONS, { admin: true, door: false })), ids(SECTIONS));
+  // Home and Settings are everyone's; the Owner's sections are never a member's, even when a
+  // grant names one (the box refuses their calls anyway).
   const member = { admin: false, door: false, grants: { apps: ['storage', 'theater', 'settings', 'security', 'invites', 'app:money24'] } };
-  assert.deepEqual(ids(visibleSections(SECTIONS, member)), ['storage', 'theater', 'security', 'settings']);
+  assert.deepEqual(ids(visibleSections(SECTIONS, member)), ['home', 'storage', 'theater', 'settings']);
   assert.deepEqual(ids(visibleSections(SECTIONS, { admin: true, door: true })), ids(SECTIONS));
-  const invited = { admin: false, door: true, grants: { apps: ['storage', 'network', 'calendar', 'invites'] } };
-  assert.deepEqual(ids(visibleSections(SECTIONS, invited)), ['storage', 'network', 'calendar']);
+  const invited = { admin: false, door: true, grants: { apps: ['storage', 'network', 'calendar', 'invites', 'clones', 'links', 'ai', 'arcade', 'phoenix'] } };
+  assert.deepEqual(ids(visibleSections(SECTIONS, invited)), ['home', 'storage', 'calendar', 'settings']);
   assert.equal(mayOpen(SECTIONS, invited, 'storage'), true);
-  assert.equal(mayOpen(SECTIONS, invited, 'network'), true);
-  assert.equal(mayOpen(SECTIONS, invited, 'settings'), false);
+  assert.equal(mayOpen(SECTIONS, invited, 'network'), false);
+  assert.equal(mayOpen(SECTIONS, invited, 'security'), false);
+  assert.equal(mayOpen(SECTIONS, invited, 'settings'), true);
+  // The invite's default: a place of their own, and nothing of the box's.
+  assert.deepEqual(ids(visibleSections(SECTIONS, { admin: false, door: true, grants: DEFAULT_GRANTS })), ['home', 'storage', 'comms', 'contacts', 'calendar', 'settings']);
+  // Nothing shows until the box has said what is theirs.
   assert.deepEqual(ids(visibleSections(SECTIONS, { admin: false, door: true, grants: null })), []);
+  assert.deepEqual(ids(visibleSections(SECTIONS, { admin: false, door: true, grants: cleanGrants(null), unknown: true })), []);
 });
 
 test('Storage: the places granted, in order, each with its mode', () => {
-  assert.deepEqual(storagePlaces(DEFAULT_GRANTS, 'ada'), [{ id: 'Shared', name: 'Shared', mode: 'write', kind: 'shared' }]);
+  // Their own files first: that is where Storage opens.
+  assert.deepEqual(storagePlaces(DEFAULT_GRANTS, 'ada'), [
+    { id: 'People/ada', name: 'My files', mode: 'write', kind: 'home' },
+    { id: 'Shared', name: 'Shared', mode: 'write', kind: 'shared' },
+  ]);
+  assert.deepEqual(storagePlaces(presetGrants('shared'), 'ada'), [{ id: 'Shared', name: 'Shared', mode: 'write', kind: 'shared' }]);
   const places = storagePlaces({ storage: { shared: 'read', home: 'write', folders: [{ path: 'Shared', mode: 'write' }, { path: 'Media/Films', mode: 'read' }] } }, 'ada');
   assert.deepEqual(places, [
-    { id: 'Shared', name: 'Shared', mode: 'read', kind: 'shared' },
     { id: 'People/ada', name: 'My files', mode: 'write', kind: 'home' },
+    { id: 'Shared', name: 'Shared', mode: 'read', kind: 'shared' },
     { id: 'Media/Films', name: 'Films', mode: 'read', kind: 'folder' },
   ]);
   // No id known yet: no home folder to point at.
@@ -77,11 +92,14 @@ test('the folder rule is narrowed by the place it is in', () => {
 });
 
 test('apps on the box: switched on and off, and named in a line', () => {
-  let g = withApp(DEFAULT_GRANTS, appKey('money24'), true);
+  let g = withApp(presetGrants('shared'), appKey('money24'), true);
   assert.deepEqual(grantedApps(g), ['money24']);
   g = withApp(g, 'theater', true);
   assert.deepEqual(grantedSections(g), ['storage', 'theater']);
   assert.equal(grantsLine(g, SECTIONS, [{ id: 'money24', title: 'Money24' }]), 'Shared: add · Theater · Money24');
+  // A section that is the Owner's is not named as something a person has.
+  assert.equal(grantsLine(withApp(g, 'security', true), SECTIONS, [{ id: 'money24', title: 'Money24' }]), 'Shared: add · Theater · Money24');
+  assert.equal(grantsLine(DEFAULT_GRANTS, SECTIONS), 'Shared: add · own folder · Comms, Contacts, Calendar');
   g = withApp(g, appKey('money24'), false);
   assert.deepEqual(grantedApps(g), []);
   assert.equal(grantsLine(null), 'Nothing yet');

@@ -831,8 +831,12 @@
     </div>
   {:else if !overview.libraries.length}
     <Notice icon={Clapperboard} title="NOTHING IN THEATER YET">
-      Add a folder of films, shows, music, photos or home videos.
-      {#if canManage}<button class="micro mt-3 block w-full border border-chiral/50 px-3 py-2 text-chiral hover:bg-chiral/10" onclick={() => pickRail(LIBRARIES)}>ADD A FOLDER</button>{/if}
+      {#if canManage}
+        Add a folder of films, shows, music, photos or home videos.
+        <button class="micro mt-3 block w-full border border-chiral/50 px-3 py-2 text-chiral hover:bg-chiral/10" onclick={() => pickRail(LIBRARIES)}>ADD A FOLDER</button>
+      {:else}
+        Films, shows and music appear here when the castle's owner shares them.
+      {/if}
     </Notice>
   {:else if page}
     <!-- ---------------- a show or an album ---------------- -->
@@ -1150,16 +1154,18 @@
             <p class="micro mt-4 text-text-faint">{prefs.get('theater.lookups') ? 'THE OPEN SOURCES DID NOT RECOGNISE THIS TITLE. FIX TITLE AND TRY AGAIN.' : 'LOOKING UP DETAILS IS OFF IN SETTINGS > THEATER.'}</p>
           {/if}
 
-          <!-- tags and who can see it -->
+          <!-- tags and who can see it: an admin's to change (the box refuses anyone else) -->
+          {#if canManage || it.tags?.length}
           <div class="mt-5 border-t border-hairline-faint pt-4">
             <p class="micro mb-2 flex items-center gap-1.5 text-text-faint"><Tag class="h-3.5 w-3.5" />TAGS</p>
             <div class="flex flex-wrap items-center gap-1.5">
               {#each it.tags || [] as tag (tag)}
                 <span class="micro flex items-center gap-1 border border-bridge/40 px-2 py-1 text-bridge">
                   {tag.toUpperCase()}
-                  <button class="hover:text-white" onclick={() => saveEdit({ tags: it.tags.filter((t) => t !== tag) })} aria-label={`Remove tag ${tag}`}><X class="h-3 w-3" /></button>
+                  {#if canManage}<button class="hover:text-white" onclick={() => saveEdit({ tags: it.tags.filter((t) => t !== tag) })} aria-label={`Remove tag ${tag}`}><X class="h-3 w-3" /></button>{/if}
                 </span>
               {/each}
+              {#if canManage}
               <input
                 bind:value={tagDraft}
                 onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addTag(); } }}
@@ -1167,6 +1173,7 @@
                 class="micro h-7 w-32 border border-hairline bg-transparent px-2 text-white placeholder:text-text-faint focus:border-bridge/60 focus:outline-none"
                 aria-label="Add a tag"
               />
+              {/if}
             </div>
             {#if canManage}
               <label class="mt-3 flex cursor-pointer items-center gap-2 text-[13px] text-text-dim">
@@ -1175,10 +1182,11 @@
               </label>
             {/if}
           </div>
+          {/if}
 
-          <!-- the file -->
+          <!-- the file (where it is on the box is said to an admin only) -->
           <dl class="micro mt-5 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 border-t border-hairline-faint pt-4 text-text-faint">
-            <dt>FILE</dt><dd class="truncate normal-case text-text-dim" title={it.path}>{it.path}</dd>
+            {#if it.path}<dt>FILE</dt><dd class="truncate normal-case text-text-dim" title={it.path}>{it.path}</dd>{/if}
             <dt>SIZE</dt><dd class="text-text-dim">{fmtSize(it.size)}</dd>
             {#if probe?.video || probe?.audio}<dt>CODECS</dt><dd class="text-text-dim">{[probe.video, probe.audio].filter(Boolean).join(' / ').toUpperCase()}{probe.width ? ` · ${probe.width}×${probe.height}` : ''}</dd>{/if}
             {#if it.subtitles?.length}<dt>SUBTITLES</dt><dd class="text-text-dim">{it.subtitles.map((s) => s.label).join(', ').toUpperCase()}</dd>{/if}

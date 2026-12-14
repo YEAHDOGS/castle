@@ -22,17 +22,30 @@ const SECTION_ID = /^[a-z]{1,24}$/;
 export const SHARED_PATH = 'Shared';
 const PEOPLE_PATH = 'People';
 
-/** What someone approved through the public door gets when nothing else is chosen. */
-export const DEFAULT_GRANTS = Object.freeze({ storage: { shared: 'write', home: 'none', folders: [] }, apps: ['storage'] });
+/**
+ * The sections the box serves someone who is not an admin, once granted (castled grants.rs):
+ * each keeps to the person asking. Every other section is the Owner's and the admins' and is
+ * never shown to anyone else, whatever their grants say.
+ */
+export const MEMBER_SECTIONS = Object.freeze(['storage', 'theater', 'comms', 'contacts', 'wallet', 'transfers', 'calendar']);
+/** Everyone signed in has these: the way around, their own account and this device's look. */
+export const OWN_SECTIONS = Object.freeze(['home', 'settings']);
+
+/**
+ * What someone approved through the public door gets when nothing else is chosen (castled
+ * `Grants::door_default`): Shared, a folder of their own, and the sections that hold only
+ * their own things. Theater shows the castle's libraries, so it is chosen, not assumed.
+ */
+export const DEFAULT_GRANTS = Object.freeze({ storage: { shared: 'write', home: 'write', folders: [] }, apps: ['storage', 'comms', 'contacts', 'calendar'] });
 
 /** Ready-made permissions for an invite, most careful first. */
 export const PRESETS = [
   { id: 'look', label: 'Look only', about: 'See what is in Shared. Cannot add or change anything.', grants: { storage: { shared: 'read', home: 'none', folders: [] }, apps: ['storage'] } },
-  { id: 'shared', label: 'Shared files', about: 'See Shared and add to it: photos, videos, files.', grants: DEFAULT_GRANTS },
-  { id: 'personal', label: 'My files + Shared', about: 'Their own files and Shared.', grants: { storage: { shared: 'write', home: 'write', folders: [] }, apps: ['storage'] } },
-  { id: 'family', label: 'Family', about: 'Shared, a folder of their own, Theater and Calendar.', grants: { storage: { shared: 'write', home: 'write', folders: [] }, apps: ['storage', 'theater', 'calendar'] } },
+  { id: 'shared', label: 'Shared files', about: 'See Shared and add to it: photos, videos, files.', grants: { storage: { shared: 'write', home: 'none', folders: [] }, apps: ['storage'] } },
+  { id: 'member', label: 'Member', about: 'Shared, a folder of their own, and their own Comms, Contacts and Calendar.', grants: DEFAULT_GRANTS },
+  { id: 'family', label: 'Family', about: 'Everything a member has, and Theater: the libraries not kept for admins.', grants: { storage: { shared: 'write', home: 'write', folders: [] }, apps: ['storage', 'theater', 'comms', 'contacts', 'calendar'] } },
 ];
-export const DEFAULT_PRESET = 'personal';
+export const DEFAULT_PRESET = 'member';
 
 const cleanPath = (raw) =>
   String(raw || '')
@@ -106,15 +119,19 @@ export function withApp(grants, key, on) {
 export const isHeld = (access) => !!access && !access.admin;
 
 /**
- * The sections this session shows, in wheel order. A held session gets only what is in
- * `grants.apps`, and each works wherever it is opened from.
+ * The sections this session shows, in wheel order. A held session gets Home and Settings
+ * (their own side of each) and what is in `grants.apps` among the sections a member can
+ * have: the Owner's sections (Security, the Stable, Network, Links and Downloads, ...) are
+ * never there, even if a grant names one. Nothing shows until the box has said what is
+ * theirs (`grants` null, or `unknown`).
  * @param {{ id: string }[]} sections lib/sections.js SECTIONS
- * @param {{ admin?: boolean, grants?: object } | null} access
+ * @param {{ admin?: boolean, grants?: object, unknown?: boolean } | null} access
  */
 export function visibleSections(sections, access) {
   if (!isHeld(access)) return sections;
+  if (!access.grants || access.unknown) return [];
   const granted = grantedSections(access.grants);
-  return sections.filter((s) => !s.adminOnly && granted.includes(s.id));
+  return sections.filter((s) => !s.adminOnly && (OWN_SECTIONS.includes(s.id) || (MEMBER_SECTIONS.includes(s.id) && granted.includes(s.id))));
 }
 
 /** Whether a section may be opened by this session, right now. */
@@ -123,15 +140,16 @@ export function mayOpen(sections, access, id) {
 }
 
 /**
- * The places Storage shows a held session, in order: Shared, their own folder, then each
- * extra folder. `personId` is the person's id on the box (their folder is People/<id>).
+ * The places Storage shows a held session, in order: their own folder (where Storage opens:
+ * Documents, Pictures, ...), Shared, then each extra folder. `personId` is the person's id
+ * on the box (their folder is People/<id>).
  * @returns {{ id: string, name: string, mode: 'read' | 'write', kind: 'shared' | 'home' | 'folder' }[]}
  */
 export function storagePlaces(grants, personId = '') {
   const { storage } = cleanGrants(grants);
   const places = [];
-  if (storage.shared !== 'none') places.push({ id: SHARED_PATH, name: 'Shared', mode: storage.shared, kind: 'shared' });
   if (storage.home !== 'none' && personId) places.push({ id: `${PEOPLE_PATH}/${personId}`, name: 'My files', mode: storage.home, kind: 'home' });
+  if (storage.shared !== 'none') places.push({ id: SHARED_PATH, name: 'Shared', mode: storage.shared, kind: 'shared' });
   for (const folder of storage.folders) {
     if (places.some((p) => p.id === folder.path)) continue;
     places.push({ id: folder.path, name: folder.path.split('/').pop(), mode: folder.mode, kind: 'folder' });
@@ -164,7 +182,7 @@ export function grantsLine(grants, sections = [], apps = []) {
   if (g.storage.home !== 'none') parts.push(`own folder${g.storage.home === 'read' ? ' (look)' : ''}`);
   if (g.storage.folders.length) parts.push(`${g.storage.folders.length} more folder${g.storage.folders.length === 1 ? '' : 's'}`);
   const names = grantedSections(g)
-    .filter((id) => id !== 'storage')
+    .filter((id) => id !== 'storage' && MEMBER_SECTIONS.includes(id))
     .map((id) => sections.find((s) => s.id === id)?.label || id);
   if (names.length) parts.push(names.join(', '));
   const appNames = grantedApps(g).map((id) => apps.find((a) => a.id === id)?.title || id);

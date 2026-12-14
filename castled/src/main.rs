@@ -55,6 +55,8 @@ mod lookup;
 mod master;
 #[cfg(test)]
 mod master_tests;
+#[cfg(test)]
+mod member_tests;
 mod mcp;
 mod media_tags;
 mod network;
@@ -1277,7 +1279,7 @@ async fn copy_items(State(st): State<Shared>, Extension(who): Extension<Who>, Js
         if id.is_empty() || b.target == *id || b.target.starts_with(&format!("{id}/")) {
             return Err(ApiError::bad("a folder cannot be copied into itself"));
         }
-        let path = resolve_for(&st, &who, id)?;
+        let path = resolve_whole_for(&st, &who, id)?;
         std::fs::symlink_metadata(&path)?;
         items.push(path);
     }
@@ -1539,7 +1541,7 @@ async fn download_link(State(st): State<Shared>, Extension(caller): Extension<Ca
         let mut items = Vec::new();
         for id in &b.ids {
             // A ZIP walks a directory without filtering each person's private space.
-            if id == PEOPLE_DIR || id == SPACES_DIR {
+            if holds_others(id) {
                 return Err(ApiError(StatusCode::FORBIDDEN, NOT_YOURS.into()));
             }
             let (path, key) = core_folders::readable(&st2, &who, id)?;
@@ -2156,8 +2158,25 @@ where
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
 }
 
-async fn theater_overview(State(st): State<Shared>) -> ApiResult<Json<theater::Overview>> {
-    theater_call(st, |st| Ok(st.theater.overview())).await.map(Json)
+/// How Theater sees the asker. An admin is taken at their word (the app asks "what would a
+/// child see?"). Everyone else is a member whatever the call says, or less when it asks for
+/// less: the role a call names never opens a library.
+fn theater_role(who: &Who, asked: &str) -> String {
+    match (who.admin, asked) {
+        (true, role) => role.to_string(),
+        (false, "Child" | "Guest") => asked.to_string(),
+        (false, _) => "Member".into(),
+    }
+}
+
+/// Refuses an item that is not in a library the asker's kind of person sees, as if it were
+/// not there at all.
+fn theater_shown(st: &AppState, who: &Who, id: &str) -> theater::TheaterResult<()> {
+    if who.admin || st.theater.shown_to(id, &theater_role(who, "")) { Ok(()) } else { Err("That is no longer in Theater. Scan again.".into()) }
+}
+
+async fn theater_overview(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiResult<Json<theater::Overview>> {
+    theater_call(st, move |st| Ok(if who.admin { st.theater.overview() } else { st.theater.overview_for(&theater_role(&who, "")) })).await.map(Json)
 }
 
 /// A folder on this computer becomes a library, then is walked straight away. Reading any
@@ -2196,16 +2215,18 @@ async fn theater_scan(State(st): State<Shared>, Json(b): Json<ScanBody>) -> ApiR
     Ok(Json(serde_json::json!({ "started": true })))
 }
 
-async fn theater_items(State(st): State<Shared>, Query(q): Query<ItemsQuery>) -> ApiResult<Json<Vec<theater::Item>>> {
-    theater_call(st, move |st| Ok(st.theater.items(q.library.as_deref()))).await.map(Json)
+async fn theater_items(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<ItemsQuery>) -> ApiResult<Json<Vec<theater::Item>>> {
+    theater_call(st, move |st| Ok(if who.admin { st.theater.items(q.library.as_deref()) } else { st.theater.items_for(q.library.as_deref(), &theater_role(&who, "")) })).await.map(Json)
 }
 
 /// One page of a kind's cards, sorted and grouped on the box: `?kind=photos&sort=added&group=folder&offset=60&limit=60`.
-async fn theater_cards(State(st): State<Shared>, Query(q): Query<theater::cards::CardsQuery>) -> ApiResult<Json<theater::cards::Page>> {
+async fn theater_cards(State(st): State<Shared>, Extension(who): Extension<Who>, Query(mut q): Query<theater::cards::CardsQuery>) -> ApiResult<Json<theater::cards::Page>> {
+    q.role = theater_role(&who, &q.role);
     theater_call(st, move |st| Ok(st.theater.cards(&q))).await.map(Json)
 }
 
-async fn theater_search(State(st): State<Shared>, Query(q): Query<theater::cards::SearchQuery>) -> ApiResult<Json<theater::cards::Found>> {
+async fn theater_search(State(st): State<Shared>, Extension(who): Extension<Who>, Query(mut q): Query<theater::cards::SearchQuery>) -> ApiResult<Json<theater::cards::Found>> {
+    q.role = theater_role(&who, &q.role);
     theater_call(st, move |st| Ok(st.theater.search(&q))).await.map(Json)
 }
 
@@ -2219,12 +2240,18 @@ struct TheaterDownloadBody {
 
 /// A link that saves Theater's files to this device: one file as it is, an album or a show
 /// as a zip. Whoever may play them may save them.
-async fn theater_download(State(st): State<Shared>, Extension(caller): Extension<Caller>, Json(b): Json<TheaterDownloadBody>) -> ApiResult<Json<serde_json::Value>> {
+async fn theater_download(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Json(b): Json<TheaterDownloadBody>) -> ApiResult<Json<serde_json::Value>> {
     if b.ids.is_empty() || b.ids.len() > MAX_DOWNLOAD_ITEMS {
         return Err(ApiError::bad("pick between one and a thousand things to download"));
     }
     let ids = b.ids.clone();
-    let paths = theater_call(st.clone(), move |st| st.theater.files(&ids)).await?;
+    let paths = theater_call(st.clone(), move |st| {
+        for id in &ids {
+            theater_shown(st, &who, id)?;
+        }
+        st.theater.files(&ids)
+    })
+    .await?;
     let zip = paths.len() > 1;
     let first = paths[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
     let name = if !zip {
@@ -2238,14 +2265,22 @@ async fn theater_download(State(st): State<Shared>, Extension(caller): Extension
     Ok(Json(serde_json::json!({ "url": format!("/api/v1/download/{ticket}"), "name": name, "zip": zip })))
 }
 
-async fn theater_details(State(st): State<Shared>, Query(q): Query<DetailsQuery>) -> ApiResult<Json<theater::DetailsAnswer>> {
-    theater_call(st, move |st| st.theater.details(&q.id, q.fetch)).await.map(Json)
+async fn theater_details(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<DetailsQuery>) -> ApiResult<Json<theater::DetailsAnswer>> {
+    theater_call(st, move |st| {
+        theater_shown(st, &who, &q.id)?;
+        st.theater.details(&q.id, q.fetch)
+    })
+    .await
+    .map(Json)
 }
 
-async fn theater_art(State(st): State<Shared>, Query(q): Query<TheaterArtQuery>) -> ApiResult<Response> {
-    let (path, mime) = theater_call(st, move |st| match q.kind.as_str() {
-        "poster" => st.theater.poster(&q.id),
-        _ => st.theater.thumb(&q.id),
+async fn theater_art(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<TheaterArtQuery>) -> ApiResult<Response> {
+    let (path, mime) = theater_call(st, move |st| {
+        theater_shown(st, &who, &q.id)?;
+        match q.kind.as_str() {
+            "poster" => st.theater.poster(&q.id),
+            _ => st.theater.thumb(&q.id),
+        }
     })
     .await
     .map_err(|_| ApiError::not_found())?;
@@ -2259,8 +2294,13 @@ async fn theater_edit(State(st): State<Shared>, Json(b): Json<theater::EditBody>
     theater_call(st, move |st| st.theater.edit(b)).await.map(Json)
 }
 
-async fn theater_play(State(st): State<Shared>, Extension(caller): Extension<Caller>, Json(b): Json<IdBody>) -> ApiResult<Json<theater::PlayLink>> {
-    theater_call(st, move |st| st.theater.play(&b.id, caller.session())).await.map(Json)
+async fn theater_play(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Json(b): Json<IdBody>) -> ApiResult<Json<theater::PlayLink>> {
+    theater_call(st, move |st| {
+        theater_shown(st, &who, &b.id)?;
+        st.theater.play(&b.id, caller.session())
+    })
+    .await
+    .map(Json)
 }
 
 /// Sends the small picture Theater keeps for a file: a photo made small, a frame of a
@@ -2514,6 +2554,13 @@ struct CommsImportQuery {
     offset: i64,
 }
 
+/// Whose address book or messages a call is about. An admin names the person, as the app
+/// always has. Everyone else reaches their own and nothing else, whatever the call names: the
+/// box picks it from who is signed in, as it does for a calendar.
+fn own_or(who: &Who, asked: String) -> String {
+    if who.admin { asked } else { who.person.clone() }
+}
+
 async fn blocking<T, F>(st: Shared, action: F) -> ApiResult<T>
 where
     T: Send + 'static,
@@ -2532,30 +2579,35 @@ async fn small_body(body: Body, max: usize) -> ApiResult<Vec<u8>> {
         .map_err(|_| ApiError(StatusCode::PAYLOAD_TOO_LARGE, "that file is too big".into()))
 }
 
-async fn contacts_list(State(st): State<Shared>, Query(q): Query<PersonQuery>) -> ApiResult<Json<Vec<contacts::Contact>>> {
-    blocking(st, move |st| st.contacts.list(&q.person)).await.map(Json)
+async fn contacts_list(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PersonQuery>) -> ApiResult<Json<Vec<contacts::Contact>>> {
+    let person = own_or(&who, q.person);
+    blocking(st, move |st| st.contacts.list(&person)).await.map(Json)
 }
 
-async fn contacts_save(State(st): State<Shared>, Json(b): Json<ContactSaveBody>) -> ApiResult<Json<contacts::Contact>> {
-    blocking(st, move |st| st.contacts.save(&b.person, b.contact)).await.map(Json)
+async fn contacts_save(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<ContactSaveBody>) -> ApiResult<Json<contacts::Contact>> {
+    let person = own_or(&who, b.person);
+    blocking(st, move |st| st.contacts.save(&person, b.contact)).await.map(Json)
 }
 
-async fn contacts_delete(State(st): State<Shared>, Json(b): Json<PersonIdsBody>) -> ApiResult<Json<serde_json::Value>> {
-    blocking(st, move |st| st.contacts.delete(&b.person, &b.ids)).await.map(|n| Json(serde_json::json!({ "deleted": n })))
+async fn contacts_delete(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<PersonIdsBody>) -> ApiResult<Json<serde_json::Value>> {
+    let person = own_or(&who, b.person);
+    blocking(st, move |st| st.contacts.delete(&person, &b.ids)).await.map(|n| Json(serde_json::json!({ "deleted": n })))
 }
 
 /// A vCard file from a phone, Google or iCloud.
-async fn contacts_import(State(st): State<Shared>, Query(q): Query<PersonItemQuery>, body: Body) -> ApiResult<Json<contacts::ImportReport>> {
+async fn contacts_import(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PersonItemQuery>, body: Body) -> ApiResult<Json<contacts::ImportReport>> {
     let bytes = small_body(body, CONTACTS_UPLOAD_MAX).await?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let source = if q.name.is_empty() { "a contacts file".to_string() } else { q.name };
-    blocking(st, move |st| st.contacts.import(&q.person, &text, &source)).await.map(Json)
+    let person = own_or(&who, q.person);
+    blocking(st, move |st| st.contacts.import(&person, &text, &source)).await.map(Json)
 }
 
 /// The book as a .vcf, which an Android phone or an iPhone opens to add every card back.
-async fn contacts_export(State(st): State<Shared>, Query(q): Query<PersonItemQuery>) -> ApiResult<Response> {
+async fn contacts_export(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PersonItemQuery>) -> ApiResult<Response> {
     let ids: Option<Vec<String>> = q.ids.map(|ids| ids.split(',').map(str::to_string).filter(|s| !s.is_empty()).collect());
-    let text = blocking(st, move |st| st.contacts.export(&q.person, ids.as_deref())).await?;
+    let person = own_or(&who, q.person);
+    let text = blocking(st, move |st| st.contacts.export(&person, ids.as_deref())).await?;
     let mut res = Response::new(Body::from(text));
     let headers = res.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/vcard; charset=utf-8"));
@@ -2563,55 +2615,66 @@ async fn contacts_export(State(st): State<Shared>, Query(q): Query<PersonItemQue
     Ok(res)
 }
 
-async fn contacts_duplicates(State(st): State<Shared>, Query(q): Query<PersonQuery>) -> ApiResult<Json<Vec<contacts::Duplicate>>> {
-    blocking(st, move |st| st.contacts.duplicates(&q.person)).await.map(Json)
+async fn contacts_duplicates(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PersonQuery>) -> ApiResult<Json<Vec<contacts::Duplicate>>> {
+    let person = own_or(&who, q.person);
+    blocking(st, move |st| st.contacts.duplicates(&person)).await.map(Json)
 }
 
-async fn contacts_merge(State(st): State<Shared>, Json(b): Json<PersonIdsBody>) -> ApiResult<Json<contacts::Contact>> {
-    blocking(st, move |st| st.contacts.merge(&b.person, &b.ids)).await.map(Json)
+async fn contacts_merge(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<PersonIdsBody>) -> ApiResult<Json<contacts::Contact>> {
+    let person = own_or(&who, b.person);
+    blocking(st, move |st| st.contacts.merge(&person, &b.ids)).await.map(Json)
 }
 
-async fn contacts_history(State(st): State<Shared>, Query(q): Query<PersonQuery>) -> ApiResult<Json<Vec<contacts::Snapshot>>> {
-    blocking(st, move |st| st.contacts.snapshots(&q.person)).await.map(Json)
+async fn contacts_history(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PersonQuery>) -> ApiResult<Json<Vec<contacts::Snapshot>>> {
+    let person = own_or(&who, q.person);
+    blocking(st, move |st| st.contacts.snapshots(&person)).await.map(Json)
 }
 
-async fn contacts_restore(State(st): State<Shared>, Json(b): Json<RestoreCopyBody>) -> ApiResult<Json<serde_json::Value>> {
-    blocking(st, move |st| st.contacts.restore(&b.person, b.at)).await.map(|n| Json(serde_json::json!({ "count": n })))
+async fn contacts_restore(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<RestoreCopyBody>) -> ApiResult<Json<serde_json::Value>> {
+    let person = own_or(&who, b.person);
+    blocking(st, move |st| st.contacts.restore(&person, b.at)).await.map(|n| Json(serde_json::json!({ "count": n })))
 }
 
-async fn contacts_photo(State(st): State<Shared>, Query(q): Query<PersonItemQuery>) -> ApiResult<Response> {
-    let (path, mime) = blocking(st, move |st| st.contacts.photo(&q.person, &q.id)).await.map_err(|_| ApiError::not_found())?;
+async fn contacts_photo(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PersonItemQuery>) -> ApiResult<Response> {
+    let person = own_or(&who, q.person);
+    let (path, mime) = blocking(st, move |st| st.contacts.photo(&person, &q.id)).await.map_err(|_| ApiError::not_found())?;
     let mut res = stream::file(&path, None, &mime, stream::Offer::Inline).await?;
     res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
     Ok(res)
 }
 
 /// Sets a card's picture: the image is the body. An empty body takes the picture away.
-async fn contacts_photo_set(State(st): State<Shared>, Query(q): Query<PersonItemQuery>, headers: HeaderMap, body: Body) -> ApiResult<Json<contacts::Contact>> {
+async fn contacts_photo_set(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PersonItemQuery>, headers: HeaderMap, body: Body) -> ApiResult<Json<contacts::Contact>> {
     let bytes = small_body(body, contacts::MAX_PHOTO).await?;
     let mime = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").split(';').next().unwrap_or("").trim().to_lowercase();
-    blocking(st, move |st| st.contacts.set_photo(&q.person, &q.id, &mime, &bytes)).await.map(Json)
+    let person = own_or(&who, q.person);
+    blocking(st, move |st| st.contacts.set_photo(&person, &q.id, &mime, &bytes)).await.map(Json)
 }
 
-async fn comms_overview(State(st): State<Shared>, Query(q): Query<PersonQuery>) -> ApiResult<Json<comms::Overview>> {
-    blocking(st, move |st| st.comms.overview(&q.person)).await.map(Json)
+async fn comms_overview(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PersonQuery>) -> ApiResult<Json<comms::Overview>> {
+    let person = own_or(&who, q.person);
+    blocking(st, move |st| st.comms.overview(&person)).await.map(Json)
 }
 
-async fn comms_thread(State(st): State<Shared>, Query(q): Query<ThreadQuery>) -> ApiResult<Json<comms::Thread>> {
-    blocking(st, move |st| st.comms.thread(&q.person, &q.id, q.before)).await.map(Json)
+async fn comms_thread(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<ThreadQuery>) -> ApiResult<Json<comms::Thread>> {
+    let person = own_or(&who, q.person);
+    blocking(st, move |st| st.comms.thread(&person, &q.id, q.before)).await.map(Json)
 }
 
-async fn comms_search(State(st): State<Shared>, Query(q): Query<CommsSearchQuery>) -> ApiResult<Json<Vec<comms::Hit>>> {
-    blocking(st, move |st| st.comms.search(&q.person, &q.q)).await.map(Json)
+async fn comms_search(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<CommsSearchQuery>) -> ApiResult<Json<Vec<comms::Hit>>> {
+    let person = own_or(&who, q.person);
+    blocking(st, move |st| st.comms.search(&person, &q.q)).await.map(Json)
 }
 
-async fn comms_delete(State(st): State<Shared>, Json(b): Json<PersonIdBody>) -> ApiResult<StatusCode> {
-    blocking(st, move |st| st.comms.delete(&b.person, &b.id)).await?;
+async fn comms_delete(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<PersonIdBody>) -> ApiResult<StatusCode> {
+    let person = own_or(&who, b.person);
+    blocking(st, move |st| st.comms.delete(&person, &b.id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn comms_file(State(st): State<Shared>, Query(q): Query<PersonItemQuery>, headers: HeaderMap) -> ApiResult<Response> {
-    let (path, mime) = blocking(st, move |st| st.comms.file(&q.person, &q.name)).await.map_err(|_| ApiError::not_found())?;
+async fn comms_file(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PersonItemQuery>, headers: HeaderMap) -> ApiResult<Response> {
+    let person = own_or(&who, q.person);
+    let (path, mime) = blocking(st, move |st| st.comms.file(&person, &q.name)).await.map_err(|_| ApiError::not_found())?;
     // Pictures and recordings are shown in place; anything else is only ever downloaded.
     let offer = if mime.starts_with("image/") || mime.starts_with("audio/") || mime.starts_with("video/") { stream::Offer::Inline } else { stream::Offer::Download };
     Ok(stream::file(&path, headers.get(header::RANGE), &mime, offer).await?)
@@ -2675,11 +2738,12 @@ async fn links_delete(State(st): State<Shared>, Json(b): Json<PersonIdBody>) -> 
 /// An export from a phone or a service, streamed to disk, then read in the background:
 /// a whole Takeout can take minutes. The app watches /comms until it is done. Contacts
 /// files found inside go to Contacts.
-async fn comms_import(State(st): State<Shared>, Query(q): Query<CommsImportQuery>, body: Body) -> ApiResult<Json<serde_json::Value>> {
+async fn comms_import(State(st): State<Shared>, Extension(who): Extension<Who>, Query(mut q): Query<CommsImportQuery>, body: Body) -> ApiResult<Json<serde_json::Value>> {
     let name: String = q.name.chars().filter(|c| !c.is_control() && *c != '/' && *c != '\\').take(200).collect();
     if name.trim().is_empty() {
         return Err(ApiError::bad("the file needs a name"));
     }
+    q.person = own_or(&who, std::mem::take(&mut q.person));
     st.comms.begin(&q.person, &name).map_err(|e| ApiError::conflict(&e))?;
     let tmp_dir = st.root.join(META_DIR).join("tmp");
     let tmp = tmp_dir.join(random_hex(16));
@@ -4876,6 +4940,22 @@ fn may_list(who: &Who, id: &str) -> bool {
     rules_open(who, id) && (granted(who, id, grants::Mode::Read) || who.grants.as_ref().is_some_and(|g| grants::on_the_way(g, &who.person, id)))
 }
 
+/// The vault's top, People and Spaces hold other people's things beside the asker's own.
+/// They are listed, each entry checked (`may_see`), and never taken whole: a call that reads
+/// everything under a folder (a download, a copy) would carry the others' out with it.
+fn holds_others(id: &str) -> bool {
+    let id = id.trim_matches('/');
+    id.is_empty() || id == PEOPLE_DIR || id == SPACES_DIR
+}
+
+/// A vault item's path for a call that takes everything under it, if `who` may open it.
+fn resolve_whole_for(st: &AppState, who: &Who, id: &str) -> ApiResult<PathBuf> {
+    if holds_others(id) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "open that folder and pick what is yours inside it".into()));
+    }
+    resolve_for(st, who, id)
+}
+
 /// A vault item's path, if `who` may open it.
 fn resolve_for(st: &AppState, who: &Who, id: &str) -> ApiResult<PathBuf> {
     if !may_open(who, id) {
@@ -5054,6 +5134,11 @@ struct SpaceBody {
 
 /// Anyone signed in makes a shared space and picks its members; its folder is made with it.
 async fn spaces_add(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<SpaceBody>) -> ApiResult<Json<spaces::Space>> {
+    // Someone the door let in reaches only what they were given (grants.rs): a space is made
+    // by a person whose grants reach Spaces.
+    if !granted(&who, &format!("{SPACES_DIR}/{}", people::slug(&b.name)), grants::Mode::Change) {
+        return Err(ApiError(StatusCode::FORBIDDEN, NOT_GRANTED.into()));
+    }
     let done = st.clone();
     let answer = security_call(st, move |st| {
         let known = |p: &str| st.people.get(p).is_some();
@@ -5167,7 +5252,31 @@ async fn people_list(State(st): State<Shared>, Extension(who): Extension<Who>) -
             p.master = false;
         }
     }
-    Json(serde_json::json!({ "me": st.people.get(&who.person), "unlocked": who.space.is_some(), "people": people }))
+    // Whether someone else has a password, when they joined and how their space is kept is
+    // an admin's to see: everyone else gets names and roles.
+    if !who.admin {
+        for p in people.iter_mut().filter(|p| p.id != who.person) {
+            p.has_password = false;
+            p.sealed = false;
+            p.first_password = false;
+            p.created = 0;
+        }
+    }
+    let mut me = st.people.get(&who.person);
+    for p in people.iter_mut().filter(|p| p.id == who.person).chain(me.iter_mut()) {
+        // Nothing waits on a first password for someone the door made (`who_of`).
+        p.first_password = who.first;
+    }
+    // "door": they sign in with a Castle account at castle.dogs.red, not with a password
+    // here. Said of the asker, and to an admin of everyone.
+    let shown = |p: &people::Person| {
+        let mut one = serde_json::json!(p);
+        if who.admin || p.id == who.person {
+            one["door"] = serde_json::json!(door_member(&st, &p.id));
+        }
+        one
+    };
+    Json(serde_json::json!({ "me": me.as_ref().map(shown), "unlocked": who.space.is_some(), "people": people.iter().map(shown).collect::<Vec<_>>() }))
 }
 
 async fn home_get(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiResult<Json<serde_json::Value>> {
@@ -5376,6 +5485,7 @@ async fn people_add(State(st): State<Shared>, Extension(who): Extension<Who>, Js
         let role = if b.role.is_empty() { people::MEMBER } else { b.role.as_str() };
         let person = st.people.add(&b.name, &b.password, role)?;
         std::fs::create_dir_all(st.root.join(PEOPLE_DIR).join(&person.id)).map_err(|_| "their folder could not be made".to_string())?;
+        home::ensure_categories(&st.root.join(PEOPLE_DIR).join(&person.id));
         // Their open folder on the owner's chosen drives, ready before they first sign in.
         homes::ensure(&person.id, &people_drives(st));
         // Their vault in the storage layout, when the box has one (layout.rs).
@@ -5401,6 +5511,12 @@ struct PasswordBody {
 /// A person changes their own password. Nobody changes someone else's: an admin who could
 /// would hold the key to that person's private space.
 async fn people_password(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<PasswordBody>) -> ApiResult<Json<serde_json::Value>> {
+    // A password here encrypts the person's own folder, and a session from castle.dogs.red
+    // carries no key (sessions.rs): a member the door made would lock their files away from
+    // the only way in they have. Their sign-in is their Castle account.
+    if who.door && !who.admin && !who.sealed {
+        return Err(ApiError(StatusCode::CONFLICT, "you sign in with your Castle account: there is no password to set here".into()));
+    }
     security_call(st, move |st| {
         // A first own password makes their encrypted space: its recovery key is in this answer
         // and nowhere else, ever. It is theirs to write down.
@@ -5433,6 +5549,7 @@ async fn people_remove(State(st): State<Shared>, Extension(who): Extension<Who>,
         return Err(ApiError(StatusCode::FORBIDDEN, "an admin removes other people, not themselves".into()));
     }
     let done = st.clone();
+    let removed = b.id.clone();
     let _ = security_call(st, move |st| {
         st.people.remove(&b.id)?;
         end_master_of(st, &b.id);
@@ -5447,6 +5564,18 @@ async fn people_remove(State(st): State<Shared>, Extension(who): Extension<Who>,
         Ok(())
     })
     .await?;
+    // The Castle account that was them is no longer let in: whoever is given their name next
+    // is someone else. castle.dogs.red is told, off this call.
+    if let Some(door) = done.door.clone() {
+        let gone = door.forget_local(&removed);
+        if !gone.is_empty() {
+            tokio::spawn(async move {
+                for cloud in gone {
+                    door.tell_gone(&cloud).await;
+                }
+            });
+        }
+    }
     homes_changed(&done);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -5879,7 +6008,11 @@ fn who_of(st: &AppState, caller: &Caller, space: Option<space::Key>, asked: bool
     let admin = person.is_admin();
     let door = door_member(st, &person.id);
     let grants = (!admin).then(|| st.grants.of(&person.id, door));
-    Some(Who { admin, sealed: person.sealed, first: person.first_password, space, spaces, master, shut, person: person.id, grants, door, mode: grants::Mode::Read })
+    // A member the door made signs in with their Castle account and was never given a
+    // password here (older boxes made a random one nobody knows): nothing of theirs waits
+    // on choosing one.
+    let first = person.first_password && !(door && !admin);
+    Some(Who { admin, sealed: person.sealed, first, space, spaces, master, shut, person: person.id, grants, door, mode: grants::Mode::Read })
 }
 
 /// Whether the public door let this person in (door.json): their grants then default to the
@@ -7342,9 +7475,12 @@ mod tests {
         assert!(!may_see(&owner, "People/mom/photos"));
         // A member reaches only their own things.
         assert!(member_may_call("/list") && member_may_call("/upload") && member_may_call("/people/password") && member_may_call("/calendar/save"));
-        for admin_only in ["/host/list", "/host/file", "/security", "/security/access", "/security/access/export", "/security/logins", "/settings", "/people/add", "/people/master", "/sessions", "/theater/items", "/comms", "/bucket/list"] {
+        for admin_only in ["/host/list", "/host/file", "/security", "/security/access", "/security/access/export", "/security/logins", "/settings", "/people/add", "/people/master", "/sessions", "/theater/scan", "/theater/library/add", "/links", "/bucket/list"] {
             assert!(!member_may_call(admin_only), "{admin_only} is an admin's");
         }
+        // Theater to watch, and their own messages and address book, are a member's once the
+        // Owner gives them the section (member_tests.rs).
+        assert!(member_may_call("/theater/items") && member_may_call("/comms") && member_may_call("/contacts"));
         // With Master off the Owner has what a member has in the vault: their own, Shared, their spaces.
         let owner_off = Who { master: false, ..owner.clone() };
         assert!(!may_open(&owner_off, "Projects/plan.txt") && !may_see(&owner_off, "Projects"));
@@ -7731,7 +7867,7 @@ break"))] {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    pub(super) fn test_box_with_door(root: &Path, cloud: &str, apps_file: Option<PathBuf>) -> (Shared, Vec<u8>) {
+    pub(crate) fn test_box_with_door(root: &Path, cloud: &str, apps_file: Option<PathBuf>) -> (Shared, Vec<u8>) {
         let key = vec![9u8; 32];
         let base = crate::wallet::tests::test_box(root);
         let meta = root.join(META_DIR);
@@ -7750,7 +7886,7 @@ break"))] {
         (Arc::new(st), key)
     }
 
-    pub(super) fn edge_req(key: &[u8], method: &str, uri: &str) -> axum::http::request::Builder {
+    pub(crate) fn edge_req(key: &[u8], method: &str, uri: &str) -> axum::http::request::Builder {
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let sig = door::sign_edge(key, secs, method, uri);
         Request::builder()

@@ -27,8 +27,9 @@
 //! their folder grants, nothing else.
 //!
 //! Defaults, for a person with nothing kept here:
-//! - a person the door let in (an invite): Shared write, home none,
-//!   no folders, apps `["storage"]`, which is what the door gave before grants existed;
+//! - a person the door let in (an invite): Shared and their own space write, no folders, and
+//!   the sections that hold only what is theirs: storage, comms, contacts, calendar. Theater
+//!   shows the castle's libraries, so it is the Owner's to add (the Family invite does);
 //! - at home (a member an admin added): what a member could do before grants existed: Shared
 //!   and their own space write, and the sections a member has (storage, calendar, wallet,
 //!   transfers, home).
@@ -86,9 +87,14 @@ const MAX_PATH_CHARS: usize = 512;
 const MAX_APP_CHARS: usize = 40;
 
 impl Grants {
-    /// What someone let in through the public door has unless the Owner says otherwise.
+    /// What someone let in through the public door has unless the Owner says otherwise:
+    /// Shared, a folder of their own, and the sections that hold only their own things.
+    /// Nothing of anyone else's: Theater (the castle's libraries) is the Owner's to add.
     pub fn door_default() -> Self {
-        Self { storage: StorageGrant { shared: Level::Write, home: Level::None, folders: Vec::new() }, apps: vec![STORAGE.into()] }
+        Self {
+            storage: StorageGrant { shared: Level::Write, home: Level::Write, folders: Vec::new() },
+            apps: [STORAGE, "comms", "contacts", "calendar"].into_iter().map(String::from).collect(),
+        }
     }
 
     /// What a member an admin added at home has unless the Owner says otherwise: what a
@@ -259,6 +265,34 @@ const CALLS: &[(&str, Need)] = &[
     ("/calendar/skip", Section("calendar")),
     ("/calendar/export", Section("calendar")),
     ("/calendar/import", Section("calendar")),
+    // Theater, to watch: the libraries their kind of person may see (theater/cards.rs), which
+    // the box decides from who is signed in, never from what the call says. Adding, changing
+    // and scanning libraries, editing items and fetching subtitles stay an admin's.
+    ("/theater", Section("theater")),
+    ("/theater/items", Section("theater")),
+    ("/theater/cards", Section("theater")),
+    ("/theater/search", Section("theater")),
+    ("/theater/details", Section("theater")),
+    ("/theater/art", Section("theater")),
+    ("/theater/play", Section("theater")),
+    ("/theater/download", Section("theater")),
+    // Their own messages and address book: the box picks whose from who is signed in.
+    ("/comms", Section("comms")),
+    ("/comms/thread", Section("comms")),
+    ("/comms/search", Section("comms")),
+    ("/comms/delete", Section("comms")),
+    ("/comms/file", Section("comms")),
+    ("/comms/import", Section("comms")),
+    ("/contacts", Section("contacts")),
+    ("/contacts/save", Section("contacts")),
+    ("/contacts/delete", Section("contacts")),
+    ("/contacts/export", Section("contacts")),
+    ("/contacts/duplicates", Section("contacts")),
+    ("/contacts/merge", Section("contacts")),
+    ("/contacts/history", Section("contacts")),
+    ("/contacts/restore", Section("contacts")),
+    ("/contacts/photo", Section("contacts")),
+    ("/contacts/import", Section("contacts")),
     // People admin, sessions, the door: admins.
     ("/people/add", Admin),
     ("/people/remove", Admin),
@@ -518,7 +552,7 @@ mod tests {
     #[test]
     fn the_wire_shape_is_the_contracts() {
         let text = serde_json::to_value(Grants::door_default()).unwrap();
-        assert_eq!(text, serde_json::json!({ "storage": { "shared": "write", "home": "none", "folders": [] }, "apps": ["storage"] }));
+        assert_eq!(text, serde_json::json!({ "storage": { "shared": "write", "home": "write", "folders": [] }, "apps": ["storage", "comms", "contacts", "calendar"] }));
         let read: Grants = serde_json::from_value(serde_json::json!({ "storage": { "shared": "read", "folders": [{ "path": "Shared/Photos", "mode": "write" }] }, "apps": ["app:money24"] })).unwrap();
         assert_eq!(read.storage.home, Level::None);
         assert_eq!(read.storage.folders[0].mode, Level::Write);
@@ -602,6 +636,17 @@ mod tests {
         assert_eq!(need_of("/people//grants"), None);
         assert_eq!(need_of("/host/list"), Some(Need::Master));
         assert_eq!(need_of("/host/console"), Some(Admin));
+        // Theater is watched by whoever was given it; its libraries are an admin's to change.
+        assert_eq!(need_of("/theater/play"), Some(Section("theater")));
+        for admins in ["/theater/library/add", "/theater/library/update", "/theater/library/remove", "/theater/scan", "/theater/edit", "/theater/subtitles"] {
+            assert_eq!(need_of(admins), Some(Admin), "{admins}");
+        }
+        assert_eq!(need_of("/comms/thread"), Some(Section("comms")));
+        assert_eq!(need_of("/contacts/photo"), Some(Section("contacts")));
+        // Everything of the box itself stays an admin's.
+        for admins in ["/links", "/links/add", "/settings", "/security/log", "/security/global", "/watch", "/clones", "/docked", "/box/stop", "/system", "/sessions", "/door", "/host/terminal/open", "/downloads", "/torrents", "/network", "/alerts"] {
+            assert_eq!(need_of(admins), Some(Admin), "{admins}");
+        }
         assert_eq!(need_of("/wallet/items"), Some(Section("wallet")));
         assert_eq!(need_of("/transfers"), Some(Section("transfers")));
         assert_eq!(need_of("/transfers/verify"), Some(Admin));
@@ -648,7 +693,10 @@ mod tests {
         ];
         let mut preset = Grants::door_default();
         preset.apps.push("app:money24".into());
-        assert_eq!(summarize(&preset, &registry), vec!["Shared folder: add files", "Money24 (needs approval of each device)"]);
+        assert_eq!(
+            summarize(&preset, &registry),
+            vec!["Shared folder: add files", "Your own folder: add files", "Comms", "Contacts", "Calendar", "Money24 (needs approval of each device)"]
+        );
     }
 
     #[test]

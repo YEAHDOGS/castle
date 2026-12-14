@@ -534,6 +534,27 @@ impl Door {
         self.save(&kept)
     }
 
+    /// Forgets every castle.dogs.red account that was the person `local`, when that person is
+    /// taken off the box: none of them may come in as whoever is given that name next.
+    /// Answers the accounts, for castle.dogs.red to be told.
+    pub(crate) fn forget_local(&self, local: &str) -> Vec<String> {
+        let Ok(mut kept) = self.kept.lock() else { return Vec::new() };
+        let gone: Vec<String> = kept.members.iter().filter(|(_, id)| id.as_str() == local).map(|(cloud, _)| cloud.clone()).collect();
+        if !gone.is_empty() {
+            kept.members.retain(|_, id| id.as_str() != local);
+            let _ = self.save(&kept);
+        }
+        gone
+    }
+
+    /// Tells castle.dogs.red that an account is no longer let in to this castle, so its page
+    /// says so instead of handing over tickets the box will refuse.
+    pub(crate) async fn tell_gone(&self, cloud_person: &str) {
+        if let Err(why) = self.cloud(Method::POST, "/api/door/box/decide", Some(serde_json::json!({ "person": cloud_person, "approve": false }))).await {
+            eprintln!("[castled] public door: {why}");
+        }
+    }
+
     /// Whether no door sign-in came from `ip` before; remembers it either way.
     fn first_signin_from(&self, ip: &str) -> bool {
         let Ok(mut kept) = self.kept.lock() else { return false };
@@ -1167,16 +1188,35 @@ pub async fn decide(State(st): State<Shared>, Extension(who): Extension<crate::W
     Ok(Json(serde_json::json!({ "ok": true, "person": local })))
 }
 
-/// Makes a member for someone let in through the door: their name if it is free and plain,
-/// else Guest, Guest 2, ... Their password is random and never shown: they sign in by ticket.
-fn add_member(st: &crate::AppState, name: &str) -> Result<String, String> {
+/// Whether a folder holds anything but empty folders (the Documents, Music, ... Castle makes).
+fn holds_something(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries.flatten().any(|entry| match entry.file_type() {
+        Ok(kind) if kind.is_dir() => std::fs::read_dir(entry.path()).map(|mut inside| inside.next().is_some()).unwrap_or(true),
+        _ => true,
+    })
+}
+
+/// Makes a member for someone let in through the door: their name if it is free (kept to the
+/// letters a name here may have), else Guest, Guest 2, ... They have no password on the box:
+/// they sign in by ticket, and nothing asks them to choose one (people.rs, `add_door`).
+///
+/// A name whose folder in People already holds something is passed over: that folder was
+/// someone's who is no longer on the box, and a newcomer who calls themselves the same must
+/// not be handed it.
+pub(crate) fn add_member(st: &crate::AppState, name: &str) -> Result<String, String> {
+    let name = people::People::plain(name);
     let first_word = name.split_whitespace().next().unwrap_or("").to_string();
-    let mut tries: Vec<String> = [name.to_string(), first_word].into_iter().filter(|n| !n.trim().is_empty()).collect();
+    let mut tries: Vec<String> = [name.clone(), first_word].into_iter().filter(|n| !n.trim().is_empty()).collect();
     tries.push(GUEST.to_string());
     tries.extend((2..=MAX_GUESTS).map(|n| format!("{GUEST} {n}")));
-    let password = random_hex(32);
-    let person = tries.iter().find_map(|n| st.people.add(n, &password, people::MEMBER).ok()).ok_or("no free name was left for the new member")?;
-    std::fs::create_dir_all(st.root.join(crate::PEOPLE_DIR).join(&person.id)).map_err(|_| "their folder could not be made".to_string())?;
+    let people_dir = st.root.join(crate::PEOPLE_DIR);
+    let left_behind = |n: &String| holds_something(&people_dir.join(people::slug(n)));
+    let person = tries.iter().filter(|n| !left_behind(n)).find_map(|n| st.people.add_door(n).ok()).ok_or("no free name was left for the new member")?;
+    let own = people_dir.join(&person.id);
+    std::fs::create_dir_all(&own).map_err(|_| "their folder could not be made".to_string())?;
+    // Documents, Music, Pictures, ... are there when they first open Storage.
+    crate::home::ensure_categories(&own);
     crate::homes::ensure(&person.id, &crate::people_drives(st));
     if let Some(layout) = &st.layout {
         for (path, why) in layout.provision_person(&person.id).problems {
@@ -1567,7 +1607,8 @@ fn browser_device(headers: &HeaderMap) -> String {
 async fn enter(State(st): State<Shared>, headers: HeaderMap, Extension(visitor): Extension<EdgeVisitor>, Query(q): Query<EnterQuery>) -> Response {
     let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
     let EdgeVisitor(from, place) = visitor;
-    let checked = door.check_ticket(&q.t, TicketKind::Browser);
+    // Let in by the door, and still a person on this box.
+    let checked = door.check_ticket(&q.t, TicketKind::Browser).and_then(|(c, n, local)| if st.people.get(&local).is_some() { Ok((c, n, local)) } else { Err(Refused::NotMember) });
     let local = match checked {
         Ok((_, _, local)) => local,
         Err(why) => {
@@ -1606,7 +1647,8 @@ struct AppEnterBody {
 async fn enter_app(State(st): State<Shared>, headers: HeaderMap, Extension(visitor): Extension<EdgeVisitor>, Json(b): Json<AppEnterBody>) -> Response {
     let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
     let EdgeVisitor(from, place) = visitor;
-    let local = match door.check_ticket(&b.t, TicketKind::App) {
+    let checked = door.check_ticket(&b.t, TicketKind::App).and_then(|(c, n, local)| if st.people.get(&local).is_some() { Ok((c, n, local)) } else { Err(Refused::NotMember) });
+    let local = match checked {
         Ok((_, _, local)) => local,
         Err(why) => {
             st.global.note("door.refused", &format!("{} · bad app ticket ({why:?})", at_place(&from, &place)));
@@ -1843,7 +1885,10 @@ pub fn router(st: Shared) -> Router {
         .expose_headers([header::CONTENT_RANGE, header::ACCEPT_RANGES, header::CONTENT_LENGTH]);
     // Media and download links carry their own short-lived permission (theater.rs, main.rs),
     // as on the private router.
+    // /hello: name and version, to no one in particular, as at home. castle.dogs.red asks it to
+    // tell an app whether this box answers (accounts/lib/api.js `reach`).
     let api = Router::new()
+        .route("/hello", get(crate::hello))
         .route("/enter", post(enter_app))
         .route("/download/{ticket}", get(crate::download_get))
         .merge(

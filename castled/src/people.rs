@@ -265,14 +265,43 @@ impl People {
             return Err("a person is an admin or a member".into());
         }
         check_password(password)?;
-        let stored = Stored { id: id.clone(), name: name.to_string(), role: role.to_string(), hash: hash(password)?, created: now_ms(), space: None, first: true, master: false };
+        self.keep_new(Stored { id, name: name.to_string(), role: role.to_string(), hash: hash(password)?, created: now_ms(), space: None, first: true, master: false })
+    }
+
+    /// Adds a member the public door let in (door.rs): they sign in with their Castle account
+    /// at castle.dogs.red and never with a password here, so they have none, and nothing asks
+    /// them to choose one. Their own folder is closed to everyone else by the box's rules; it
+    /// is not encrypted, because a door session carries no key that could open it.
+    pub fn add_door(&self, name: &str) -> Result<Person, String> {
+        let name = name.trim();
+        let id = slug(name);
+        if id.is_empty() || name.chars().count() > MAX_NAME {
+            return Err("a person needs a name of up to 40 letters".into());
+        }
+        if !plain_name(name) {
+            return Err(NAME_LETTERS.into());
+        }
+        if crate::layout::RESERVED.contains(&id.as_str()) {
+            return Err(format!("{name} is the name of one of Castle's own folders: choose another"));
+        }
+        self.keep_new(Stored { id, name: name.to_string(), role: MEMBER.to_string(), hash: String::new(), created: now_ms(), space: None, first: false, master: false })
+    }
+
+    fn keep_new(&self, stored: Stored) -> Result<Person, String> {
         let mut list = self.lock()?;
-        if list.iter().any(|p| p.id == id) {
-            return Err(format!("there is already someone called {name}"));
+        if list.iter().any(|p| p.id == stored.id) {
+            return Err(format!("there is already someone called {}", stored.name));
         }
         list.push(stored.clone());
         self.save(&list)?;
         Ok(view(&stored))
+    }
+
+    /// A name as a person typed it at castle.dogs.red, kept to the letters a name here may
+    /// have ("Sam ❤" is "Sam"), so the door can make them a person called what they chose.
+    pub fn plain(name: &str) -> String {
+        let kept: String = name.chars().filter(|c| plain_name(&c.to_string())).collect();
+        kept.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_NAME).collect::<String>().trim().to_string()
     }
 
     /// Checks a name (or id) and password, and opens their space key with it. A wrong one
