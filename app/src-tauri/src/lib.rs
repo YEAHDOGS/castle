@@ -27,10 +27,12 @@
 //! running is on (the monitor then stays where it is).
 
 mod host_here;
+mod host_service;
 mod server;
 mod tailnet;
 mod update;
 mod watch;
+mod way_in;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -50,6 +52,8 @@ const CONFIG_FILE: &str = "box.json";
 const LOG_FILE: &str = "box.log";
 const TOKEN_PATH: [&str; 2] = [".castle", "token"];
 const START_TIMEOUT: Duration = Duration::from_secs(15);
+/// The Castle service (Windows host) starts the box itself; Windows may take a while after a restart.
+const SERVICE_START_TIMEOUT: Duration = Duration::from_secs(45);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
 const PROBE_PAUSE: Duration = Duration::from_millis(150);
 /// How long the box gets to stop itself and what it started when the app closes. VMs get
@@ -474,6 +478,18 @@ fn start_box(app: &tauri::AppHandle) -> Result<LocalBox, String> {
   let data = vault_folder(app, &config)?;
 
   let mut running = daemon.child.lock().map_err(|_| "The box state is unavailable".to_string())?;
+  // A Windows host: the Castle service runs the box, day and night (host_service.rs). The app
+  // never starts one of its own then; it only asks Windows to start the service if it stopped.
+  if !is_listening(port) && host_service::installed() {
+    host_service::start()?;
+    let deadline = Instant::now() + SERVICE_START_TIMEOUT;
+    while !is_listening(port) {
+      if Instant::now() > deadline {
+        return Err(r"The Castle service did not start. See C:\ProgramData\Castle\box.log".into());
+      }
+      std::thread::sleep(PROBE_PAUSE);
+    }
+  }
   if !is_listening(port) {
     let exe = daemon_path().ok_or("This build of Castle has no box inside it")?;
     std::fs::create_dir_all(&data).map_err(|e| format!("Can't create {}: {e}", data.display()))?;
@@ -545,7 +561,7 @@ fn watch_box(app: tauri::AppHandle) {
 fn restart_box(app: &tauri::AppHandle) -> Result<Option<Child>, String> {
   let (config_dir, config) = read_config(app)?;
   let port = config.port.unwrap_or(DEFAULT_PORT);
-  if config.tunnel.is_some() || is_listening(port) {
+  if config.tunnel.is_some() || is_listening(port) || host_service::installed() {
     return Ok(None);
   }
   let exe = daemon_path().ok_or("This build of Castle has no box inside it")?;
@@ -898,7 +914,9 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
   let starts = server::sign_in_entry(server::SIGN_IN_NAME).is_some();
   let sign_in = CheckMenuItem::with_id(app, "sign-in", "Start at sign-in", true, starts, None::<&str>)?;
   let keep = CheckMenuItem::with_id(app, "keep", "Keep running when the window closes", true, keep_running(app.handle()), None::<&str>)?;
-  let quit = MenuItem::with_id(app, "quit", "Quit Castle (stops the box)", true, None::<&str>)?;
+  // On a Windows host the service keeps the box running after Castle quits.
+  let quit_label = if host_service::installed() { "Quit Castle (the castle keeps running)" } else { "Quit Castle (stops the box)" };
+  let quit = MenuItem::with_id(app, "quit", quit_label, true, None::<&str>)?;
   let separator = PredefinedMenuItem::separator(app)?;
   let menu = Menu::with_items(app, &[&open, &monitor, &separator, &sign_in, &keep, &PredefinedMenuItem::separator(app)?, &quit])?;
   if let Ok(mut checks) = app.state::<ServerState>().checks.lock() {
@@ -952,7 +970,8 @@ pub fn run() {
     .manage(MonitorState::default())
     .manage(ServerState::default())
     .manage(host_here::Awake::default())
-    .invoke_handler(tauri::generate_handler![local_box, open_castle_page, open_web_page, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable, tailnet::tailnet_find, tailscale_open, host_here::host_state, host_here::host_here, host_here::set_vault])
+    .manage(way_in::Job::default())
+    .invoke_handler(tauri::generate_handler![local_box, open_castle_page, open_web_page, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable, tailnet::tailnet_find, tailscale_open, host_here::host_state, host_here::host_here, host_here::set_vault, host_here::host_health, way_in::way_in_state, way_in::way_in_start, way_in::way_in_install])
     .on_window_event(|_window, _event| {
       #[cfg(desktop)]
       on_window_event(_window, _event);

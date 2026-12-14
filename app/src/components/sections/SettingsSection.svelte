@@ -8,6 +8,8 @@
   import { connectAi, mcpAddress, isDesktopApp } from '../../lib/box.js';
   import { isAndroidApp } from '../../lib/update.svelte.js';
   import UseThisCastle from '../UseThisCastle.svelte';
+  import BackupWayIn from '../BackupWayIn.svelte';
+  import HostHealth from '../HostHealth.svelte';
   import { fmtSize } from '../../lib/format.js';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
@@ -148,6 +150,22 @@
   // Castle setup (UseThisCastle): what Castle may touch, for the box this desktop app runs.
   const hostsHere = isDesktopApp() && !isAndroidApp() && /^http:\/\/127\.0\.0\.1[:/]/.test(store.boxUrl || '');
   let setupOpen = $state(false);
+  let wayInOpen = $state(false);
+  let stopping = $state(false);
+
+  /** Stop being a Castle: the service (Windows), the sign-in start and keeping awake, off. */
+  async function stopHosting() {
+    if (stopping || !(await ask('Stop hosting the castle on this computer? Your files stay.', { yes: 'Stop hosting', danger: true }))) return;
+    stopping = true;
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      await invoke('host_here', { on: false });
+      store.toast('This computer no longer hosts the castle.');
+    } catch (e) {
+      store.toast(e?.message || String(e));
+    }
+    stopping = false;
+  }
   let moving = $state(''); // the name of the place the box is restarting on
 
   const source = $derived(shell.boxSource);
@@ -659,6 +677,13 @@
           </div>
           <button class="micro expo t-hover shrink-0 border border-chiral/60 px-3 py-2 font-bold text-chiral hover:bg-chiral hover:text-black" onclick={() => (setupOpen = true)}>OPEN</button>
         </section>
+        <section class="glass mb-4 p-5" aria-label="This computer hosts the castle">
+          <HostHealth onwayin={() => (wayInOpen = true)} />
+          <div class="mt-3 flex flex-wrap gap-2">
+            <button class="micro expo t-hover border border-hairline px-3 py-2 text-text-dim hover:text-white" onclick={() => (wayInOpen = true)}>BACKUP WAY IN</button>
+            <button class="micro expo t-hover border border-hairline px-3 py-2 text-text-dim hover:text-white" onclick={stopHosting} disabled={stopping}>{stopping ? 'STOPPING…' : 'STOP HOSTING'}</button>
+          </div>
+        </section>
       {/if}
       <section class="glass mb-4 p-5">
         <h2 class="flex items-center gap-2 text-[15px] font-bold text-white"><HardDrive class="h-4 w-4 text-chiral" />Where Castle keeps everything</h2>
@@ -854,6 +879,15 @@
     <div class="hidden h-24 md:block" aria-hidden="true"></div>
   </div>
 </SectionFrame>
+
+{#if wayInOpen}
+  <div class="fixed inset-0 z-50 overflow-y-auto bg-void px-4 py-10">
+    <div class="mx-auto w-full max-w-md">
+      <h2 class="mb-5 text-[19px] font-bold text-white">Backup way in</h2>
+      <BackupWayIn nextLabel="Close" onnext={() => (wayInOpen = false)} />
+    </div>
+  </div>
+{/if}
 
 {#if setupOpen}
   <div class="fixed inset-0 z-50 overflow-y-auto bg-void px-4 py-10">

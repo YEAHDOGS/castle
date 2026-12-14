@@ -9,14 +9,17 @@
 # Supported: Ubuntu Server 24.04 LTS or newer, Debian 13 or newer, on x86-64, with systemd.
 #
 # What it does, and nothing else:
-#   - installs the newest box-N release of castled and the web app from GitHub
-#     (YEAHDOGS/castle), checked against its SHA256SUMS, in /opt/castle
+#   - installs the newest box-N release the owner promoted, castled and the web app from GitHub
+#     (YEAHDOGS/castle), checked against its SHA256SUMS and that file's Ed25519 signature
+#     (SHA256SUMS.sig, the Castle releases key built into castled), in /opt/castle
 #   - runs it as the `castle` system account, a systemd service that starts on boot and
 #     starts again whenever it stops; it keeps everything in /var/lib/castle
 #   - keeps the computer awake with its lid closed (logind, and sleep switched off)
-#   - updates it every night from the same releases, putting the old one back if the new one
-#     does not answer (castle-self-update; off when Castle setup says so)
+#   - updates it every night from the same releases, only signed ones, putting the old one back
+#     if the new one does not answer (castle-self-update; off when Castle setup says so)
 #   - makes it a castle: prints a link to approve at castle.dogs.red, signed in
+#   - when Tailscale is installed: the backup way in (named castle, `tailscale serve` to Castle),
+#     printing Tailscale's sign-in link if it is not signed in yet
 #
 # It opens nothing in the firewall: the box only calls out (to castle.dogs.red and GitHub).
 # Run it again to repair or update; it keeps what is in /var/lib/castle.
@@ -89,6 +92,8 @@ write_updater() {
 #   castle-self-update --install  install the newest whatever is there now
 # The old castled and web app stay as .prev; if the new one does not answer within two
 # minutes they are put back. Castle setup can turn updates off (setup.json "updates": false).
+# Nothing is installed unless its SHA256SUMS is signed by the Castle releases key: the castled
+# already here checks it (castled verify-release); a first install asks the one downloaded.
 set -euo pipefail
 export LC_ALL=C
 REPO="YEAHDOGS/castle"
@@ -117,10 +122,17 @@ fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-for file in castled web.tgz SHA256SUMS; do
-  curl -fsSL -m 600 --retry 3 -o "$work/$file" "https://github.com/$REPO/releases/download/$tag/$file"
+for file in castled web.tgz SHA256SUMS SHA256SUMS.sig; do
+  curl -fsSL -m 600 --retry 3 -o "$work/$file" "https://github.com/$REPO/releases/download/$tag/$file" \
+    || { say "$tag has no $file: not installed"; exit 1; }
 done
 (cd "$work" && sha256sum --quiet -c SHA256SUMS) || { say "$tag does not match its SHA256SUMS: not installed"; exit 1; }
+# Signed by Castle releases? Asked of the castled that is already trusted here; on a first
+# install there is none yet, so the downloaded one is asked (it at least refuses an unsigned build).
+verifier="$PREFIX/bin/castled"
+if [ ! -x "$verifier" ]; then chmod 0755 "$work/castled"; verifier="$work/castled"; fi
+"$verifier" verify-release "$work/SHA256SUMS" "$work/SHA256SUMS.sig" >/dev/null \
+  || { say "$tag is not signed by Castle releases: not installed"; exit 1; }
 mkdir -p "$work/web"
 tar -xzf "$work/web.tgz" -C "$work/web"
 
@@ -247,6 +259,25 @@ JSON
   chmod 0600 "$STATE/setup.json"
 }
 
+# The backup way in (notes/self-host.md): when castle.dogs.red is down, the owner still gets in
+# over Tailscale, as castle.<tailnet>.ts.net. Only when Tailscale is installed; never fatal.
+backup_way_in() {
+  if ! command -v tailscale >/dev/null; then
+    say "Backup way in: install Tailscale (tailscale.com/download), then run this again."
+    return 0
+  fi
+  say "Backup way in (Tailscale)"
+  if ! tailscale status >/dev/null 2>&1; then
+    say "Sign in to Tailscale with the link below: the same Google or Apple account as Castle."
+    timeout 900 tailscale up --hostname=castle || { say "Tailscale is not signed in yet: run this again later."; return 0; }
+  fi
+  # The first time, Tailscale may print a link to allow HTTPS on your tailnet: open it.
+  timeout 900 tailscale serve --bg http://127.0.0.1:8787 >/dev/null || { say "tailscale serve did not finish: run this again later."; return 0; }
+  local name
+  name=$(tailscale status --json --peers=false 2>/dev/null | sed -n 's/.*"DNSName": *"\([^"]*\)\.".*/\1/p' | head -n 1)
+  say "Backup way in on: https://${name:-castle} (Tailscale signed in on your phone or laptop, same account)"
+}
+
 stay_awake() {
   install -d -m 0755 /etc/systemd/logind.conf.d
   cat >/etc/systemd/logind.conf.d/castle.conf <<'CONF'
@@ -276,10 +307,11 @@ main() {
 
   if [ -e "$STATE/door-pair.json" ]; then
     say "Already a castle. Up to date: $(cat /etc/castle/version)"
-    return 0
+  else
+    say "Make it yours"
+    "$PAIR"
   fi
-  say "Make it yours"
-  "$PAIR"
+  backup_way_in
   say "Done. Open it from any device, signed in to Castle."
 }
 

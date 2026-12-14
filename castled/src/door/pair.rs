@@ -286,7 +286,9 @@ pub async fn run_cli(mut args: impl Iterator<Item = String>) -> i32 {
 pub async fn status(State(st): State<Shared>, Extension(who): Extension<crate::Who>) -> ApiResult<Json<serde_json::Value>> {
     super::owner_only(&who)?;
     if let Some(door) = &st.door {
-        return Ok(Json(serde_json::json!({ "state": "paired", "castle": door.config.name, "uplink": door.config.uplink })));
+        // `online`: castle.dogs.red reaches the box down its uplink right now (the host's Health line).
+        let online = door.uplinked.load(std::sync::atomic::Ordering::Relaxed);
+        return Ok(Json(serde_json::json!({ "state": "paired", "castle": door.config.name, "uplink": door.config.uplink, "online": online })));
     }
     if let Some(paired) = key_dir().and_then(read) {
         return Ok(Json(serde_json::json!({ "state": "paired", "castle": paired.castle, "restart": true })));

@@ -5,6 +5,11 @@
 //!   keeps the computer awake; where the vault is; whether Docker is installed.
 //! - `host_here`: all three on (or off) at once: a castle must run day and night.
 //! - `set_vault`: where the box keeps its files (`box.json` `data`). The box is restarted there.
+//! - `host_health`: one line of what works, for the wizard and Settings.
+//!
+//! On Windows "on" also installs the Castle service (host_service.rs, castled winservice.rs),
+//! through one Windows permission prompt: the box then runs before anyone signs in and after
+//! every restart, and the app at sign-in is only the tray icon and the window. "Off" removes it.
 //!
 //! Keeping awake: on Windows the power plan's "sleep after", "hibernate after" and "when I close
 //! the lid" while on power are set to never (powercfg, no administrator needed, no window). What
@@ -36,6 +41,10 @@ pub struct HostState {
   pub vault: String,
   pub docker: bool,
   pub os: &'static str,
+  /// Windows: the Castle service is installed (runs with nobody signed in).
+  pub service: bool,
+  /// Windows: it is running now.
+  pub service_running: bool,
 }
 
 fn docker_installed() -> bool {
@@ -48,6 +57,7 @@ pub(crate) fn host_state(app: tauri::AppHandle) -> Result<HostState, String> {
   let (_, config) = crate::read_config(&app)?;
   let vault = crate::vault_folder(&app, &config)?;
   let settings = app.state::<crate::ServerState>().settings.lock().map(|s| *s).unwrap_or_default();
+  let service = crate::host_service::state();
   Ok(HostState {
     possible: cfg!(desktop),
     start_at_sign_in: crate::server::sign_in_entry(crate::server::SIGN_IN_NAME).is_some(),
@@ -56,6 +66,8 @@ pub(crate) fn host_state(app: tauri::AppHandle) -> Result<HostState, String> {
     vault: vault.to_string_lossy().to_string(),
     docker: docker_installed(),
     os: std::env::consts::OS,
+    service: service != crate::host_service::Service::Missing,
+    service_running: service == crate::host_service::Service::Running,
   })
 }
 
@@ -64,6 +76,10 @@ pub(crate) fn host_state(app: tauri::AppHandle) -> Result<HostState, String> {
 pub(crate) fn host_here(app: tauri::AppHandle, on: bool) -> Result<HostState, String> {
   #[cfg(desktop)]
   {
+    // Windows: the service first; if the person says no at the prompt, nothing else changes.
+    if cfg!(windows) {
+      set_service(&app, on)?;
+    }
     crate::set_start_at_sign_in(&app, on);
     crate::set_keep_running(&app, on);
     keep_awake(&app, on)?;
@@ -71,6 +87,83 @@ pub(crate) fn host_here(app: tauri::AppHandle, on: bool) -> Result<HostState, St
     hold_awake(&app, on);
   }
   host_state(app)
+}
+
+/// The Castle service on (installed with this vault and port) or off (removed). On, the box the
+/// app was running stops first, so the service can take its port.
+fn set_service(app: &tauri::AppHandle, on: bool) -> Result<(), String> {
+  let installed = crate::host_service::installed();
+  if on == installed {
+    return Ok(());
+  }
+  let castled = crate::daemon_path().ok_or("This build of Castle has no box inside it")?;
+  let (dir, config) = crate::read_config(app)?;
+  if !on {
+    crate::host_service::remove(&castled, &dir)?;
+    let again = app.clone();
+    std::thread::spawn(move || crate::start_box(&again));
+    return Ok(());
+  }
+  if config.tunnel.is_some() {
+    return Err("This Castle connects to a box elsewhere".into());
+  }
+  install_service(app, &castled, &dir, &config)
+}
+
+fn install_service(app: &tauri::AppHandle, castled: &std::path::Path, dir: &std::path::Path, config: &crate::BoxConfig) -> Result<(), String> {
+  let data = crate::vault_folder(app, config)?;
+  std::fs::create_dir_all(&data).map_err(|e| format!("Can't create {}: {e}", data.display()))?;
+  let port = config.port.unwrap_or(crate::DEFAULT_PORT);
+  let profile = app.path().home_dir().ok();
+  let clonewars = crate::clonewars_folder(app, config);
+  crate::stop_box(app);
+  let result = crate::host_service::install(castled, dir, &data, port, profile.as_deref(), config.arcade.as_deref(), clonewars.as_deref());
+  if let Err(e) = result {
+    // No service: the app runs the box again, as before.
+    let _ = crate::start_box(app);
+    return Err(e);
+  }
+  crate::start_box(app).map(|_| ())
+}
+
+/// What works on this host, for the Health line (the page adds castle.dogs.red and updates).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Health {
+  /// running | stopped | starting | missing (Windows), or none (elsewhere).
+  service: &'static str,
+  /// Never sleeps on power, lid closed too (Windows reads the power plan now). None: unknown.
+  awake: Option<bool>,
+  way_in: crate::way_in::WayIn,
+}
+
+#[tauri::command(async)]
+pub(crate) fn host_health(app: tauri::AppHandle) -> Health {
+  use crate::host_service::Service;
+  let service = if !cfg!(windows) {
+    "none"
+  } else {
+    match crate::host_service::state() {
+      Service::Running => "running",
+      Service::Stopped => "stopped",
+      Service::Changing => "starting",
+      Service::Missing => "missing",
+    }
+  };
+  let awake = if cfg!(windows) { never_sleeps() } else { app.state::<crate::ServerState>().settings.lock().ok().map(|s| s.keep_awake) };
+  Health { service, awake, way_in: crate::way_in::read(&app) }
+}
+
+/// Whether the power plan in use never sleeps on power, lid closed included.
+#[cfg(windows)]
+fn never_sleeps() -> Option<bool> {
+  let values: Option<Vec<u32>> = POWER.iter().map(|(sub, setting, _)| powercfg(&["/query", "SCHEME_CURRENT", sub, setting]).as_deref().and_then(ac_value)).collect();
+  values.map(|v| v.iter().all(|&x| x == 0))
+}
+
+#[cfg(not(windows))]
+fn never_sleeps() -> Option<bool> {
+  None
 }
 
 fn set_awake_setting(app: &tauri::AppHandle, on: bool) {
@@ -109,6 +202,13 @@ pub(crate) fn set_vault(app: tauri::AppHandle, path: String) -> Result<crate::Lo
     raw["data"] = serde_json::Value::String(folder.to_string_lossy().to_string());
     let bytes = serde_json::to_vec_pretty(&raw).map_err(|e| e.to_string())?;
     std::fs::write(&file, bytes).map_err(|e| format!("Can't save {}: {e}", file.display()))?;
+    // A Windows host: the service is told the new place (one permission prompt) and restarts there.
+    if crate::host_service::installed() {
+      let castled = crate::daemon_path().ok_or("This build of Castle has no box inside it")?;
+      let (dir, config) = crate::read_config(&app)?;
+      install_service(&app, &castled, &dir, &config)?;
+      return crate::start_box(&app);
+    }
     crate::stop_box(&app);
   }
   crate::start_box(&app)

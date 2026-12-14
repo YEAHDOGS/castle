@@ -23,3 +23,6 @@ serde = { version = "1.0.230", features = ["derive"] }
 log = "0.4.35"
 tauri = { version = "2.13.0", features = ["tray-icon"] }
 tauri-plugin-log = "2.10.2"
+# Ed25519 check of signed releases before a host installs one (update.rs): approved 2026-12-14,
+# the one crypto crate the security work shares.
+ring = "0.17.14"

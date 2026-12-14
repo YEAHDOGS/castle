@@ -1,5 +1,6 @@
 <!-- Use this as a Castle: the setup wizard (notes/self-host.md). Desktop app only.
-     Storage → Access → Checks → Name → Done. In Settings (mode 'settings') the same screens
+     Storage → Access → Checks → Backup way in → Name → Done. On Windows, Checks' FIX installs the
+     Castle service (one Windows permission prompt): the castle then runs with nobody signed in. In Settings (mode 'settings') the same screens
      without Name: Save restarts the box with the new choices.
 
      The box on this computer keeps the choices (setup.json) and enforces them itself (castled
@@ -12,14 +13,18 @@
   import { localBox } from '../lib/box.js';
   import { createCloud, CLOUD_URL } from '../lib/cloud.js';
   import { tokens } from '../lib/account-store.js';
-  import { openOutside } from '../lib/outside.js';
+  import { openLink } from '../lib/outside.js';
+  import BackupWayIn from './BackupWayIn.svelte';
+  import HostHealth from './HostHealth.svelte';
   import { fmtSize } from '../lib/format.js';
   import { PLACE_WORDS, ACCESS_ROWS, usableDrives, recommendDrive, castleFolderOn, startingSetup, isOn, flip, summary, castleName, boxApi, waitFor } from '../lib/host-setup.js';
 
   let { mode = 'new', onclose = () => {}, ondone = () => {} } = $props();
 
-  const STEPS = $derived(mode === 'settings' ? ['storage', 'access', 'checks'] : ['storage', 'access', 'checks', 'name']);
-  const LABELS = { storage: 'Storage', access: 'Access', checks: 'Checks', name: 'Name' };
+  const STEPS = $derived(mode === 'settings' ? ['storage', 'access', 'checks'] : ['storage', 'access', 'checks', 'wayin', 'name']);
+  const LABELS = { storage: 'Storage', access: 'Access', checks: 'Checks', wayin: 'Backup way in', name: 'Name' };
+  /** The backup way in was opened from Done (Health's FIX): it goes back there. */
+  let wayInFromDone = $state(false);
   const DOCKER_PAGE = 'https://docs.docker.com/get-started/get-docker/';
 
   let step = $state('loading');
@@ -123,6 +128,9 @@
     working = 'fix';
     error = '';
     try {
+      // The vault first, so Windows' service is installed with it and asks only once.
+      if (mode === 'new') await placeVault();
+      if (host.os === 'windows' && !host.service) working = 'Windows asks once. Setting up';
       host = await invoke('host_here', { on: true });
     } catch (e) {
       error = e?.message || String(e);
@@ -131,7 +139,7 @@
   }
 
   async function go(url) {
-    await openOutside(url);
+    await openLink(url);
   }
 
   /** Moves the vault when its place changed: the box starts again there. */
@@ -167,14 +175,18 @@
     working = '';
   }
 
+  /** Runs day and night: Windows needs the service; elsewhere the app starts at sign-in and stays. */
+  const hostReady = (h) => (h?.os === 'windows' ? h.service && h.keepAwake : h?.startAtSignIn && h?.keepRunning && h?.keepAwake);
+
   async function make() {
     if (slug.problem) return;
     error = '';
     try {
       const token = tokens.read()?.token;
       if (!token) throw new Error('Sign in first.');
-      if (!host.keepAwake || !host.startAtSignIn) host = await invoke('host_here', { on: true });
+      // The vault first: on Windows the service is installed with it (host_here).
       await placeVault();
+      if (!hostReady(host)) host = await invoke('host_here', { on: true });
       working = 'Saving your choices';
       await api.put('/setup', { setup: finalSetup, restart: false });
       working = 'Linking to your account';
@@ -297,10 +309,11 @@
     <p class="mt-3 text-[12px] text-text-faint">Change any of it later in Settings.</p>
     <button class="primary expo t-hover mt-5" onclick={next}>Next</button>
   {:else if step === 'checks'}
-    {@const hostOk = host.startAtSignIn && host.keepRunning && host.keepAwake}
+    {@const hostOk = hostReady(host)}
+    {@const windows = host.os === 'windows'}
     <p class="mb-3 text-[14px] text-text-dim">So it runs day and night.</p>
     <ul class="border border-hairline">
-      {#each [['Starts with this computer', host.startAtSignIn], ['Runs with the window closed', host.keepRunning], ['Never sleeps on power, lid closed too', host.keepAwake]] as [label, ok] (label)}
+      {#each windows ? [['Runs with nobody signed in, after restarts too', host.service], ['Never sleeps on power, lid closed too', host.keepAwake]] : [['Starts with this computer', host.startAtSignIn], ['Runs with the window closed', host.keepRunning], ['Never sleeps on power, lid closed too', host.keepAwake]] as [label, ok] (label)}
         <li class="flex items-center gap-3 border-b border-hairline-faint px-4 py-3">
           {#if ok}<Check size={16} class="shrink-0 text-live" />{:else}<X size={16} class="shrink-0 text-chiral" />{/if}
           <p class="flex-1 text-[14px] text-white">{label}</p>
@@ -311,6 +324,7 @@
           <button class="micro expo t-hover flex h-9 w-full items-center justify-center gap-2 border border-chiral/60 font-bold text-chiral hover:bg-chiral hover:text-black" onclick={fixHost} disabled={working === 'fix'}>
             {#if working === 'fix'}<LoaderCircle size={13} class="animate-spin" />{/if} FIX
           </button>
+          {#if windows && !host.service}<p class="micro mt-1.5 text-center text-text-faint">WINDOWS ASKS ONCE</p>{/if}
         </li>
       {/if}
       {#if setup.stable}
@@ -324,16 +338,28 @@
         <Check size={16} class="shrink-0 text-live" />
         <p class="flex-1 text-[14px] text-white">Firewall: nothing to open <span class="block text-[12px] text-text-dim">Castle calls out to castle.dogs.red.</span></p>
       </li>
-      <li class="flex items-center gap-3 px-4 py-3">
-        <CircleAlert size={16} class="shrink-0 text-text-faint" />
-        <p class="flex-1 text-[14px] text-white">Stay signed in to this computer <span class="block text-[12px] text-text-dim">Castle runs while you are.</span></p>
-      </li>
+      {#if !windows}
+        <li class="flex items-center gap-3 px-4 py-3">
+          <CircleAlert size={16} class="shrink-0 text-text-faint" />
+          <p class="flex-1 text-[14px] text-white">Stay signed in to this computer <span class="block text-[12px] text-text-dim">Castle runs while you are.</span></p>
+        </li>
+      {/if}
     </ul>
     {#if mode === 'settings'}
       <button class="primary expo t-hover mt-5" onclick={save}>Save</button>
     {:else}
       <button class="primary expo t-hover mt-5" onclick={next}>Next</button>
     {/if}
+  {:else if step === 'wayin'}
+    <BackupWayIn
+      nextLabel={wayInFromDone ? 'Done' : 'Next'}
+      onnext={() => {
+        if (wayInFromDone) {
+          wayInFromDone = false;
+          step = 'done';
+        } else next();
+      }}
+    />
   {:else if step === 'name'}
     <p class="mb-3 text-[14px] text-text-dim">Name your castle.</p>
     <!-- svelte-ignore a11y_autofocus -->
@@ -351,6 +377,14 @@
           {#each summary(finalSetup, { vault: vaultPath, name: made }) as line (line)}<li>{line}</li>{/each}
         </ul>
       {/if}
+      <div class="mt-4 border-t border-hairline-faint pt-3">
+        <HostHealth
+          onwayin={() => {
+            wayInFromDone = true;
+            step = 'wayin';
+          }}
+        />
+      </div>
     </div>
     <button class="primary expo t-hover mt-5" onclick={() => ondone(made)}>{mode === 'settings' || !made ? 'Close' : 'Open it'}</button>
     {#if made}<button class="micro expo t-hover mt-3 flex w-full items-center justify-center gap-1.5 text-text-faint hover:text-white" onclick={() => go(`${CLOUD_URL}/${made}`)}><ExternalLink size={12} /> IN THE BROWSER</button>{/if}
