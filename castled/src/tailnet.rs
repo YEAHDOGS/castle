@@ -130,6 +130,34 @@ pub fn owner_device(peer: SocketAddr, ip: IpAddr) -> Result<String, String> {
     }
 }
 
+/// How long an owner device found by `owner_device_seen` is taken as one without asking again.
+const OWNER_SEEN_FRESH: Duration = Duration::from_secs(60);
+const MOST_SEEN: usize = 32;
+
+static OWNERS_SEEN: Mutex<Vec<(IpAddr, Instant, String)>> = Mutex::new(Vec::new());
+
+/// `owner_device`, remembered for a minute per address: an app's page makes many calls, and
+/// each would otherwise ask tailscaled. The connection is still checked every time.
+pub fn owner_device_seen(peer: SocketAddr, ip: IpAddr) -> Result<String, String> {
+    if !opened_by_tailscaled(peer) {
+        return Err("this call did not come through Tailscale".into());
+    }
+    if let Ok(seen) = OWNERS_SEEN.lock() {
+        if let Some((_, _, login)) = seen.iter().find(|(at, when, _)| *at == ip && when.elapsed() < OWNER_SEEN_FRESH) {
+            return Ok(login.clone());
+        }
+    }
+    let login = owner_device(peer, ip)?;
+    if let Ok(mut seen) = OWNERS_SEEN.lock() {
+        seen.retain(|(at, when, _)| *at != ip && when.elapsed() < OWNER_SEEN_FRESH);
+        if seen.len() >= MOST_SEEN {
+            seen.remove(0);
+        }
+        seen.push((ip, Instant::now(), login.clone()));
+    }
+    Ok(login)
+}
+
 /// Whether the loopback connection from `peer` was opened by root. On the box only tailscaled
 /// runs as root and calls Castle, so a call another local program makes (which could write
 /// any X-Forwarded-For it likes) is not taken for a tailnet device. Linux reads it from

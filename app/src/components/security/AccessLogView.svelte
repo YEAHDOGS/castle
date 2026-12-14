@@ -27,7 +27,7 @@
   ];
   const METHODS = ['GET', 'POST', 'PUT'];
   const LOGIN_DAYS = [1, 7, 30];
-  const CALLERS = { token: 'Box token', ticket: 'A link', key: 'A device key', none: 'Not signed in' };
+  const CALLERS = { token: 'Box token', ticket: 'A link', tailnet: 'Tailscale', key: 'A device key', none: 'Not signed in' };
   const LOGIN_KINDS = { ssh: 'SSH', sudo: 'SUDO', su: 'SU', console: 'CONSOLE', desktop: 'DESKTOP', session: 'SESSION', unlock: 'UNLOCK', polkit: 'POLKIT', vnc: 'VNC', other: 'PASSWORD' };
   const INPUT = 'expo t-hover h-10 min-w-0 border border-hairline bg-white/[0.03] px-3 text-[13px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none';
 
