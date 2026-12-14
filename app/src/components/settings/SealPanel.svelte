@@ -7,6 +7,7 @@
 
   let code = $state('');
   let checked = $state(false);
+  let changed = $state(false);
   let typed = $state('');
   let wrong = $state(false);
   const door = $derived(!!store.adapter?.door);
@@ -17,7 +18,8 @@
       if (door) {
         const pin = castle ? await pins().get(castle) : null;
         code = pin ? await codeOf(unhex(pin.key)) : '';
-        checked = !!pin?.verified;
+        checked = !!pin?.verified && !pin?.next;
+        changed = !!pin?.next;
       } else if (store.boxUrl) {
         const hello = await (await fetch(`${store.boxUrl}/api/v1/hello`, { cache: 'no-store' })).json();
         code = hello?.seal?.code || '';
@@ -48,10 +50,14 @@
     <div class="flex flex-wrap items-center gap-3">
       <h2 class="flex-1 text-[15px] font-bold text-white">Box key</h2>
       {#if door}
-        <p class="micro {checked ? 'text-live' : 'text-text-faint'}" role="status">{checked ? 'CHECKED' : 'NOT CHECKED'}</p>
+        <p class="micro {checked ? 'text-live' : 'text-text-faint'}" role="status">{checked ? 'CHECKED' : changed ? 'KEY CHANGED' : 'NOT CHECKED'}</p>
       {/if}
     </div>
-    <p class="mt-2 font-mono text-[15px] tracking-wider text-white">{code}</p>
+    {#if changed}
+      <p class="mt-2 text-[13px] text-text-dim">The box answered with a new key. Type the code the box shows now.</p>
+    {:else}
+      <p class="mt-2 font-mono text-[15px] tracking-wider text-white">{code}</p>
+    {/if}
     {#if door && !checked}
       <form class="mt-3 grid gap-2 sm:grid-cols-[1fr_auto]" onsubmit={check}>
         <input bind:value={typed} placeholder="Code shown on the box" aria-label="Code shown on the box" class="expo h-10 border border-hairline bg-white/[0.03] px-3 font-mono text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />

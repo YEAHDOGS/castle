@@ -71,13 +71,21 @@ fn release_key(text: &str) -> Option<Vec<u8>> {
 
 /// Whether `sums` is signed by `key` (`signature`: 64 bytes, or 128 hex characters) and lists
 /// `file` with `sha256`.
-pub fn signed_for(key: &[u8], sums: &[u8], signature: &[u8], file: &str, sha256: &str) -> bool {
+/// Signed, listing `file` with `sha256`, and naming `tag` as its release on its one
+/// `tag: <kind>-<N>` line (castled/src/release.rs `sums_tag`): an old signed build published
+/// again under a newer tag is refused.
+pub fn signed_for(key: &[u8], sums: &[u8], signature: &[u8], file: &str, sha256: &str, tag: &str) -> bool {
   let sig = if signature.len() == 64 { Some(signature.to_vec()) } else { std::str::from_utf8(signature).ok().and_then(hex) };
   let Some(sig) = sig.filter(|s| s.len() == 64) else { return false };
   if ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key).verify(sums, &sig).is_err() {
     return false;
   }
-  String::from_utf8_lossy(sums).lines().any(|line| {
+  let text = String::from_utf8_lossy(sums);
+  let tags: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("tag:")).map(str::trim).collect();
+  if tags != [tag] {
+    return false;
+  }
+  text.lines().any(|line| {
     line.trim().split_once(char::is_whitespace).is_some_and(|(hash, name)| hash.eq_ignore_ascii_case(sha256) && name.trim_start().trim_start_matches('*') == file)
   })
 }
@@ -231,7 +239,8 @@ fn check_signature(app: &tauri::AppHandle, sums_url: &str, sig_url: &str, sha256
   download(app, sums_url, &sums_file, 0)?;
   download(app, sig_url, &sig_file, 0)?;
   let (sums, sig) = (std::fs::read(&sums_file).unwrap_or_default(), std::fs::read(&sig_file).unwrap_or_default());
-  if signed_for(&key, &sums, &sig, FILE, sha256) {
+  let tag = release_file(sums_url).map(|(tag, _)| tag).unwrap_or_default();
+  if signed_for(&key, &sums, &sig, FILE, sha256, tag) {
     Ok(())
   } else {
     Err("This build is not signed by Castle releases. Nothing was installed.".to_string())
@@ -285,14 +294,17 @@ mod tests {
     use ring::signature::{Ed25519KeyPair, KeyPair};
     let keys = Ed25519KeyPair::from_seed_unchecked(&[3u8; 32]).unwrap();
     let hash = "ab".repeat(32);
-    let sums = format!("{hash}  {FILE}\n{}  castled-windows.exe\n", "cd".repeat(32));
+    let sums = format!("{hash}  {FILE}\n{}  castled-windows.exe\ntag: windows-12\n", "cd".repeat(32));
     let sig = keys.sign(sums.as_bytes());
     let key = keys.public_key().as_ref().to_vec();
-    assert!(signed_for(&key, sums.as_bytes(), sig.as_ref(), FILE, &hash));
-    assert!(!signed_for(&key, sums.as_bytes(), sig.as_ref(), FILE, &"ef".repeat(32)), "another installer");
-    assert!(!signed_for(&key, b"something else", sig.as_ref(), FILE, &hash));
+    assert!(signed_for(&key, sums.as_bytes(), sig.as_ref(), FILE, &hash, "windows-12"));
+    assert!(!signed_for(&key, sums.as_bytes(), sig.as_ref(), FILE, &hash, "windows-40"), "an old build under a newer tag");
+    assert!(!signed_for(&key, sums.as_bytes(), sig.as_ref(), FILE, &"ef".repeat(32), "windows-12"), "another installer");
+    assert!(!signed_for(&key, b"something else", sig.as_ref(), FILE, &hash, "windows-12"));
     let other = Ed25519KeyPair::from_seed_unchecked(&[4u8; 32]).unwrap();
-    assert!(!signed_for(&key, sums.as_bytes(), other.sign(sums.as_bytes()).as_ref(), FILE, &hash));
+    assert!(!signed_for(&key, sums.as_bytes(), other.sign(sums.as_bytes()).as_ref(), FILE, &hash, "windows-12"));
+    let untagged = format!("{hash}  {FILE}\n");
+    assert!(!signed_for(&key, untagged.as_bytes(), keys.sign(untagged.as_bytes()).as_ref(), FILE, &hash, "windows-12"), "names no release");
     assert_eq!(release_key(&format!("# note\n{}\n", "0a".repeat(32))).map(|k| k.len()), Some(32));
     assert_eq!(release_key("# none yet\n"), None);
   }

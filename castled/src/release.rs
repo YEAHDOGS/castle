@@ -7,9 +7,12 @@
 //! lives only in GitHub Actions (`CASTLE_RELEASE_KEY`). So castle.dogs.red, which only relays,
 //! can never hand a castle a build of its own: it has no way to sign one.
 //!
-//! - `castled verify-release SHA256SUMS SHA256SUMS.sig`: the Linux nightly updater
-//!   (scripts/install-castle.sh) asks the castled it already trusts. 0 = signed, 1 = not, 2 = this
-//!   build has no key.
+//! - Each signed SHA256SUMS names its own release on a line `tag: <kind>-<N>`
+//!   (scripts/sign-release.sh), and a build is installed only under that tag: an old signed build
+//!   published again under a newer tag is refused (no rollback to a build with known holes).
+//! - `castled verify-release SHA256SUMS SHA256SUMS.sig TAG`: the Linux nightly updater
+//!   (scripts/install-castle.sh) asks the castled it already trusts. 0 = signed for TAG, 1 = not,
+//!   2 = this build has no key.
 //! - `GET /api/v1/updates`: what the box knows (built-in `check` every 6 hours): its own build,
 //!   the newest promoted one, whether it is signed, its notes ("what changed"), and whether
 //!   updates install by themselves (Castle setup's "Updates").
@@ -76,10 +79,31 @@ pub fn verify_with(key: &[u8; 32], message: &[u8], signature: &[u8]) -> bool {
     UnparsedPublicKey::new(&ED25519, key).verify(message, &sig).is_ok()
 }
 
-/// Whether `message` (a SHA256SUMS) is signed by the Castle releases key built in here.
-pub fn verify(message: &[u8], signature: &[u8]) -> Result<(), String> {
+/// The release a SHA256SUMS says it is: its `tag: <kind>-<N>` line (sign-release.sh).
+pub fn sums_tag(sums: &str) -> Option<&str> {
+    let mut found = sums.lines().filter_map(|line| line.trim().strip_prefix("tag:")).map(str::trim);
+    let tag = found.next()?;
+    // Exactly one: two would let a list stand for either release.
+    found.next().is_none().then_some(tag).filter(|t| !t.is_empty())
+}
+
+/// Signed by `key`, and the list of the release `tag` itself.
+pub fn check_for(key: &[u8; 32], message: &[u8], signature: &[u8], tag: &str) -> Result<(), String> {
+    if !verify_with(key, message, signature) {
+        return Err(format!("not signed by {SIGNER}"));
+    }
+    match sums_tag(&String::from_utf8_lossy(message)) {
+        Some(said) if said == tag => Ok(()),
+        Some(said) => Err(format!("its signed list is for {said}, not {tag}")),
+        None => Err("its signed list names no release".into()),
+    }
+}
+
+/// Whether `message` (a SHA256SUMS) is signed by the Castle releases key built in here, for the
+/// release `tag`.
+pub fn verify_for(message: &[u8], signature: &[u8], tag: &str) -> Result<(), String> {
     let key = release_key().ok_or("this build has no release key, so it installs no updates")?;
-    if verify_with(&key, message, signature) { Ok(()) } else { Err(format!("not signed by {SIGNER}")) }
+    check_for(&key, message, signature, tag)
 }
 
 /// The SHA-256 a SHA256SUMS gives `file` (`<hash>  <file>` or `<hash> *<file>`).
@@ -145,10 +169,10 @@ pub fn newest_promoted(releases: &serde_json::Value, kind: &str, after: u64, ski
     best
 }
 
-/// `castled verify-release <SHA256SUMS> <SHA256SUMS.sig>`.
+/// `castled verify-release <SHA256SUMS> <SHA256SUMS.sig> <tag>`.
 pub fn verify_cli(mut args: impl Iterator<Item = String>) -> i32 {
-    let (Some(sums), Some(sig)) = (args.next(), args.next()) else {
-        eprintln!("usage: castled verify-release SHA256SUMS SHA256SUMS.sig");
+    let (Some(sums), Some(sig), Some(tag)) = (args.next(), args.next(), args.next()) else {
+        eprintln!("usage: castled verify-release SHA256SUMS SHA256SUMS.sig TAG");
         return 1;
     };
     let (Ok(message), Ok(signature)) = (std::fs::read(&sums), std::fs::read(&sig)) else {
@@ -159,9 +183,9 @@ pub fn verify_cli(mut args: impl Iterator<Item = String>) -> i32 {
         eprintln!("castled verify-release: this build has no release key");
         return 2;
     }
-    match verify(&message, &signature) {
+    match verify_for(&message, &signature, &tag) {
         Ok(()) => {
-            println!("signed by {SIGNER}");
+            println!("signed by {SIGNER} for {tag}");
             0
         }
         Err(why) => {
@@ -248,7 +272,7 @@ async fn look(client: &reqwest::Client) -> Known {
         async move { client.get(url).send().await.ok().filter(|r| r.status().is_success())?.bytes().await.ok() }
     };
     let (Some(sums), Some(sig)) = (get(SUMS).await, get(SIG).await) else { return fail(format!("{} could not be fetched", found.tag)) };
-    if let Err(why) = verify(&sums, &sig) {
+    if let Err(why) = verify_for(&sums, &sig, &found.tag) {
         return fail(format!("{}: {why}. It will not be installed.", found.tag));
     }
     Known { checked, ready: Some(Ready { tag: found.tag, signer: SIGNER, notes: found.notes, page: found.page }), problem: None }
@@ -276,6 +300,37 @@ mod tests {
         let other = Ed25519KeyPair::from_seed_unchecked(&[8u8; 32]).unwrap();
         assert!(!verify_with(&public, sums, other.sign(sums).as_ref()), "another key");
         assert!(!verify_with(&public, sums, b"short"));
+    }
+
+    /// A first install checks the release with the key written into install-castle.sh: always
+    /// the one built in here (empty while release-key.pub is the placeholder).
+    #[test]
+    fn the_installer_carries_the_same_key() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/install-castle.sh");
+        let Ok(script) = std::fs::read_to_string(&path) else { return }; // a castled-only copy
+        let written = script.lines().find_map(|l| l.trim().strip_prefix("RELEASE_KEY=\"")?.strip_suffix('"')).expect("RELEASE_KEY in install-castle.sh");
+        let built: String = release_key().map(|k| k.iter().map(|b| format!("{b:02x}")).collect()).unwrap_or_default();
+        assert_eq!(written, built, "install-castle.sh's RELEASE_KEY is not castled/src/release-key.pub");
+    }
+
+    #[test]
+    fn a_signed_list_is_only_good_for_its_own_release() {
+        let keys = pair();
+        let public: [u8; 32] = keys.public_key().as_ref().try_into().unwrap();
+        let sums = "ab  castled\ntag: box-12\n";
+        let sig = keys.sign(sums.as_bytes());
+        assert_eq!(sums_tag(sums), Some("box-12"));
+        check_for(&public, sums.as_bytes(), sig.as_ref(), "box-12").unwrap();
+        // An old signed build published again under a newer tag: refused.
+        assert!(check_for(&public, sums.as_bytes(), sig.as_ref(), "box-30").unwrap_err().contains("box-12"));
+        // A list that names no release, or two.
+        let bare = b"ab  castled\n";
+        assert!(check_for(&public, bare, keys.sign(bare).as_ref(), "box-12").is_err());
+        let two = b"ab  castled\ntag: box-12\ntag: box-30\n";
+        assert!(check_for(&public, two, keys.sign(two).as_ref(), "box-30").is_err());
+        // The tag line is no file.
+        assert_eq!(sums_entry(sums, "tag:"), None);
+        assert_eq!(sums_entry(sums, "castled"), None, "ab is no SHA-256");
     }
 
     /// What scripts/sign-release.sh made with openssl (a throwaway key, 2026-12-14): the CI's

@@ -25,7 +25,7 @@ import { foundLine, parentOf } from './inside-search.js';
 import { sendInPieces, isNoPieces, PIECE_BYTES } from './upload-pieces.js';
 import { downloadWatch } from './download-watch.svelte.js';
 import { liveOff } from './live.js';
-import { channelFor, pinFromHello, SealError } from './seal.js';
+import { channelFor, helloChecked, pinFromHello, SealError } from './seal.js';
 
 /**
  * Everything to and from a castle's door (castle.dogs.red/<castle>) goes through the sealed
@@ -75,12 +75,18 @@ export function directHost(url) {
 /**
  * Pins the sealed channel's key of the castle a box is the door of, heard straight from the
  * box (its /hello), never through castle.dogs.red. Nothing to do for a box with no door.
+ *
+ * Checked (`verified`) only where nothing else could have answered: this computer's own box,
+ * or a box this device just signed in to (`signedIn`: it took this device's token, password,
+ * session or Tailscale identity) over the tailnet. The home network and .local names pin
+ * unchecked: anything on the network can answer there. A pin is never replaced (seal.js).
  */
-export async function learnBoxKey(url, hello = null) {
+export async function learnBoxKey(url, { hello = null, signedIn = false } = {}) {
   if (!directHost(url)) return false;
   try {
     const said = hello || (await (await fetch(`${url}${API_BASE}/hello`, { cache: 'no-store' })).json());
-    return said?.seal ? await pinFromHello(said.seal) : false;
+    if (!said?.seal) return false;
+    return await pinFromHello(said.seal, { verified: helloChecked(url, signedIn) });
   } catch {
     return false;
   }
@@ -216,7 +222,7 @@ async function signIn(url, token) {
 export async function signInPerson(rawUrl, name, password) {
   const url = cleanBoxUrl(rawUrl);
   const session = await requestSession(url, name, password, deviceName());
-  learnBoxKey(url);
+  learnBoxKey(url, { signedIn: true });
   const box = { url, session };
   const adapter = new HttpAdapter(box);
   writeBox(box);
@@ -253,7 +259,7 @@ export async function signInByTailnet(rawUrl) {
     throw new Error(message.charAt(0).toUpperCase() + message.slice(1));
   }
   const { session } = await res.json();
-  learnBoxKey(url);
+  learnBoxKey(url, { signedIn: true });
   const box = { url, session };
   const adapter = new HttpAdapter(box);
   writeBox(box);
@@ -450,8 +456,8 @@ export async function probeBox(url, ms = PROBE_MS, signal = null) {
   signal?.addEventListener('abort', onOuter);
   try {
     const res = await fetch(`${url}${API_BASE}/hello`, { signal: stop.signal, cache: 'no-store' });
+    // Anything on the network can answer a probe: no key is learned from it.
     const hello = res.ok ? await res.json() : null;
-    if (hello?.name === 'castle') learnBoxKey(url, hello);
     return hello?.name === 'castle' ? { version: hello.version || '' } : null;
   } catch {
     return null;
@@ -2628,7 +2634,7 @@ export async function connectBox(rawUrl, rawToken) {
   const adapter = new HttpAdapter(box);
   await adapter.stats(); // proves the address and the session
   writeBox(box);
-  learnBoxKey(url);
+  learnBoxKey(url, { signedIn: true });
   adapter.guarded = true;
   // The machine's own name, for the list of boxes; a box too old to say keeps its address.
   adapter

@@ -9,9 +9,9 @@ const castle = new URL(base).pathname.split('/')[1];
 const store = memoryPins();
 const out = {};
 
-// Straight from the box (as an app at home would): pinned as checked.
+// Straight from the box on this computer (as the app beside its box would): pinned as checked.
 const hello = await (await fetch(`${base}/api/v1/hello`)).json();
-await pinFromHello(hello.seal, store);
+await pinFromHello(hello.seal, { verified: true, store });
 out.pinned = (await store.get(castle)).key;
 
 // This device's key (the box was told to allow it), as device-key.js gives one.

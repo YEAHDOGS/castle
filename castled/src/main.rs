@@ -74,6 +74,7 @@ mod rules;
 mod saves;
 mod script;
 mod security;
+mod service_paths;
 mod sessions;
 mod sites;
 mod space;
@@ -3191,20 +3192,27 @@ async fn saves_restore(State(st): State<Shared>, Json(b): Json<RestoreBody>) -> 
 /// The folders to look in for Castle's clonewars folder: CASTLE_CLONEWARS_DIR, then a
 /// `clonewars` folder beside or above the daemon's own program and its working folder
 /// (which is where it sits in a checkout of Castle).
+/// As the Windows service (SYSTEM), never by looking around: service_paths.rs.
 fn clonewars_candidates() -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = std::env::var("CASTLE_CLONEWARS_DIR").ok().map(PathBuf::from).into_iter().collect();
-    let starts = [std::env::current_exe().ok(), std::env::current_dir().ok()];
-    for start in starts.into_iter().flatten() {
-        // In a checkout the daemon is castled/ and Clones is app/clonewars beside it.
-        found.extend(start.ancestors().flat_map(|dir| [dir.join("clonewars"), dir.join("app").join("clonewars")]));
-    }
-    found
+    let around = || {
+        let mut found = Vec::new();
+        let starts = [std::env::current_exe().ok(), std::env::current_dir().ok()];
+        for start in starts.into_iter().flatten() {
+            // In a checkout the daemon is castled/ and Clones is app/clonewars beside it.
+            found.extend(start.ancestors().flat_map(|dir| [dir.join("clonewars"), dir.join("app").join("clonewars")]));
+        }
+        found
+    };
+    service_paths::places(std::env::var("CASTLE_CLONEWARS_DIR").ok().map(PathBuf::from), around, service_paths::as_service())
 }
 
 /// The folders to look in for a games folder: CASTLE_ARCADE_DIR, then `Games` at the top of
 /// every drive (Windows) or of every mounted disk (Linux).
 fn arcade_candidates() -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = std::env::var("CASTLE_ARCADE_DIR").ok().map(PathBuf::from).into_iter().collect();
+    if service_paths::as_service() {
+        return found; // drive roots are anyone's to fill
+    }
     if cfg!(windows) {
         found.extend(('C'..='Z').map(|letter| PathBuf::from(format!(r"{letter}:\Games"))));
     } else {
@@ -3258,6 +3266,7 @@ async fn clones_enable(State(st): State<Shared>) -> ApiResult<Json<serde_json::V
             .filter_map(|dir| program_folder(&dir).ok())
             .find(|dir| clones::looks_like_clonewars(dir))
             .ok_or_else(|| ApiError(StatusCode::CONFLICT, "No clonewars folder was found near the box. Start the box with --clonewars and its path.".into()))?;
+        service_paths::runnable(&dir).map_err(|why| ApiError(StatusCode::CONFLICT, why))?;
         let port = st.listen.parse::<SocketAddr>().map(|a| a.port()).unwrap_or(8787);
         let clones = running_clones(clones::Clones::new(dir, st.root.join(META_DIR).join("clones"), st.loopback), port);
         *st.clones.write().map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))? = Some(clones);
@@ -3275,6 +3284,8 @@ async fn arcade_enable(State(st): State<Shared>) -> ApiResult<Json<serde_json::V
             .filter_map(|dir| program_folder(&dir).ok())
             .find(|dir| arcade::looks_like_arcade(dir))
             .ok_or_else(|| ApiError(StatusCode::CONFLICT, "No games folder was found. Plug in the drive that has Games (with Consoles and Roms inside) and try again.".into()))?;
+        // As the Windows service the emulators would run as SYSTEM: only from an administrators-only folder.
+        service_paths::runnable(&dir).map_err(|why| ApiError(StatusCode::CONFLICT, why))?;
         *st.arcade.write().map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))? = Some(Arc::new(arcade::Arcade::new(dir, st.loopback)));
         Ok(Json(serde_json::json!({ "on": true })))
     })
@@ -6991,7 +7002,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !clones::looks_like_clonewars(&dir) {
                 return Err(format!("--clonewars is not a clonewars folder: {}", dir.display()).into());
             }
-            Some(clones::Clones::new(dir, root.join(META_DIR).join("clones"), addr.ip().is_loopback()))
+            // As the Windows service its scripts run as SYSTEM: only from an administrators-only folder.
+            match service_paths::runnable(&dir) {
+                Ok(()) => Some(clones::Clones::new(dir, root.join(META_DIR).join("clones"), addr.ip().is_loopback())),
+                Err(why) => {
+                    eprintln!("castled: Clones is off: {why}");
+                    None
+                }
+            }
         }
         None => None,
     };
@@ -7001,7 +7019,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !arcade::looks_like_arcade(&dir) {
                 return Err(format!("--arcade needs a folder with Consoles/ and Roms/ in it: {}", dir.display()).into());
             }
-            Some(arcade::Arcade::new(dir, addr.ip().is_loopback()))
+            match service_paths::runnable(&dir) {
+                Ok(()) => Some(arcade::Arcade::new(dir, addr.ip().is_loopback())),
+                Err(why) => {
+                    eprintln!("castled: Arcade is off: {why}");
+                    None
+                }
+            }
         }
         None => None,
     };

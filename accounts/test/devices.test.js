@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { castleApp, castleDoorProxy, castleHome } from '../lib/routes.js';
 import { startSession } from '../lib/sessions.js';
-import { signs } from '../lib/device-worker.js';
+import { signs, clientOf } from '../lib/device-worker.js';
 import { plainScript, signingWorker } from '../lib/worker-build.js';
 import { addCastle, addPerson, makeD1, makeEnv, nextFn, req, ticketClaims } from './helpers.js';
 
@@ -131,23 +131,47 @@ test('someone waiting to be let in shows their device with a join ticket, and on
 });
 
 test('the worker signs an app page\'s calls, and nothing a stranger\'s page could set off', () => {
+  const castlePage = clientOf('/home', 'https://castle.dogs.red/home/');
+  const money24 = clientOf('/home', 'https://castle.dogs.red/home/apps/money24/desk');
+  const other = clientOf('/home', 'https://castle.dogs.red/home/apps/other/');
+  assert.deepEqual(castlePage, { castle: true });
+  assert.deepEqual(money24, { app: 'money24' });
+  assert.equal(clientOf('/home', 'https://castle.dogs.red/mom/'), null, 'another castle');
+  assert.deepEqual(clientOf('/home', 'https://castle.dogs.red/home/apps%2Fmoney24/x'), { app: 'money24' }, 'an app however it is written, never the castle');
+  assert.equal(clientOf('/home', 'https://castle.dogs.red/home/Apps/money24/'), null);
+  assert.equal(clientOf('/home', 'https://castle.dogs.red/home/apps/'), null);
   // Already signed (the Castle app's own calls): left alone.
-  assert.equal(signs('/api/v1/list', 'GET', { signed: true, fromCastle: true }), false);
+  assert.equal(signs('/api/v1/list', 'GET', { signed: true, client: castlePage }), false);
   // Opening an app's page from anywhere, as a link does.
-  assert.equal(signs('/apps/money24/desk', 'GET'), true);
-  assert.equal(signs('/apps/money24/app.js', 'HEAD'), true);
-  // Changing something in an app: only for a page of this castle.
-  assert.equal(signs('/apps/money24/order', 'POST'), false);
-  assert.equal(signs('/apps/money24/order', 'POST', { fromCastle: true }), true);
-  assert.equal(signs('/api/v1/apps/money24/approval', 'GET'), true);
-  // The old member page's own calls, for that page only.
-  assert.equal(signs('/api/v1/list', 'GET'), false);
-  assert.equal(signs('/api/v1/list', 'GET', { fromCastle: true }), true);
-  assert.equal(signs('/signout', 'POST', { fromCastle: true }), true);
+  assert.equal(signs('/apps/money24/desk', 'GET', { navigate: true }), true);
+  assert.equal(signs('/apps/money24/desk', 'HEAD', { navigate: true }), true);
+  // A stranger's picture, script or form: nothing signed.
+  assert.equal(signs('/apps/money24/app.js', 'GET'), false);
+  assert.equal(signs('/apps/money24/export.csv', 'GET', { client: null }), false);
+  assert.equal(signs('/apps/money24/order', 'POST', { navigate: true }), false);
+  assert.equal(signs('/api/v1/apps/money24/approval', 'GET'), false);
+  // The app's own pages: its own paths, any method.
+  assert.equal(signs('/apps/money24/app.js', 'GET', { client: money24 }), true);
+  assert.equal(signs('/apps/money24/order', 'POST', { client: money24 }), true);
+  assert.equal(signs('/api/v1/apps/money24/approval', 'GET', { client: money24 }), true);
+  // ...and nothing of another app's.
+  assert.equal(signs('/apps/money24/order', 'POST', { client: other }), false);
+  assert.equal(signs('/apps/money24/app.js', 'GET', { client: other }), false);
+  assert.equal(signs('/api/v1/apps/money24/approval', 'GET', { client: other }), false);
+  // The castle's own pages: any app's paths.
+  assert.equal(signs('/apps/money24/order', 'POST', { client: castlePage }), true);
+  // The member page's calls (the person's files): the castle's own pages only, never an app's.
+  for (const path of ['/api/v1/list', '/api/v1/file', '/api/v1/thumb', '/api/v1/upload', '/api/v1/folder', '/me', '/signout']) {
+    assert.equal(signs(path, 'GET', { client: castlePage }), true, path);
+    assert.equal(signs(path, 'POST', { client: money24 }), false, path);
+    assert.equal(signs(path, 'GET', { client: money24 }), false, path);
+    assert.equal(signs(path, 'GET', { navigate: true }), false, path);
+    assert.equal(signs(path, 'GET'), false, path);
+  }
   // Nothing else of the box is ever signed for a page that did not sign it itself.
   for (const path of ['/api/v1/door/devices', '/api/v1/delete', '/api/v1/people', '/api/v1/apps/money24/approval/x', '/', '/enter']) {
-    assert.equal(signs(path, 'POST', { fromCastle: true }), false, path);
-    assert.equal(signs(path, 'GET', { fromCastle: true }), false, path);
+    assert.equal(signs(path, 'POST', { client: castlePage }), false, path);
+    assert.equal(signs(path, 'GET', { client: castlePage }), false, path);
   }
 });
 

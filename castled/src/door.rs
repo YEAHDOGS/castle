@@ -80,6 +80,8 @@ const MAX_NONCES: usize = 10_000;
 /// Calls per address per minute, and for everyone together.
 const PER_ADDRESS: u32 = 600;
 const ENTER_PER_ADDRESS: u32 = 20;
+/// New sealed sessions from one address per minute: an app makes one, and again after a restart.
+const HELLO_PER_ADDRESS: u32 = 30;
 /// Media and download links (each carries its own permission) from one address per minute.
 const TICKET_PER_ADDRESS: u32 = 6000;
 /// Everyone not signed in, together.
@@ -363,6 +365,8 @@ enum Limit {
     Enter = 1,
     Ticketed = 2,
     Call = 3,
+    /// A new sealed session (seal.rs `hello`): each one holds memory on the box until it ends.
+    Hello = 4,
 }
 
 /// Which kind of ticket an address takes. A ticket of the other kind is refused there.
@@ -1581,7 +1585,14 @@ pub(crate) fn admit(st: &crate::AppState, door: &Door, req: &Request, from: &str
     let enter = !preflight && (path == enter_browser || path == enter_api || path == format!("/{}/api/v1/prove", door.config.name));
     let signed_in = !enter && door_secret(req.headers()).is_some_and(|(secret, _)| st.sessions.is_live_door(&secret));
     let ticketed = path.starts_with(&format!("/{}/api/v1/media/", door.config.name)) || path.starts_with(&format!("/{}/api/v1/download/", door.config.name));
-    let (bucket, limit) = if enter {
+    let hello = path == format!("/{}/api/v1/seal/hello", door.config.name);
+    let (bucket, limit) = if hello {
+        // Counted even with a session: a hello carries none, so anyone could claim one.
+        if !door.allow(from, Limit::Hello, HELLO_PER_ADDRESS) {
+            return Err(busy(req.headers()));
+        }
+        (Limit::Call, PER_ADDRESS)
+    } else if enter {
         (Limit::Enter, ENTER_PER_ADDRESS)
     } else if ticketed {
         (Limit::Ticketed, TICKET_PER_ADDRESS)
@@ -2075,6 +2086,12 @@ mod tests {
         }
         assert!(!door.allow("1.2.3.4", Limit::Enter, ENTER_PER_ADDRESS));
         assert!(door.allow("5.6.7.8", Limit::Enter, ENTER_PER_ADDRESS));
+        // New sealed sessions have a tighter count of their own.
+        for _ in 0..HELLO_PER_ADDRESS {
+            assert!(door.allow("9.9.9.9", Limit::Hello, HELLO_PER_ADDRESS));
+        }
+        assert!(!door.allow("9.9.9.9", Limit::Hello, HELLO_PER_ADDRESS));
+        assert!(door.allow("9.9.9.9", Limit::Call, PER_ADDRESS));
         let _ = std::fs::remove_dir_all(dir);
     }
 

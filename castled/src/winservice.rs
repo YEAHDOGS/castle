@@ -79,6 +79,18 @@ pub struct ServiceConfig {
     /// Builds that were installed and did not answer: never tried again.
     #[serde(default)]
     pub refused: Vec<u64>,
+    /// Programs the box runs as SYSTEM are never found by looking around (service_paths.rs):
+    /// these name them, each in a folder only administrators can change.
+    /// Phoenix's folder (CASTLE_PHOENIX_DIR) and its answer-file maker (PHOENIX_UNATTEND_EXE).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phoenix: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phoenix_unattend: Option<PathBuf>,
+    /// DOGS AI's folder (CASTLE_AI_DIR) and Node.js (CASTLE_NODE).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<PathBuf>,
 }
 
 pub fn install_dir() -> PathBuf {
@@ -114,6 +126,11 @@ pub fn child_env(cfg: &ServiceConfig) -> Vec<(&'static str, OsString)> {
         env.push(("HOME", home.clone().into()));
         env.push(("APPDATA", home.join("AppData").join("Roaming").into()));
         env.push(("LOCALAPPDATA", home.join("AppData").join("Local").into()));
+    }
+    for (name, path) in [("CASTLE_PHOENIX_DIR", &cfg.phoenix), ("PHOENIX_UNATTEND_EXE", &cfg.phoenix_unattend), ("CASTLE_AI_DIR", &cfg.ai), ("CASTLE_NODE", &cfg.node)] {
+        if let Some(path) = path {
+            env.push((name, path.clone().into()));
+        }
     }
     env
 }
@@ -741,7 +758,7 @@ mod windows {
         let Some(found) = crate::release::newest_promoted(&list, "windows", after, &cfg.refused, &[RELEASE_FILE]) else { return Ok(None) };
         let sums = get(found.url(crate::release::SUMS).unwrap_or_default())?;
         let sig = get(found.url(crate::release::SIG).unwrap_or_default())?;
-        crate::release::verify(&sums, &sig).map_err(|why| format!("{}: {why}; not installed", found.tag))?;
+        crate::release::verify_for(&sums, &sig, &found.tag).map_err(|why| format!("{}: {why}; not installed", found.tag))?;
         let want = crate::release::sums_entry(&String::from_utf8_lossy(&sums), RELEASE_FILE).ok_or(format!("{} lists no {RELEASE_FILE}", found.tag))?;
         let exe = get(found.url(RELEASE_FILE).unwrap_or_default())?;
         let got: String = sha2::Sha256::digest(&exe).iter().map(|b| format!("{b:02x}")).collect();
@@ -765,6 +782,12 @@ mod tests {
         assert!(env.contains(&(CHILD_ENV, "1".into())));
         assert!(env.iter().any(|(k, v)| *k == "LOCALAPPDATA" && Path::new(v).ends_with(Path::new("AppData").join("Local"))));
         assert_eq!(child_env(&ServiceConfig::default()).len(), 1, "no profile: only the marker");
+        // What the box may run as SYSTEM comes from service.json, never from looking around.
+        let named = ServiceConfig { phoenix: Some(PathBuf::from(r"C:\Program Files\Phoenix")), node: Some(PathBuf::from(r"C:\Program Files\nodejs\node.exe")), ..Default::default() };
+        let env = child_env(&named);
+        assert!(env.contains(&("CASTLE_PHOENIX_DIR", r"C:\Program Files\Phoenix".into())));
+        assert!(env.contains(&("CASTLE_NODE", r"C:\Program Files\nodejs\node.exe".into())));
+        assert!(!env.iter().any(|(k, _)| *k == "CASTLE_AI_DIR"));
     }
 
     #[test]

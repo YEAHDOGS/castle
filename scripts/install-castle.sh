@@ -63,6 +63,10 @@ packages() {
   local missing=()
   command -v curl >/dev/null || missing+=(curl)
   command -v sha256sum >/dev/null || missing+=(coreutils)
+  # The first install checks the release's signature itself; the updater reads GitHub's list
+  # with a real JSON parser (python3, or jq where there is one).
+  command -v openssl >/dev/null || missing+=(openssl)
+  command -v python3 >/dev/null || command -v jq >/dev/null || missing+=(python3)
   [ -e /etc/ssl/certs/ca-certificates.crt ] || missing+=(ca-certificates)
   # castled links libssl.so.3.
   ldconfig -p 2>/dev/null | grep -q 'libssl\.so\.3 ' || missing+=(openssl)
@@ -107,13 +111,26 @@ if [ "${1:-}" != "--install" ] && [ -r "$SETUP" ] && grep -Eq '"updates"[[:space
 fi
 
 # box-N are the box's (never marked latest). Each is published as a pre-release; only one the
-# owner has promoted to a full release is installed (each release's tag_name comes before its
-# prerelease in GitHub's answer).
-tag=$(curl -fsSL -m 30 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases?per_page=50" \
-  | grep -Eo '"(tag_name|prerelease)"[[:space:]]*:[[:space:]]*("[^"]*"|true|false)' \
-  | awk -F: '/"tag_name"/ { t = $2; gsub(/[" \t]/, "", t); next }
-             /"prerelease"/ { p = $2; gsub(/[ \t]/, "", p); if (p == "false" && t ~ /^box-[0-9]+$/) print t; t = "" }' \
-  | sort -t- -k2 -n | tail -n 1) || true
+# owner has promoted to a full release (not a draft, not a pre-release) is installed. GitHub's
+# list is read as JSON, never by the order of its fields.
+newest() {
+  if command -v python3 >/dev/null; then
+    python3 -I -c '
+import json, re, sys
+best = None
+for r in json.load(sys.stdin):
+    m = re.fullmatch(r"box-([0-9]{1,9})", str(r.get("tag_name") or ""))
+    if m and r.get("draft") is False and r.get("prerelease") is False and (best is None or int(m.group(1)) > best[0]):
+        best = (int(m.group(1)), m.group(0))
+print(best[1] if best else "")'
+  elif command -v jq >/dev/null; then
+    jq -r '[.[] | select(.draft == false and .prerelease == false and ((.tag_name // "") | test("^box-[0-9]{1,9}$"))) | .tag_name]
+           | max_by(ltrimstr("box-") | tonumber) // empty'
+  else
+    say "neither python3 nor jq is here to read GitHub's list"; return 1
+  fi
+}
+tag=$(curl -fsSL -m 30 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases?per_page=50" | newest) || true
 [ -n "${tag:-}" ] || { say "no box release found"; exit 1; }
 have=$(cat "$VERSION_FILE" 2>/dev/null || true)
 if [ "${1:-}" != "--install" ] && [ "$tag" = "$have" ]; then
@@ -122,17 +139,37 @@ fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-for file in castled web.tgz SHA256SUMS SHA256SUMS.sig; do
+for file in castled web.tgz SHA256SUMS; do
   curl -fsSL -m 600 --retry 3 -o "$work/$file" "https://github.com/$REPO/releases/download/$tag/$file" \
     || { say "$tag has no $file: not installed"; exit 1; }
 done
-(cd "$work" && sha256sum --quiet -c SHA256SUMS) || { say "$tag does not match its SHA256SUMS: not installed"; exit 1; }
-# Signed by Castle releases? Asked of the castled that is already trusted here; on a first
-# install there is none yet, so the downloaded one is asked (it at least refuses an unsigned build).
+signed=1
+curl -fsSL -m 60 --retry 3 -o "$work/SHA256SUMS.sig" "https://github.com/$REPO/releases/download/$tag/SHA256SUMS.sig" || signed=0
+(cd "$work" && sha256sum --quiet -c SHA256SUMS 2>/dev/null) || { say "$tag does not match its SHA256SUMS: not installed"; exit 1; }
+# Signed by Castle releases, for this very release? The signed list must name its own tag, once
+# (an old build published again under a newer tag is refused). Asked of the castled that is
+# already trusted here. On a first install there is none yet: never the downloaded one (it
+# would vouch for itself), but the releases key written here (castled/src/release-key.pub;
+# castled's tests keep the two the same).
+RELEASE_KEY=""
+names_itself() { [ "$(grep -c '^tag:' "$work/SHA256SUMS" || true)" = 1 ] && grep -qx "tag: $tag" "$work/SHA256SUMS"; }
 verifier="$PREFIX/bin/castled"
-if [ ! -x "$verifier" ]; then chmod 0755 "$work/castled"; verifier="$work/castled"; fi
-"$verifier" verify-release "$work/SHA256SUMS" "$work/SHA256SUMS.sig" >/dev/null \
-  || { say "$tag is not signed by Castle releases: not installed"; exit 1; }
+if [ -x "$verifier" ]; then
+  [ "$signed" = 1 ] && names_itself && "$verifier" verify-release "$work/SHA256SUMS" "$work/SHA256SUMS.sig" "$tag" >/dev/null \
+    || { say "$tag is not signed by Castle releases for $tag: not installed"; exit 1; }
+elif [ -n "$RELEASE_KEY" ]; then
+  # An Ed25519 public key in PEM: the fixed DER head for Ed25519, then the 32 bytes.
+  # shellcheck disable=SC2059
+  { echo '-----BEGIN PUBLIC KEY-----'; printf "$(printf '302a300506032b6570032100%s' "$RELEASE_KEY" | sed 's/../\\x&/g')" | base64; echo '-----END PUBLIC KEY-----'; } >"$work/release-key.pem"
+  [ "$signed" = 1 ] && names_itself \
+    && openssl pkeyutl -verify -pubin -inkey "$work/release-key.pem" -rawin -in "$work/SHA256SUMS" -sigfile "$work/SHA256SUMS.sig" >/dev/null 2>&1 \
+    || { say "$tag is not signed by Castle releases for $tag: not installed"; exit 1; }
+elif [ "${1:-}" = "--install" ]; then
+  # Only while castled/src/release-key.pub is still the placeholder: there is no key to check with.
+  say "WARNING: this installer has no Castle releases key yet, so $tag is installed without its signature checked."
+else
+  say "no castled here to check $tag with: not installed"; exit 1
+fi
 mkdir -p "$work/web"
 tar -xzf "$work/web.tgz" -C "$work/web"
 

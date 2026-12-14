@@ -69,8 +69,12 @@ const MAX_SESSIONS: usize = 4096;
 /// What a sealed request may name: paths of this castle only, never the channel itself.
 const SEAL_PATH: &str = "/api/v1/seal";
 /// Headers the app may not set inside: the box sets them from what the edge proved, or they
-/// belong to the transport.
-const FROM_TRANSPORT: [&str; 12] = [
+/// belong to the transport. With them, every `cf-*` (Cloudflare's) and every `x-castle-*`
+/// but the few the app itself sends (`APP_CASTLE_HEADERS`): `strip_inner`.
+const FROM_TRANSPORT: [&str; 15] = [
+    "forwarded",
+    "x-real-ip",
+    "true-client-ip",
     "host",
     "x-forwarded-for",
     "x-forwarded-host",
@@ -84,6 +88,18 @@ const FROM_TRANSPORT: [&str; 12] = [
     "upgrade",
     "te",
 ];
+/// The `x-castle-*` headers an app sends on its own calls: the cookie door's CSRF mark, the
+/// time a `Castle-Proof` signs, and Master's switch.
+const APP_CASTLE_HEADERS: [&str; 3] = ["x-castle-door", "x-castle-time", "x-castle-master"];
+
+/// Whether a header the app put inside is dropped before the transport's own go in.
+fn strip_inner(lower: &str) -> bool {
+    FROM_TRANSPORT.contains(&lower)
+        || lower.starts_with("tailscale-")
+        || lower.starts_with("cf-")
+        || (lower.starts_with("x-castle-") && !APP_CASTLE_HEADERS.contains(&lower))
+}
+
 const HOP: [&str; 7] = ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "trailer"];
 
 // ---- Primitives (the vectors in seal-vectors.json pin each one) ----
@@ -355,8 +371,13 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// 80 bits of SHA-256("castle-seal-key\n" || key), Crockford base32, in four groups of four:
 /// what the box shows and the app shows, to be compared.
 pub fn code_of(public: &[u8]) -> String {
+    code80(&sha256(&[b"castle-seal-key\n", public]))
+}
+
+/// The first 80 bits of a hash, Crockford base32, in four groups of four ("ABCD-EFGH-...").
+/// The seal key's code and a device's code (door/devices.rs) are both written this way.
+pub fn code80(h: &[u8; 32]) -> String {
     const ABC: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    let h = sha256(&[b"castle-seal-key\n", public]);
     let mut bits: u128 = 0;
     for b in &h[..10] {
         bits = bits << 8 | *b as u128;
@@ -494,8 +515,8 @@ impl Seal {
             let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             map.retain(|_, s| now.duration_since(s.used) < IDLE && now.duration_since(s.made) < LIFETIME);
             if map.len() >= MAX_SESSIONS {
-                if let Some(oldest) = map.iter().min_by_key(|(_, s)| s.used).map(|(k, _)| *k) {
-                    map.remove(&oldest);
+                if let Some(victim) = evictee(&map) {
+                    map.remove(&victim);
                 }
             }
             map.insert(sid, Session { th, c2s, s2c, device: None, made: now, used: now, top: 0, seen: [0; (WINDOW / 64) as usize] });
@@ -546,6 +567,17 @@ impl Seal {
         s.used = Instant::now();
         Ok(s.device.clone())
     }
+}
+
+/// The session to drop for a new one when the box holds all it keeps: the oldest of those never
+/// used (a flood of hellos makes only these), and only when there are none, the least recently
+/// used. A real session in use is never pushed out by hellos alone.
+fn evictee(map: &HashMap<[u8; SID_LEN], Session>) -> Option<[u8; SID_LEN]> {
+    map.iter()
+        .filter(|(_, s)| s.top == 0)
+        .min_by_key(|(_, s)| s.made)
+        .or_else(|| map.iter().min_by_key(|(_, s)| s.used))
+        .map(|(k, _)| *k)
 }
 
 /// Every request that came through the channel carries this: the device key the session is
@@ -670,7 +702,7 @@ fn inner_request(castle: &str, outer: &axum::http::request::Parts, head: Head, l
     let mut headers = HeaderMap::new();
     for (name, value) in head.h {
         let lower = name.to_ascii_lowercase();
-        if FROM_TRANSPORT.contains(&lower.as_str()) || lower.starts_with("tailscale-") {
+        if strip_inner(&lower) {
             continue;
         }
         if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(lower.as_bytes()), HeaderValue::from_str(&value)) {

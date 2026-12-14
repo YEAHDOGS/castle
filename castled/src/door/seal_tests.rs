@@ -442,3 +442,57 @@ async fn the_apps_client_talks_to_this_box() {
     drop(sessions);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn what_the_transport_says_is_never_taken_from_inside() {
+    for name in [
+        "host",
+        "forwarded",
+        "x-real-ip",
+        "true-client-ip",
+        "x-forwarded-for",
+        "cf-connecting-ip",
+        "cf-ipcountry",
+        "cf-access-authenticated-user-email",
+        "x-castle-edge",
+        "x-castle-place",
+        "x-castle-device",
+        "x-castle-person",
+        "x-castle-person-name",
+        "x-castle-seal",
+        "tailscale-user-login",
+        "cookie",
+    ] {
+        assert!(strip_inner(name), "{name}");
+    }
+    // What the app itself sends on its calls goes through.
+    for name in ["authorization", "content-type", "castle-proof", "x-castle-door", "x-castle-time", "x-castle-master", "range"] {
+        assert!(!strip_inner(name), "{name}");
+    }
+}
+
+#[test]
+fn a_flood_of_hellos_never_pushes_out_a_session_in_use() {
+    let at = Instant::now();
+    let session = |top: u64, made: Duration, used: Duration| Session {
+        th: [0; 32],
+        c2s: [0; 32],
+        s2c: [0; 32],
+        device: None,
+        made: at - made,
+        used: at - used,
+        top,
+        seen: [0; (WINDOW / 64) as usize],
+    };
+    let mut map = HashMap::new();
+    // The person's own session: in use, but not for a while (the oldest "used" of all).
+    map.insert([1; SID_LEN], session(5, Duration::from_secs(3000), Duration::from_secs(3000)));
+    // Hellos nobody used, newer.
+    map.insert([2; SID_LEN], session(0, Duration::from_secs(20), Duration::from_secs(20)));
+    map.insert([3; SID_LEN], session(0, Duration::from_secs(10), Duration::from_secs(10)));
+    assert_eq!(evictee(&map), Some([2; SID_LEN]), "the oldest never used goes first");
+    map.remove(&[2; SID_LEN]);
+    map.remove(&[3; SID_LEN]);
+    map.insert([4; SID_LEN], session(1, Duration::from_secs(5), Duration::from_secs(1)));
+    assert_eq!(evictee(&map), Some([1; SID_LEN]), "with none unused, the least recently used");
+}

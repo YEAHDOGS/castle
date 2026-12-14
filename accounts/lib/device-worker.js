@@ -14,21 +14,55 @@
 /** The castle's own old member page asks these with nothing but its cookie. */
 const MEMBER_PAGE = ['/me', '/signout', '/api/v1/list', '/api/v1/file', '/api/v1/thumb', '/api/v1/upload', '/api/v1/folder'];
 
+/** The app a path under /<castle> belongs to ('money24' for /apps/money24/... and its approval), or ''. */
+export function appOf(path) {
+  const page = /^\/apps\/([^/?#]+)(?:\/|$)/.exec(path);
+  if (page) return page[1];
+  const approval = /^\/api\/v1\/apps\/([^/?#]+)\/approval$/.exec(path);
+  return approval ? approval[1] : '';
+}
+
+/**
+ * Whose page made a request, from the page's address: { castle: true } for one of the
+ * castle's own pages, { app: name } for a page of an app behind the door, null for anything
+ * else (another site, another castle, no page at all).
+ */
+export function clientOf(root, address) {
+  let path;
+  try {
+    const url = new URL(address);
+    path = decodeURIComponent(url.pathname);
+  } catch {
+    return null;
+  }
+  if (!path.startsWith(`${root}/`)) return null;
+  const rest = path.slice(root.length);
+  if (/^\/apps(?:[/?#]|$)/i.test(rest)) {
+    const app = appOf(rest);
+    return app ? { app } : null;
+  }
+  return { castle: true };
+}
+
 /**
  * Whether a request under the castle is one this worker signs. `path` is the address after
  * /<castle>; `signed`: it carries a proof or a bearer session already (the Castle app's own
- * calls); `fromCastle`: a page of this castle made it.
+ * calls); `client`: whose page made it (`clientOf`); `navigate`: the browser is opening a page.
  *
- * A link or an address typed anywhere may open an app's page (GET): the same as before, when
- * the cookie alone did. Anything that changes something, and every call that is not an app's,
- * is signed only for a page of this castle.
+ * - The member page's calls (its files): only for the castle's own pages. An app behind the
+ *   door is somebody else's pages: it never reaches the person's files this way.
+ * - An app's own paths: for the castle's pages, and for that app's own pages. A page of
+ *   another app, or of another site (a picture, a form), gets nothing signed; opening an
+ *   app's page from a link (a navigation) does, as the cookie alone did before.
  */
-export function signs(path, method, { signed = false, fromCastle = false } = {}) {
+export function signs(path, method, { signed = false, client = null, navigate = false } = {}) {
   if (signed) return false;
-  const app = path.startsWith('/apps/') || /^\/api\/v1\/apps\/[^/]+\/approval$/.test(path);
+  const app = appOf(path);
   if (!app && !MEMBER_PAGE.includes(path)) return false;
-  const reads = method === 'GET' || method === 'HEAD';
-  return (app && reads) || fromCastle;
+  if (client?.castle) return true;
+  if (!app) return false;
+  if (client?.app === app) return true;
+  return navigate && (method === 'GET' || method === 'HEAD');
 }
 
 if (typeof ServiceWorkerGlobalScope !== 'undefined' && self instanceof ServiceWorkerGlobalScope) {
@@ -43,12 +77,13 @@ if (typeof ServiceWorkerGlobalScope !== 'undefined' && self instanceof ServiceWo
     const path = url.pathname.slice(root.length);
     const signed = request.headers.has('Castle-Proof') || request.headers.has('Authorization');
     // Cheap answer first: most requests are the Castle app's own, already signed.
-    if (!signs(path, request.method, { signed, fromCastle: true })) return;
+    if (!signs(path, request.method, { signed, client: { castle: true } })) return;
+    const navigate = request.mode === 'navigate';
     event.respondWith(
       (async () => {
-        const client = event.clientId ? await self.clients.get(event.clientId) : null;
-        const fromCastle = !!client && new URL(client.url).pathname.startsWith(`${root}/`);
-        if (!signs(path, request.method, { signed, fromCastle })) return fetch(request);
+        const page = event.clientId ? await self.clients.get(event.clientId) : null;
+        const client = page ? clientOf(root, page.url) : null;
+        if (!signs(path, request.method, { signed, client, navigate })) return fetch(request);
         const body = request.method === 'GET' || request.method === 'HEAD' ? undefined : await request.arrayBuffer();
         // eslint-disable-next-line no-undef -- device-key.js is put in front of this file when the site is built
         return doorFetch(base, request.url, { method: request.method, headers: request.headers, credentials: 'same-origin', redirect: request.redirect, body });

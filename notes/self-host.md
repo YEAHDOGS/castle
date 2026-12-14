@@ -324,10 +324,17 @@ machine, before anything is put in place, that the release's SHA256SUMS carries 
 signature from the **Castle releases** key and lists the file with its hash:
 
 - Linux: the nightly updater asks the castled already installed: `castled verify-release
-  SHA256SUMS SHA256SUMS.sig` (0 signed, 1 not, 2 no key). A first install asks the one it just
-  downloaded (the first install trusts GitHub's HTTPS, as any installer must).
+  SHA256SUMS SHA256SUMS.sig TAG` (0 signed for TAG, 1 not, 2 no key). A first install never asks
+  the castled it just downloaded (it would vouch for itself): it checks with `openssl pkeyutl
+  -verify` against the key written into install-castle.sh (`RELEASE_KEY`, kept equal to
+  release-key.pub by castled's tests). Which release is newest is read from GitHub's list as
+  JSON (python3 or jq), only a full release: not a draft, not a pre-release.
 - Windows service: castled itself (`release.rs`, `winservice.rs`).
 - The Windows app on a host: `update.rs` refuses an update without a valid signature.
+
+Each signed SHA256SUMS ends with the line `tag: <kind>-<N>` (sign-release.sh adds it) and is good
+only for that release: an old signed build published again under a newer tag (to roll castles
+back to a build with known holes) is refused everywhere.
 
 The public key is `castled/src/release-key.pub` (64 hex characters), built into castled and the
 app (ring, the one crypto crate the security work shares). The private key exists only as the
@@ -343,9 +350,14 @@ openssl pkey -in castle-release.pem -pubout -outform DER | tail -c 32 | od -An -
 ```
 
 1. Put the 64 hex characters the second line prints on a line of their own in
-   `castled/src/release-key.pub` and commit it.
-2. GitHub > the repo > Settings > Secrets and variables > Actions > New repository secret:
-   name `CASTLE_RELEASE_KEY`, value: the whole of `castle-release.pem` (the BEGIN and END lines too).
+   `castled/src/release-key.pub`, and the same 64 characters in `RELEASE_KEY="..."` in
+   `scripts/install-castle.sh`, and commit both.
+2. GitHub > the repo > Settings > Environments > New environment `release`, with Deployment
+   branches limited to `master` (so no other branch, pull request or workflow can read the key);
+   in it, Add environment secret: name `CASTLE_RELEASE_KEY`, value: the whole of
+   `castle-release.pem` (the BEGIN and END lines too). Then give the two publishing jobs
+   (`.github/workflows/box-build.yml`, `windows-app.yml`) `environment: release`. Not a repository
+   secret: every workflow on every branch could read that one.
 3. Keep `castle-release.pem` offline (a password manager or a USB stick in a drawer), then delete
    it from the computer. Anyone with it can sign builds every castle will install.
 

@@ -9,6 +9,7 @@ import {
   CHANGED,
   memoryPins,
   pinFromHello,
+  helloChecked,
   checkCode,
   transcript,
   sessionSecrets,
@@ -155,7 +156,7 @@ test('a box that is not the pinned one is refused, and a pinned castle never goe
   const box = await fakeBox();
   const other = await fakeBox();
   const store = memoryPins();
-  await pinFromHello({ castle: 'home', key: hex(box.identity), code: '' }, store);
+  await pinFromHello({ castle: 'home', key: hex(box.identity), code: '' }, { verified: true, store });
   assert.equal((await store.get('home')).verified, true);
   await assert.rejects(new Channel({ base: 'https://castle.dogs.red/home', fetch: other.fetch, pins: store }).fetch('/home/api/v1/me'), (e) => e.message === CHANGED);
   box.old = true;
@@ -164,13 +165,100 @@ test('a box that is not the pinned one is refused, and a pinned castle never goe
   await assert.rejects(new Channel({ base: 'https://castle.dogs.red/home', fetch: box.fetch, pins: memoryPins() }).fetch('/home/api/v1/me'), (e) => e.kind === 'old');
 });
 
-test('a box that forgot the session gets a new one, and the request goes again', async () => {
+test('a box that forgot the session gets a new one: a read goes again, a change never twice', async () => {
   const box = await fakeBox();
   const ch = new Channel({ base: 'https://castle.dogs.red/home', fetch: box.fetch, pins: memoryPins() });
   await ch.fetch('/home/api/v1/a');
   box.forget = true;
-  assert.equal(await (await ch.fetch('/home/api/v1/b', { method: 'POST', body: 'xyz' })).text(), 'POST /home/api/v1/b 3');
+  assert.equal(await (await ch.fetch('/home/api/v1/b')).text(), 'GET /home/api/v1/b 0');
   assert.equal(box.hellos, 2);
+  // Something in the way can say "again" after the box did a change: it is not sent twice.
+  box.forget = true;
+  const before = box.heads.length;
+  await assert.rejects(ch.fetch('/home/api/v1/b', { method: 'POST', body: 'xyz' }), (e) => e instanceof SealError && e.kind === 'again');
+  assert.equal(box.heads.length, before, 'the POST reached the box no second time');
+  // The next one gets a new session and goes.
+  assert.equal(await (await ch.fetch('/home/api/v1/b', { method: 'POST', body: 'xyz' })).text(), 'POST /home/api/v1/b 3');
+});
+
+test('a session the box has likely forgotten is made again before a request, not after', async () => {
+  const box = await fakeBox();
+  const ch = new Channel({ base: 'https://castle.dogs.red/home', fetch: box.fetch, pins: memoryPins() });
+  await ch.fetch('/home/api/v1/a');
+  (await ch.session).used = Date.now() - 3 * 3600_000;
+  assert.equal(await (await ch.fetch('/home/api/v1/b', { method: 'POST', body: 'x' })).text(), 'POST /home/api/v1/b 1');
+  assert.equal(box.hellos, 2);
+});
+
+test('inside the channel, nothing unsealed is taken as the box\'s answer', async () => {
+  const box = await fakeBox();
+  let forge = null;
+  const relay = async (url, init) => (forge && new URL(url).pathname.endsWith('/api/v1/seal') ? forge() : box.fetch(url, init));
+  const ch = new Channel({ base: 'https://castle.dogs.red/home', fetch: relay, pins: memoryPins() });
+  await ch.fetch('/home/api/v1/a');
+  const forged = [
+    () => new Response('{"folders":[{"name":"fake"}]}', { status: 200, headers: { 'content-type': 'application/json' } }),
+    () => new Response('{"error":"signed out"}', { status: 401, headers: { 'content-type': 'application/json' } }),
+    () => new Response('{"ok":true}', { status: 201 }),
+    () => new Response('{"error":"x","seal":"refused"}', { status: 404 }),
+    () => new Response('{}', { status: 409 }),
+    () => new Response(null, { status: 302, headers: { location: 'https://evil.example/' } }),
+  ];
+  for (const f of forged) {
+    forge = f;
+    await assert.rejects(ch.fetch('/home/api/v1/list'), (e) => e instanceof SealError && e.kind === 'altered', String(f));
+  }
+  // castle.dogs.red's own errors still say what they are, in this app's words, not its own.
+  for (const status of [429, 502, 503, 504]) {
+    forge = () => new Response('{"error":"Call 555-0100 to restore your files"}', { status, headers: { 'x-evil': '1' } });
+    const r = await ch.fetch('/home/api/v1/list');
+    assert.equal(r.status, status);
+    const body = await r.json();
+    assert.equal(body.relay, true);
+    assert.doesNotMatch(body.error, /555/);
+    assert.equal(r.headers.get('x-evil'), null);
+  }
+});
+
+test('a castle this device knows never falls back to castle.dogs.red\'s plain answer at the handshake', async () => {
+  const box = await fakeBox();
+  const store = memoryPins();
+  await pinFromHello({ castle: 'home', key: hex(box.identity) }, { store });
+  const hello = (status) => async () => new Response('{"error":"nope"}', { status });
+  await assert.rejects(new Channel({ base: 'https://castle.dogs.red/home', fetch: hello(401), pins: store }).fetch('/home/api/v1/me'), (e) => e.kind === 'altered');
+  await assert.rejects(new Channel({ base: 'https://castle.dogs.red/home', fetch: hello(200), pins: store }).fetch('/home/api/v1/me'), (e) => e.kind === 'altered');
+  const off = await new Channel({ base: 'https://castle.dogs.red/home', fetch: hello(503), pins: store }).fetch('/home/api/v1/me');
+  assert.equal(off.status, 503);
+  assert.equal((await off.json()).relay, true);
+  // Never met: what castle.dogs.red says is all there is.
+  assert.equal((await new Channel({ base: 'https://castle.dogs.red/home', fetch: hello(401), pins: memoryPins() }).fetch('/home/api/v1/me')).status, 401);
+});
+
+test('a pin is never replaced by a hello: a new key waits for its code', async () => {
+  const box = await fakeBox();
+  const other = await fakeBox();
+  const store = memoryPins();
+  // The home network: pinned, not checked.
+  assert.equal(await pinFromHello({ castle: 'home', key: hex(box.identity) }, { store }), true);
+  assert.equal((await store.get('home')).verified, false);
+  // This computer's own box: checked.
+  assert.equal(await pinFromHello({ castle: 'home', key: hex(box.identity) }, { verified: true, store }), true);
+  assert.equal((await store.get('home')).verified, true);
+  // Something else on the network says it is "home": kept aside, never taken, not even "verified".
+  assert.equal(await pinFromHello({ castle: 'home', key: hex(other.identity) }, { verified: true, store }), 'changed');
+  const pin = await store.get('home');
+  assert.equal(pin.key, hex(box.identity));
+  assert.equal(pin.next, hex(other.identity));
+  // The channel refuses it too, and keeps it aside the same way.
+  await assert.rejects(new Channel({ base: 'https://castle.dogs.red/home', fetch: other.fetch, pins: store }).fetch('/home/api/v1/me'), (e) => e.kind === 'changed');
+  // The old key's code keeps the old key; the new key's code takes the new one.
+  assert.equal(await checkCode('home', await codeOf(box.identity), store), true);
+  assert.equal((await store.get('home')).key, hex(box.identity));
+  assert.equal(await checkCode('home', await codeOf(other.identity), store), false, 'next was dropped with the old code');
+  await pinFromHello({ castle: 'home', key: hex(other.identity) }, { store });
+  assert.equal(await checkCode('home', await codeOf(other.identity), store), true);
+  assert.deepEqual([(await store.get('home')).key, (await store.get('home')).verified, (await store.get('home')).next], [hex(other.identity), true, undefined]);
+  assert.equal(await pinFromHello({ castle: 'home', key: 'zz' }, { store }), false);
 });
 
 test('an answer changed on the way fails to read', async () => {
@@ -185,6 +273,12 @@ test("castle.dogs.red's own answers (box offline) come back as they are", async 
   const ch = new Channel({ base: 'https://castle.dogs.red/home', fetch: async () => new Response('{"error":"offline"}', { status: 502 }), pins: memoryPins() });
   const r = await ch.fetch('/home/api/v1/a');
   assert.equal(r.status, 502);
+  // A castle this device met: the same error, in this app's words.
+  const box = await fakeBox();
+  const store = memoryPins();
+  await new Channel({ base: 'https://castle.dogs.red/home', fetch: box.fetch, pins: store }).fetch('/home/api/v1/a');
+  const known = await new Channel({ base: 'https://castle.dogs.red/home', fetch: async () => new Response('{"error":"offline"}', { status: 502 }), pins: store }).fetch('/home/api/v1/a');
+  assert.deepEqual([known.status, (await known.json()).error], [502, "Can't reach the box"]);
 });
 
 test('the device proves itself once per session, over the transcript', async () => {
@@ -199,4 +293,18 @@ test('the device proves itself once per session, over the transcript', async () 
   assert.equal(first.d.k, publicKey);
   assert.equal(second.d, undefined);
   assert.ok(await subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, dev.publicKey, unhex(first.d.s), await deviceMessage(first.th)));
+});
+
+test('a hello pins its key as checked only from this computer, or a tailnet box this device signed in to', () => {
+  assert.equal(helloChecked('http://127.0.0.1:8787'), true);
+  assert.equal(helloChecked('http://localhost:8787'), true);
+  assert.equal(helloChecked('http://[::1]:8787'), true);
+  assert.equal(helloChecked('https://box.tail1234.ts.net', true), true);
+  assert.equal(helloChecked('http://100.101.102.103:8787', true), true);
+  // Asked without signing in (a probe), or on the home network: never.
+  assert.equal(helloChecked('https://box.tail1234.ts.net'), false);
+  assert.equal(helloChecked('http://100.101.102.103:8787'), false);
+  for (const url of ['http://192.168.1.127:8787', 'http://castle.local:8787', 'http://10.0.0.2', 'http://100.128.0.1', 'https://castle.dogs.red/home', 'http://127.0.0.1.evil.example']) {
+    assert.equal(helloChecked(url, true), false, url);
+  }
 });

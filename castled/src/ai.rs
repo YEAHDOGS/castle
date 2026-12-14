@@ -95,16 +95,21 @@ fn recorded_port() -> Option<u16> {
 }
 
 /// Every place a copy of DOGS AI may be, in order.
+/// As the Windows service (SYSTEM), never by looking around (C:\ai is anyone's to make):
+/// only CASTLE_AI_DIR, checked by `service_paths::runnable` before it runs.
 fn candidates() -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = std::env::var_os("CASTLE_AI_DIR").map(PathBuf::from).into_iter().collect();
-    for start in [std::env::current_exe().ok(), std::env::current_dir().ok()].into_iter().flatten() {
-        for dir in start.ancestors() {
-            found.push(dir.join("ai"));
-            found.push(dir.join("app").join("ai"));
-            found.push(dir.join("dogs-ai"));
+    let around = || {
+        let mut found = Vec::new();
+        for start in [std::env::current_exe().ok(), std::env::current_dir().ok()].into_iter().flatten() {
+            for dir in start.ancestors() {
+                found.push(dir.join("ai"));
+                found.push(dir.join("app").join("ai"));
+                found.push(dir.join("dogs-ai"));
+            }
         }
-    }
-    found
+        found
+    };
+    crate::service_paths::places(std::env::var_os("CASTLE_AI_DIR").map(PathBuf::from), around, crate::service_paths::as_service())
 }
 
 /// The copy to run: CASTLE_AI_DIR if it is one, else the first there is (Castle's own app/ai
@@ -117,6 +122,10 @@ pub fn find() -> Option<PathBuf> {
 fn node() -> Option<PathBuf> {
     if let Some(node) = std::env::var_os("CASTLE_NODE").map(PathBuf::from).filter(|p| p.is_file()) {
         return Some(node);
+    }
+    // The service's PATH can hold a folder of the person's own: only CASTLE_NODE there.
+    if crate::service_paths::as_service() {
+        return None;
     }
     let name = if cfg!(windows) { "node.exe" } else { "node" };
     std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(name)).find(|p| p.is_file()))
@@ -255,6 +264,8 @@ impl Ai {
         *self.port.lock().map_err(|_| "AI is unavailable".to_string())? = port;
         let dir = find().ok_or("DOGS AI was not found. Castle's copy is the ai folder of the Castle checkout.")?;
         let node = node().ok_or("DOGS AI needs Node.js 22 or newer. Install it from nodejs.org.")?;
+        crate::service_paths::runnable(&dir)?;
+        crate::service_paths::runnable(&node)?;
         let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&self.log).map_err(|_| "The AI log could not be opened.".to_string())?;
         let _ = writeln!(log, "---- starting dogs server from {} on {}:{port}", dir.display(), self.host);
         let older = older_copies(&dir);

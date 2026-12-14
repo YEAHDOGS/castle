@@ -80,9 +80,9 @@ jobs:
         run: |
           FILES="out/castled out/web.tgz out/SHA256SUMS"
           # 0 signed, 1 no key yet (published unsigned: no castle installs it), else a wrong key: stop.
-          signed=0; bash scripts/sign-release.sh out/SHA256SUMS castled/src/release-key.pub || signed=$?
-          if [ "$signed" = 0 ]; then FILES="$FILES out/SHA256SUMS.sig"; elif [ "$signed" != 1 ]; then exit 1; fi
           TAG="box-${{ github.run_number }}"
+          signed=0; bash scripts/sign-release.sh out/SHA256SUMS castled/src/release-key.pub "$TAG" || signed=$?
+          if [ "$signed" = 0 ]; then FILES="$FILES out/SHA256SUMS.sig"; elif [ "$signed" != 1 ]; then exit 1; fi
           HEAD=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq '.object.sha')
           if [ "$HEAD" != "$GITHUB_SHA" ] && ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
             echo "Superseded build: the current master build will publish instead."

@@ -80,11 +80,13 @@ pub(crate) fn verify(public_key: &str, bytes: &[u8], signature: &str) -> bool {
     UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, key).verify(bytes, &sig).is_ok()
 }
 
-/// What a person compares between the device asking and the prompt: the first ten hex
-/// characters of the key's SHA-256. castle.dogs.red cannot put its own key behind someone
-/// else's name without this changing.
+/// What a person compares between the device asking and the prompt: 80 bits of
+/// SHA-256("castle-device-key\n" || the key in hex), Crockford base32 in four groups of four
+/// (app/src/lib/device-key.js `deviceCode`). castle.dogs.red cannot put its own key behind
+/// someone else's name without this changing: finding another key with the same code takes
+/// about 2^80 tries, not the 2^40 a ten-hex-character code did within a request's wait.
 pub(crate) fn code_of(key: &str) -> String {
-    digest(key.as_bytes())[..10].to_string()
+    super::seal::code80(&super::seal::sha256(&[b"castle-device-key\n", key.as_bytes()]))
 }
 
 /// The device key a sealed channel proved for this call (door/seal.rs puts it on every call
@@ -316,6 +318,15 @@ impl Access {
         Ok(waiting.remove(at))
     }
 
+    /// Puts back a device `take` took, when allowing it failed: it waits as it did.
+    fn put_back(&self, device: Device) {
+        if let Ok(mut waiting) = self.waiting.lock() {
+            if !waiting.iter().any(|d| d.person == device.person && d.key == device.key) {
+                waiting.push(device);
+            }
+        }
+    }
+
     /// Puts a device on the waiting list. Ok(true): it was not waiting already.
     fn wait(&self, device: Device) -> ApiResult<bool> {
         let mut waiting = self.waiting.lock().map_err(|_| unavailable())?;
@@ -471,7 +482,11 @@ pub async fn decide(State(st): State<Shared>, Extension(who): Extension<Who>, Js
         "allow" => {
             let device = door.devices.take(&b.id, &b.person)?;
             let line = format!("{} · {} · {} · allowed by {}", b.person, device.device, device.place, who.person);
-            door.trust(device, &b.person, &who.person)?;
+            // Off the waiting list only once it is kept: a full list (or a failed save) leaves it waiting.
+            if let Err(e) = door.trust(device.clone(), &b.person, &who.person) {
+                door.devices.put_back(device);
+                return Err(e);
+            }
             line
         }
         "deny" => {
@@ -524,14 +539,22 @@ pub async fn enroll(
     };
     let name = session.as_ref().map(|s| s.device.clone()).filter(|d| !d.is_empty()).unwrap_or_else(|| "Castle app".into());
     let mut by = place.to_string();
+    let mut marked = None;
     if who.person != people::OWNER {
         let old = session.filter(|_| !who.admin).ok_or_else(denied)?;
         st.sessions.migrate(&old.id, "").map_err(|_| denied())?;
+        marked = Some(old.id);
         by = "kept from before".into();
     }
     let fresh = door.registration(&who.person, &b.public_key).is_none();
     let device = Device::new(&who.person, b.public_key, name.clone(), place.into());
-    door.trust(device, &who.person, &by)?;
+    if let Err(e) = door.trust(device, &who.person, &by) {
+        // Not kept (too many devices, or the save failed): the old session may try again.
+        if let Some(id) = marked {
+            st.sessions.unmigrate(&id, "");
+        }
+        return Err(e);
+    }
     if fresh {
         st.global.note("door.device-enrolled", &format!("{} · {name} · {place}", who.person));
     }
@@ -652,7 +675,15 @@ pub(super) async fn prove(State(st): State<Shared>, headers: HeaderMap, Extensio
         let device = door.registration(&local, &device.key).unwrap_or(device);
         // The session is marked first: of two tries with one old session, one wins.
         st.sessions.migrate(&id, &device.id).map_err(|_| denied())?;
-        let registration = door.trust(device, &local, "kept from before")?;
+        let marked = device.id.clone();
+        let registration = match door.trust(device, &local, "kept from before") {
+            Ok(registration) => registration,
+            Err(e) => {
+                // Not kept (too many devices): the session is as it was, and may try again.
+                st.sessions.unmigrate(&id, &marked);
+                return Err(e);
+            }
+        };
         if st.sessions.registration(&id).as_ref() != Some(&registration) {
             return Err(denied());
         }
@@ -935,6 +966,14 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn code_of_matches_the_apps() {
+        // app/src/lib/device-key.test.js computes the same code for the same key.
+        let key = format!("04{}{}", "11".repeat(32), "22".repeat(32));
+        assert_eq!(code_of(&key), "TTB2-Y6AE-YD1E-16NJ");
+        assert_ne!(code_of(&key), code_of(&format!("04{}{}", "11".repeat(32), "23".repeat(32))));
+    }
+
+    #[test]
     fn a_signature_is_checked_as_webcrypto_writes_it() {
         let client = Client::new();
         let key = client.key();
@@ -946,7 +985,7 @@ pub(crate) mod tests {
         assert!(!verify(&key, b"hello", &signature[..126]));
         assert!(!verify(&key.to_uppercase(), b"hello", &signature));
         assert!(!verify(&format!("02{}", &key[2..66]), b"hello", &signature), "compressed keys are not taken");
-        assert_eq!(code_of(&key).len(), 10);
+        assert_eq!(code_of(&key).len(), 19);
         // One made by WebCrypto itself (Node's, as app/src/lib/device-key.js signs): the raw
         // 65-byte key and the 64-byte r || s signature are taken as they come.
         let web_key = "04390b59690ccfb8f3114627317857c005142faeb9662ac0aff34175665711a0efd414b848244063dd0fc8e804e67c635981e9691f73f1ce5d19166753de707146";
@@ -1147,6 +1186,56 @@ pub(crate) mod tests {
         let (first, second) = (Client::new(), Client::new());
         assert_eq!(private(&st, &home.secret, "POST", "/door/devices/enroll", Some(json!({ "publicKey": first.key() }))).await.status(), 200);
         assert_eq!(private(&st, &home.secret, "POST", "/door/devices/enroll", Some(json!({ "publicKey": second.key() }))).await.status(), 403);
+        drop(st);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_full_device_list_bricks_no_session_and_loses_no_waiting_device() {
+        let root = scratch("full");
+        let (st, key) = test_box_with_door(&root, DEFAULT_CLOUD, None);
+        let door = st.door.as_ref().unwrap();
+        st.people.add("Sam", "sam-password-1", people::MEMBER).unwrap();
+        door.remember("cloud-sam", Some("sam")).unwrap();
+        door.remember("cloud-owner", Some(people::OWNER)).unwrap();
+        for _ in 0..MAX_DEVICES_EACH {
+            Client::new().trust(&st, "sam");
+            Client::new().trust(&st, people::OWNER);
+        }
+        // A session from before: its device cannot be kept now, and the session stays as it was.
+        let old_sam = st.sessions.start_door("iPhone Safari", "sam", "", "").unwrap();
+        st.sessions.forget_registration(&old_sam.view.id);
+        let device = Client::new();
+        let proof = device.begin(&st, &key, "migrate", "", &old_sam.secret).await;
+        assert_eq!(post(&st, &key, "prove", proof, &old_sam.secret).await.status(), 409);
+        // At home too.
+        let home = st.sessions.start("Laptop", "sam", None).unwrap();
+        st.sessions.forget_registration(&home.view.id);
+        assert_eq!(private(&st, &home.secret, "POST", "/door/devices/enroll", Some(json!({ "publicKey": Client::new().key() }))).await.status(), 409);
+        // One revoked: both sessions keep their device after all.
+        let first = door.kept.lock().unwrap().devices.iter().find(|d| d.person == "sam").unwrap().id.clone();
+        let owner = st.sessions.start("Local", people::OWNER, None).unwrap();
+        let revoke = json!({ "action": "revoke", "id": first, "person": "sam" });
+        assert_eq!(private(&st, &owner.secret, "POST", "/door/devices", Some(revoke)).await.status(), 200);
+        let proof = device.begin(&st, &key, "migrate", "", &old_sam.secret).await;
+        assert_eq!(post(&st, &key, "prove", proof, &old_sam.secret).await.status(), 200, "the session was not used up");
+        let second = door.kept.lock().unwrap().devices.iter().find(|d| d.person == "sam" && d.key != device.key()).unwrap().id.clone();
+        let revoke = json!({ "action": "revoke", "id": second, "person": "sam" });
+        assert_eq!(private(&st, &owner.secret, "POST", "/door/devices", Some(revoke)).await.status(), 200);
+        assert_eq!(private(&st, &home.secret, "POST", "/door/devices/enroll", Some(json!({ "publicKey": Client::new().key() }))).await.status(), 200);
+        // A waiting device the Owner cannot allow yet (their list is full) keeps waiting.
+        let laptop = Client::new();
+        assert_eq!(laptop.enter(&st, &key, "app", &ticket(&key, "cloud-owner")).await.status(), 202);
+        let listed = body(private(&st, &owner.secret, "GET", "/door/devices", None).await).await;
+        let id = listed["pending"][0]["id"].as_str().unwrap().to_string();
+        let allow = json!({ "action": "allow", "id": id, "person": "owner" });
+        assert_eq!(private(&st, &owner.secret, "POST", "/door/devices", Some(allow.clone())).await.status(), 409);
+        let listed = body(private(&st, &owner.secret, "GET", "/door/devices", None).await).await;
+        assert_eq!(listed["pending"][0]["id"], id, "still waiting");
+        let one = door.kept.lock().unwrap().devices.iter().find(|d| d.person == people::OWNER).unwrap().id.clone();
+        let revoke = json!({ "action": "revoke", "id": one, "person": "owner" });
+        assert_eq!(private(&st, &owner.secret, "POST", "/door/devices", Some(revoke)).await.status(), 200);
+        assert_eq!(private(&st, &owner.secret, "POST", "/door/devices", Some(allow)).await.status(), 200);
         drop(st);
         let _ = std::fs::remove_dir_all(root);
     }

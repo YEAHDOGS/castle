@@ -32,8 +32,9 @@ test('the key is 65 bytes and a signature 64, in lowercase hex, as the box expec
   const { key } = await device();
   assert.match(key.publicKey, /^04[0-9a-f]{128}$/);
   assert.match(await key.sign(utf8('x')), /^[0-9a-f]{128}$/);
-  assert.match(await deviceCode(key), /^[0-9a-f]{10}$/);
-  assert.equal(await deviceCode(key), (await sha256(utf8(key.publicKey))).slice(0, 10));
+  assert.match(await deviceCode(key), /^[0-9A-HJKMNP-TV-Z]{4}(-[0-9A-HJKMNP-TV-Z]{4}){3}$/);
+  // 80 bits, the same as the box's (castled/src/door/devices.rs code_of_matches_the_apps).
+  assert.equal(await deviceCode({ publicKey: '04' + '11'.repeat(32) + '22'.repeat(32) }), 'TTB2-Y6AE-YD1E-16NJ');
 });
 
 test('a sign-in signs the castle, the mode, the ticket and the challenge', async () => {

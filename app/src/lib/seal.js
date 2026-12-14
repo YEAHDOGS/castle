@@ -12,10 +12,13 @@
 //   record     [length u32][AES-256-GCM(data || flag)], nonce = iv XOR seq, flag 1 = last
 //   first record of each side: the head, JSON { m, p, h, d? } / { s, h }
 //
-// The box's identity key is pinned per castle. A pin heard straight from the box (this
-// computer, the home network, the tailnet: `pinFromHello`) or checked by its code is
-// `verified`; one first seen through castle.dogs.red is kept but not verified, and Settings
-// says so. A pinned key that changes stops everything: no fallback, no plain requests.
+// The box's identity key is pinned per castle. A pin heard from this computer's own box, or
+// from a box this device signed in to over the tailnet (`pinFromHello` with `verified`), or
+// checked by its code is `verified`; one first seen through castle.dogs.red or the home
+// network is kept but not verified, and Settings says so. A pinned key is never replaced by
+// what anything says: a different one is kept aside (`next`) until the person types the code
+// the box shows. A pinned key that changes stops everything: no fallback, no plain requests.
+// Once the channel is up, nothing unsealed is taken as the box's answer.
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -29,10 +32,23 @@ const SID_LEN = 16;
 const SIG_LEN = 64;
 const REPLY_LEN = 1 + PUBLIC_LEN + PUBLIC_LEN + SID_LEN + SIG_LEN;
 const OLD_FOR_MS = 10 * 60_000;
+/** The box forgets a session idle for 2 h or 24 h old (seal.rs IDLE, LIFETIME): a new one before that. */
+const FRESH_IDLE_MS = 100 * 60_000;
+const FRESH_LIFE_MS = 23 * 3600_000;
+/** castle.dogs.red's own errors, the only unsealed answers taken once the channel is up. */
+const RELAY_WORDS = {
+  429: "This castle has used today's share. It opens again tomorrow.",
+  502: "Can't reach the box",
+  503: "Can't reach the box",
+  504: "Can't reach the box",
+};
+/** Methods that do nothing twice: only these are sent again after the box asked for a new session. */
+const SAFE_AGAIN = new Set(['GET', 'HEAD']);
 
 export const CHANGED =
   "This castle's key changed. Someone may be in the way: don't continue unless its owner changed the box. Check its code in Settings.";
 const ALTERED = "The castle's answer was changed on the way. Try again.";
+const AGAIN = 'The connection to the castle started over. Try again.';
 
 const subtle = () => globalThis.crypto.subtle;
 
@@ -46,7 +62,7 @@ function trimSlashes(s) {
 export class SealError extends Error {
   constructor(message, kind) {
     super(message);
-    this.kind = kind; // 'changed' | 'altered' | 'refused' | 'old'
+    this.kind = kind; // 'changed' | 'altered' | 'refused' | 'old' | 'again'
   }
 }
 
@@ -267,25 +283,80 @@ let defaultPins = null;
 export const pins = () => (defaultPins ||= typeof localStorage === 'undefined' && typeof indexedDB === 'undefined' ? memoryPins() : browserPins());
 
 /**
- * The box said who it is straight to this device (not through castle.dogs.red): its /hello
- * `seal` ({ castle, key, code }). The key is pinned as checked. A different key than the one
- * pinned is kept too: this is the box itself speaking.
+ * The box said who it is without castle.dogs.red in the way: its /hello `seal` ({ castle,
+ * key, code }). `verified`: heard where nothing else could have answered (this computer's own
+ * box, or a box this device just signed in to over the tailnet); anything else (the home
+ * network, a .local name) is pinned unchecked, until the person types the code.
+ *
+ * A pin is never replaced: a different key is kept aside as `next` and answers 'changed'
+ * (the person checks the box's code to take it, `checkCode`). Answers true when pinned.
  */
-export async function pinFromHello(seal, store = pins()) {
-  if (!seal?.castle || typeof seal.key !== 'string' || seal.key.length !== PUBLIC_LEN * 2) return false;
-  await store.set(seal.castle, { key: seal.key.toLowerCase(), verified: true, at: Date.now() });
+export async function pinFromHello(seal, { verified = false, store = pins() } = {}) {
+  if (!seal?.castle || typeof seal.key !== 'string' || !/^04[0-9a-f]{128}$/i.test(seal.key)) return false;
+  const key = seal.key.toLowerCase();
+  const pin = await store.get(seal.castle);
+  if (pin && pin.key !== key) {
+    if (pin.next !== key) await store.set(seal.castle, { ...pin, next: key });
+    return 'changed';
+  }
+  if (pin && (pin.verified || !verified)) return true;
+  await store.set(seal.castle, { key, verified: !!verified, at: Date.now() });
   return true;
 }
 
-/** The person typed the code the box shows: pins `key` as checked when it matches. */
+const hostOf = (url) => {
+  try {
+    return new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  } catch {
+    return '';
+  }
+};
+
+/** Where nothing else could answer for the box: this computer itself. */
+export function loopbackHost(url) {
+  const host = hostOf(url);
+  return host === 'localhost' || host === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+}
+
+/** The tailnet: its WireGuard keys say which device answers (a .ts.net name, or 100.64.0.0/10). */
+export function tailnetHost(url) {
+  const host = hostOf(url);
+  if (host.endsWith('.ts.net')) return true;
+  const ip = host.split('.').map(Number);
+  return ip.length === 4 && ip.every((n) => Number.isInteger(n) && n >= 0 && n <= 255) && ip[0] === 100 && ip[1] >= 64 && ip[1] <= 127;
+}
+
+/**
+ * Whether a box's /hello at `url` pins its key as checked: this computer's own box, or a box
+ * this device just signed in to (`signedIn`: it took this device's token, password, session or
+ * Tailscale identity) over the tailnet. The home network and .local names never: anything on
+ * the network can answer there, or stand between.
+ */
+export const helloChecked = (url, signedIn = false) => loopbackHost(url) || (!!signedIn && tailnetHost(url));
+
+const cleanCode = (s) => String(s || '').toUpperCase().replace(/[^0-9A-Z]/g, '').replace(/O/g, '0').replace(/[IL]/g, '1');
+
+/**
+ * The person typed the code the box shows: pins `key` as checked when it matches. A key kept
+ * aside after a change (`next`) is taken only this way, with the code of that key.
+ */
 export async function checkCode(castle, typed, store = pins()) {
   const pin = await store.get(castle);
   if (!pin) return false;
-  const want = await codeOf(unhex(pin.key));
-  const clean = (s) => String(s || '').toUpperCase().replace(/[^0-9A-Z]/g, '').replace(/O/g, '0').replace(/[IL]/g, '1');
-  if (clean(typed) !== clean(want)) return false;
-  await store.set(castle, { ...pin, verified: true, at: Date.now() });
+  const said = cleanCode(typed);
+  if (pin.next && said === cleanCode(await codeOf(unhex(pin.next)))) {
+    await store.set(castle, { key: pin.next, verified: true, at: Date.now() });
+    return true;
+  }
+  if (said !== cleanCode(await codeOf(unhex(pin.key)))) return false;
+  const { next: _dropped, ...kept } = pin;
+  await store.set(castle, { ...kept, verified: true, at: Date.now() });
   return true;
+}
+
+/** castle.dogs.red's own error, in this app's words: never its text or headers. */
+function relayError(status) {
+  return new Response(JSON.stringify({ error: RELAY_WORDS[status], relay: true }), { status, headers: { 'content-type': 'application/json' } });
 }
 
 // ---- the channel ----
@@ -311,6 +382,17 @@ const headerPairs = (headers) => {
 };
 
 const NULL_BODY = new Set([101, 204, 205, 304]);
+
+/** What an unsealed answer of the box's door says about the channel ('again', 'refused'), if anything. */
+async function sealSays(res) {
+  if (res.headers.get('x-castle-seal') === 'again') return 'again';
+  try {
+    const said = (await res.clone().json())?.seal;
+    return typeof said === 'string' ? said : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * A sealed channel to one castle's door (`base`: https://castle.dogs.red/<castle>).
@@ -359,14 +441,24 @@ export class Channel {
       this.oldUntil = Date.now() + OLD_FOR_MS;
       throw new SealError('This castle is too old for the sealed channel', 'old');
     }
-    if (!res.ok) return { plain: res };
+    if (!res.ok) {
+      // Never met: castle.dogs.red's answer is all there is (a box offline before first contact).
+      if (!pin && !this.sealedOnce) return { plain: res };
+      // A castle this device knows: only castle.dogs.red's own errors, in this app's words.
+      if (RELAY_WORDS[res.status]) return { plain: relayError(res.status) };
+      throw new SealError(ALTERED, 'altered');
+    }
     const reply = new Uint8Array(await res.arrayBuffer());
     if (reply.length !== REPLY_LEN || reply[0] !== VERSION) throw new SealError(ALTERED, 'altered');
     const identity = reply.subarray(1, 66);
     const be = reply.subarray(66, 131);
     const sid = reply.slice(131, 147);
     const sig = reply.subarray(147);
-    if (pin && pin.key !== hex(identity)) throw new SealError(CHANGED, 'changed');
+    if (pin && pin.key !== hex(identity)) {
+      // Kept aside, never taken: the person checks the box's code (`checkCode`).
+      if (pin.next !== hex(identity)) await this.pins.set(this.castle, { ...pin, next: hex(identity) });
+      throw new SealError(CHANGED, 'changed');
+    }
     const th = await transcript(this.castle, identity, ce, cn, be, sid);
     const boxKey = await subtle().importKey('raw', identity, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
     if (!(await subtle().verify({ name: 'ECDSA', hash: 'SHA-256' }, boxKey, sig, th))) throw new SealError(ALTERED, 'altered');
@@ -376,7 +468,8 @@ export class Channel {
     // First time this device meets the castle through castle.dogs.red: kept, not yet checked.
     if (!pin) await this.pins.set(this.castle, { key: hex(identity), verified: false, at: Date.now() });
     this.sealedOnce = true;
-    return { sid, th, c2s, s2c, n: 0, proved: false };
+    const now = Date.now();
+    return { sid, th, c2s, s2c, n: 0, proved: false, made: now, used: now };
   }
 
   async ensure() {
@@ -388,9 +481,19 @@ export class Channel {
         if (this.session === making) this.session = null;
       });
     }
-    const s = await this.session;
+    const held = this.session;
+    const s = await held;
     // castle.dogs.red's own answer (box offline, today's share used): handed back, not kept.
-    if (s.plain) this.session = null;
+    if (s.plain) {
+      if (this.session === held) this.session = null;
+      return s;
+    }
+    // One the box has likely forgotten (idle, or near its end): a new one, so a request is
+    // not refused halfway (a change is never sent twice).
+    if (Date.now() - s.used > FRESH_IDLE_MS || Date.now() - s.made > FRESH_LIFE_MS) {
+      if (this.session === held) this.session = null;
+      return this.ensure();
+    }
     return s;
   }
 
@@ -453,25 +556,23 @@ export class Channel {
         if (err?.name === 'AbortError') throw err;
         throw Object.assign(new TypeError("Can't reach the box"), { cause: err });
       }
-      if (res.status === 409 && tries === 0) {
-        let again = res.headers.get('x-castle-seal') === 'again';
-        if (!again) {
-          try {
-            again = (await res.clone().json())?.seal === 'again';
-          } catch {
-            /* not the channel's */
-          }
-        }
-        if (again) {
-          this.session = null;
-          continue;
-        }
-      }
       const type = (res.headers.get('content-type') || '').toLowerCase();
-      // Not the box's sealed answer: castle.dogs.red's own (box offline, today's share used).
-      if (!res.ok || !type.startsWith('application/octet-stream')) return res;
-      const { key: rk, iv: riv } = await exchangeKey(s.s2c, s.th, 'res', n);
-      return this.open(res, new Opener(rk, riv), init.signal);
+      if (res.ok && type.startsWith('application/octet-stream')) {
+        s.used = Date.now();
+        const { key: rk, iv: riv } = await exchangeKey(s.s2c, s.th, 'res', n);
+        return this.open(res, new Opener(rk, riv), init.signal);
+      }
+      // Not sealed: never the box's answer. castle.dogs.red's own errors, in this app's words.
+      if (RELAY_WORDS[res.status]) return relayError(res.status);
+      if (res.status === 409 && (await sealSays(res)) === 'again') {
+        // The box no longer knows the session. Something in the way can say so too, after
+        // the box did the request: only what does nothing twice is sent again.
+        this.session = null;
+        if (tries === 0 && SAFE_AGAIN.has(method)) continue;
+        throw new SealError(AGAIN, 'again');
+      }
+      if (res.status === 403 && (await sealSays(res)) === 'refused') throw new SealError("The castle refused this device's channel. Try again.", 'refused');
+      throw new SealError(ALTERED, 'altered');
     }
   }
 

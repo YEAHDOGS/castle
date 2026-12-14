@@ -104,9 +104,9 @@ jobs:
           sha256sum castle-windows-latest.exe castled-windows.exe > SHA256SUMS
           FILES="castle-windows-latest.exe castled-windows.exe SHA256SUMS"
           # 0 signed, 1 no key yet (published unsigned: no castle installs it), else a wrong key: stop.
-          signed=0; bash repo/scripts/sign-release.sh SHA256SUMS repo/castled/src/release-key.pub || signed=$?
-          if [ "$signed" = 0 ]; then FILES="$FILES SHA256SUMS.sig"; elif [ "$signed" != 1 ]; then exit 1; fi
           TAG="windows-${{ github.run_number }}"
+          signed=0; bash repo/scripts/sign-release.sh SHA256SUMS repo/castled/src/release-key.pub "$TAG" || signed=$?
+          if [ "$signed" = 0 ]; then FILES="$FILES SHA256SUMS.sig"; elif [ "$signed" != 1 ]; then exit 1; fi
           HEAD=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq '.object.sha')
           if [ "$HEAD" != "$GITHUB_SHA" ] && ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
             echo "Superseded build: the current master build will publish instead."

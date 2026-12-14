@@ -289,6 +289,16 @@ impl Sessions {
         written
     }
 
+    /// Undoes `migrate` when what was to follow it failed (the device could not be kept): the
+    /// session can keep its device again. Only a session still marked with `registration`.
+    pub fn unmigrate(&self, id: &str, registration: &str) {
+        let Ok(mut inner) = self.lock() else { return };
+        let now = now_ms();
+        let Some(marked) = inner.by_hash.values_mut().find(|s| s.id == id && s.registration.as_deref() == Some(registration)) else { return };
+        marked.registration = None;
+        let _ = self.write(&mut inner, now);
+    }
+
     /// Makes a session look as a box from before device approval kept it.
     #[cfg(test)]
     pub fn forget_registration(&self, id: &str) {

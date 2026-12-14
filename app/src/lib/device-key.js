@@ -102,8 +102,24 @@ export function deviceKey() {
 /** Whether this device can keep a key at all (a very old browser, or storage blocked, cannot). */
 export const canKeepKey = () => typeof indexedDB !== 'undefined' && !!globalThis.crypto?.subtle;
 
-/** What a person compares between this device and the prompt on the castle: ten hex characters. */
-export const deviceCode = async (key) => (await sha256(utf8(key.publicKey))).slice(0, 10);
+const CODE_ABC = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+/**
+ * What a person compares between this device and the prompt on the castle: 80 bits of
+ * SHA-256("castle-device-key\n" || the key in hex), Crockford base32, four groups of four
+ * (castled/src/door/devices.rs `code_of`). Too many to find another key with the same code
+ * while a request waits.
+ */
+export async function deviceCode(key) {
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', utf8(`castle-device-key\n${key.publicKey}`)));
+  let bits = 0n;
+  for (const b of h.slice(0, 10)) bits = (bits << 8n) | BigInt(b);
+  let out = '';
+  for (let i = 0; i < 16; i++) {
+    if (i && i % 4 === 0) out += '-';
+    out += CODE_ABC[Number((bits >> BigInt(75 - 5 * i)) & 31n)];
+  }
+  return out;
+}
 
 /**
  * Signs this device in at a castle's door: asks for a challenge, signs it, sends the proof.

@@ -235,7 +235,7 @@ a key that cannot be exported: no code, ours included, can read the private half
   hex. `sign`: ECDSA SHA-256, 64 bytes `r || s`, lowercase hex.
 - One key per app install, and one per browser per site (the Castle app on a phone and that
   phone's browser are two devices).
-- The **code** people compare is the first 10 hex characters of the SHA-256 of the public key.
+- The **code** people compare is 80 bits of SHA-256("castle-device-key\n" || the public key in hex), Crockford base32 in four groups of four (`ABCD-EFGH-JKMN-PQRS`), the same form as the box key's code: too many bits to grind a look-alike key while a request waits.
 
 The box checks signatures with `ring` (`castled/src/door/devices.rs` `verify`).
 
