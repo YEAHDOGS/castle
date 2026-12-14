@@ -364,7 +364,9 @@ pub fn granted(st: &crate::AppState, who: &Who, session: &str) -> Vec<serde_json
         .into_iter()
         .filter(|app| app.opens_for(who) || (who.admin && !who.door && !app.owner_only))
         .map(|app| {
-            let approved = !app.sensitive || (who.door && st.sessions.fresh_for_sensitive(session) && (!app.needs_device_ok(who) || door.device(st, session, &app.id) == Device::Approved));
+            // At home (over Tailscale, say) only the Owner opens a sensitive app (tailnet_proxy).
+            let approved = !app.sensitive
+                || if who.door { st.sessions.fresh_for_sensitive(session) && (!app.needs_device_ok(who) || door.device(st, session, &app.id) == Device::Approved) } else { !app.needs_device_ok(who) };
             serde_json::json!({
                 "id": app.id,
                 "title": app.title,
@@ -497,6 +499,51 @@ pub async fn proxy(State(st): State<Shared>, req: Request) -> Response {
     }
     let name = st.people.get(&who.person).map(|p| p.name).unwrap_or_default();
     forward(&door, &app, &who.person, &name, &from, req).await
+}
+
+/// Every call under `/<castle>/apps/<app>/` at the box's own address on Tailscale
+/// (`https://<box>.<tailnet>.ts.net`, the private router), for when castle.dogs.red is down.
+/// Only a device on the box owner's own Tailscale account comes in, as the Owner, with nothing
+/// typed (tailnet::owner_device, the same rule as signing in to Castle that way). A call that
+/// names a browser origin must name this same address (a page elsewhere cannot write here),
+/// and the app is told the door's origin, so it keeps one list of origins.
+pub async fn tailnet_proxy(State(st): State<Shared>, peer: Option<Extension<axum::extract::ConnectInfo<SocketAddr>>>, mut req: Request) -> Response {
+    let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
+    let prefix = format!("/{}/apps/", door.config.name);
+    let id = req.uri().path().strip_prefix(&prefix).and_then(|r| r.split('/').next()).unwrap_or("").to_string();
+    let Some(app) = door.apps.get(&id).filter(|_| valid_id(&id)) else { return refuse(StatusCode::NOT_FOUND, "not found") };
+    let Some(ip) = peer.and_then(|Extension(axum::extract::ConnectInfo(peer))| crate::tailnet::caller(peer, req.headers()).map(|ip| (peer, ip))) else {
+        return refuse(StatusCode::FORBIDDEN, "this works only over Tailscale");
+    };
+    let (peer, ip) = ip;
+    let login = match tokio::task::spawn_blocking(move || crate::tailnet::owner_device_seen(peer, ip)).await {
+        Ok(Ok(login)) => login,
+        Ok(Err(why)) => {
+            st.security.note_denied(req.uri().path());
+            return refuse(StatusCode::FORBIDDEN, &why);
+        }
+        Err(_) => return refuse(StatusCode::INTERNAL_SERVER_ERROR, "Tailscale could not be asked"),
+    };
+    let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+    let origin = req.headers().get(header::ORIGIN).and_then(|o| o.to_str().ok()).map(str::to_string);
+    match origin {
+        Some(o) if !host.is_empty() && o == format!("https://{host}") => {
+            if let Ok(v) = HeaderValue::from_str(&door.config.origin) {
+                req.headers_mut().insert(header::ORIGIN, v);
+            }
+        }
+        Some(_) => return refuse(StatusCode::FORBIDDEN, "refused"),
+        None if !wants_page(req.method()) => return refuse(StatusCode::FORBIDDEN, "refused"),
+        None => {}
+    }
+    if is_upgrade(req.headers()) {
+        return refuse(StatusCode::NOT_IMPLEMENTED, "Castle does not carry WebSockets to apps");
+    }
+    if let Some(note) = req.extensions().get::<crate::access::Note>() {
+        note.set("tailnet", "", &login, crate::people::OWNER, true);
+    }
+    let name = st.people.get(crate::people::OWNER).map(|p| p.name).unwrap_or_default();
+    forward(&door, &app, crate::people::OWNER, &name, &ip.to_string(), req).await
 }
 
 /// Passes the call on to the app with the path unchanged (`/<castle>/apps/<app>/...`), and

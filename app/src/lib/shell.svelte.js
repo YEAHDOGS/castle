@@ -179,6 +179,13 @@ class Shell {
       return;
     }
     const castle = this.castleName;
+    // In over Tailscale (castle.dogs.red may be down): straight from the box at its own
+    // address, where the box lets the Owner's own devices in (castled door/apps.rs, tailnet_proxy).
+    if (castle && !this.viaDoor && /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$/i.test(store.boxUrl || '')) {
+      const at = `${store.boxUrl}/${encodeURIComponent(castle)}${path}`;
+      if (!(await openOutside(at))) store.toast(`Open ${at} in a browser`);
+      return;
+    }
     if (!castle) {
       store.toast(`${app.title || app.id} opens from your castle's address at castle.dogs.red, under /apps/${app.id}/`);
       return;

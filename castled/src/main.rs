@@ -5980,9 +5980,13 @@ async fn harden(State(st): State<Shared>, req: Request, next: Next) -> Response 
             return ApiError(StatusCode::FORBIDDEN, "this box answers only to this computer".into()).into_response();
         }
     }
+    // An app behind the door keeps its own Content-Security-Policy when it sends one.
+    let app = st.door.as_ref().is_some_and(|d| req.uri().path().starts_with(&format!("/{}/apps/", d.config.name)));
     let mut res = next.run(req).await;
     let headers = res.headers_mut();
-    headers.insert(header::CONTENT_SECURITY_POLICY, st.policy.clone());
+    if !app || !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, st.policy.clone());
+    }
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -6539,7 +6543,15 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE])
         .expose_headers([header::CONTENT_RANGE, header::ACCEPT_RANGES, header::CONTENT_LENGTH]);
 
-    let app = Router::new().nest("/api/v1", api.layer(middleware::from_fn(api_private)));
+    let mut app = Router::new().nest("/api/v1", api.layer(middleware::from_fn(api_private)));
+    // The apps behind the door, at this same address over Tailscale: for the Owner's own
+    // devices when castle.dogs.red is down (door/apps.rs, tailnet_proxy).
+    if let Some(name) = state.door.as_ref().map(|d| d.config.name.clone()).filter(|n| !n.is_empty()) {
+        app = app
+            .route(&format!("/{name}/apps/{{app}}"), axum::routing::any(door::apps::bare))
+            .route(&format!("/{name}/apps/{{app}}/"), axum::routing::any(door::apps::tailnet_proxy))
+            .route(&format!("/{name}/apps/{{app}}/{{*rest}}"), axum::routing::any(door::apps::tailnet_proxy));
+    }
     let app = match web {
         Some(dir) => {
             let index = dir.join("index.html");
