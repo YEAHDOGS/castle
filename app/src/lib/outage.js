@@ -223,29 +223,9 @@ export async function whichLink(url, online = true, fetcher = answers) {
 /** What the outage page says for each answer of whichLink, or null to keep whyDown's words. */
 export function linkWords(link, now = Date.now()) {
   const at = new Date(nextReset(now)).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
-  if (link === 'site') {
-    return {
-      title: 'castle.dogs.red is not running',
-      text: `Your box is most likely fine. castle.dogs.red answers, but its code is not running: Cloudflare's free daily limit is used up, or Cloudflare has a problem. It starts again by itself at ${at}. Until then, use another way in below: Tailscale reaches the box without castle.dogs.red.`,
-    };
-  }
-  if (link === 'box') {
-    return {
-      title: 'castle.dogs.red cannot reach your box',
-      text: 'castle.dogs.red is running, but your box does not answer it: the box is off, frozen, or lost its internet. If it is on, check its network cable and the router. Tailscale below may still reach it.',
-    };
-  }
-  if (link === 'gone') {
-    return {
-      title: 'castle.dogs.red does not answer',
-      text: 'This device is online, but castle.dogs.red does not answer at all: Cloudflare has a problem, or this network blocks it (a VPN or a work network, say). The box may be fine. Tailscale below reaches it without castle.dogs.red.',
-    };
-  }
-  if (link === 'device') {
-    return {
-      title: 'This device reaches nothing',
-      text: 'This device cannot reach castle.dogs.red at all: it has no internet right now. The box may be fine. Connect this device to a network first.',
-    };
-  }
+  if (link === 'site') return { title: 'castle.dogs.red is off', text: `Back at ${at}. Your box is fine.` };
+  if (link === 'box') return { title: 'Your box is not answering', text: 'Off, frozen, or no internet.' };
+  if (link === 'gone') return { title: 'castle.dogs.red is unreachable', text: 'Cloudflare or this network.' };
+  if (link === 'device') return { title: 'No internet here', text: '' };
   return null;
 }

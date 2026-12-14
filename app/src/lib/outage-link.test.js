@@ -26,6 +26,6 @@ test('which link is broken', async () => {
 test('the limits start over at the next midnight UTC', () => {
   assert.equal(nextReset(Date.UTC(2026, 11, 14, 14, 5)), Date.UTC(2026, 11, 15));
   assert.equal(nextReset(Date.UTC(2026, 11, 14, 23, 59)), Date.UTC(2026, 11, 15));
-  assert.ok(linkWords('site').text.includes('Tailscale'));
+  assert.ok(linkWords('site').text.includes('fine'));
   assert.equal(linkWords('unknown'), null);
 });

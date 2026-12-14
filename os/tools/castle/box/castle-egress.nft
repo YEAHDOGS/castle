@@ -51,7 +51,8 @@ table inet castle_egress {
         meta skuid "castle-torrent" counter reject
 
         meta skuid { "castle", "money24", "cloudflared" } counter accept
-        meta skuid "castle-tether" counter accept
+        # Docked phones are air-gapped (owner, 2026-12-14): they reach the box itself (lo, above), nothing outside.
+        meta skuid "castle-tether" counter reject
         meta mark & 0x00ff0000 == 0x00080000 counter accept
         jump tailscale_out
         jump docker_out

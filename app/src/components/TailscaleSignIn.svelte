@@ -90,7 +90,7 @@
     if (Date.now() - lookingSince > LOOK_FOR_MS) {
       stopLooking();
       phase = 'idle';
-      error = 'No Castle turned up on Tailscale. Switch Tailscale on, then tap Continue with Tailscale again.';
+      error = 'No Castle found on Tailscale.';
       return;
     }
     timer = setTimeout(() => look(true), LOOK_AGAIN_MS);
@@ -108,7 +108,7 @@
 {#if phase === 'opened'}
   <p class="flex items-start gap-2 border border-hairline p-3 text-[13px] leading-relaxed text-text-dim" aria-live="polite">
     <LoaderCircle size={15} class="mt-0.5 shrink-0 animate-spin text-chiral" />
-    <span>Switch Tailscale on (sign in if it asks), then come back. Castle finds your box and goes in by itself.</span>
+    <span>Turn Tailscale on, then come back.</span>
   </p>
 {:else if phase === 'pick'}
   <ul class="border border-chiral/40" aria-label="Castles on your Tailscale">
@@ -126,11 +126,11 @@
   </ul>
 {:else if phase === 'blocked'}
   <p class="border border-chiral/40 p-3 text-[13px] leading-relaxed text-text-dim" role="alert">
-    Tailscale found <span class="text-white">{short(found[0]?.url || '')}</span> but lets nothing from this device through to it. Your tailnet's access rules (Tailscale's website, Access controls) must let your own devices reach each other.
+    Found {short(found[0]?.url || '')}, but Tailscale blocks this device.
   </p>
 {:else if phase === 'none'}
   <p class="border border-hairline p-3 text-[13px] leading-relaxed text-text-dim">
-    Continue with Tailscale needs the Castle app. <a class="inline-flex items-center gap-1 text-bridge underline" href="https://tailscale.com/download" target="_blank" rel="noopener">Get Tailscale <ExternalLink size={12} /></a>
+    Needs the Castle app. <a class="inline-flex items-center gap-1 text-bridge underline" href="https://tailscale.com/download" target="_blank" rel="noopener">Get Tailscale <ExternalLink size={12} /></a>
   </p>
 {/if}
 {#if error}<p class="text-[13px] text-chiral" role="alert">{error}</p>{/if}
