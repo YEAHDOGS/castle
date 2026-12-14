@@ -20,7 +20,7 @@ test('the public route binds one exact HTTPS hostname to one castle and never di
     const res = await edge.fetch(req(host + '/home/api/v1/hello'));
     assert.equal(res.status, 404, host);
   }
-  for (const path of ['/u/test', '/account', '/pair', '/claim', '/new', '/link', '/sso-callback', '/api/door/me',
+  for (const path of ['/u/test', '/pair', '/claim', '/new', '/link', '/sso-callback', '/api/door/me',
     '/home/invite?k=test', '/home/invite/', '/other/enter?t=test', '/home%2Fother/api', '/_sessions/browser/create', '/_uplink/home/state']) {
     const request = req(HOME + path, { headers: { Cookie: cookie, 'X-Edge-Internal': '1' } });
     assert.equal((await edge.fetch(request)).status, 404, path);
@@ -31,6 +31,10 @@ test('the public route binds one exact HTTPS hostname to one castle and never di
     const res = await edge.fetch(req(HOME + path));
     assert.equal(res.headers.get('Location'), SITE + '/home');
   }
+  const account = await edge.fetch(req(HOME + '/account?out', { headers: { Cookie: cookie } }));
+  assert.equal(account.headers.get('Location'), SITE + '/account?out');
+  assert.equal((await edge.fetch(req(HOME + '/account', { method: 'POST', headers: { Origin: HOME } }))).status, 404);
+  assert.equal(edge.received.length, 0);
   assert.equal((await edge.fetch(req(OTHER + '/other/api/v1/hello'))).status, 200);
   assert.equal(edge.received[0].url, 'http://127.0.0.1:8788/other/api/v1/hello');
 });
@@ -49,15 +53,46 @@ test('Pages never relays box responses or write bodies, even with stale cookies 
     assert.equal((await run(castleHome, '')).status, 200);
     assert.equal((await run(castleApp, 'apps/music/')).status, reach === 'vpc' ? 200 : 404);
     for (const path of ['enter?t=one&next=%2Fhome%2Fapps%2Fmusic%2F', 'assets/a.js', 'api/v1/download/a%2Fb?x=2']) {
-      const res = await run(castleDoorProxy, path);
+      const res = await run(castleDoorProxy, path, { headers: { Cookie: headers.Cookie } });
       assert.equal(res.status, 302);
       assert.equal(res.headers.get('Location'), HOME + '/home/' + path);
       assert.equal(res.headers.get('Referrer-Policy'), 'no-referrer');
       assert.equal(res.headers.has('Set-Cookie'), false);
     }
-    assert.equal((await run(castleDoorProxy, 'api/v1/change', { method: 'POST', body: 'private' })).status, 405);
-    assert.equal((await run(castleDoorProxy, 'api/v1/socket', { headers: { Upgrade: 'websocket' } })).status, 405);
+    assert.equal((await run(castleDoorProxy, 'change', { method: 'POST', body: 'private' })).status, 405);
+    assert.equal((await run(castleDoorProxy, 'api/v1/change', { method: 'POST', body: 'private' })).status, 401);
+    assert.equal((await run(castleDoorProxy, 'api/v1/socket', { headers: { Upgrade: 'websocket' } })).status, 401);
   }
+});
+
+test('an app or tab from before the split is told to sign in again, in words it can read', async () => {
+  const db = makeD1();
+  await addCastle(db);
+  const env = makeEnv(db, { EDGE: { fetch: () => assert.fail('unexpected box request') } });
+  const call = (method, headers, path = 'api/v1/list') => castleDoorProxy({
+    env, request: req(SITE + '/home/' + path, { method, headers }),
+    params: { name: 'home', segment: path.split('/')[0], rest: path.split('/').slice(1) }, next: nextFn,
+  });
+  const app = 'http://tauri.localhost';
+  const preflight = await call('OPTIONS', { Origin: app, 'Access-Control-Request-Headers': 'authorization' });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), app);
+  assert.match(preflight.headers.get('Access-Control-Allow-Methods'), /PUT/);
+  for (const [method, headers] of [
+    ['GET', { Origin: app, Authorization: 'Bearer old' }],
+    ['PUT', { Origin: app, Authorization: 'Bearer old' }],
+    ['GET', { 'X-Castle-Door': '1', Cookie: '__Secure-castle=old' }],
+    ['GET', { Authorization: 'Bearer phone-watcher' }],
+  ]) {
+    const res = await call(method, headers);
+    assert.equal(res.status, 401);
+    assert.equal(res.headers.get('Access-Control-Allow-Origin'), headers.Origin ?? null);
+    assert.equal(res.headers.has('Access-Control-Allow-Credentials'), false);
+  }
+  const stranger = await call('GET', { Origin: 'https://evil.example', Authorization: 'Bearer x' });
+  assert.equal(stranger.headers.has('Access-Control-Allow-Origin'), false);
+  // A plain link, such as a film or a download, still follows the castle.
+  assert.equal((await call('GET', {}, 'api/v1/media/abc')).headers.get('Location'), HOME + '/home/api/v1/media/abc');
 });
 
 test('cookie writes and WebSockets require this exact castle Origin, installed clients use no cookies', async () => {
@@ -132,6 +167,8 @@ test('account and TV sessions are strict and host-only, and a castle cannot muta
   });
   assert.equal(signedOut.headers.get('Location'), '/account?out');
   assert.match(signedOut.headers.get('Set-Cookie'), /Max-Age=0; HttpOnly; Secure; SameSite=Strict/);
+  const oldTv = await tv({ request: req(SITE + '/d', { method: 'POST', body: 'p=test' }), env });
+  assert.equal(oldTv.status, 303);
   const opened = await tv({ request: req(SITE + '/d', { method: 'POST', headers, body: 'p=test' }), env });
   assert.match(opened.headers.get('Set-Cookie'), /^__Host-castle-tv=.+; Path=\/; Max-Age=\d+; HttpOnly; Secure; SameSite=Strict$/);
 });

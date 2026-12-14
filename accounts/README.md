@@ -14,7 +14,7 @@ and a Workers VPC or uplink proxy under `https://<castle>.box.dogs.red/<castle>/
 - `https://castle.dogs.red/sso-callback`, `/link`, `/claim` — Clerk callback, device-flow approval, and Owner castle claim
 - `https://castle.dogs.red/<castle>` — approved member receives a browser ticket redirect to `https://<castle>.box.dogs.red/<castle>/enter?t=...`; everyone else sees the castle's customizable base page
 - `https://castle.dogs.red/<castle>/invite?k=<key>` — expiring invite page (only `?k=` is read; permissions live on the box; note and grant summary rendered escaped)
-- `https://castle.dogs.red/<castle>/<rest>` — old GET links redirect to the castle host. App links go through sign-in. Pages never proxies box content.
+- `https://castle.dogs.red/<castle>/<rest>` — old GET links redirect to the castle host, and app calls to an old address are answered "signed out". App links go through sign-in. Pages never proxies box content.
 - `https://<castle>.box.dogs.red/<castle>/<rest>` — `castle-edge` checks host, path and Origin and signs the unchanged request path with `X-Castle-Edge` before VPC or uplink forwarding. The browser cookie is `__Host-castle`. The shell for an uplink castle comes from Worker assets.
 - `https://c.dogs.red/<anything>` — `301` redirect to `https://castle.dogs.red/<same path and query>`
 

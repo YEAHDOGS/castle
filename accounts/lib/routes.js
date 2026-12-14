@@ -53,8 +53,11 @@ import {
   BOX_SUFFIX,
   castleOrigin,
   clientIp,
+  corsHeaders,
   isAllowedCastleName,
+  isAppOrigin,
   isLegacyHost,
+  json,
   localPath,
   onSite,
   redirect,
@@ -484,6 +487,23 @@ function isLink(request) {
   return ['GET', 'HEAD'].includes(request.method) && !request.headers.has('Upgrade');
 }
 
+// An app or tab from before the split still calls its castle here. A redirect would fail CORS
+// (the app says "offline") or lose its Authorization header, so say "signed out" instead: it
+// goes back to sign-in, which hands it the castle's own address. Nothing reaches the box.
+// Plain links (a download, a film) carry neither header and are redirected like any other.
+function movedCall(request) {
+  const origin = request.headers.get('Origin') || '';
+  const called = !isLink(request) || isAppOrigin(origin) || request.headers.has('Authorization') || request.headers.has('X-Castle-Door');
+  if (!called) return null;
+  const cors = corsHeaders(origin);
+  if (isAppOrigin(origin)) {
+    cors['Access-Control-Allow-Methods'] = 'GET, POST, PUT';
+    cors['Access-Control-Allow-Headers'] = 'Authorization, Content-Type, Range';
+  }
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
+  return json({ error: 'This castle has a new address: sign in again.' }, 401, cors);
+}
+
 export async function castleDoorProxy({ request, env, params, next }) {
   if (isLegacyHost(request)) return toCanonical(request, env);
   const rawName = String(params?.name || '');
@@ -503,6 +523,8 @@ export async function castleDoorProxy({ request, env, params, next }) {
   if (parts[0] === 'apps') {
     return castleApp({ request, env, params, next });
   }
+  const moved = parts[0] === 'api' ? movedCall(request) : null;
+  if (moved) return moved;
   if (!isLink(request)) return new Response('Method not allowed', { status: 405 });
   const url = new URL(request.url);
   return redirect(`${castleOrigin(castle.name)}${url.pathname}${url.search}`);

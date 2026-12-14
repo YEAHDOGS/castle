@@ -96,7 +96,10 @@ export async function onRequest({ request, env }) {
   }
   if (request.method !== 'POST') return new Response('Method not allowed', { status: 405, headers: { Allow: 'GET, HEAD, POST' } });
 
-  if (!sameOrigin(request, env)) return new Response('Forbidden', { status: 403 });
+  // A browser that says where the form came from must say "here". Some old TV browsers say
+  // nothing at all: the password still guards the door.
+  const says = request.headers.has('Origin') || request.headers.has('Sec-Fetch-Site');
+  if (says && !sameOrigin(request, env)) return new Response('Forbidden', { status: 403 });
   const body = (await request.text()).slice(0, MAX_BODY);
   const given = tidy(new URLSearchParams(body).get('p'));
   if (!given || !(await same(secret, given, secret))) {

@@ -266,10 +266,9 @@ test('entering: not approved, the box not answering, the box saying no', async (
   assert.equal(expired.kept(), null);
 });
 
-test('the selected castle pins the HTTPS door host and path, including saved legacy URLs', async () => {
-  assert.equal(cleanDoor('https://castle.dogs.red/home'), DOOR);
-  assert.equal(cleanDoor('https://castle.dogs.red/home/?x=1#y'), DOOR);
-  assert.equal(cleanDoor('https://c.dogs.red/home'), DOOR);
+test('the selected castle pins the HTTPS door host and path; the address given is the one used', async () => {
+  assert.equal(cleanDoor('https://castle.dogs.red/home'), 'https://castle.dogs.red/home');
+  assert.equal(cleanDoor('https://home.box.dogs.red/home/?x=1#y'), DOOR);
   assert.equal(cleanDoor(DOOR, 'home'), DOOR);
   assert.throws(() => cleanDoor(DOOR, 'elsewhere'), /no door/);
   for (const bad of ['https://other.box.dogs.red/home', 'https://home.box.dogs.red.evil.example/home', 'https://box.tail1234.ts.net:8443', 'http://castle.dogs.red/home', 'javascript:alert(1)', 'https://user:pw@evil.example/home', '', null, 'file:///c:/x', 'https://castle.dogs.red/ho%20me', 'https://castle.dogs.red/a/b/c/d/e']) {

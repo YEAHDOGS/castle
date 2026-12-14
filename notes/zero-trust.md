@@ -9,8 +9,9 @@
   returns `door = https://<castle>.box.dogs.red/<castle>` and an app ticket. Exchange the
   ticket at `POST <door>/api/v1/enter` with credentials omitted. Use the resulting box
   bearer only at that door. Keep the castle prefix exactly once on app, file and media URLs.
-- Shared connection helpers upgrade saved legacy door URLs locally and check that host and
-  path match the selected castle. Old browser links redirect. Cross-origin redirects cannot
-  carry a saved Authorization header. Tailscale and local connections stay independent.
+- The apps follow the door address the account API gives, as given, after checking that its
+  host and path are this castle's. A saved `castle.dogs.red/<castle>` address is answered 401
+  there, and the app goes back in with its account. Old browser links redirect. Tailscale and
+  local connections stay independent.
 
 See [Per-castle origins](self-host.md#per-castle-origins) for rollout and same-site risks.

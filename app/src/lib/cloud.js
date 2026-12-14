@@ -193,8 +193,12 @@ export function linkAddress(url, provider = '') {
   return `${url}${url.includes('?') ? '&' : '?'}provider=${encodeURIComponent(provider)}`;
 }
 
-// The account host is for sign-in only. Migrate remembered pre-split addresses locally:
-// following a cross-origin HTTP redirect would discard the app's Authorization header.
+/**
+ * A door address, checked before the app follows it: https, this castle's own path, and only
+ * its own origin (<castle>.box.dogs.red) or castle.dogs.red. The address is followed as
+ * given, never rewritten, so the app works on both sides of the cutover: afterwards
+ * castle.dogs.red answers a saved old address "signed out", and the app goes back in.
+ */
 export function cleanDoor(raw, expectedCastle = '') {
   const refuse = () => new CloudError('That castle has no door to come in by yet.', 'failed');
   let url;
@@ -210,8 +214,8 @@ export function cleanDoor(raw, expectedCastle = '') {
   const castle = path.slice(1);
   if (!isValidCastleName(castle) || (expectedCastle && castle !== expectedCastle)) throw refuse();
   const origin = `https://${castle}.box.dogs.red`;
-  if (![origin, CLOUD_URL, 'https://c.dogs.red'].includes(url.origin)) throw refuse();
-  return origin + path;
+  if (![origin, CLOUD_URL].includes(url.origin)) throw refuse();
+  return url.origin + path;
 }
 
 /**

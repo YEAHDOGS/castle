@@ -919,6 +919,9 @@ async function handleDoorProxy(request, env, url, castle) {
   const path = url.pathname;
   const read = ['GET', 'HEAD'].includes(request.method) && !request.headers.has('Upgrade');
   if (read && (path === '/' || path === base)) return redirect(siteOf(env) + base);
+  // A box's web build from before the split signs out to "/account" here. The page itself is
+  // only ever on the account site.
+  if (read && path === '/account') return redirect(siteOf(env) + path + url.search);
   if (!path.startsWith(base + '/') || path === base + '/invite' || path.startsWith(base + '/invite/')) {
     return json({ error: 'not found' }, 404);
   }

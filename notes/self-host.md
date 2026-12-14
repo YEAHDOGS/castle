@@ -120,25 +120,44 @@ and redirects to `/home/` or the requested app. The path keeps the castle name s
 box routes, HMACs and links still work. The Worker requires the exact HTTPS host and matching
 first path segment. A visit to the bare host goes to the friendly link. Invites, account pages
 and `/api/door/*` stay on Pages. Old deep links redirect with their path and query intact.
-No writes or WebSockets are forwarded from the account site. See [client URLs](zero-trust.md).
+Nothing from a box is forwarded by the account site: an app call to an old address there is
+answered "signed out". `/account` on a castle host redirects to the account site, for older
+builds of the box's web app. See [client URLs](zero-trust.md).
 
 ### Cloudflare cutover
 
-1. In the `dogs.red` zone, SSL/TLS → Edge Certificates, ensure an **active** certificate
-   explicitly covering `*.box.dogs.red`. On a full DNS setup, [Universal SSL](https://developers.cloudflare.com/ssl/edge-certificates/universal-ssl/limitations/)
-   covers only the first subdomain level. Order an advanced certificate including
-   `*.box.dogs.red` with Advanced Certificate Manager (paid), or use existing suitable
-   custom coverage. Do not enable redirects to the new hosts before TLS is ready.
-2. In DNS → Records add one [wildcard](https://developers.cloudflare.com/dns/manage-dns-records/reference/wildcard-dns-records/)
-   **A** record, name `*.box`, IPv4 `192.0.2.0`, **Proxied** (orange cloud), TTL Auto.
-   This is Cloudflare's [originless placeholder](https://developers.cloudflare.com/dns/manage-dns-records/how-to/create-dns-records/#originless-setups).
-   Check for conflicting more-specific records. Leave `castle.dogs.red` on Pages.
-3. From the repository root run `npm --prefix app ci` and `npm --prefix app run build`.
-   Deploy from `accounts/edge` with `wrangler deploy`. This publishes the app build with
-   the Worker. Repeat that build and Worker deploy to update the uplink shell. Keep the
-   existing D1, VPC, secret, DOs and Pages EDGE service binding. The checked-in
-   `accounts/edge/wrangler.jsonc` installs this [Worker route](https://developers.cloudflare.com/workers/configuration/routing/routes/)
-   on `castle-edge` and [assets binding](https://developers.cloudflare.com/workers/static-assets/binding/).
+**Do not merge or push this to master before step 4.** A push to master deploys Pages by
+itself, which sends every castle to its new host, and builds new apps.
+
+Before starting:
+
+- **Cost:** `*.box.dogs.red` is two levels deep, so the free [Universal SSL](https://developers.cloudflare.com/ssl/edge-certificates/universal-ssl/limitations/)
+  certificate does not cover it. It needs [Advanced Certificate Manager](https://developers.cloudflare.com/ssl/edge-certificates/advanced-certificate-manager/)
+  (paid monthly; check the price in the dashboard). The free way is a second domain used only
+  for boxes (`<castle>.<that domain>`), which needs the suffix changed in
+  `accounts/lib/util.js`, `app/src/lib/cloud.js` and the route in `wrangler.jsonc`.
+- Workers & Pages: note the current `castle-edge` deployment, for rollback. In the
+  `dogs.red` zone → Workers Routes, check nothing already covers `*.box.dogs.red`.
+
+Steps, in order:
+
+1. **Certificate.** `dogs.red` zone → SSL/TLS → Edge Certificates → Order Advanced
+   Certificate, hostnames `dogs.red` and `*.box.dogs.red`. Wait until it says **Active**.
+2. **DNS.** DNS → Records → Add record: type **A**, name `*.box`, IPv4 `192.0.2.0`, **Proxied**
+   (orange cloud), TTL Auto. This [originless placeholder](https://developers.cloudflare.com/dns/manage-dns-records/how-to/create-dns-records/#originless-setups)
+   is never contacted. Leave `castle.dogs.red` as it is (Pages). Check:
+   `curl -sI https://probe.box.dogs.red/` answers without a certificate error (a 522 is right
+   until step 3).
+3. **Worker.** From this branch at the revision that will be merged:
+
+   ```sh
+   npm --prefix app ci
+   npm --prefix app run build      # app/dist: the shell uplink castles open with
+   cd accounts/edge && wrangler deploy
+   ```
+
+   `accounts/edge/wrangler.jsonc` carries the [route](https://developers.cloudflare.com/workers/configuration/routing/routes/)
+   and the [assets binding](https://developers.cloudflare.com/workers/static-assets/binding/):
 
    ```jsonc
    {
@@ -149,12 +168,44 @@ No writes or WebSockets are forwarded from the account site. See [client URLs](z
    }
    ```
 
-4. Deploy Pages from the matching revision immediately after the Worker. The new Worker
-   refuses old Pages proxy requests. Update installed clients and the VPC box's web build.
-   Test a VPC and an uplink castle from the friendly link, then reload each, submit a
-   change, and sign out. Verify `/account` and `/_sessions/` return 404 on a castle host.
-   Existing path cookies are ignored. Already installed apps with saved account-host URLs
-   need the new client or a fresh sign-in.
+   The D1, VPC, Durable Object and secret bindings are unchanged, and so is the Pages
+   project's `EDGE` service binding. From this moment until Pages is deployed,
+   `castle.dogs.red/<castle>` answers "not found": do step 4 straight away, at a quiet time.
+4. **Pages.** Merge to master (Cloudflare Pages builds it, a few minutes).
+5. **Check**, for `dogs` and, if there is one, an uplink castle:
+   - `https://castle.dogs.red/dogs`, signed in, lands on `https://dogs.box.dogs.red/dogs/`;
+     reload, upload and delete a file, play a film, open an app, sign out.
+   - `https://dogs.box.dogs.red/_sessions/browser/check` answers 404.
+   - An installed app from before the cutover goes back in by itself.
+6. **Apps and the box.** Run "Build apps" for the desktop apps (Android builds on the push),
+   and update the box's own web build (`box-N`). Old ones keep working in the meantime.
+
+The uplink shell is part of the Worker now: after an app change that uplink castles should
+get, repeat the build and `wrangler deploy`.
+
+#### Rollback
+
+The order matters. **Delete the route first:** the previous Worker dispatches its private
+session calls by path on any host, so it must never be reachable from the internet.
+
+1. Workers & Pages → `castle-edge` → Settings → Domains & Routes → remove
+   `*.box.dogs.red/*`. (`wrangler rollback` does not remove routes.)
+2. Deploy the previous Worker (`git checkout <previous master>`, `cd accounts/edge`,
+   `wrangler deploy`), and confirm the route is still gone.
+3. Revert the merge on master, so Pages serves `castle.dogs.red/<castle>/` again.
+4. People sign in again once. An app that stays "offline" on a new address: sign out of the
+   castle in the app and open it again. DNS and the certificate can stay.
+
+#### What changes for people
+
+- Every browser signs in to a castle again once (old path cookies are ignored).
+- An installed app, or an open tab, with a saved `castle.dogs.red/<castle>` address is told
+  "signed out" by Pages (401, nothing reaches the box) and goes straight back in with its
+  Castle account. The Android watcher says it is signed out until the app is opened.
+- "Sign out" in a castle's page ends the box session, then asks once more on
+  `castle.dogs.red` before ending the account session: a castle's origin cannot do that.
+- `castle.dogs.red`'s own cookie is now `SameSite=Strict`: a link from another site (web
+  mail) can show the sign-in page for a moment before the sign-in service lets you back in.
 
 ### Untrusted boxes
 

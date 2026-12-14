@@ -23,7 +23,7 @@ import { SHOWCASE, readOnly } from './showcase.js';
 import { foundLine, parentOf } from './inside-search.js';
 import { sendInPieces, isNoPieces, PIECE_BYTES } from './upload-pieces.js';
 import { downloadWatch } from './download-watch.svelte.js';
-import { ACCOUNT_URL, cleanDoor } from './cloud.js';
+import { ACCOUNT_URL } from './cloud.js';
 import { liveOff } from './live.js';
 
 const BOX_KEY = 'castle-box-v1';
@@ -76,7 +76,6 @@ export const secretOf = (box) => box?.session || box?.token || '';
 export function readBox() {
   try {
     const box = JSON.parse(localStorage.getItem(BOX_KEY));
-    if (box?.door) box.url = cleanDoor(box.url, box.castle);
     return box?.url && secretOf(box) ? box : null;
   } catch {
     return null;
