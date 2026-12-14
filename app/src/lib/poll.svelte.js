@@ -16,6 +16,7 @@
 // and a window that comes back into view asks at once instead of waiting out its timer.
 // Polling is the stopgap: what the box can say by itself belongs on its push stream (/alerts).
 
+import { untrack } from 'svelte';
 import { store } from './store.svelte.js';
 
 const KEY = 'castle.polls';
@@ -108,6 +109,7 @@ export const CATALOG = {
   'home.tiles': { label: "Home: each section's tile, and the box's log", ms: 15_000, when: 'while Home is open' },
   'home.check-in': { label: 'Home: whether the box answers (members)', ms: 15_000, when: 'while Home is open' },
   'specs.vitals': { label: "Specs: the box's meters", ms: 2000, when: 'while Specs is open' },
+  'outage.link': { label: 'Outage page: which link is broken', ms: 60_000, when: 'while the box is out of reach' },
   'connect.boxes': { label: 'Connect: whether saved boxes answer', ms: 15_000, when: 'while the connect panel is open' },
   'door.requests': { label: 'Door: join requests (backup; they arrive on the push stream)', ms: 10 * 60_000, when: 'always, for an admin' },
   'stable.waiting': { label: 'Automation Stable: runs waiting for you (backup; they arrive on the push stream)', ms: 5 * 60_000, when: 'always, for an admin' },
@@ -175,13 +177,20 @@ export function pace(ms, { cloud = throughCloud(), idle = Date.now() - lastTouch
 export function every(name, fn, ms, { hidden = 0 } = {}) {
   let last = Date.now();
   let running = false;
-  const entry = polls.known[name] || { running: 0, last: 0 };
-  polls.known[name] = { ...entry, ms, running: entry.running + 1 };
+  // every() is called inside components' effects: the registry is read and written untracked,
+  // or the effect would depend on what it writes and run again without end (each run asking
+  // the box once more).
+  untrack(() => {
+    const entry = polls.known[name] || { running: 0, last: 0 };
+    polls.known[name] = { ...entry, ms, running: entry.running + 1 };
+  });
   const run = async () => {
-    if (running || !polls.isOn(name)) return;
+    if (running || !untrack(() => polls.isOn(name))) return;
     running = true;
     last = Date.now();
-    if (polls.known[name]) polls.known[name].last = last;
+    untrack(() => {
+      if (polls.known[name]) polls.known[name].last = last;
+    });
     try {
       await fn();
     } catch {
@@ -194,7 +203,7 @@ export function every(name, fn, ms, { hidden = 0 } = {}) {
   waking.add(wake);
   const id = setInterval(() => {
     const since = Date.now() - last;
-    const own = polls.msOf(name, ms);
+    const own = untrack(() => polls.msOf(name, ms));
     if (isHidden()) {
       if (hidden && since >= pace(Math.max(own, hidden))) run();
       return;
@@ -204,7 +213,9 @@ export function every(name, fn, ms, { hidden = 0 } = {}) {
   return () => {
     clearInterval(id);
     waking.delete(wake);
-    const known = polls.known[name];
-    if (known) known.running = Math.max(0, known.running - 1);
+    untrack(() => {
+      const known = polls.known[name];
+      if (known) known.running = Math.max(0, known.running - 1);
+    });
   };
 }

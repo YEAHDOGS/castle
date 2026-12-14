@@ -15,8 +15,13 @@
   import { fmtDate } from '../lib/format.js';
   import { findOnTailnet } from '../lib/tailnet.js';
 
-  /** down: the connected box has stopped answering (Home says so above the list). */
-  let { down = false } = $props();
+  /** down: the connected box has stopped answering (Home says so above the list).
+   *  spare: another address of that box this device learned while it answered (its Tailscale
+   *  address, lib/outage.js heardSpare): offered first as the way back in. */
+  let { down = false, spare = '' } = $props();
+  // 'checking' | 'up' | 'down' for the spare address.
+  let spareState = $state('checking');
+  const spareKnown = $derived(!!spare && knownBoxes().some((b) => b.url === spare && secretOf(b)));
 
   const CHECK_EVERY_MS = 15000;
   const NOT_ANSWERING = 'Not answering at the saved address. A Tailscale address needs Tailscale connected on this device, even on your home Wi-Fi.';
@@ -53,6 +58,7 @@
   const nameOf = (box) => box.name || box.url.replace(/^https?:\/\//, '');
 
   async function check() {
+    if (spare) probeBox(spare).then((ok) => (spareState = ok ? 'up' : 'down'));
     boxes = knownBoxes();
     for (const box of boxes) if (!states[box.url]) states[box.url] = 'checking';
     await Promise.all(
@@ -170,7 +176,29 @@
 
 <div class="mx-auto w-full max-w-xl space-y-4">
   {#if down}
-    <p class="micro border border-chiral/40 bg-chiral-dim px-4 py-3 text-chiral" role="alert">THE BOX THIS DEVICE IS CONNECTED TO IS NOT ANSWERING</p>
+    <p class="micro text-text-faint">OTHER WAYS IN</p>
+    {#if spare && !spareKnown}
+      <section class="border {spareState === 'up' ? 'border-live/50' : 'border-hairline'} p-4" aria-label="Over Tailscale">
+        <div class="flex items-center gap-3">
+          <span class="grid h-9 w-9 shrink-0 place-items-center border border-hairline {spareState === 'up' ? 'text-live' : 'text-text-faint'}">
+            {#if spareState === 'checking'}<LoaderCircle class="h-4 w-4 animate-spin" />{:else}<Server class="h-4 w-4" strokeWidth={1.75} />{/if}
+          </span>
+          <div class="min-w-0 flex-1">
+            <p class="text-[14px] font-semibold text-white">Over Tailscale</p>
+            <p class="truncate text-[11px] text-text-faint">{spare.replace(/^https:\/\//, '')}</p>
+            <p class="micro {spareState === 'up' ? 'text-live' : 'text-text-faint'}">{spareState === 'up' ? 'ANSWERING' : spareState === 'down' ? 'NOT ANSWERING' : 'CHECKING'}</p>
+          </div>
+          <button class="micro expo t-hover h-10 shrink-0 bg-chiral px-3.5 font-bold text-black hover:brightness-110" onclick={() => signInTo({ url: spare })}>SIGN IN</button>
+        </div>
+        <p class="mt-3 text-[12px] leading-relaxed text-text-dim">
+          {#if spareState === 'up'}
+            Your box answers here without castle.dogs.red. Sign in once with your name and password; next time it is one tap in the list.
+          {:else}
+            This reaches your box without castle.dogs.red, but only while Tailscale is on on this device. Open the Tailscale app, switch it on, then come back: this page checks again by itself.
+          {/if}
+        </p>
+      </section>
+    {/if}
   {/if}
 
   {#if boxes.length}

@@ -25,7 +25,7 @@
   import SpecsView, { specViews, SPEC_SUBTITLES } from '../home/SpecsView.svelte';
   import UpdatesCard from '../UpdatesCard.svelte';
   import OutageView from '../home/OutageView.svelte';
-  import { lastContact, heardVitals, heardLog, heardFrom, noContact, lastDown, spanWords } from '../../lib/outage.js';
+  import { lastContact, heardVitals, heardLog, heardFrom, heardSpare, noContact, lastDown, spanWords } from '../../lib/outage.js';
 
   const HOME = 'home';
   const GLANCE = 'home'; // the view with the clock, the meters and the tiles
@@ -275,6 +275,16 @@
     }
   }
 
+  /** Once per connection: the box's Tailscale address, the way in when this one fails. */
+  async function keepSpare(from) {
+    if (store.isDemo || !from?.boxInfo) return;
+    try {
+      heardSpare(store.boxUrl, (await from.boxInfo())?.links?.tailscale);
+    } catch {
+      /* an older box, or not answering: nothing to keep */
+    }
+  }
+
   /** A member's Home has no vitals: a quick question to the box tells whether it answers. */
   async function checkIn() {
     try {
@@ -309,6 +319,7 @@
       readVitals(from);
       readStatuses();
       keepLog(from);
+      keepSpare(from);
     });
     const fast = every('home.vitals', () => readVitals(from), VITALS_MS);
     const slow = every('home.tiles', () => {
@@ -341,6 +352,7 @@
   {:else}
     {#if down}
       <!-- the box this device remembers does not answer: say so, with the ways to reach one -->
+      <p class="micro mb-3 border border-chiral/40 bg-chiral-dim px-4 py-3 text-chiral" role="alert">THE BOX THIS DEVICE IS CONNECTED TO IS NOT ANSWERING</p>
       <div class="mb-4"><ConnectPanel down /></div>
     {/if}
     <!-- first thing on Home for an admin: the box's own screen and terminal, one tap away -->

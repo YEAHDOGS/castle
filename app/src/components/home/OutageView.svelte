@@ -2,16 +2,31 @@
      up from the last time this device heard from it, in the outage colour, and a button opens
      what the box was doing then: its last readings and the last entries of its global log,
      kept on this device beforehand (lib/outage.js), with why it went quiet as far as can be
-     told. Under it, the ways to reach a box (ConnectPanel), which keeps retrying by itself. -->
+     told. Through castle.dogs.red it also finds which link is broken (lib/outage.js whichLink):
+     this device, the site, or the box, so a site that stopped running is never blamed on the
+     box. Under it, the other ways to reach a box (ConnectPanel), which keeps retrying by itself. -->
 <script>
   import { slide } from 'svelte/transition';
-  import { ScrollText, ChevronDown, WifiOff } from '@lucide/svelte';
+  import { ScrollText, ChevronDown, WifiOff, Smartphone, Cloud, Server } from '@lucide/svelte';
   import { reducedMotion, expoOut, DUR } from '../../lib/motion.js';
-  import { whyDown } from '../../lib/outage.js';
+  import { whyDown, whichLink, linkWords, doorOf } from '../../lib/outage.js';
+  import { every } from '../../lib/poll.svelte.js';
   import ConnectPanel from '../ConnectPanel.svelte';
 
   /** record: what this device last knew of the box (lib/outage.js lastContact). */
   let { record } = $props();
+
+  const LINK_CHECK_MS = 60_000;
+  // 'device' | 'site' | 'box' | 'up' | 'unknown', or '' while the first check runs.
+  let link = $state('');
+  const door = $derived(doorOf(record.url));
+
+  $effect(() => {
+    const url = record.url;
+    const look = async () => (link = await whichLink(url, navigator.onLine));
+    look();
+    return every('outage.link', look, LINK_CHECK_MS);
+  });
 
   const SECOND_MS = 1000;
   const MINUTE_MS = 60 * SECOND_MS;
@@ -49,7 +64,7 @@
   // In words for a screen reader, once a minute rather than every second.
   const spoken = $derived.by(() => {
     const { days } = clock;
-    return `${record.name} ${record.unknown ? 'has not answered' : 'has been off'} for ${days ? `${days} days, ` : ''}${Number(clock.hours)} hours and ${Number(clock.minutes)} minutes`;
+    return `${record.name} ${record.unknown ? 'has not answered' : 'has been out of reach'} for ${days ? `${days} days, ` : ''}${Number(clock.hours)} hours and ${Number(clock.minutes)} minutes`;
   });
   const when = (ms) => new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
   const ranFor = $derived.by(() => {
@@ -60,6 +75,13 @@
     return days ? `${days} days ${hours} h` : `${hours} h ${Math.floor((ms % HOUR_MS) / MINUTE_MS)} min`;
   });
   const why = $derived(whyDown(record, online));
+  const told = $derived(linkWords(online ? link : 'device'));
+  // Each link between this device and the box: true answers, false does not, null not known.
+  const links = $derived([
+    { id: 'device', icon: Smartphone, label: 'This device', ok: !online || link === 'device' ? false : link ? true : null },
+    ...(door ? [{ id: 'site', icon: Cloud, label: 'castle.dogs.red', ok: ['site', 'gone'].includes(link) ? false : ['box', 'up'].includes(link) ? true : null }] : []),
+    { id: 'box', icon: Server, label: 'Your box', ok: link === 'box' ? false : link === 'up' ? true : null },
+  ]);
   const entries = $derived((record.entries || []).slice(0, SHOWN_ENTRIES));
   const reveal = () => (reducedMotion() ? { duration: 0 } : { duration: DUR.UI, easing: expoOut });
 </script>
@@ -67,20 +89,39 @@
 <section class="outage hud-corners glass mb-3 px-5 py-4" aria-labelledby="outage-title">
   <div class="flex flex-wrap items-end justify-between gap-x-6 gap-y-2">
     <div class="min-w-0">
-      <p id="outage-title" class="micro flex items-center gap-2 text-down"><span class="beacon"></span> {record.name.toUpperCase()} {record.unknown ? 'HAS NOT ANSWERED FOR' : 'HAS BEEN OFF FOR'}</p>
+      <p id="outage-title" class="micro flex items-center gap-2 text-down"><span class="beacon"></span> {record.name.toUpperCase()} {record.unknown ? 'HAS NOT ANSWERED FOR' : 'HAS BEEN OUT OF REACH FOR'}</p>
       <p class="clock mt-1" aria-hidden="true">
         {#if clock.days}<span class="days">{clock.days}<span class="unit">D</span></span>{/if}
         <span>{clock.hours}</span><span class="colon">:</span><span>{clock.minutes}</span><span class="colon">:</span><span>{clock.seconds}</span>
       </p>
       <p class="sr-only" role="timer">{spoken}</p>
     </div>
-    <p class="micro pb-1 text-right text-text-faint">{record.unknown ? 'FIRST TRIED' : 'LAST HEARD'} {when(record.at).toUpperCase()}</p>
+    <p class="micro pb-1 text-right text-text-faint">{record.unknown ? 'FIRST TRIED' : 'THIS DEVICE LAST HEARD FROM IT'} {when(record.at).toUpperCase()}</p>
   </div>
 
-  <p class="mt-3 flex items-start gap-2 text-[13px] {why.said ? 'text-white' : 'text-text-dim'}">
-    {#if !online}<WifiOff class="mt-0.5 h-4 w-4 shrink-0 text-down" />{/if}
-    <span>{why.text}</span>
-  </p>
+  <ol class="mt-4 flex flex-wrap items-center gap-x-2 gap-y-2" aria-label="Each link between this device and the box">
+    {#each links as l, i (l.id)}
+      {#if i}<li aria-hidden="true" class="h-px w-4 {l.ok === false || links[i - 1].ok === false ? 'bg-down/60' : 'bg-hairline'}"></li>{/if}
+      <li class="micro flex items-center gap-2 border px-2.5 py-1.5 {l.ok === false ? 'border-down/60 text-down' : l.ok ? 'border-live/50 text-live' : 'border-hairline text-text-faint'}">
+        <l.icon class="h-3.5 w-3.5" />
+        {l.label.toUpperCase()}
+        <span class="text-text-faint">{l.ok === false ? 'NOT ANSWERING' : l.ok ? 'OK' : link ? 'NOT KNOWN' : 'CHECKING'}</span>
+      </li>
+    {/each}
+  </ol>
+
+  {#if told}
+    <p class="mt-3 text-[15px] font-bold text-white">{told.title}</p>
+    <p class="mt-1 flex items-start gap-2 text-[13px] text-text-dim">
+      {#if link === 'device'}<WifiOff class="mt-0.5 h-4 w-4 shrink-0 text-down" />{/if}
+      <span>{told.text}</span>
+    </p>
+  {:else}
+    <p class="mt-3 flex items-start gap-2 text-[13px] {why.said ? 'text-white' : 'text-text-dim'}">
+      {#if !online}<WifiOff class="mt-0.5 h-4 w-4 shrink-0 text-down" />{/if}
+      <span>{why.text}</span>
+    </p>
+  {/if}
 
   <button class="expo t-ui mt-3 flex items-center gap-2 border border-down/50 px-3 py-2 text-[13px] font-bold text-white hover:border-down hover:bg-down/10 active:scale-[0.97]" aria-expanded={open} onclick={() => (open = !open)}>
     <ScrollText class="h-4 w-4 text-down" />
@@ -111,7 +152,7 @@
   {/if}
 </section>
 
-<div class="mb-4"><ConnectPanel down /></div>
+<div class="mb-4"><ConnectPanel down spare={record.spare || ''} /></div>
 
 <style>
   /* The outage clock: the uptime clock's twin (HomeSection), in the outage colour. */

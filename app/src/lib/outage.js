@@ -105,6 +105,18 @@ export function heardFrom(url) {
   update(url, { at });
 }
 
+/**
+ * Another way to the box than its saved address, for the outage page: its Tailscale address,
+ * from what the box reports about itself (GET /box, links.tailscale). Kept only while
+ * Tailscale runs there, and only when it differs from the address in use.
+ */
+export function heardSpare(url, tailscale) {
+  const name = String(tailscale?.name || '').replace(/\.$/, '');
+  if (!url || !name || tailscale?.state !== 'Running') return;
+  const spare = `https://${name}`;
+  if (spare !== url) update(url, { spare });
+}
+
 /** The newest entries of the box's global log, newest first. */
 export function heardLog(url, entries, boot = '') {
   const kept = (entries || []).slice(0, KEEP_ENTRIES).map(({ at, action, detail }) => ({ at, action, detail }));
@@ -151,4 +163,89 @@ export function whyDown(record, deviceOnline) {
     said: false,
     text: 'It went quiet without saying goodbye: the power was cut, it froze, or the network between it and this device dropped. When it answers again, it reads its own journal and says which (Security > Global log).',
   };
+}
+
+// ---- Which link is broken ----
+//
+// A box reached through castle.dogs.red/<castle> can stop answering for three reasons, and
+// each needs something different: this device lost its network, castle.dogs.red is not
+// running its code (the free daily Cloudflare limit used up, or Cloudflare down: the box is
+// most likely fine), or the site runs but cannot reach the box (off, frozen, no internet).
+// alive.txt is a static file (free to read); /api/door/reach is one request to the site.
+
+const CHECK_MS = 8000;
+
+async function answers(url, json = false) {
+  try {
+    const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(CHECK_MS) });
+    if (!res.ok) return null;
+    return json ? await res.json() : true;
+  } catch {
+    return null;
+  }
+}
+
+/** The castle a door address names: https://castle.dogs.red/dogs -> { site, castle: 'dogs' }, else null. */
+export function doorOf(url) {
+  try {
+    const u = new URL(url);
+    if (!(u.hostname === 'dogs.red' || u.hostname.endsWith('.dogs.red'))) return null;
+    const castle = u.pathname.split('/').filter(Boolean)[0] || '';
+    return castle ? { site: u.origin, castle } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** When Cloudflare's free daily limits start over: the next midnight UTC, as a local time. */
+export function nextReset(now = Date.now()) {
+  const d = new Date(now);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+}
+
+/**
+ * Which link is broken, for the outage page:
+ * 'device' (this device is offline), 'gone' (online, but castle.dogs.red does not answer at
+ * all: Cloudflare down, or this network blocks it), 'site' (castle.dogs.red runs no code), 'box' (the
+ * site runs but cannot reach the box), 'up' (it answers again), or 'unknown' (not a door
+ * address: a tailnet or home address has no one in between to ask).
+ */
+export async function whichLink(url, online = true, fetcher = answers) {
+  if (!online) return 'device';
+  const door = doorOf(url);
+  if (!door) return 'unknown';
+  if (!(await fetcher(`${door.site}/alive.txt`))) return 'gone';
+  const reach = await fetcher(`${door.site}/api/door/reach?castle=${encodeURIComponent(door.castle)}`, true);
+  if (!reach?.site) return 'site';
+  return reach.box ? 'up' : 'box';
+}
+
+/** What the outage page says for each answer of whichLink, or null to keep whyDown's words. */
+export function linkWords(link, now = Date.now()) {
+  const at = new Date(nextReset(now)).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  if (link === 'site') {
+    return {
+      title: 'castle.dogs.red is not running',
+      text: `Your box is most likely fine. castle.dogs.red answers, but its code is not running: Cloudflare's free daily limit is used up, or Cloudflare has a problem. It starts again by itself at ${at}. Until then, use another way in below: Tailscale reaches the box without castle.dogs.red.`,
+    };
+  }
+  if (link === 'box') {
+    return {
+      title: 'castle.dogs.red cannot reach your box',
+      text: 'castle.dogs.red is running, but your box does not answer it: the box is off, frozen, or lost its internet. If it is on, check its network cable and the router. Tailscale below may still reach it.',
+    };
+  }
+  if (link === 'gone') {
+    return {
+      title: 'castle.dogs.red does not answer',
+      text: 'This device is online, but castle.dogs.red does not answer at all: Cloudflare has a problem, or this network blocks it (a VPN or a work network, say). The box may be fine. Tailscale below reaches it without castle.dogs.red.',
+    };
+  }
+  if (link === 'device') {
+    return {
+      title: 'This device reaches nothing',
+      text: 'This device cannot reach castle.dogs.red at all: it has no internet right now. The box may be fine. Connect this device to a network first.',
+    };
+  }
+  return null;
 }

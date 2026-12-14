@@ -481,7 +481,30 @@ function preflight(request) {
   return new Response(null, { status: 204, headers: corsHeaders(origin) });
 }
 
-const APP_CALLS = new Set(['GET me', 'POST enter', 'POST signout', 'POST device/start', 'POST device/poll']);
+const APP_CALLS = new Set(['GET me', 'POST enter', 'POST signout', 'POST device/start', 'POST device/poll', 'GET reach']);
+/** How long the box gets to answer a reach check. */
+const REACH_MS = 6000;
+
+/**
+ * GET /api/door/reach?castle=<name>: whether this site can reach that castle's box right now,
+ * for an app whose box stopped answering (OutageView.svelte). That this answers at all says
+ * castle.dogs.red is running; { box: false } says the box is off or cannot reach Cloudflare.
+ * No sign-in: it tells no more than the castle's own address does.
+ */
+async function reach(env, request) {
+  const name = new URL(request.url).searchParams.get('castle') || '';
+  if (!(await allow(env.DB, 'page', clientIp(request)))) return json({ error: 'slow down' }, 429);
+  const castle = await castleByName(env.DB, name);
+  if (!castle) return json({ site: true, castle: false, box: false });
+  if (!env.EDGE) return json({ site: true, castle: true, box: false, why: 'edge' });
+  try {
+    const res = await env.EDGE.fetch(new Request(`${siteOf(env)}/${castle.name}/api/v1/hello`), { signal: AbortSignal.timeout(REACH_MS) });
+    const hello = res.ok ? await res.json().catch(() => null) : null;
+    return json({ site: true, castle: true, box: hello?.name === 'castle', status: res.status });
+  } catch (err) {
+    return json({ site: true, castle: true, box: false, why: err?.name === 'TimeoutError' ? 'timeout' : 'unreachable' });
+  }
+}
 
 export async function doorApi({ request, env, params }) {
   if (isLegacyHost(request)) return toCanonical(request, env);
@@ -506,6 +529,7 @@ export async function doorApi({ request, env, params }) {
     if (route === 'POST device/start') return answer(await deviceStart(env, request));
     if (route === 'POST device/poll') return answer(await devicePoll(env, request));
     if (route === 'GET cover') return await cover(env, request);
+    if (route === 'GET reach') return answer(await reach(env, request));
     const known = [
       'GET me',
       'POST enter',

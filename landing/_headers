@@ -1,0 +1,7 @@
+# Cloudflare Pages response headers for static files (https://developers.cloudflare.com/pages/configuration/headers/).
+# alive.txt: the Castle apps read it when their box stops answering, to tell whether
+# castle.dogs.red itself is reachable even while its Functions are not running (the free
+# daily limit used up, 2026-12-14). Static, so reading it costs no Function request.
+/alive.txt
+  Access-Control-Allow-Origin: *
+  Cache-Control: no-store
