@@ -7,8 +7,9 @@
 //   3. asks every few seconds whether they have finished there (cloud.devicePoll),
 //   4. keeps the app token it is handed, in the app's own storage,
 //   5. asks which castles they are in (cloud.me) and shows the list (straight in when one),
-//   6. trades a ticket from castle.dogs.red (cloud.enter) for a session at that castle's own door
-//      (enterDoor), and hands that to the app (`entered`).
+//   6. trades a ticket from castle.dogs.red (cloud.enter) and this device's own proof for a
+//      session at that castle's own door (enterDoor), and hands that to the app (`entered`).
+//      A device the castle has not allowed yet is told what to do, and the list stays.
 //
 // Everything it needs from outside is passed in, so the whole of it runs in a test with a
 // pretend castle.dogs.red (signin.test.js). The Welcome screen reads `state` (lib/account.svelte.js).
@@ -200,7 +201,7 @@ export class SignIn {
     if (typeof pass?.token === 'string' && pass.token) this.deps.tokens.write({ token: pass.token, person: this.state.person || kept.person || null });
     // 2. The castle's own box decides, and gives this device a session.
     try {
-      const inside = await this.deps.enterDoor(pass.door, pass.ticket, { title, device: this.deps.deviceName() });
+      const inside = await this.deps.enterDoor(pass.door, pass.ticket, { title, device: this.deps.deviceName(), owner: castle.role === 'owner' });
       if (!live()) return;
       await this.deps.entered({ ...inside, castle: name, title, person: inside.person || this.state.person });
       if (!live()) return;

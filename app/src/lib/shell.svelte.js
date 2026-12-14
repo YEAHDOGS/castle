@@ -25,6 +25,8 @@ import { openOutside } from './outside.js';
 import { CLOUD_URL } from './cloud.js';
 
 const SECTION_KEY = 'castle-section';
+/** The box adapter whose box was last told this device's key (once per sign-in). */
+let enrolled = null;
 const WRONG_PIN = 'Wrong PIN';
 
 /** The section an address names (/?section=security), or null. */
@@ -233,6 +235,12 @@ class Shell {
       this.access = null;
     }
     this.peopleKnown = true;
+    // On a private way in (the castle computer, Tailscale, at home) the Owner's device is
+    // theirs through castle.dogs.red too: the box is told its key, once per sign-in.
+    if (!adapter.door && typeof adapter.enrollDevice === 'function' && enrolled !== adapter) {
+      enrolled = adapter;
+      adapter.enrollDevice();
+    }
     store.member = !this.isAdmin;
     // Held to permissions: Storage shows the places that were given, and opens in the first.
     store.places = this.held ? storagePlaces(this.access?.grants, this.me?.id || '') : null;

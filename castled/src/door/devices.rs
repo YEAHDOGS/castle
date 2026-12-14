@@ -916,6 +916,12 @@ pub(crate) mod tests {
         assert!(!verify(&key.to_uppercase(), b"hello", &signature));
         assert!(!verify(&format!("02{}", &key[2..66]), b"hello", &signature), "compressed keys are not taken");
         assert_eq!(code_of(&key).len(), 10);
+        // One made by WebCrypto itself (Node's, as app/src/lib/device-key.js signs): the raw
+        // 65-byte key and the 64-byte r || s signature are taken as they come.
+        let web_key = "04390b59690ccfb8f3114627317857c005142faeb9662ac0aff34175665711a0efd414b848244063dd0fc8e804e67c635981e9691f73f1ce5d19166753de707146";
+        let web_signature = "b9b31685ecfba97f451462cca0976cc5b0e7cf1eddaa4e45ba8f3c9c81684f974290f52a34e3cabeedf51d1dc6939cd2a8b2372608ddb7883b4eab27fde78cbc";
+        assert!(verify(web_key, b"castle-device-v1\nhome", web_signature));
+        assert!(!verify(web_key, b"castle-device-v1\nhomf", web_signature));
     }
 
     #[tokio::test]

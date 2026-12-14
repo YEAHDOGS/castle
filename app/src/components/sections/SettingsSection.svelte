@@ -20,6 +20,7 @@
   import InvitesPanel from '../settings/InvitesPanel.svelte';
   import PagePanel from '../settings/PagePanel.svelte';
   import AppsPanel from '../settings/AppsPanel.svelte';
+  import DoorAccessView from '../security/DoorAccessView.svelte';
   import GrantsEditor from '../settings/GrantsEditor.svelte';
   import { door } from '../../lib/door.svelte.js';
   import { alerts } from '../../lib/alerts.svelte.js';
@@ -555,7 +556,14 @@
       {/if}
     {/if}
     {#if !shell.isAdmin && group === 'people'}
-      <!-- a member's Settings: their account (above) and this device's look; nothing of the box's -->
+      <!-- a member's Settings: their account (above), their own devices that come in through
+           castle.dogs.red, and this device's look; nothing of the box's -->
+      {#if !store.isDemo && store.boxUrl}
+        <section class="mt-6">
+          <h2 class="micro mb-3 text-text-faint">THROUGH CASTLE.DOGS.RED</h2>
+          <DoorAccessView />
+        </section>
+      {/if}
     {:else if group === 'addons'}
       <AddonsView />
     {:else if group === 'live'}
