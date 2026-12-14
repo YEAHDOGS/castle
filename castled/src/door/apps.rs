@@ -364,9 +364,12 @@ pub fn granted(st: &crate::AppState, who: &Who, session: &str) -> Vec<serde_json
         .into_iter()
         .filter(|app| app.opens_for(who) || (who.admin && !who.door && !app.owner_only))
         .map(|app| {
-            // At home (over Tailscale, say) only the Owner opens a sensitive app (tailnet_proxy).
+            // A session that came in through the door is held to it; elsewhere (over Tailscale,
+            // say) only the Owner opens a sensitive app (tailnet_proxy). `who.door` says only
+            // that the door knows this person, not where this session came from.
+            let by_door = st.sessions.get(session).is_some_and(|s| s.door);
             let approved = !app.sensitive
-                || if who.door { st.sessions.fresh_for_sensitive(session) && (!app.needs_device_ok(who) || door.device(st, session, &app.id) == Device::Approved) } else { !app.needs_device_ok(who) };
+                || if by_door { st.sessions.fresh_for_sensitive(session) && (!app.needs_device_ok(who) || door.device(st, session, &app.id) == Device::Approved) } else { !app.needs_device_ok(who) };
             serde_json::json!({
                 "id": app.id,
                 "title": app.title,
