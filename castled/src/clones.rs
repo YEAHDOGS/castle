@@ -182,6 +182,9 @@ pub struct AutomationDef {
     script: String,
     /// "HH:MM": start the first bot every day at that time on the box's clock. Empty: never.
     schedule: String,
+    /// A built-in whose script a person changed. Otherwise a built-in always runs the script
+    /// Castle ships, so a fix to it reaches a box where its settings were ever saved.
+    own_script: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -1379,7 +1382,13 @@ impl Clones {
     /// The saved automations, with every built-in example the list does not have yet.
     fn all_automations(&self) -> Vec<AutomationDef> {
         let mut all: Vec<AutomationDef> = load(&self.automations_file()).unwrap_or_default();
-        for (at, example) in builtins().into_iter().enumerate() {
+        let shipped = builtins();
+        for a in all.iter_mut().filter(|a| a.builtin && !a.own_script) {
+            if let Some(example) = shipped.iter().find(|e| e.id == a.id) {
+                a.script = example.script.clone();
+            }
+        }
+        for (at, example) in shipped.into_iter().enumerate() {
             if !all.iter().any(|a| a.id == example.id) {
                 all.insert(at.min(all.len()), example);
             }
@@ -1590,6 +1599,8 @@ impl Clones {
                 schedule_before = existing.schedule.clone();
                 def.setup = existing.setup.clone();
                 def.builtin = existing.builtin;
+                // A built-in's script counts as the person's own once it differs from Castle's.
+                def.own_script = def.builtin && builtins().iter().find(|e| e.id == id).is_some_and(|e| e.script.trim() != def.script.trim());
                 def.bots = std::mem::take(&mut existing.bots);
                 *existing = def;
             }
@@ -2565,6 +2576,26 @@ mod tests {
         let all = clones.all_automations();
         assert_eq!(all.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["penguin", WALMART_ID, COLLIN_ID, "mine"]);
         assert_eq!(all[0].description, "changed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_built_in_runs_castle_s_script_until_a_person_changes_it() {
+        let dir = std::env::temp_dir().join(format!("castle-clones-own-script-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let clones = Clones::new(dir.clone(), dir.join("log"), true);
+        // Saved settings carry an older copy of the script: Castle's current one is run.
+        let mut old = collin();
+        old.script = "website a.com\nsay \"old\"\n".into();
+        old.target = "container-chromium".into();
+        save(&clones.automations_file(), &vec![old.clone()]).unwrap();
+        let now = clones.automation(COLLIN_ID).unwrap();
+        assert_eq!(now.script, collin().script);
+        assert_eq!(now.target, "container-chromium");
+        // A person's own script is theirs, and stays.
+        old.own_script = true;
+        save(&clones.automations_file(), &vec![old]).unwrap();
+        assert_eq!(clones.automation(COLLIN_ID).unwrap().script, "website a.com\nsay \"old\"\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

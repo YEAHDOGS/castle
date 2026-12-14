@@ -232,7 +232,7 @@
       {@const open = openSet === d.name || (openSet === '' && d === results.datasets[0])}
       <div class="mt-4">
         <button type="button" class="micro flex items-center gap-2 text-text-faint hover:text-white" aria-expanded={open} onclick={() => (openSet = open ? '-' : d.name)}>
-          <Table class="h-3.5 w-3.5" /> {d.name.toUpperCase()} · {d.total} ROW{d.total === 1 ? '' : 'S'} · {when(d.at)}
+          <Table class="h-3.5 w-3.5" /> {d.name.toUpperCase()} · {d.total} ROW{d.total === 1 ? '' : 'S'} · FETCHED {when(d.at).toUpperCase()}
         </button>
         {#if open}
           {#if source.cloneResultPage && d.rows.length}
