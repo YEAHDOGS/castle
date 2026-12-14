@@ -112,6 +112,8 @@ travels down it.** `accounts/edge/uplink.js` (`BoxUplink`, one object per castle
   stream each way, 256 KiB pieces, 64 streams. A film streams without piling up in the object.
 - The edge signs every request with `X-Castle-Edge` exactly as for the Workers VPC path, so the
   box's door checks it the same way; the uplink is only transport.
+- The apps talk to the box through the sealed channel inside it (`notes/zero-trust.md`): the
+  Durable Object relays ciphertext, never paths, files or sessions.
 
 ### Untrusted boxes
 

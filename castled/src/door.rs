@@ -67,6 +67,7 @@ use crate::{ApiError, ApiResult, Caller, Shared, grants, people};
 pub mod apps;
 pub mod page;
 pub mod pair;
+pub mod seal;
 pub mod uplink;
 
 /// Where the door listens unless CASTLE_DOOR_BIND says otherwise. cloudflared forwards to it.
@@ -451,6 +452,8 @@ pub struct Door {
     pub nudge: tokio::sync::Notify,
     /// The uplink is open, so nudges come: join requests are looked for far less often.
     pub uplinked: AtomicBool,
+    /// The sealed channel (door/seal.rs): the box's identity key and the apps' sessions.
+    pub seal: seal::Seal,
 }
 
 /// Why a ticket was refused, for the Global log. The visitor only hears that it did not work.
@@ -484,6 +487,8 @@ impl Door {
             told_castle: AtomicBool::new(false),
             nudge: tokio::sync::Notify::new(),
             uplinked: AtomicBool::new(false),
+            // Beside the door's secret (the state folder, or the vault's own folder).
+            seal: seal::Seal::open(pair::key_dir().unwrap_or(meta)),
         }
     }
 
@@ -1489,46 +1494,17 @@ async fn guard(State(st): State<Shared>, mut req: Request, next: Next) -> Respon
     let from = visitor(peer, req.headers(), true);
     let place = edge_place(req.headers());
     req.extensions_mut().insert(EdgeVisitor(from.clone(), place));
-    let path = req.uri().path().to_string();
-    let enter_browser = format!("/{}/enter", door.config.name);
-    let enter_api = format!("/{}/api/v1/enter", door.config.name);
-    // The limit is for strangers. A signed-in person is never counted (video, photos and
-    // folders make hundreds of calls a minute), and media and download links carry their own
-    // permission, so they only count toward a much higher cap.
-    // A browser's CORS check before an app's call (OPTIONS, no sign-in on it by the rules of
-    // the web) is an ordinary call, even before /enter: only the sign-in itself counts as one.
-    let preflight = req.method() == Method::OPTIONS && req.headers().contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
-    let enter = !preflight && (path == enter_browser || path == enter_api);
-    let signed_in = !enter && door_secret(req.headers()).is_some_and(|(secret, _)| st.sessions.is_live_door(&secret));
-    let ticketed = path.starts_with(&format!("/{}/api/v1/media/", door.config.name)) || path.starts_with(&format!("/{}/api/v1/download/", door.config.name));
-    let (bucket, limit) = if enter {
-        (Limit::Enter, ENTER_PER_ADDRESS)
-    } else if ticketed {
-        (Limit::Ticketed, TICKET_PER_ADDRESS)
+    // The sealed channel's own call is limited per request inside it (seal.rs `dispatch`).
+    let sealed = req.uri().path() == format!("/{}/api/v1/seal", door.config.name) && req.method() == Method::POST;
+    let app = is_app_path(&door.config.name, req.uri().path());
+    let streamed = if sealed {
+        true
     } else {
-        (Limit::Call, PER_ADDRESS)
+        match admit(&st, &door, &req, &from) {
+            Ok(streamed) => streamed,
+            Err(res) => return res,
+        }
     };
-    if !signed_in && !door.allow(&from, bucket, limit) {
-        return busy(req.headers());
-    }
-    // Cloudflare takes at most 100 MB in one request: say so plainly before any of it is read.
-    let too_big = req.method() == Method::PUT
-        && req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).is_some_and(|n| n > MAX_DOOR_UPLOAD);
-    if too_big {
-        return refuse(StatusCode::PAYLOAD_TOO_LARGE, "uploads through castle.dogs.red are limited to 100 MB per request");
-    }
-    let app = is_app_path(&door.config.name, &path);
-    let file_prefix = format!("/{}/api/v1/file", door.config.name);
-    let upload_prefix = format!("/{}/api/v1/upload", door.config.name);
-    let media_prefix = format!("/{}/api/v1/media/", door.config.name);
-    let download_prefix = format!("/{}/api/v1/download/", door.config.name);
-    // Uploads and imports (PUT) read their whole body before answering: no call timeout.
-    let streamed = app
-        || req.method() == Method::PUT
-        || path.starts_with(&file_prefix)
-        || path.starts_with(&upload_prefix)
-        || path.starts_with(&media_prefix)
-        || path.starts_with(&download_prefix);
     let mut res = if streamed {
         next.run(req).await
     } else {
@@ -1551,6 +1527,52 @@ async fn guard(State(st): State<Shared>, mut req: Request, next: Next) -> Respon
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     res
+}
+
+/// The limits of one call, at the door or inside the sealed channel: the rate for strangers,
+/// and Cloudflare's 100 MB. Ok(true) for a call that streams (no call timeout).
+pub(crate) fn admit(st: &crate::AppState, door: &Door, req: &Request, from: &str) -> Result<bool, Response> {
+    let path = req.uri().path().to_string();
+    let enter_browser = format!("/{}/enter", door.config.name);
+    let enter_api = format!("/{}/api/v1/enter", door.config.name);
+    // The limit is for strangers. A signed-in person is never counted (video, photos and
+    // folders make hundreds of calls a minute), and media and download links carry their own
+    // permission, so they only count toward a much higher cap.
+    // A browser's CORS check before an app's call (OPTIONS, no sign-in on it by the rules of
+    // the web) is an ordinary call, even before /enter: only the sign-in itself counts as one.
+    let preflight = req.method() == Method::OPTIONS && req.headers().contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let enter = !preflight && (path == enter_browser || path == enter_api);
+    let signed_in = !enter && door_secret(req.headers()).is_some_and(|(secret, _)| st.sessions.is_live_door(&secret));
+    let ticketed = path.starts_with(&format!("/{}/api/v1/media/", door.config.name)) || path.starts_with(&format!("/{}/api/v1/download/", door.config.name));
+    let (bucket, limit) = if enter {
+        (Limit::Enter, ENTER_PER_ADDRESS)
+    } else if ticketed {
+        (Limit::Ticketed, TICKET_PER_ADDRESS)
+    } else {
+        (Limit::Call, PER_ADDRESS)
+    };
+    if !signed_in && !door.allow(from, bucket, limit) {
+        return Err(busy(req.headers()));
+    }
+    // Cloudflare takes at most 100 MB in one request: say so plainly before any of it is read.
+    let too_big = req.method() == Method::PUT
+        && req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()).is_some_and(|n| n > MAX_DOOR_UPLOAD);
+    if too_big {
+        return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE, "uploads through castle.dogs.red are limited to 100 MB per request"));
+    }
+    let app = is_app_path(&door.config.name, &path);
+    let file_prefix = format!("/{}/api/v1/file", door.config.name);
+    let upload_prefix = format!("/{}/api/v1/upload", door.config.name);
+    let media_prefix = format!("/{}/api/v1/media/", door.config.name);
+    let download_prefix = format!("/{}/api/v1/download/", door.config.name);
+    // Uploads and imports (PUT) read their whole body before answering: no call timeout.
+    let streamed = app
+        || req.method() == Method::PUT
+        || path.starts_with(&file_prefix)
+        || path.starts_with(&upload_prefix)
+        || path.starts_with(&media_prefix)
+        || path.starts_with(&download_prefix);
+    Ok(streamed)
 }
 
 fn session_cookie(headers: &HeaderMap) -> Option<String> {
@@ -1932,8 +1954,9 @@ pub(crate) fn door_calls() -> crate::Calls {
     crate::Calls::new().route("/signout", post(api_sign_out)).route("/handoff", post(handoff)).route("/apps/{app}/approval", get(apps::approval))
 }
 
-/// The door's own router: everything lives under `/<castle>/` (404 outside it).
-pub fn router(st: Shared) -> Router {
+/// The door's routes, without `guard`: the router below, and what the sealed channel runs a
+/// request inside it through (seal.rs `dispatch`), its edge already checked.
+pub(crate) fn routes(st: Shared) -> Router {
     let name = st.door.as_ref().map(|d| d.config.name.clone()).unwrap_or_default();
     let calls = crate::calls(&st).merge(door_calls()).router.route_layer(middleware::from_fn_with_state(st.clone(), member));
     let cors = tower_http::cors::CorsLayer::new()
@@ -1947,6 +1970,9 @@ pub fn router(st: Shared) -> Router {
     // tell an app whether this box answers (accounts/lib/api.js `reach`).
     let api = Router::new()
         .route("/hello", get(crate::hello))
+        // The sealed channel (door/seal.rs): its body is read as a stream, of any size.
+        .route("/seal/hello", post(seal::hello))
+        .route("/seal", post(seal::exchange).layer(DefaultBodyLimit::disable()))
         .route("/enter", post(enter_app))
         .route("/download/{ticket}", get(crate::download_get))
         .merge(
@@ -1976,11 +2002,13 @@ pub fn router(st: Shared) -> Router {
             .nest(&format!("/{name}/api/v1"), api)
             .route(&format!("/{name}/{{file}}"), get(web_root_file));
     }
-    r.fallback(|| async { refuse(StatusCode::NOT_FOUND, "not found") })
-        .layer(DefaultBodyLimit::max(MAX_BODY))
-        .layer(access)
-        .layer(middleware::from_fn_with_state(st.clone(), guard))
-        .with_state(st)
+    r.fallback(|| async { refuse(StatusCode::NOT_FOUND, "not found") }).layer(DefaultBodyLimit::max(MAX_BODY)).layer(access).with_state(st)
+}
+
+/// The door's own router: everything lives under `/<castle>/` (404 outside it), every call
+/// checked by `guard` first.
+pub fn router(st: Shared) -> Router {
+    routes(st.clone()).layer(middleware::from_fn_with_state(st, guard))
 }
 
 /// Listens on the door's address until the box stops.

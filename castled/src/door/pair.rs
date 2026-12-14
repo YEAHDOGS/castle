@@ -239,6 +239,10 @@ pub async fn run_cli(mut args: impl Iterator<Item = String>) -> i32 {
     };
     if let Some(paired) = read(&dir) {
         println!("Already a castle: {}/{}", cloud(), paired.castle);
+        // What a person checks in the app (Settings, Box key): the sealed channel's key.
+        if let Some(code) = super::seal::existing_code(&dir) {
+            println!("Box key: {code}");
+        }
         return 0;
     }
     let cloud = cloud();

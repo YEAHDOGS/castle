@@ -12,7 +12,9 @@
 //   GET  /api/door/me                            -> { person: { id, name, handle }, castles: [{ name, title, status, role }] }
 //   POST /api/door/enter        { castle }       -> { door, ticket, token? }
 //   POST /api/door/signout                       -> { ok }
-//   POST <door>/api/v1/enter    { t }            -> { session, person, castle, grants }
+//   POST <door>/api/v1/enter    { t }            -> { session, person, castle, grants }  (sealed: seal.js)
+
+import { SealError } from './seal.js';
 
 export const CLOUD_URL = 'https://castle.dogs.red';
 /** Welcome to Castle when signed out; the person's own page (/u/<username>) when signed in. */
@@ -145,7 +147,9 @@ async function ask(fetcher, url, { method = 'GET', token = '', body } = {}) {
       credentials: 'omit', // the app is never signed in by a cookie
       signal: stop.signal,
     });
-  } catch {
+  } catch (err) {
+    // The sealed channel's own words: a castle whose key changed, an answer altered on the way.
+    if (err instanceof SealError && err.kind !== 'old') throw Object.assign(new CloudError(err.message, 'refused'), { sealed: err.kind });
     throw new CloudError(WORDS.offline, 'offline');
   } finally {
     clearTimeout(timer);
@@ -225,7 +229,7 @@ export async function enterDoor(door, ticket, { fetch: fetcher = (...a) => globa
     answer = await ask(fetcher, `${url}/api/v1/enter`, { method: 'POST', body: { t: ticket } });
   } catch (err) {
     if (err.kind === 'offline') throw new CloudError(`${title}'s box is not answering. It may be off, or not online right now.`, 'offline');
-    if (err.kind === 'busy') throw err;
+    if (err.kind === 'busy' || err.sealed) throw err;
     throw new CloudError(`${title} did not let this device in. Try again, or ask its owner to check your access.`, 'refused', err.status);
   }
   if (!answer.session || typeof answer.session !== 'string') throw new CloudError(`${title} did not let this device in. Try again.`, 'refused');

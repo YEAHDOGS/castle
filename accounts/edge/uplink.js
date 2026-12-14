@@ -7,6 +7,10 @@
 // answer comes back up it. Nothing on the box listens to the internet, there is no tunnel
 // program, no DNS record, and no Cloudflare setting per box.
 //
+// What it carries is the apps' sealed channel (notes/zero-trust.md): castle.dogs.red/<castle>/
+// api/v1/seal requests whose bodies, both ways, are ciphertext this object cannot read. It sees
+// the castle, sizes and timing, nothing more.
+//
 // Free plan: the socket uses the WebSocket Hibernation API, so an idle box costs nothing
 // (`ping` is answered by the runtime without waking the object). Each proxied request is one
 // Durable Object request; messages from the box are billed 20 to 1.

@@ -24,6 +24,70 @@ import { foundLine, parentOf } from './inside-search.js';
 import { sendInPieces, isNoPieces, PIECE_BYTES } from './upload-pieces.js';
 import { downloadWatch } from './download-watch.svelte.js';
 import { liveOff } from './live.js';
+import { channelFor, pinFromHello, SealError } from './seal.js';
+
+// The device key (device-key.js, notes/zero-trust.md), when this build has one: it proves this
+// device inside the sealed channel. Vite turns the glob into the module or nothing; node's tests
+// have no glob.
+let deviceModules = {};
+try {
+  deviceModules = import.meta.glob('./device-key.js');
+} catch {
+  /* not under Vite */
+}
+const deviceKey = () => {
+  const load = deviceModules['./device-key.js'];
+  return load ? async () => (await load()).deviceKey() : null;
+};
+
+/**
+ * Everything to and from a castle's door (castle.dogs.red/<castle>) goes through the sealed
+ * channel (seal.js): castle.dogs.red carries only ciphertext. A box reached straight (this
+ * computer, the home network, the tailnet) is fetched as it is. A box too old for the channel,
+ * that this device never saw sealed, is fetched plain until it is updated.
+ */
+export async function boxFetch(box, url, init = {}) {
+  if (!box?.door) return fetch(url, init);
+  const channel = channelFor(box.url, { cookie: !!box.cookie, device: deviceKey() });
+  try {
+    return await channel.fetch(url, init);
+  } catch (err) {
+    if (err?.kind === 'old') return fetch(url, init);
+    throw err;
+  }
+}
+
+/** The channel's own words (a changed key, an altered answer) are fit to show; others are not. */
+const sealWords = (err) => (err instanceof SealError ? err.message : null);
+
+/** A host reached without castle.dogs.red: this computer, the home network, or the tailnet. */
+export function directHost(url) {
+  let host;
+  try {
+    host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  } catch {
+    return false;
+  }
+  if (host === 'localhost' || host === '::1' || host.endsWith('.ts.net') || host.endsWith('.local')) return true;
+  const ip = host.split('.').map(Number);
+  if (ip.length !== 4 || ip.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = ip;
+  return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 100 && b >= 64 && b <= 127);
+}
+
+/**
+ * Pins the sealed channel's key of the castle a box is the door of, heard straight from the
+ * box (its /hello), never through castle.dogs.red. Nothing to do for a box with no door.
+ */
+export async function learnBoxKey(url, hello = null) {
+  if (!directHost(url)) return false;
+  try {
+    const said = hello || (await (await fetch(`${url}${API_BASE}/hello`, { cache: 'no-store' })).json());
+    return said?.seal ? await pinFromHello(said.seal) : false;
+  } catch {
+    return false;
+  }
+}
 
 const BOX_KEY = 'castle-box-v1';
 const API_BASE = '/api/v1';
@@ -155,6 +219,7 @@ async function signIn(url, token) {
 export async function signInPerson(rawUrl, name, password) {
   const url = cleanBoxUrl(rawUrl);
   const session = await requestSession(url, name, password, deviceName());
+  learnBoxKey(url);
   const box = { url, session };
   const adapter = new HttpAdapter(box);
   writeBox(box);
@@ -191,6 +256,7 @@ export async function signInByTailnet(rawUrl) {
     throw new Error(message.charAt(0).toUpperCase() + message.slice(1));
   }
   const { session } = await res.json();
+  learnBoxKey(url);
   const box = { url, session };
   const adapter = new HttpAdapter(box);
   writeBox(box);
@@ -277,10 +343,10 @@ async function endSession(box) {
   const timer = setTimeout(() => stop.abort(), SIGN_OUT_MS);
   try {
     const headers = { Authorization: `Bearer ${box.session}` };
-    let res = await fetch(box.url + API_BASE + SESSION_END, { method: 'POST', headers, signal: stop.signal, cache: 'no-store' });
+    let res = await boxFetch(box, box.url + API_BASE + SESSION_END, { method: 'POST', headers, signal: stop.signal, cache: 'no-store' });
     // A castle's public door may know sign-out only by its own name (castled/src/door.rs).
     if (box.door && (res.status === 404 || res.status === 405)) {
-      res = await fetch(`${box.url}/signout`, { method: 'POST', headers: { ...headers, 'x-castle-door': '1' }, signal: stop.signal, cache: 'no-store' });
+      res = await boxFetch(box, `${box.url}/signout`, { method: 'POST', headers: { ...headers, 'x-castle-door': '1' }, signal: stop.signal, cache: 'no-store' });
     }
     return res.ok || res.status === 401; // 401: it had already ended
   } catch {
@@ -387,6 +453,7 @@ export async function probeBox(url, ms = PROBE_MS, signal = null) {
   try {
     const res = await fetch(`${url}${API_BASE}/hello`, { signal: stop.signal, cache: 'no-store' });
     const hello = res.ok ? await res.json() : null;
+    if (hello?.name === 'castle') learnBoxKey(url, hello);
     return hello?.name === 'castle' ? { version: hello.version || '' } : null;
   } catch {
     return null;
@@ -501,13 +568,15 @@ export class HttpAdapter extends StorageAdapter {
       const headers = this.cookie
         ? { ...init.headers, 'X-Castle-Door': '1' }
         : { ...init.headers, Authorization: `Bearer ${this.token}` };
-      res = await fetch(this.url + API_BASE + path, {
+      res = await boxFetch(this, this.url + API_BASE + path, {
         cache: 'no-store',
         ...(this.cookie ? { credentials: 'same-origin' } : {}),
         ...init,
         headers,
       });
-    } catch {
+    } catch (err) {
+      const sealed = sealWords(err);
+      if (sealed) throw Object.assign(new Error(sealed), { sealed: err.kind });
       throw Object.assign(new Error(late ? slowWords(within) : UNREACHABLE), { slow: late });
     } finally {
       clearTimeout(timer);
@@ -1217,7 +1286,7 @@ export class HttpAdapter extends StorageAdapter {
     const times = [];
     for (let i = 0; i < PINGS; i++) {
       const start = performance.now();
-      await fetch(`${this.url}${API_BASE}/hello`, { cache: 'no-store' });
+      await boxFetch(this, `${this.url}${API_BASE}/hello`, { cache: 'no-store' });
       times.push(performance.now() - start);
     }
     times.sort((a, b) => a - b);
@@ -1419,7 +1488,7 @@ export class HttpAdapter extends StorageAdapter {
    * aborts or the line drops (then it resolves; the caller decides whether to follow again).
    */
   async followDownloads(onData, signal) {
-    const res = await fetch(this.url + API_BASE + '/downloads/stream', { headers: { Authorization: `Bearer ${this.token}`, Accept: 'text/event-stream' }, signal, cache: 'no-store' });
+    const res = await boxFetch(this, this.url + API_BASE + '/downloads/stream', { headers: { Authorization: `Bearer ${this.token}`, Accept: 'text/event-stream' }, signal, cache: 'no-store' });
     // A self-hosted castle reached through castle.dogs.red holds no line open: ask now and then instead.
     if (liveOff(res)) return 'off';
     if (!res.ok || !res.body) throw new Error(res.status === 403 ? 'Only an admin can see downloads' : 'The box did not answer');
@@ -1513,7 +1582,7 @@ export class HttpAdapter extends StorageAdapter {
    * notice and progress until `signal` aborts or the line drops (then it resolves).
    */
   async followTorrents(on, signal) {
-    const res = await fetch(this.url + API_BASE + '/torrents/notices', { headers: { Authorization: `Bearer ${this.token}`, Accept: 'text/event-stream' }, signal, cache: 'no-store' });
+    const res = await boxFetch(this, this.url + API_BASE + '/torrents/notices', { headers: { Authorization: `Bearer ${this.token}`, Accept: 'text/event-stream' }, signal, cache: 'no-store' });
     if (res.status === 401 || res.status === 403) return 'refused';
     if (liveOff(res)) return 'off';
     if (!res.ok || !res.body) throw new Error('The box did not answer');
@@ -1778,7 +1847,7 @@ export class HttpAdapter extends StorageAdapter {
     if (this.cookie) {
       let heard = false;
       try {
-        const res = await fetch(`${this.url}${API_BASE}/signout`, {
+        const res = await boxFetch(this, `${this.url}${API_BASE}/signout`, {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'X-Castle-Door': '1' },
@@ -2516,6 +2585,7 @@ export async function connectBox(rawUrl, rawToken) {
   const adapter = new HttpAdapter(box);
   await adapter.stats(); // proves the address and the session
   writeBox(box);
+  learnBoxKey(url);
   adapter.guarded = true;
   // The machine's own name, for the list of boxes; a box too old to say keeps its address.
   adapter
@@ -2622,6 +2692,7 @@ export function startingAdapter() {
   }
   const box = readBox();
   if (box) {
+    if (!box.door) learnBoxKey(box.url);
     const adapter = new HttpAdapter(box);
     adapter.guarded = true;
     return adapter;
