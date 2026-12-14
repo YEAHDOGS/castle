@@ -151,6 +151,7 @@ async function ask(fetcher, url, { method = 'GET', token = '', body } = {}) {
       headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: 'no-store',
+      redirect: 'error', // a door or castle.dogs.red that sends the app elsewhere is refused
       credentials: 'omit', // the app is never signed in by a cookie
       signal: stop.signal,
     });
@@ -211,7 +212,7 @@ const DOOR_PATH = /^(\/[A-Za-z0-9._~-]{1,64}){0,4}$/;
  * no query, fragment or trailing slash. Every call then goes to <door>/api/v1/…. Throws on
  * anything else.
  */
-export function cleanDoor(raw) {
+export function cleanDoor(raw, castle = '') {
   const refuse = () => new CloudError('That castle has no door to come in by yet.', 'failed');
   let parsed;
   try {
@@ -222,6 +223,8 @@ export function cleanDoor(raw) {
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password) throw refuse();
   const path = parsed.pathname.replace(/\/+$/, '');
   if (!DOOR_PATH.test(path) || path.split('/').some((part) => part === '.' || part === '..')) throw refuse();
+  // A castle's door is castle.dogs.red/<castle>: the one this sign-in is for, no other.
+  if (castle && path !== `/${castle}`) throw refuse();
   return parsed.origin + path;
 }
 
@@ -238,8 +241,8 @@ export function waitingWords(code, owner) {
  * (CloudError 'pending', saying what to do). `owner`: the person owns this castle.
  * @returns {Promise<{ url: string, session: string, person: { id: string, name: string } | null, castle: string, grants: object | null }>}
  */
-export async function enterDoor(door, ticket, { fetch: fetcher = (...a) => globalThis.fetch(...a), title = 'That castle', device = 'Castle app', owner = false, getKey, remember = rememberDevice } = {}) {
-  const url = cleanDoor(door);
+export async function enterDoor(door, ticket, { fetch: fetcher = (...a) => globalThis.fetch(...a), title = 'That castle', device = 'Castle app', owner = false, getKey, remember = rememberDevice, castle = '' } = {}) {
+  const url = cleanDoor(door, castle);
   let answer;
   try {
     const post = (path, body) => ask(fetcher, url + '/api/v1' + path, { method: 'POST', body });

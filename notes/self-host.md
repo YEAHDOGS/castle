@@ -220,10 +220,13 @@ every other castle's door cookie live. So, for `reach = 'uplink'` only
 - **Apps behind the door** (`/<castle>/apps/...`) are refused on self-hosted castles: an app's
   pages would need to run scripts.
 
-**Next step (needs the owner, DNS):** each self-hosted castle on its own origin, e.g.
-`<castle>.box.dogs.red` (a wildcard on a separate registrable domain is better still: no shared
-cookies at all). Then a box's pages could run as they do on the owner's box, apps included, and
-the rules above become defence in depth.
+**Decided 2026-12-14: no origin per castle.** Castles stay at `castle.dogs.red/<castle>` (no
+new domain, no paid certificate). The rules above are the isolation and stay for good, with the
+sealed channel and box-approved devices (notes/zero-trust.md, "One origin"). Also, for every
+castle: no box is sent castle.dogs.red's own cookies, a box's `Set-Cookie` passes only inside
+`/<castle>/`, and a browser's write with cookies must come from castle.dogs.red's own page
+(`accounts/edge/worker.js` `allowedRequest`). `accounts/test/one-origin.test.js` checks that no
+box answer under any `/<castle>/` path is served as a page, a script or an SVG.
 
 ### Limits on the free plan
 
@@ -420,8 +423,9 @@ for the backup way in, Tailscale signed in to the same Tailscale account.
 - USB "ask" means "listed, opened when someone opens it", not a prompt to the owner.
 - Theater folders are saved in setup.json but Theater does not yet read them from there.
 - Castle hardware: coming soon.
-- Each self-hosted castle on its own origin (see "Untrusted boxes"); until then no apps behind
-  the door, no live updates, no torrent notices or phone alerts on self-hosted castles.
+- No apps behind the door on self-hosted castles (their pages would run on castle.dogs.red, and
+  castles share that one origin by decision, see "Untrusted boxes"); no live updates, torrent
+  notices or phone alerts on them either.
 - A box-N or windows-N must be promoted by hand before any castle gets it.
 - macOS desktop hosting: keep-awake only (no lid handling).
 - Multi-castle: the app lists every castle the account is in and + NEW CASTLE adds more; a

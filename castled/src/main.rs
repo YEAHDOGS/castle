@@ -8084,7 +8084,7 @@ break"))] {
         let set_cookie = entered.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().to_string();
         assert!(set_cookie.starts_with("__Secure-castle="), "{set_cookie}");
         assert!(set_cookie.contains("Path=/home/"), "{set_cookie}");
-        assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("Secure") && set_cookie.contains("SameSite=Lax"), "{set_cookie}");
+        assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("Secure") && set_cookie.contains("SameSite=Strict"), "{set_cookie}");
         let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
 
         let browser = door::devices::tests::body(entered).await;

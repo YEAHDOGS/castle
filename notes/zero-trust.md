@@ -161,6 +161,29 @@ log one by one (`seal.rs` `dispatch` runs them through `devices::audit`); the en
 `reach = 'vpc'` (cloudflared to the door on 127.0.0.1:8788) runs the same door router, so it gets
 the same channel. Every castle is treated the same.
 
+## One origin
+
+Every castle is `castle.dogs.red/<castle>` (like a profile path), on one web origin. The owner
+decided against an origin per castle (`<castle>.box.dogs.red`): no new domain, no paid
+certificate. So origins don't keep castles apart. What does:
+
+- **Paths and cookies.** A box's door cookie is `__Secure-castle`, `Path=/<castle>/`,
+  `SameSite=Strict`. The edge (`accounts/edge/worker.js`) sends no box castle.dogs.red's own
+  cookies (`__Host-*`, Clerk's, the TV door's) and lets a box set a cookie only inside its own
+  `/<castle>/`, never with a `Domain`. A self-hosted box sees and sets its door cookie only.
+- **No box code runs on castle.dogs.red.** Every answer from a self-hosted box is
+  `Content-Security-Policy: sandbox` and `nosniff`; a page, SVG, XML or untyped answer is a
+  download, a script type is relabelled text (`uplinkGuard`). The app page at `/<castle>/` and
+  the sign-in page are castle.dogs.red's own build. `accounts/test/one-origin.test.js` sends
+  every active type from a box under every kind of path and checks none comes back live. The
+  owner's own box (`reach = 'vpc'`) is trusted: its apps' pages run.
+- **Origin checks.** A browser's write or WebSocket that carries cookies must have
+  `Origin: https://castle.dogs.red`. A sandboxed answer's `Origin: null` never passes. Installed
+  apps send no cookies. The same holds for castle.dogs.red's own `/api/door/*`.
+- **The channel and devices** (above and below): the installed apps don't lean on the web
+  origin at all. Their calls are sealed end to end and signed by a key the box approved. A web
+  page at castle.dogs.red is only as safe as castle.dogs.red's own code (Threat model).
+
 ## Rollout
 
 1. Boxes first: a box with this build answers `/seal/*` and still takes plain door calls, so

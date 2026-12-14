@@ -1834,7 +1834,7 @@ fn end_door_session(st: &crate::AppState, castle: &str, session: Option<&str>) -
         }
     }
     let mut res = StatusCode::NO_CONTENT.into_response();
-    let clear = format!("{COOKIE}=; Path=/{castle}/; Max-Age=0; HttpOnly; Secure; SameSite=Lax");
+    let clear = format!("{COOKIE}=; Path=/{castle}/; Max-Age=0; HttpOnly; Secure; SameSite=Strict");
     if let Ok(v) = HeaderValue::from_str(&clear) {
         res.headers_mut().insert(header::SET_COOKIE, v);
     }

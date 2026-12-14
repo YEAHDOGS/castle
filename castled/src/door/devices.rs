@@ -672,7 +672,7 @@ pub(super) async fn prove(State(st): State<Shared>, headers: HeaderMap, Extensio
     let mut answer = json!({ "sessionId": started.view.id, "castle": door.config.name, "now": now_secs() });
     if challenge.purpose.starts_with("browser\n") {
         answer["next"] = json!(challenge.next);
-        let cookie = format!("{COOKIE}={}; Path=/{}/; Max-Age={}; HttpOnly; Secure; SameSite=Lax", started.secret, door.config.name, crate::sessions::DOOR_LONGEST.as_secs());
+        let cookie = format!("{COOKIE}={}; Path=/{}/; Max-Age={}; HttpOnly; Secure; SameSite=Strict", started.secret, door.config.name, crate::sessions::DOOR_LONGEST.as_secs());
         Ok(([(header::SET_COOKIE, cookie)], Json(answer)).into_response())
     } else {
         answer["session"] = json!(started.secret);
