@@ -126,7 +126,7 @@ test('no castles: says so', async () => {
   await w.signIn.start('facebook');
   assert.equal(w.signIn.state.phase, 'picking');
   assert.deepEqual(w.signIn.state.castles, []);
-  assert.match(SIGNIN_WORDS.none, /not in a castle yet/);
+  assert.match(SIGNIN_WORDS.none, /invite link/);
 });
 
 test('the code runs out: at castle.dogs.red, and on this device\'s own clock', async () => {

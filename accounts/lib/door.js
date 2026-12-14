@@ -18,7 +18,7 @@ import {
   validHandle,
 } from './util.js';
 import { mintTicket } from './box.js';
-import { consumeClaim, lookupClaim } from './sessions.js';
+import { approvePair, consumeClaim, lookupClaim, pairByCode, undoPair } from './sessions.js';
 
 export const HANDLE_REDIRECT_DAYS = 30;
 export const MAX_INVITE_SECONDS = 90 * DAY_SECONDS;
@@ -46,7 +46,7 @@ export async function note(db, castle, person, what, detail = '') {
 /** The castle by its address name, or null. */
 export async function castleByName(db, name) {
   if (!isAllowedCastleName(name)) return null;
-  return db.prepare('SELECT name, title, door FROM castles WHERE name = ?').bind(name).first();
+  return db.prepare('SELECT name, title, door, reach FROM castles WHERE name = ?').bind(name).first();
 }
 
 // ---- People, handles, and 30-day handle redirects ----
@@ -571,4 +571,45 @@ export async function updateCastle(env, db, name, { title, door }) {
     await note(db, name, null, 'castle.updated');
   }
   return { castle: next };
+}
+
+// ---- A box that set itself up (castle.dogs.red/pair, notes/self-host.md) ----
+
+/** Why a name cannot be a new castle's, in a few words, or '' when it can. */
+export async function castleNameTaken(db, name) {
+  if (!isAllowedCastleName(name)) return 'Use 4 to 30 lowercase letters, numbers or hyphens.';
+  if (await db.prepare('SELECT name FROM castles WHERE name = ?').bind(name).first()) return 'That name is taken.';
+  if (await db.prepare('SELECT name FROM reserved WHERE name = ?').bind(name).first()) return 'That name is taken.';
+  return '';
+}
+
+/**
+ * The signed-in person takes the box waiting under `code`: the castle `name` is made, the
+ * box's secret kept (box_keys), the castle reached through its uplink, and the person its
+ * approved owner. The box learns all of it on its next poll. A box can be paired only by
+ * whoever saw its code, which only the box shows.
+ * @returns {Promise<{castle: string, title: string} | {error: 'ended' | 'taken' | 'name', why?: string}>}
+ */
+export async function pairCastle(env, db, code, person, { name, title } = {}) {
+  const wanted = String(name || '');
+  const why = await castleNameTaken(db, wanted);
+  if (why) return { error: why === 'That name is taken.' ? 'taken' : 'name', why };
+  const waiting = await pairByCode(env, code);
+  if (!waiting || waiting.approved) return { error: 'ended' };
+  const shown = cleanText(String(title || ''), MAX_TITLE) || wanted;
+  const key = await approvePair(env, code, { castle: wanted, title: shown, person: person.id, personName: person.name || '' });
+  if (!key || !/^[0-9a-f]{64}$/.test(key)) return { error: 'ended' };
+  const at = now();
+  try {
+    await db.batch([
+      db.prepare("INSERT INTO castles (name, title, door, created, reach) VALUES (?, ?, ?, ?, 'uplink')").bind(wanted, shown, castleDoorUrl(env, wanted), at),
+      db.prepare('INSERT INTO box_keys (castle, key, created) VALUES (?, ?, ?)').bind(wanted, key, at),
+      db.prepare("INSERT INTO members (castle, person, status, role, invite, asked, decided) VALUES (?, ?, 'approved', 'owner', NULL, ?, ?)").bind(wanted, person.id, at, at),
+    ]);
+  } catch {
+    await undoPair(env, code);
+    return { error: 'taken', why: 'That name is taken.' };
+  }
+  await note(db, wanted, person.id, 'castle.paired', waiting.host);
+  return { castle: wanted, title: shown };
 }

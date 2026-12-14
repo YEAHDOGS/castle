@@ -14,8 +14,11 @@
 //    - Only SHA-256 hashes of secrets are stored. One Durable Object per person holds that
 //      person's sessions and app tokens so revocation and "end all sessions" are atomic and
 //      take effect on the very next request.
-// 2. `/<castle>/<rest>` (VPC door proxy):
-//    - Forwards path unchanged (prefix included) to `env.DOOR` (Workers VPC -> 127.0.0.1:8788).
+// 2. `/<castle>/<rest>` (door proxy):
+//    - Forwards path unchanged (prefix included) to the castle's box: `env.DOOR` (Workers VPC
+//      -> 127.0.0.1:8788) for a castle whose reach is 'vpc', or the castle's BoxUplink Durable
+//      Object (uplink.js) for one whose box dials out (reach 'uplink', notes/self-host.md).
+//    - The box's secret comes from the DOOR_BOX_KEYS secret, else from D1's box_keys.
 //    - Streams request and response bodies, passes through WebSocket upgrades.
 //    - Strips all client-sent X-Castle-*, X-Forwarded-*, Forwarded, CF-* headers.
 //    - Sets X-Forwarded-For (from CF-Connecting-IP), X-Castle-Place (Cloudflare's "City, CC",
@@ -23,6 +26,12 @@
 //      and X-Castle-Edge: <unix_secs>.<b64url HMAC-SHA256(secret, "castle-edge\n" + secs +
 //      "\n" + METHOD + "\n" + path_and_query)>.
 //    - Rejects uploads with Content-Length > 100 MB with a clean 413 response.
+// 3. `/_uplink/<castle>/<connect|nudge|state>` (internal, X-Edge-Internal: 1): a paired box's
+//    WebSocket (already checked by Pages against the box's secret), and nudges for it.
+
+import { BoxUplink } from './uplink.js';
+
+export { BoxUplink };
 
 export const DAY_SECONDS = 86400;
 export const BROWSER_IDLE_SECONDS = 12 * 3600;
@@ -32,6 +41,8 @@ export const APP_IDLE_SECONDS = 14 * DAY_SECONDS;
 export const APP_MAX_SECONDS = 30 * DAY_SECONDS;
 export const DEVICE_SECONDS = 600;
 export const CLAIM_SECONDS = 600;
+/** A box being set up waits this long for its owner to approve its code. */
+export const PAIR_SECONDS = 1800;
 export const MAX_BROWSER_SESSIONS = 30;
 export const MAX_APP_TOKENS = 50;
 export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
@@ -109,7 +120,7 @@ function nowOf(env, given) {
   return Math.floor(Date.now() / 1000);
 }
 
-function boxSecret(env, castle) {
+function staticSecret(env, castle) {
   try {
     const all = JSON.parse(env?.DOOR_BOX_KEYS || '{}');
     const list = Array.isArray(all[castle]) ? all[castle] : [];
@@ -121,6 +132,43 @@ function boxSecret(env, castle) {
     /* invalid secret JSON fails closed */
   }
   return null;
+}
+
+/** What castle-edge knows of a castle's box, kept a minute per isolate so a page of many requests asks D1 once. */
+const TARGETS = new Map();
+const TARGET_TTL_MS = 60_000;
+const MAX_TARGETS = 500;
+
+/**
+ * The castle's newest secret and how its box is reached: { secret, reach: 'vpc' | 'uplink' },
+ * or null when castle-edge knows no secret for it. DOOR_BOX_KEYS wins; D1 (box_keys) holds
+ * the boxes that paired themselves.
+ */
+export async function boxTarget(env, castle) {
+  const fixed = staticSecret(env, castle);
+  if (!env?.DB) return fixed ? { secret: fixed, reach: 'vpc' } : null;
+  let row;
+  const kept = TARGETS.get(castle);
+  if (kept && kept.until > Date.now() && kept.db === env.DB) {
+    row = kept.row;
+  } else {
+    row = null;
+    try {
+      row = await env.DB.prepare('SELECT c.reach AS reach, (SELECT k.key FROM box_keys k WHERE k.castle = c.name ORDER BY k.created DESC LIMIT 1) AS key FROM castles c WHERE c.name = ?').bind(castle).first();
+    } catch {
+      /* D1 not answering (or 0004 not applied): the secret alone */
+    }
+    if (TARGETS.size >= MAX_TARGETS) TARGETS.clear();
+    TARGETS.set(castle, { row, db: env.DB, until: Date.now() + TARGET_TTL_MS });
+  }
+  const stored = row?.key ? fromHex(row.key) : null;
+  const secret = fixed || (stored && stored.length >= 32 ? stored : null);
+  return secret ? { secret, reach: row?.reach === 'uplink' ? 'uplink' : 'vpc' } : null;
+}
+
+/** Forgets what was kept about a castle (a box just paired, or changed how it is reached). */
+export function forgetTarget(castle) {
+  TARGETS.delete(castle);
 }
 
 function canonicalHost(env) {
@@ -189,6 +237,18 @@ const SCHEMA_SQL = [
     expires INTEGER NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS claim_codes_castle ON claim_codes(castle)`,
+  `CREATE TABLE IF NOT EXISTS pair_codes (
+    hash TEXT PRIMARY KEY,
+    user_hash TEXT NOT NULL UNIQUE,
+    box_key TEXT NOT NULL,
+    host TEXT NOT NULL,
+    castle TEXT,
+    title TEXT,
+    person TEXT,
+    person_name TEXT,
+    created INTEGER NOT NULL,
+    expires INTEGER NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS nonces (
     hash TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -471,6 +531,53 @@ export class SessionStore {
       return json({ found: true, castle: row.castle });
     }
 
+    // ---- A box pairing itself (notes/self-host.md): its secret waits here for its owner ----
+
+    if (action === 'pair/start') {
+      const { hash, userHash, key, host } = body;
+      this.sql.exec('DELETE FROM pair_codes WHERE expires <= ?', at);
+      if (this.first('SELECT hash FROM pair_codes WHERE user_hash = ?', userHash)) return json({ ok: false, collision: true });
+      this.sql.exec(
+        'INSERT INTO pair_codes (hash, user_hash, box_key, host, created, expires) VALUES (?, ?, ?, ?, ?, ?)',
+        hash,
+        userHash,
+        key,
+        cleanLabel(host, 60) || 'A computer',
+        at,
+        at + PAIR_SECONDS,
+      );
+      return json({ ok: true });
+    }
+
+    if (action === 'pair/lookup') {
+      const row = this.first('SELECT host, person FROM pair_codes WHERE user_hash = ? AND expires > ?', body.userHash, at);
+      return row ? json({ found: true, host: row.host, approved: !!row.person }) : json({ found: false });
+    }
+
+    if (action === 'pair/approve') {
+      const { userHash, castle, title, person, personName } = body;
+      const row = this.first('SELECT hash, box_key FROM pair_codes WHERE user_hash = ? AND expires > ? AND person IS NULL', userHash, at);
+      if (!row) return json({ ok: false });
+      this.sql.exec('UPDATE pair_codes SET castle = ?, title = ?, person = ?, person_name = ? WHERE hash = ? AND person IS NULL', castle, title, person, cleanLabel(personName, 60), row.hash);
+      return json({ ok: true, key: row.box_key });
+    }
+
+    if (action === 'pair/undo') {
+      this.sql.exec('UPDATE pair_codes SET castle = NULL, title = NULL, person = NULL, person_name = NULL WHERE user_hash = ?', body.userHash);
+      return json({ ok: true });
+    }
+
+    if (action === 'pair/poll') {
+      const row = this.first('SELECT hash, castle, title, person, person_name, expires FROM pair_codes WHERE hash = ?', body.hash);
+      if (!row || at >= row.expires) {
+        if (row) this.sql.exec('DELETE FROM pair_codes WHERE hash = ?', row.hash);
+        return json({ status: 'expired' });
+      }
+      if (!row.person) return json({ status: 'pending' });
+      this.sql.exec('DELETE FROM pair_codes WHERE hash = ?', row.hash);
+      return json({ status: 'approved', castle: row.castle, title: row.title, person: row.person, personName: row.person_name || '' });
+    }
+
     if (action === 'nonce/consume') {
       const { hash, kind, exp } = body;
       this.sql.exec('DELETE FROM nonces WHERE expires <= ?', at);
@@ -696,6 +803,54 @@ async function handleSessionRpc(request, env, action) {
     return json(await doCall(env, 'lookup', 'claim/consume', { hash: await sha256(code), now: at }));
   }
 
+  if (action === 'pair/start') {
+    const key = typeof body.key === 'string' ? body.key.toLowerCase() : '';
+    if (!/^[0-9a-f]{64}$/.test(key)) return json({ error: 'bad key' }, 400);
+    const pairCode = randomKey(32);
+    const hash = await sha256(pairCode);
+    for (let tries = 0; tries < 4; tries++) {
+      const code = userCode();
+      const res = await doCall(env, 'lookup', 'pair/start', { hash, userHash: await sha256(`pair:${code}`), key, host: body.host || '', now: at });
+      if (res.ok) return json({ ok: true, pairCode, userCode: code, expiresIn: PAIR_SECONDS });
+    }
+    return json({ ok: false }, 503);
+  }
+
+  if (action === 'pair/lookup') {
+    const code = tidyUserCode(body.code);
+    if (!code) return json({ found: false });
+    const res = await doCall(env, 'lookup', 'pair/lookup', { userHash: await sha256(`pair:${code}`), now: at });
+    return res.found ? json({ found: true, code, host: res.host, approved: !!res.approved }) : json({ found: false });
+  }
+
+  if (action === 'pair/approve') {
+    const code = tidyUserCode(body.code);
+    const castle = String(body.castle || '');
+    const person = String(body.person || '');
+    if (!code || !validCastleSegment(castle) || !person || person.length > MAX_KEY_CHARS) return json({ ok: false });
+    const res = await doCall(env, 'lookup', 'pair/approve', {
+      userHash: await sha256(`pair:${code}`),
+      castle,
+      title: cleanLabel(body.title, 80) || castle,
+      person,
+      personName: body.personName || '',
+      now: at,
+    });
+    return json(res.ok ? { ok: true, key: res.key } : { ok: false });
+  }
+
+  if (action === 'pair/undo') {
+    const code = tidyUserCode(body.code);
+    if (!code) return json({ ok: false });
+    return json(await doCall(env, 'lookup', 'pair/undo', { userHash: await sha256(`pair:${code}`), now: at }));
+  }
+
+  if (action === 'pair/poll') {
+    const pairCode = typeof body.pairCode === 'string' ? body.pairCode : '';
+    if (!pairCode || pairCode.length > MAX_KEY_CHARS) return json({ status: 'expired' });
+    return json(await doCall(env, 'lookup', 'pair/poll', { hash: await sha256(pairCode), now: at }));
+  }
+
   if (action === 'nonce/consume') {
     const kind = String(body.kind || 'ticket');
     const nonce = typeof body.nonce === 'string' ? body.nonce : '';
@@ -761,11 +916,13 @@ async function handleDoorProxy(request, env) {
     return json({ error: 'not found' }, 404);
   }
 
-  const secret = boxSecret(env, castle);
-  if (!secret) {
+  const target = await boxTarget(env, castle);
+  if (!target) {
     return json({ error: 'this castle is not ready: its box has not been linked yet' }, 503);
   }
-  if (!env?.DOOR || typeof env.DOOR.fetch !== 'function') {
+  const { secret, reach } = target;
+  const through = reach === 'uplink' ? uplinkOf(env, castle) : env?.DOOR;
+  if (!through || typeof through.fetch !== 'function') {
     return json({ error: 'this castle tunnel is not connected' }, 503);
   }
 
@@ -799,10 +956,34 @@ async function handleDoorProxy(request, env) {
   }
 
   try {
-    return await env.DOOR.fetch(new Request(upstreamUrl, init));
+    return await through.fetch(new Request(upstreamUrl, init));
   } catch {
     return json({ error: 'This castle could not be reached right now. Check that its box is online.' }, 502);
   }
+}
+
+// ---- Uplink: a paired box's own WebSocket (uplink.js) ----
+
+function uplinkOf(env, castle) {
+  if (!env?.UPLINK) return null;
+  return env.UPLINK.get(env.UPLINK.idFromName(castle));
+}
+
+/**
+ * `/_uplink/<castle>/connect` hands the box's WebSocket to its castle's BoxUplink (Pages has
+ * checked the box's signature); `/nudge` tells the box to look for join requests now;
+ * `/state` says whether the box is connected. Internal only.
+ */
+async function handleUplinkRpc(request, env, rest) {
+  if (request.headers.get('X-Edge-Internal') !== '1') return json({ error: 'forbidden' }, 403);
+  const [castle, op] = rest.split('/');
+  if (!validCastleSegment(castle) || !['connect', 'nudge', 'state'].includes(op)) return json({ error: 'not found' }, 404);
+  const stub = uplinkOf(env, castle);
+  if (!stub) return json({ error: 'uplink not bound' }, 503);
+  if (op === 'connect') forgetTarget(castle);
+  const headers = new Headers();
+  if (op === 'connect') headers.set('Upgrade', request.headers.get('Upgrade') || '');
+  return stub.fetch(new Request(`https://uplink.internal/_uplink/${op}`, { method: 'GET', headers }));
 }
 
 export default {
@@ -810,6 +991,9 @@ export default {
     const url = new URL(request.url);
     if (url.pathname.startsWith('/_sessions/')) {
       return handleSessionRpc(request, env, url.pathname.slice('/_sessions/'.length));
+    }
+    if (url.pathname.startsWith('/_uplink/')) {
+      return handleUplinkRpc(request, env, url.pathname.slice('/_uplink/'.length));
     }
     return handleDoorProxy(request, env);
   },

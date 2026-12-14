@@ -305,7 +305,7 @@ const CALLS: &[(&str, Need)] = &[
 const ADMIN_FAMILIES: &[&str] = &[
     "/theater", "/contacts", "/comms", "/links", "/steam", "/ai", "/phoenix", "/docked", "/deployments", "/clones", "/arcade", "/network",
     "/settings", "/box", "/system", "/specs", "/security", "/alerts", "/downloads", "/mullvad", "/torrents", "/addons", "/later", "/presence",
-    "/watch", "/sites", "/changes", "/host", "/sessions", "/door",
+    "/watch", "/sites", "/changes", "/host", "/sessions", "/door", "/setup",
 ];
 
 /// What a call on the private router needs. None: the call is not known here, and only an

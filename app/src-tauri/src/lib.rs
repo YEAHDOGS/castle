@@ -26,6 +26,7 @@
 //! app's config folder. Closing the main window quits Castle, monitor and all, unless Keep
 //! running is on (the monitor then stays where it is).
 
+mod host_here;
 mod server;
 mod tailnet;
 mod update;
@@ -62,6 +63,8 @@ const TUNNEL_LOG: &str = "tunnel.log";
 const TUNNEL_STATE_FOLDER: &str = "tunnel"; // inside the app's config folder: this device's identity
 /// How long a new device has to finish the Tailscale sign-in before the app gives up.
 const TUNNEL_JOIN_TIMEOUT: Duration = Duration::from_secs(600);
+/// What castled exits with when it wants to be started again (castled door/pair.rs).
+const BOX_RESTART_CODE: i32 = 75;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000; // no console window flashes up
 const MONITOR_LABEL: &str = "widget";
@@ -509,6 +512,16 @@ fn watch_box(app: tauri::AppHandle) {
     let Some(child) = running.as_mut() else { continue };
     let Ok(Some(status)) = child.try_wait() else { continue };
     *running = None;
+    // The box asked to be started again (castled `RESTART_CODE`: a pairing or a Castle setup
+    // change takes effect on the next start). Not an error, and not counted as one.
+    if status.code() == Some(BOX_RESTART_CODE) {
+      match restart_box(&app) {
+        Ok(Some(child)) => *running = Some(child),
+        Ok(None) => {}
+        Err(e) => tray_says(&app, &format!("Castle: the box could not start again: {e}")),
+      }
+      continue;
+    }
     if status.success() {
       tray_says(&app, "Castle: the box was stopped. Open Castle to start it again.");
       continue;
@@ -680,6 +693,7 @@ fn stop_box(app: &tauri::AppHandle) {
 /// needs their files free). Run again at exit it finds nothing left to stop.
 fn stop_everything(app: &tauri::AppHandle) {
   stop_box(app);
+  host_here::release(app);
   if let Ok(mut child) = app.state::<Tunnel>().child.lock() {
     stop_child(&mut child);
   }
@@ -937,7 +951,8 @@ pub fn run() {
     .manage(Tunnel::default())
     .manage(MonitorState::default())
     .manage(ServerState::default())
-    .invoke_handler(tauri::generate_handler![local_box, open_castle_page, open_web_page, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable, tailnet::tailnet_find, tailscale_open])
+    .manage(host_here::Awake::default())
+    .invoke_handler(tauri::generate_handler![local_box, open_castle_page, open_web_page, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable, tailnet::tailnet_find, tailscale_open, host_here::host_state, host_here::host_here, host_here::set_vault])
     .on_window_event(|_window, _event| {
       #[cfg(desktop)]
       on_window_event(_window, _event);
@@ -947,6 +962,11 @@ pub fn run() {
         if let Ok(mut settings) = app.state::<ServerState>().settings.lock() {
           *settings = server::load_settings(&dir);
         }
+      }
+      // A computer that is a castle stays awake while Castle runs (host_here.rs).
+      #[cfg(desktop)]
+      if app.state::<ServerState>().settings.lock().is_ok_and(|s| s.keep_awake) {
+        host_here::hold_awake(app.handle(), true);
       }
       #[cfg(desktop)]
       {

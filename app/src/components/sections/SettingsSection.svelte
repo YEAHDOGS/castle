@@ -5,7 +5,9 @@
   import { untrack } from 'svelte';
   import { Check, Copy, Info, HardDrive, LoaderCircle } from '@lucide/svelte';
   import { ask } from '../../lib/ask.svelte.js';
-  import { connectAi, mcpAddress } from '../../lib/box.js';
+  import { connectAi, mcpAddress, isDesktopApp } from '../../lib/box.js';
+  import { isAndroidApp } from '../../lib/update.svelte.js';
+  import UseThisCastle from '../UseThisCastle.svelte';
   import { fmtSize } from '../../lib/format.js';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
@@ -143,6 +145,9 @@
   let info = $state(null); // facts the box reports about itself
   let copied = $state('');
   let storage = $state(null); // where the vault is and could be (box.storagePlaces)
+  // Castle setup (UseThisCastle): what Castle may touch, for the box this desktop app runs.
+  const hostsHere = isDesktopApp() && !isAndroidApp() && /^http:\/\/127\.0\.0\.1[:/]/.test(store.boxUrl || '');
+  let setupOpen = $state(false);
   let moving = $state(''); // the name of the place the box is restarting on
 
   const source = $derived(shell.boxSource);
@@ -646,6 +651,15 @@
         </p>
       </section>
     {:else if group === 'storage' && storage}
+      {#if hostsHere && isOwner}
+        <section class="glass mb-4 flex items-center gap-4 p-5" aria-label="Castle setup">
+          <div class="min-w-0 flex-1">
+            <h2 class="text-[15px] font-bold text-white">Castle setup</h2>
+            <p class="mt-1 text-[13px] text-text-dim">Storage, what Castle may touch, checks.</p>
+          </div>
+          <button class="micro expo t-hover shrink-0 border border-chiral/60 px-3 py-2 font-bold text-chiral hover:bg-chiral hover:text-black" onclick={() => (setupOpen = true)}>OPEN</button>
+        </section>
+      {/if}
       <section class="glass mb-4 p-5">
         <h2 class="flex items-center gap-2 text-[15px] font-bold text-white"><HardDrive class="h-4 w-4 text-chiral" />Where Castle keeps everything</h2>
         <p class="mt-1 break-all font-mono text-[12px] text-bridge">{storage.current}</p>
@@ -840,6 +854,12 @@
     <div class="hidden h-24 md:block" aria-hidden="true"></div>
   </div>
 </SectionFrame>
+
+{#if setupOpen}
+  <div class="fixed inset-0 z-50 overflow-y-auto bg-void px-4 py-10">
+    <UseThisCastle mode="settings" onclose={() => (setupOpen = false)} ondone={() => (setupOpen = false)} />
+  </div>
+{/if}
 
 <!-- Wider screens: the sticker is pinned to the bottom right corner and stays there while the page scrolls. -->
 <a class="expo t-hover fixed bottom-[calc(var(--strip)+1rem)] right-4 z-10 hidden opacity-90 transition-opacity hover:opacity-100 md:block" href="https://wearedogs.net" target="_blank" rel="noreferrer">

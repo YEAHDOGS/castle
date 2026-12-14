@@ -239,6 +239,7 @@ pub(crate) fn test_box(root: &Path) -> Shared {
         stop: tokio::sync::Notify::new(),
         door: None,
         grants: crate::grants::Store::open(meta.join("grants.json")),
+        setup: crate::setup::Setup::default(),
         web_dir: None,
         parts: crate::parts::Parts::default(),
     })

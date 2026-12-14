@@ -242,3 +242,52 @@ export async function consumeNonce(env, kind, nonce, exp) {
   const res = await rpc(env, 'nonce/consume', { kind, nonce, exp });
   return !!res?.ok;
 }
+
+// ---- A box pairing itself (30 min, one use; notes/self-host.md) ----
+
+export const PAIR_INTERVAL = 3;
+
+/** A box asks to be paired, giving its secret: { pairCode (the box keeps it), userCode (shown to a person) }. */
+export async function startPair(env, key, host) {
+  const res = await rpc(env, 'pair/start', { key, host });
+  return res?.ok ? { pairCode: res.pairCode, userCode: res.userCode, expiresIn: res.expiresIn } : null;
+}
+
+/** The box waiting under a short code, without its secret: { code, host, approved }, or null. */
+export async function pairByCode(env, given) {
+  const code = tidyUserCode(given);
+  if (!code) return null;
+  const res = await rpc(env, 'pair/lookup', { code });
+  return res?.found ? { code: res.code, host: res.host, approved: !!res.approved } : null;
+}
+
+/** Marks the code approved for `castle` and hands back the box's secret (hex), or null. */
+export async function approvePair(env, given, { castle, title, person, personName }) {
+  const code = tidyUserCode(given);
+  if (!code) return null;
+  const res = await rpc(env, 'pair/approve', { code, castle, title, person, personName });
+  return res?.ok && typeof res.key === 'string' ? res.key : null;
+}
+
+/** Puts an approval back (the castle could not be made after all). */
+export async function undoPair(env, given) {
+  const code = tidyUserCode(given);
+  if (code) await rpc(env, 'pair/undo', { code }).catch(() => {});
+}
+
+/** The box asks how its pairing went: pending, expired, or approved with its castle and owner. */
+export async function pollPair(env, pairCode) {
+  if (typeof pairCode !== 'string' || !pairCode || pairCode.length > MAX_KEY_CHARS) return { status: 'expired' };
+  return rpc(env, 'pair/poll', { pairCode });
+}
+
+/** Tells a castle's box, over its uplink, to look for join requests now. Never throws. */
+export async function nudgeBox(env, castle) {
+  if (!env?.EDGE || typeof castle !== 'string' || !castle) return false;
+  try {
+    const res = await env.EDGE.fetch(`https://edge.internal/_uplink/${castle}/nudge`, { headers: { 'X-Edge-Internal': '1' } });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}

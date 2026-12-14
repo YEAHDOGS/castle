@@ -8,6 +8,8 @@
 //   /sso-callback               trade Clerk session for Castle's own DO session
 //   /link?code=                 an app or TV asks to sign in: Approve / Cancel
 //   /claim?code=                the Owner links a castle to their account
+//   /new                        create a castle: hardware (soon), host your own, use this machine
+//   /pair?code=                 a box that set itself up becomes the signed-in person's castle
 //   /<castle>                   approved member -> ticket redirect; else castle base page
 //   /<castle>/invite?k=         invite page (only ?k= read; note + grant summary escaped)
 //   /<castle>/<rest>            proxied through env.EDGE (VPC door) to the castle's box
@@ -28,6 +30,7 @@ import {
 import {
   deviceByCode,
   hasDoorCookie,
+  pairByCode,
   listPersonSessions,
   sessionState,
   tidyUserCode,
@@ -40,7 +43,9 @@ import {
   hubPage,
   messagePage,
   namePage,
+  newCastlePage,
   notFoundPage,
+  pairPage,
   signInBlock,
   welcomePage,
 } from './pages.js';
@@ -222,6 +227,8 @@ export function signInContext(q) {
   if (ctx.castle && invite && invite.length <= MAX_CODE) ctx.invite = invite;
   const device = tidyUserCode(q.get('d'));
   if (device) ctx.device = device;
+  const pair = tidyUserCode(q.get('p'));
+  if (pair) ctx.pair = pair;
   const claim = q.get('claim') || '';
   if (claim && claim.length <= MAX_CODE) ctx.claim = claim;
   const to = localPath(q.get('to') || '');
@@ -232,6 +239,7 @@ export function signInContext(q) {
 
 export function startedFrom(ctx) {
   if (ctx.device) return `/link?code=${ctx.device}`;
+  if (ctx.pair) return `/pair?code=${ctx.pair}`;
   if (ctx.claim) return `/claim?code=${encodeURIComponent(ctx.claim)}`;
   if (ctx.castle && ctx.invite) return `/${ctx.castle}/invite?k=${encodeURIComponent(ctx.invite)}`;
   if (ctx.to) return ctx.to;
@@ -286,6 +294,37 @@ export async function claim({ request, env }) {
     ctx: { claim: code },
     here,
     subtitle: `to link ${castle.title || castle.name} to your account`,
+  });
+}
+
+// ---- /new : the ways to a castle of one's own ----
+
+export async function newCastle({ request, env }) {
+  if (isLegacyHost(request) || !onSite(request, env)) return toCanonical(request, env);
+  if (!env.DB || !env.EDGE) return messagePage(...NOT_SET_UP, 503);
+  if (!(await allow(env.DB, 'page', clientIp(request)))) return slowDown();
+  const session = await sessionState(env, env.DB, request);
+  if (!session?.person) return redirect('/account', {}, 302);
+  return withSessionCookie(newCastlePage({ person: session.person }), session);
+}
+
+// ---- /pair?code= : a box that set itself up, named by the person who approves it ----
+
+export async function pair({ request, env }) {
+  if (isLegacyHost(request) || !onSite(request, env)) return toCanonical(request, env);
+  if (!env.DB || !env.EDGE) return messagePage(...NOT_SET_UP, 503);
+  const db = env.DB;
+  if (!(await allow(db, 'page', clientIp(request)))) return slowDown();
+  const waiting = await pairByCode(env, new URL(request.url).searchParams.get('code'));
+  if (!waiting) return messagePage('This code has ended', 'It was used, or waited more than half an hour. Start again on the machine.', 410);
+  if (waiting.approved) return messagePage('Already done', 'That machine is a castle now. You can close this page.', 200);
+  const session = await sessionState(env, db, request);
+  if (session?.person) return withSessionCookie(pairPage({ person: session.person, waiting }), session);
+  return welcomePage({
+    clerk: clerkConfig(env),
+    ctx: { pair: waiting.code },
+    here: `/pair?code=${waiting.code}`,
+    subtitle: 'to make your castle',
   });
 }
 

@@ -1,16 +1,28 @@
 name: Box build
 
-# Builds what the box installs: castled for Linux x86-64, the web app as web.tgz, and SHA256SUMS
-# over both, the three files os/tools/castle/box/castle-update takes from
-# /var/lib/castle-update/incoming. Run by hand only (nothing is published, and no box fetches
-# anything from here): the owner downloads the artifact, checks it and puts it on the box.
-# ubuntu-24.04 keeps castled on glibc 2.39, which every box this far runs.
+# Builds what a box installs: castled for Linux x86-64, the web app as web.tgz, and SHA256SUMS
+# over both. Every master push that touches castled or the app publishes them as a public
+# release, box-<run number> (never marked latest: that stays the newest Android build).
+# Self-hosted boxes install and update from these releases (scripts/install-castle.sh, its
+# castle-self-update); the owner's box still takes them by hand into
+# /var/lib/castle-update/incoming for os/tools/castle/box/castle-update.
+# ubuntu-24.04 keeps castled on glibc 2.39: Ubuntu 24.04+ and Debian 13+ run it.
 
 on:
+  push:
+    branches: [master]
+    paths:
+      - "app/**"
+      - "castled/**"
+      - ".github/workflows/box-build.yml"
   workflow_dispatch:
 
+concurrency:
+  group: box-build
+  cancel-in-progress: true
+
 permissions:
-  contents: read
+  contents: write
 
 env:
   NODE_VERSION: "24"
@@ -52,3 +64,22 @@ jobs:
           name: castle-box-${{ github.sha }}
           path: out/
           retention-days: 7
+
+      - name: Publish box-${{ github.run_number }}
+        if: github.ref == 'refs/heads/master'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="box-${{ github.run_number }}"
+          HEAD=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq '.object.sha')
+          if [ "$HEAD" != "$GITHUB_SHA" ] && ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "Superseded build: the current master build will publish instead."
+            exit 0
+          fi
+          gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1 || \
+            gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" out/castled out/web.tgz out/SHA256SUMS \
+            --verify-tag --latest=false \
+            --title "Castle box build ${{ github.run_number }}" \
+            --notes "castled (Linux x86-64) and the web app, built from $GITHUB_SHA. Self-hosted castles install this by themselves overnight."

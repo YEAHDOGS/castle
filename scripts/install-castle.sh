@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# install-castle.sh: turns a computer into a castle (notes/self-host.md).
+#
+#   curl -fsSL https://castle.dogs.red/install.sh | sudo bash
+#
+# For a computer with no screen, or one you would rather not keep signed in. On a computer you
+# use, the Castle app's "Use this as a Castle" does the same with a few clicks.
+#
+# Supported: Ubuntu Server 24.04 LTS or newer, Debian 13 or newer, on x86-64, with systemd.
+#
+# What it does, and nothing else:
+#   - installs the newest box-N release of castled and the web app from GitHub
+#     (YEAHDOGS/castle), checked against its SHA256SUMS, in /opt/castle
+#   - runs it as the `castle` system account, a systemd service that starts on boot and
+#     starts again whenever it stops; it keeps everything in /var/lib/castle
+#   - keeps the computer awake with its lid closed (logind, and sleep switched off)
+#   - updates it every night from the same releases, putting the old one back if the new one
+#     does not answer (castle-self-update; off when Castle setup says so)
+#   - makes it a castle: prints a link to approve at castle.dogs.red, signed in
+#
+# It opens nothing in the firewall: the box only calls out (to castle.dogs.red and GitHub).
+# Run it again to repair or update; it keeps what is in /var/lib/castle.
+
+set -euo pipefail
+export LC_ALL=C
+
+REPO="YEAHDOGS/castle"
+PREFIX=/opt/castle
+HOME_DIR=/var/lib/castle
+STATE="$HOME_DIR/state"
+VAULT="$HOME_DIR/vault"
+PLACES="$HOME_DIR/places"
+UNIT=/etc/systemd/system/castle.service
+UPDATER=/usr/local/sbin/castle-self-update
+PAIR=/usr/local/sbin/castle-pair
+
+say() { printf '\033[38;5;208m>\033[0m %s\n' "$*"; }
+die() { printf '\033[38;5;208mCastle:\033[0m %s\n' "$*" >&2; exit 1; }
+
+check_computer() {
+  [ "$(id -u)" -eq 0 ] || die "run it with sudo:  curl -fsSL https://castle.dogs.red/install.sh | sudo bash"
+  [ "$(uname -m)" = "x86_64" ] || die "this computer is $(uname -m); Castle runs on x86-64 for now."
+  [ -d /run/systemd/system ] || die "Castle needs systemd."
+  [ -r /etc/os-release ] || die "unknown Linux: Castle supports Ubuntu 24.04+ and Debian 13+."
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  local major="${VERSION_ID%%.*}" minor
+  minor="${VERSION_ID#*.}"; [ "$minor" = "$VERSION_ID" ] && minor=0
+  case "${ID:-}" in
+    ubuntu) { [ "$major" -gt 24 ] || { [ "$major" -eq 24 ] && [ "${minor:-0}" -ge 4 ]; }; } || die "Ubuntu $VERSION_ID is too old: 24.04 or newer." ;;
+    debian) [ "${major:-0}" -ge 13 ] || die "Debian $VERSION_ID is too old: 13 or newer." ;;
+    *) die "${PRETTY_NAME:-this Linux} is not supported yet: Ubuntu 24.04+ or Debian 13+." ;;
+  esac
+  local glibc
+  glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $2}')
+  [ -n "$glibc" ] && [ "$(printf '%s\n2.39\n' "$glibc" | sort -V | head -n1)" = "2.39" ] || die "glibc ${glibc:-unknown} is too old: 2.39 or newer."
+}
+
+packages() {
+  local missing=()
+  command -v curl >/dev/null || missing+=(curl)
+  command -v sha256sum >/dev/null || missing+=(coreutils)
+  [ -e /etc/ssl/certs/ca-certificates.crt ] || missing+=(ca-certificates)
+  # castled links libssl.so.3.
+  ldconfig -p 2>/dev/null | grep -q 'libssl\.so\.3 ' || missing+=(openssl)
+  if [ "${#missing[@]}" -gt 0 ]; then
+    say "Installing ${missing[*]}"
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}" >/dev/null
+  fi
+}
+
+account() {
+  if ! id castle >/dev/null 2>&1; then
+    say "Making the castle account"
+    useradd --system --home-dir "$HOME_DIR" --shell /usr/sbin/nologin castle
+  fi
+  install -d -o castle -g castle -m 0750 "$HOME_DIR" "$VAULT" "$PLACES"
+  install -d -o castle -g castle -m 0700 "$STATE"
+  install -d -m 0755 "$PREFIX/bin" /etc/castle
+}
+
+# Writes the self-updater first: the install and every nightly update are the same code.
+write_updater() {
+  cat >"$UPDATER" <<'UPDATER'
+#!/usr/bin/env bash
+# castle-self-update: puts the newest box-N release of Castle in place (install-castle.sh).
+#   castle-self-update            update when there is a newer one (the nightly timer)
+#   castle-self-update --install  install the newest whatever is there now
+# The old castled and web app stay as .prev; if the new one does not answer within two
+# minutes they are put back. Castle setup can turn updates off (setup.json "updates": false).
+set -euo pipefail
+export LC_ALL=C
+REPO="YEAHDOGS/castle"
+PREFIX=/opt/castle
+SETUP=/var/lib/castle/state/setup.json
+VERSION_FILE=/etc/castle/version
+say() { printf '%s  %s\n' "$(date '+%F %T')" "$*"; }
+
+if [ "${1:-}" != "--install" ] && [ -r "$SETUP" ] && grep -Eq '"updates"[[:space:]]*:[[:space:]]*false' "$SETUP"; then
+  say "updates are off in Castle setup"; exit 0
+fi
+
+# Releases come newest first; box-N are the box's (never marked latest).
+tag=$(curl -fsSL -m 30 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases?per_page=50" \
+  | grep -Eo '"tag_name"[[:space:]]*:[[:space:]]*"box-[0-9]+"' | grep -Eo 'box-[0-9]+' | sort -t- -k2 -n | tail -n 1) || true
+[ -n "${tag:-}" ] || { say "no box release found"; exit 1; }
+have=$(cat "$VERSION_FILE" 2>/dev/null || true)
+if [ "${1:-}" != "--install" ] && [ "$tag" = "$have" ]; then
+  say "up to date ($tag)"; exit 0
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+for file in castled web.tgz SHA256SUMS; do
+  curl -fsSL -m 600 --retry 3 -o "$work/$file" "https://github.com/$REPO/releases/download/$tag/$file"
+done
+(cd "$work" && sha256sum --quiet -c SHA256SUMS) || { say "$tag does not match its SHA256SUMS: not installed"; exit 1; }
+mkdir -p "$work/web"
+tar -xzf "$work/web.tgz" -C "$work/web"
+
+answers() { curl -fsS -m 5 -o /dev/null http://127.0.0.1:8787/api/v1/hello 2>/dev/null; }
+put_in() {
+  install -m 0755 "$work/castled" "$PREFIX/bin/castled.new"
+  if [ -x "$PREFIX/bin/castled" ]; then cp -f "$PREFIX/bin/castled" "$PREFIX/bin/castled.prev"; fi
+  mv -f "$PREFIX/bin/castled.new" "$PREFIX/bin/castled"
+  rm -rf "$PREFIX/web.prev"
+  if [ -d "$PREFIX/web" ]; then mv "$PREFIX/web" "$PREFIX/web.prev"; fi
+  mv "$work/web" "$PREFIX/web"
+  chmod -R a+rX "$PREFIX/web"
+}
+put_back() {
+  if [ -x "$PREFIX/bin/castled.prev" ]; then mv -f "$PREFIX/bin/castled.prev" "$PREFIX/bin/castled"; fi
+  if [ -d "$PREFIX/web.prev" ]; then rm -rf "$PREFIX/web"; mv "$PREFIX/web.prev" "$PREFIX/web"; fi
+}
+
+say "installing $tag (was ${have:-none})"
+put_in
+if systemctl is-enabled --quiet castle 2>/dev/null; then
+  systemctl restart castle
+  for _ in $(seq 1 60); do answers && break; sleep 2; done
+  if ! answers; then
+    say "$tag does not answer: putting ${have:-the old one} back"
+    put_back
+    systemctl restart castle
+    exit 1
+  fi
+fi
+echo "$tag" >"$VERSION_FILE"
+say "Castle is $tag"
+UPDATER
+  chmod 0755 "$UPDATER"
+
+  cat >/etc/systemd/system/castle-self-update.service <<'UNIT'
+[Unit]
+Description=Castle: install the newest release
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/castle-self-update
+UNIT
+
+  cat >/etc/systemd/system/castle-self-update.timer <<'UNIT'
+[Unit]
+Description=Castle: look for a new release every night
+
+[Timer]
+OnCalendar=*-*-* 04:00
+RandomizedDelaySec=90min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+}
+
+write_service() {
+  cat >"$UNIT" <<UNIT
+[Unit]
+Description=Castle
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=castle
+Group=castle
+Environment=CASTLE_DATA_DIR=$VAULT
+Environment=CASTLE_STATE_DIR=$STATE
+Environment=CASTLE_PLACES=$PLACES
+Environment=CASTLE_BIND=127.0.0.1:8787
+Environment=CASTLE_WEB_DIR=$PREFIX/web
+ExecStart=$PREFIX/bin/castled
+# Always: castled exits 75 to be started again (a pairing, a Castle setup change).
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=$HOME_DIR
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+  cat >"$PAIR" <<PAIR
+#!/usr/bin/env bash
+# castle-pair: makes this computer a castle at castle.dogs.red (install-castle.sh).
+set -euo pipefail
+[ "\$(id -u)" -eq 0 ] || { echo "run it with sudo" >&2; exit 1; }
+runuser -u castle -- $PREFIX/bin/castled pair --state $STATE
+systemctl restart castle
+PAIR
+  chmod 0755 "$PAIR"
+}
+
+# What Castle may touch here (castled setup.rs): its own folders only, USB drives when opened,
+# reachable from anywhere. Kept as it is when it exists.
+write_setup() {
+  [ -e "$STATE/setup.json" ] && return 0
+  cat >"$STATE/setup.json" <<'JSON'
+{
+  "places": [],
+  "computer": false,
+  "usb": "ask",
+  "remote": true,
+  "phones": false,
+  "stable": false,
+  "updates": true,
+  "theater": []
+}
+JSON
+  chown castle:castle "$STATE/setup.json"
+  chmod 0600 "$STATE/setup.json"
+}
+
+stay_awake() {
+  install -d -m 0755 /etc/systemd/logind.conf.d
+  cat >/etc/systemd/logind.conf.d/castle.conf <<'CONF'
+# Castle: this computer is a castle; closing its lid does not put it to sleep.
+[Login]
+HandleLidSwitch=ignore
+HandleLidSwitchExternalPower=ignore
+HandleLidSwitchDocked=ignore
+IdleAction=ignore
+CONF
+  systemctl mask --quiet sleep.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target 2>/dev/null || true
+}
+
+main() {
+  check_computer
+  packages
+  account
+  write_updater
+  write_service
+  write_setup
+  stay_awake
+  say "Downloading Castle"
+  "$UPDATER" --install
+  systemctl daemon-reload
+  systemctl enable --quiet --now castle castle-self-update.timer
+  for _ in $(seq 1 30); do curl -fsS -m 3 -o /dev/null http://127.0.0.1:8787/api/v1/hello 2>/dev/null && break; sleep 1; done
+
+  if [ -e "$STATE/door-pair.json" ]; then
+    say "Already a castle. Up to date: $(cat /etc/castle/version)"
+    return 0
+  fi
+  say "Make it yours"
+  "$PAIR"
+  say "Done. Open it from any device, signed in to Castle."
+}
+
+main "$@"

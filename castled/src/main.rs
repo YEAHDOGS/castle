@@ -16,6 +16,7 @@
 //!     never leaves half a file where a whole one is expected.
 
 mod breaks;
+mod setup;
 mod runs;
 mod access;
 mod audit;
@@ -262,6 +263,8 @@ struct AppState {
     door: Option<Arc<door::Door>>,
     /// What each person may reach (grants.rs).
     grants: grants::Store,
+    /// What Castle may touch on this computer (setup.rs), as read at start.
+    setup: setup::Setup,
     /// Built web app directory (--web / CASTLE_WEB_DIR), served on both the private box and the public door.
     web_dir: Option<PathBuf>,
     /// Uploads arriving in pieces (parts.rs).
@@ -1683,7 +1686,7 @@ async fn host_drives(State(st): State<Shared>) -> ApiResult<Json<serde_json::Val
         Ok(Json(serde_json::json!({
             "vault": host.vault(),
             "separator": std::path::MAIN_SEPARATOR.to_string(),
-            "drives": report.drives,
+            "drives": host.shown_drives(report.drives),
             "gone": report.gone,
             "at": report.at,
             "smartctl": report.smartctl,
@@ -6132,6 +6135,9 @@ pub(crate) async fn run_checked(st: Shared, caller: Caller, mut who: Who, path: 
         let device = st.sessions.get(caller.session()).map(|s| s.device).unwrap_or_default();
         note.set(via, caller.session(), &device, &who.person, !who.admin);
     }
+    if let Some(why) = st.setup.refuses(&path) {
+        return ApiError(StatusCode::FORBIDDEN, why.into()).into_response();
+    }
     let need = if via == "door" { grants::door_need_of(&path).or_else(|| grants::need_of(&path)) } else { grants::need_of(&path) };
     if let Err(refused) = needs_met(&mut who, need) {
         return refused.into_response();
@@ -6636,6 +6642,8 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/door/decide", post(door::decide))
         .route("/door/page", get(door::page_get).put(door::page_put).layer(DefaultBodyLimit::max(door::page::MAX_REQUEST)))
         .route("/door/link", post(door::link))
+        .route("/door/pair", get(door::pair::status).post(door::pair::begin))
+        .route("/setup", get(setup::get).put(setup::put))
         .route("/door/apps", get(door::apps_status))
         .route("/door/apps/decide", post(door::apps_decide))
         .route("/people/{id}/grants", get(grants_get).put(grants_put))
@@ -6833,6 +6841,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         std::process::exit(code);
     }
+    // `castled pair [--state DIR]`: makes this box a castle at castle.dogs.red, for a box with
+    // no screen (door/pair.rs; the installer runs it). Prints a link, waits until it is approved.
+    if std::env::args().nth(1).as_deref() == Some("pair") {
+        std::process::exit(door::pair::run_cli(std::env::args().skip(2)).await);
+    }
     // Whether this box keeps private spaces under the kernel's file encryption (fscrypt.rs).
     // A setting that is not one, or a box set up for it whose memory could still be dumped,
     // stops here rather than run less protected than it was told to.
@@ -6866,7 +6879,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let addr: SocketAddr = cfg.bind.parse().map_err(|_| format!("bad --bind address: {}", cfg.bind))?;
     // The public door is optional: a setting that is wrong leaves it shut and the box running.
-    let door_config = match door::Config::from_env(state_dir.as_deref()) {
+    // Where the door's secret and a pairing are kept: the state folder, or on a desktop with
+    // none, the vault's own private folder (door/pair.rs).
+    let key_dir = state_dir.clone().unwrap_or_else(|| root.join(META_DIR));
+    door::pair::set_key_dir(key_dir.clone());
+    // What Castle may touch here (setup.rs); a box set up before there was a choice keeps all.
+    let box_setup = setup::Setup::read(&key_dir).unwrap_or_default();
+    let door_config = match door::Config::from_env_in(state_dir.as_deref(), Some(&key_dir)) {
         Ok(config) => config,
         Err(why) => {
             eprintln!("[castled] public door shut: {why}");
@@ -6940,7 +6959,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         system: system::System::new(),
         saves: saves::Saves::new(root.join(META_DIR).join("saves")),
         game_notes: wiki::Shelf::open(root.join(META_DIR).join("arcade").join("about.json")),
-        host: (addr.ip().is_loopback() || cfg.host_files).then(|| host::Host::new(&root, folder_rules).with_layout(box_layout.clone())),
+        host: (addr.ip().is_loopback() || cfg.host_files).then(|| host::Host::new(&root, folder_rules).with_layout(box_layout.clone()).with_setup(&box_setup)),
         drives: drives::Drives::open(root.join(META_DIR).join("drives.json"), &root),
         theater: theater::Theater::open(root.join(META_DIR).join("theater")),
         contacts: contacts::Contacts::open(root.join(META_DIR).join("contacts")),
@@ -6971,6 +6990,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         stop: tokio::sync::Notify::new(),
         door: door_config.map(|config| Arc::new(door::Door::open(config, &root.join(META_DIR)))),
         grants: grants::Store::open(root.join(META_DIR).join("grants.json")),
+        setup: box_setup.clone(),
         web_dir: cfg.web.clone(),
         parts: parts::Parts::default(),
     });
@@ -7248,6 +7268,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // join requests (door.rs).
     tokio::spawn(door::serve(state.clone(), heard.clone()));
     tokio::spawn(door::watch_requests(state.clone()));
+    // A box paired at castle.dogs.red/pair is reached down its own uplink (door/uplink.rs).
+    tokio::spawn(door::uplink::run(state.clone(), heard.clone()));
+    door::pair::adopt_owner(&state);
     // On a Linux box the Stable's containers cannot reach the box's 127.0.0.1; this one route
     // listens on Docker's bridge for them (CASTLE_REPORT_BIND), and nothing else does.
     if let Ok(bind) = std::env::var("CASTLE_REPORT_BIND") {
@@ -7265,6 +7288,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ = grace => eprintln!("[castled] connections were still open; stopping anyway"),
     }
     let _ = tokio::task::spawn_blocking(move || stop_everything(&stopping)).await;
+    // A pairing that just finished opens the door on the next start: systemd and the desktop
+    // app start a box that exits with this again.
+    if door::pair::restart_wanted() {
+        std::process::exit(door::pair::RESTART_CODE);
+    }
     Ok(())
 }
 
@@ -7879,6 +7907,9 @@ break"))] {
             cloud: cloud.into(),
             keys: vec![key.clone()],
             apps: apps_file,
+            uplink: false,
+            owner: None,
+            title: None,
         };
         let door = Arc::new(door::Door::open(cfg, &meta));
         let mut st = Arc::try_unwrap(base).ok().expect("unique test box");
