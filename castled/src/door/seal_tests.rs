@@ -272,15 +272,25 @@ async fn a_whole_exchange_through_the_door_and_what_a_relay_cannot_do() {
     forged[66..131].copy_from_slice(&fake_be);
     assert_eq!(client_finish("home", eph2, &ce2, &cn2, &forged).err(), Some("signature"));
 
-    // Sign in through the channel: the ticket and the session it gives travel sealed.
+    // Sign in through the channel, as a device the box allowed (door/devices.rs), proven in the
+    // channel's first request: the ticket, the challenge and the session travel sealed.
+    let device = super::super::devices::tests::Client::new();
+    device.trust(&st, "owner");
+    let proof = serde_json::json!({ "k": device.key(), "s": device.sign_bytes(&device_message(&c.th)) });
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let ticket = super::super::mint_test_ticket(&key, "home", "cloud-sam", "sealednonce00001", now + 60, true);
-    let enter = c.request(1, serde_json::json!({ "m": "POST", "p": "/home/api/v1/enter", "h": [["content-type", "application/json"]] }), Some(serde_json::json!({ "t": ticket }).to_string().as_bytes()));
+    let begin = serde_json::json!({ "mode": "app", "t": ticket, "publicKey": device.key(), "device": "Phone" }).to_string();
+    let enter = c.request(1, serde_json::json!({ "m": "POST", "p": "/home/api/v1/enter", "h": [["content-type", "application/json"]], "d": proof }), Some(begin.as_bytes()));
     let res = send("POST", "/home/api/v1/seal", enter.clone()).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers().get(header::CONTENT_TYPE).unwrap(), "application/octet-stream");
-    let wire = bytes_of(res).await;
-    let (head, body) = c.response(1, &wire).unwrap();
+    let (head, body) = c.response(1, &bytes_of(res).await).unwrap();
+    assert_eq!(head["s"], 200, "{}", String::from_utf8_lossy(&body));
+    let nonce = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["nonce"].as_str().unwrap().to_string();
+    let signed = serde_json::json!({ "nonce": nonce, "signature": device.sign_in("home", "app", &ticket, &nonce) }).to_string();
+    let prove = c.request(10, serde_json::json!({ "m": "POST", "p": "/home/api/v1/prove", "h": [["content-type", "application/json"]] }), Some(signed.as_bytes()));
+    let wire = bytes_of(send("POST", "/home/api/v1/seal", prove).await.unwrap()).await;
+    let (head, body) = c.response(10, &wire).unwrap();
     assert_eq!(head["s"], 200, "{}", String::from_utf8_lossy(&body));
     let session = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["session"].as_str().unwrap().to_string();
     assert!(!wire.windows(session.len()).any(|w| w == session.as_bytes()), "the session never shows on the wire");
@@ -384,6 +394,10 @@ async fn the_apps_client_talks_to_this_box() {
     std::fs::create_dir_all(root.join("Shared")).unwrap();
     let (st, key) = test_box_with_door(&root, "https://castle.dogs.red", None);
     st.door.as_ref().unwrap().remember("cloud-sam", Some("owner")).unwrap();
+    // The app's device key, allowed on the box (door/devices.rs) before it signs in.
+    let device = super::super::devices::tests::Client::new();
+    device.trust(&st, "owner");
+    let pkcs8 = hex(device.pkcs8());
     // A pretend castle.dogs.red: signs each request as the edge does and hands it to the door.
     let door = super::super::router(st.clone());
     let edge_key = key.clone();
@@ -408,7 +422,7 @@ async fn the_apps_client_talks_to_this_box() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let ticket = super::super::mint_test_ticket(&key, "home", "cloud-sam", "nodeticketnonce1", now + 60, true);
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../app/src/lib/seal.interop.mjs");
-    let out = tokio::task::spawn_blocking(move || std::process::Command::new("node").arg(&script).arg(format!("http://{addr}/home")).arg(&ticket).output()).await.unwrap().unwrap();
+    let out = tokio::task::spawn_blocking(move || std::process::Command::new("node").arg(&script).arg(format!("http://{addr}/home")).arg(&ticket).arg(&pkcs8).output()).await.unwrap().unwrap();
     let said = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(out.status.success(), "node said: {said}\n{}", String::from_utf8_lossy(&out.stderr));
     let got: serde_json::Value = serde_json::from_str(said.lines().last().unwrap_or("{}")).unwrap();
@@ -424,6 +438,7 @@ async fn the_apps_client_talks_to_this_box() {
     // The device key the app proved is the one the box bound.
     let sessions = st.door.as_ref().unwrap().seal.sessions.lock().unwrap();
     assert!(sessions.values().any(|s| s.device.as_deref() == got["device"].as_str()), "device bound");
+    assert_eq!(got["device"].as_str(), Some(device.key().as_str()));
     drop(sessions);
     let _ = std::fs::remove_dir_all(root);
 }

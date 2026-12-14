@@ -1,9 +1,10 @@
 // Run by castled's test (door/seal_tests.rs, the_apps_client_talks_to_this_box): this app's
-// sealed channel against a real box. node seal.interop.mjs <door base> <app ticket>
+// sealed channel against a real box. node seal.interop.mjs <door base> <app ticket> <device key, PKCS#8 hex>
 // Prints one JSON line of what it found.
 import { Channel, SealError, memoryPins, pinFromHello, hex, CHANGED } from './seal.js';
+import { proveDevice } from './device-key.js';
 
-const [base, ticket] = process.argv.slice(2);
+const [base, ticket, pkcs8] = process.argv.slice(2);
 const castle = new URL(base).pathname.split('/')[1];
 const store = memoryPins();
 const out = {};
@@ -13,16 +14,22 @@ const hello = await (await fetch(`${base}/api/v1/hello`)).json();
 await pinFromHello(hello.seal, store);
 out.pinned = (await store.get(castle)).key;
 
-// A device key, as device-key.js gives one.
-const dev = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
-out.device = hex(new Uint8Array(await crypto.subtle.exportKey('raw', dev.publicKey)));
-const device = async () => ({
+// This device's key (the box was told to allow it), as device-key.js gives one.
+const bytes = Uint8Array.from(pkcs8.match(/../g), (b) => parseInt(b, 16));
+const privateKey = await crypto.subtle.importKey('pkcs8', bytes, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign']);
+const jwk = await crypto.subtle.exportKey('jwk', privateKey);
+const publicKey = await crypto.subtle.importKey('jwk', { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y }, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['verify']);
+out.device = hex(new Uint8Array(await crypto.subtle.exportKey('raw', publicKey)));
+const key = {
   publicKey: out.device,
-  sign: async (bytes) => hex(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, dev.privateKey, bytes))),
-});
+  sign: async (data) => hex(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, privateKey, data))),
+};
+const device = async () => key;
 
 const ch = new Channel({ base, pins: store, device });
-const entered = await (await ch.fetch(`${base}/api/v1/enter`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ t: ticket }) })).json();
+// Sign in as the app does (cloud.js enterDoor): challenge, signature, session; all sealed.
+const post = async (path, body) => (await ch.fetch(`${base}/api/v1${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
+const entered = await proveDevice(base, { mode: 'app', t: ticket, device: 'node' }, post, device);
 const auth = { Authorization: `Bearer ${entered.session}` };
 out.hello = (await (await ch.fetch(`${base}/api/v1/hello`)).json()).name;
 out.me = (await ch.fetch(`${base}/api/v1/me`, { headers: auth })).status;

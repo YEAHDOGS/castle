@@ -820,14 +820,29 @@ pub(crate) mod tests {
     use tower::ServiceExt;
 
     /// A device with a key of its own, signing as the apps do.
-    pub struct Client(EcdsaKeyPair);
+    pub struct Client(EcdsaKeyPair, Vec<u8>);
 
     impl Client {
         pub fn new() -> Self {
             let rng = SystemRandom::new();
             let alg = &ECDSA_P256_SHA256_FIXED_SIGNING;
             let made = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
-            Self(EcdsaKeyPair::from_pkcs8(alg, made.as_ref(), &rng).unwrap())
+            Self(EcdsaKeyPair::from_pkcs8(alg, made.as_ref(), &rng).unwrap(), made.as_ref().to_vec())
+        }
+
+        /// The private key as PKCS#8 (for the app's own client run by a test, door/seal_tests.rs).
+        pub fn pkcs8(&self) -> &[u8] {
+            &self.1
+        }
+
+        /// A signature over raw bytes (the sealed channel's device proof), hex r||s.
+        pub fn sign_bytes(&self, bytes: &[u8]) -> String {
+            hex(self.0.sign(&SystemRandom::new(), bytes).unwrap().as_ref())
+        }
+
+        /// The signature /prove wants for `nonce`.
+        pub fn sign_in(&self, castle: &str, mode: &str, ticket: &str, nonce: &str) -> String {
+            self.sign(&format!("{SIGN_IN_LABEL}\n{castle}\n{mode}\n{}\n{}\n{nonce}", digest(ticket.as_bytes()), self.key()))
         }
 
         pub fn key(&self) -> String {

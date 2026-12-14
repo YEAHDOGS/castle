@@ -32,7 +32,8 @@ function world(script = {}) {
       return next.http ? json(next.http, next.body || {}) : json(200, next);
     }
     if (url === 'https://castle.dogs.red/api/door/me') return json(200, { person: { id: 'p1', name: 'Ada' }, castles: script.castles || [{ name: 'home', title: 'Home', status: 'approved', role: 'member' }] });
-    if (url === 'https://castle.dogs.red/api/door/enter') return json(200, { door: DOOR, ticket: 'ticket.sig' });
+    // Each castle's door is its own path (cloud.js cleanDoor refuses another castle's).
+    if (url === 'https://castle.dogs.red/api/door/enter') return json(200, { door: `https://castle.dogs.red/${body.castle}`, ticket: 'ticket.sig' });
     if (url === 'https://castle.dogs.red/api/door/signout') return json(200, { ok: true });
     if (url === `${DOOR}/api/v1/enter`) return json(200, { nonce: 'a'.repeat(64) });
     if (url === `${DOOR}/api/v1/prove`) return json(200, { sessionId: 'id', session: 'door-session', person: { id: 'ada', name: 'Ada' }, castle: 'home', grants: { storage: { shared: 'write', home: 'none', folders: [] }, apps: ['storage'] } });
@@ -249,7 +250,7 @@ test('entering: not approved, the box not answering, the box saying no', async (
   assert.equal(refused.signIn.state.error, "Home's owner has not let you in yet.");
   assert.equal(refused.calls(DOOR).length, 0);
 
-  const off = world({ kept, castles, reply: (url) => (url.startsWith(DOOR) ? 'offline' : null) });
+  const off = world({ kept, castles, reply: (url) => (url.startsWith('https://castle.dogs.red/cabin/') ? 'offline' : null) });
   await off.signIn.loadCastles();
   await off.signIn.enter('cabin');
   assert.equal(off.signIn.state.phase, 'picking');
@@ -272,6 +273,9 @@ test('entering: not approved, the box not answering, the box saying no', async (
 test('a door address is followed only when it is https: its path kept, nothing else', async () => {
   assert.equal(cleanDoor('https://castle.dogs.red/home'), 'https://castle.dogs.red/home');
   assert.equal(cleanDoor('https://castle.dogs.red/home/?x=1#y'), 'https://castle.dogs.red/home');
+  // Entering one castle, a door for another is refused.
+  assert.equal(cleanDoor('https://castle.dogs.red/home', 'home'), 'https://castle.dogs.red/home');
+  assert.throws(() => cleanDoor('https://castle.dogs.red/dogs', 'home'), /no door/);
   assert.equal(cleanDoor('https://box.tail1234.ts.net:8443'), 'https://box.tail1234.ts.net:8443');
   for (const bad of ['http://castle.dogs.red/home', 'javascript:alert(1)', 'https://user:pw@evil.example/home', '', null, 'file:///c:/x', 'https://castle.dogs.red/ho%20me', 'https://castle.dogs.red/a/b/c/d/e']) {
     assert.throws(() => cleanDoor(bad), /no door/, String(bad));
