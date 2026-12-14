@@ -171,10 +171,33 @@ app away from home (`src/door.rs`, `src/door/apps.rs`, `src/grants.rs`; the clou
 `https://castle.dogs.red/<castle>/` over a Cloudflare Tunnel (`castle-cloudflared.service`)
 with no public hostname of its own. Every request must carry a valid, fresh (±90 s)
 `X-Castle-Edge` HMAC signature (401 without it). It is a router of its own serving everything
-under `/<castle>/` (404 outside it): the member page (`src/door/`), `/<castle>/enter`,
-`/<castle>/me`, `/<castle>/signout`, `/<castle>/api/v1/*` (`enter`, `me`, `signout`, `list`,
-`stat`, `file`, `thumb`, `mkdir`, `upload` up to 100 MB, `apps/{app}/approval`), and the apps
-proxy `/<castle>/apps/<app>/...`. Nothing else exists on it. Nobody has admin powers there.
+under `/<castle>/` (404 outside it): the app, `/<castle>/enter`, `/<castle>/me`,
+`/<castle>/signout`, the apps proxy `/<castle>/apps/<app>/...`, and under `/<castle>/api/v1/`
+the very calls the box serves at home, with the same check (`run_checked`): an admin is an
+admin on the web, and everyone else is bound by their grants.
+
+### An invited member
+
+Approving a join request makes them a person with **no password on the box** (they sign in
+with their Castle account, by ticket), a folder of their own with Documents, Music, Pictures,
+... in it, and the invite's grants. With nothing chosen those are Shared and their own folder
+to write, and Storage, Comms, Contacts and Calendar: the sections that hold only their own
+things. Theater shows the castle's libraries, so it is the Owner's to add.
+
+What a member may call is one list (`grants.rs`, `CALLS`); a call not on it is an admin's.
+`src/member_tests.rs` walks every call of both routers as a member and pins that list. Of note:
+
+- **Theater** (when given): the box decides the role from who is signed in, never from the
+  call. A member sees libraries for everyone, family and adults, never **Admins** ones, and
+  no file paths. Libraries, scans, edits and subtitles stay an admin's.
+- **Comms and Contacts**: a member's calls reach their own, whoever the call names.
+- **People, Spaces and the vault's top are never taken whole**: `/download` and `/copy`
+  refuse them for everyone (a zip of `People` would be every person's folder).
+- **A name does not hand over a folder**: a newcomer whose name matches a folder that
+  already holds something becomes Guest. Removing a person also forgets their Castle account
+  at the door, so it never comes in as the next person of that name.
+- Their folder is closed to everyone else by these rules, not encrypted: a door session
+  carries no key (so a first password cannot be set through the door either).
 
 | Environment | What |
 | --- | --- |

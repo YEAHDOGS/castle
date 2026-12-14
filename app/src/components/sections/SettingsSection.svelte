@@ -147,6 +147,9 @@
 
   const source = $derived(shell.boxSource);
   const accounts = $derived(!store.isDemo && typeof store.adapter.people === 'function' && store.boxUrl);
+  // Came in by an invite: they sign in with a Castle account, so there is no password here to
+  // change, and shared spaces and share links are made at home (the box refuses them too).
+  const invited = $derived(shell.held && !!shell.access?.door);
 
   async function addPerson(e) {
     e.preventDefault();
@@ -369,9 +372,15 @@
       <section class="glass mb-4 p-5" aria-label="People on this box">
         <h2 class="text-[15px] font-bold text-white">People on this box</h2>
         <p class="mt-1 text-[13px] leading-relaxed text-text-dim">
+          {#if invited}
+            You sign in with your Castle account. Your own folder opens only for you. Shared is everyone's.
+          {:else}
           Each person signs in with their own name and password, and has a private folder, People/&lt;name&gt;, that only they can open. An
           admin cannot open it either. Shared is everyone's.
-          {#if masterKnown}
+          {/if}
+          {#if invited}
+            <!-- nothing of the box's own storage is theirs to hear about -->
+          {:else if masterKnown}
             The rest of the drive, This computer and the bucket are the box's administrative storage: closed to everyone, the Owner
             included, until Master is turned on for a device.
           {:else}
@@ -383,7 +392,8 @@
             <li class="flex items-center gap-3 border-b border-hairline-faint px-3 py-2.5 last:border-0">
               <div class="min-w-0 flex-1">
                 <p class="truncate text-[14px] font-semibold text-white">{person.name}{#if person.id === shell.me?.id}<span class="micro ml-2 text-live">YOU</span>{/if}</p>
-                <p class="micro text-text-faint">{person.role.toUpperCase()} · PEOPLE/{person.id.toUpperCase()}{person.sealed ? ' · ENCRYPTED' : ''}{person.firstPassword ? ' · HAS NOT CHOSEN A PASSWORD YET' : ''}{person.hasPassword ? '' : ' · SIGNS IN WITH THE BOX TOKEN'}{masterKnown && person.master ? ' · MAY USE MASTER' : ''}</p>
+                <!-- how someone else signs in and keeps their folder is an admin's to see (the box says it to no one else) -->
+                <p class="micro text-text-faint">{person.role.toUpperCase()}{#if shell.isAdmin || person.id === shell.me?.id} · PEOPLE/{person.id.toUpperCase()}{person.sealed ? ' · ENCRYPTED' : ''}{person.firstPassword ? ' · HAS NOT CHOSEN A PASSWORD YET' : ''}{person.hasPassword ? '' : person.door ? ' · CASTLE ACCOUNT' : ' · SIGNS IN WITH THE BOX TOKEN'}{masterKnown && person.master ? ' · MAY USE MASTER' : ''}{/if}</p>
               </div>
               {#if masterKnown && isOwner && person.id !== 'owner'}
                 <button
@@ -439,6 +449,7 @@
           <MasterSwitch />
         </section>
       {/if}
+      {#if !invited}
       <section class="glass mb-4 p-5" aria-label="Shared spaces">
         <h2 class="text-[15px] font-bold text-white">Shared spaces</h2>
         <p class="mt-1 text-[13px] leading-relaxed text-text-dim">
@@ -512,6 +523,7 @@
           <button type="submit" disabled={changing || nextPassword.length < 8} class="micro expo t-hover h-10 border border-chiral/60 px-4 font-bold text-chiral hover:bg-chiral hover:text-black disabled:opacity-40">{changing ? 'SAVING' : 'SAVE'}</button>
         </form>
       </section>
+      {/if}
       {#if shell.me?.hasPassword}
         <section class="glass mb-4 p-5" aria-label="Connect an AI">
           <h2 class="text-[15px] font-bold text-white">Connect an AI</h2>

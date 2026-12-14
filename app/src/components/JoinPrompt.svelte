@@ -9,10 +9,14 @@
   import { UserPlus, Crown, MonitorSmartphone } from '@lucide/svelte';
   import { door, deviceKey } from '../lib/door.svelte.js';
   import { providerWords } from '../lib/cloud.js';
+  import { SECTIONS } from '../lib/sections.js';
+  import { DEFAULT_GRANTS, grantsLine } from '../lib/grants.js';
   import { reducedMotion, DUR, expoOut } from '../lib/motion.js';
 
   const motion = () => (reducedMotion() ? { duration: 0 } : { duration: DUR.UI, easing: expoOut, y: -12, opacity: 0 });
   const how = (request) => providerWords(request.providers).join(', ');
+  // What Approve gives: the invite's own choice, else what every invite gives.
+  const gets = (request) => grantsLine(request.grants || request.presetGrants || DEFAULT_GRANTS, SECTIONS, door.registry);
 </script>
 
 {#if door.prompts.length || door.devicePrompts.length}
@@ -28,7 +32,7 @@
             <p class="mt-0.5 truncate text-[13px] text-text-dim">
               {request.name || 'Someone'}{how(request) ? ` · signed in with ${how(request)}` : ''}{!owner && request.label ? ` · invite for ${request.label}` : ''}
             </p>
-            {#if owner}<p class="mt-1 text-[12px] leading-relaxed text-text-dim">Confirm only if this is you: that account will list this castle.</p>{/if}
+            {#if owner}<p class="mt-1 text-[12px] leading-relaxed text-text-dim">Confirm only if this is you: that account will list this castle.</p>{:else}<p class="mt-1 text-[12px] leading-relaxed text-text-dim">Gets {gets(request)}</p>{/if}
           </div>
         </div>
         <div class="mt-3 grid grid-cols-[1fr_1fr_auto] gap-2">

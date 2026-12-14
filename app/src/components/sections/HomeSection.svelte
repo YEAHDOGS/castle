@@ -358,6 +358,8 @@
     <!-- first thing on Home for an admin: the box's own screen and terminal, one tap away -->
     <div class="mb-3"><BoxDoors wide /></div>
     {#if shell.appTiles.length}<div class="mb-3"><AppTiles /></div>{/if}
+    <!-- The box's uptime and meters are an admin's to read: a member's Home is their tiles. -->
+    {#if shell.isAdmin}
     <div class="mb-3 grid gap-3 md:grid-cols-2">
       {#if up}
         <div class="uptime hud-corners glass flex flex-wrap items-end justify-between gap-x-6 gap-y-2 px-5 py-4">
@@ -400,6 +402,7 @@
         {/each}
       </div>
     </div>
+    {/if}
 
     {#if upcoming.length}
       <!-- What is on next, from the calendar: the coming week, three at most. -->

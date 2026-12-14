@@ -86,7 +86,8 @@ fn approve(st: &Shared, cloud: &str, name: &str, grants: grants::Grants) -> Stri
 /// files in every kind of place. Sam is not in it yet.
 fn a_castle(root: &Path) -> (Shared, Vec<u8>) {
     std::fs::create_dir_all(root).unwrap();
-    let (st, key) = test_box_with_door(root, "https://castle.dogs.red", None);
+    // The door's "cloud" is a dead address on this computer: no test ever calls castle.dogs.red.
+    let (st, key) = test_box_with_door(root, "http://127.0.0.1:9", None);
     st.people.add("Alex", "first-password-1", people::MEMBER).unwrap();
     st.people.set_password("alex", "first-password-1", ALEX_PASSWORD).unwrap();
     for dir in ["Projects", "People/owner/Pictures", "People/alex", "Shared", "Spaces"] {
@@ -291,6 +292,41 @@ async fn a_member_reaches_nothing_of_anyone_elses() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// Removed from the box: their Castle account opens nothing, and never becomes whoever is
+/// given the same name next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_members_account_never_comes_in_as_the_next_person_of_that_name() {
+    let root = crate::wallet::tests::scratch();
+    let (st, key) = a_castle(&root);
+    approve(&st, "cloud-sam", "Sam", grants::Grants::door_default());
+    let sam = enter(&st, &key, "cloud-sam").await;
+    assert_eq!(get(&st, &key, "/me", &sam).await.status, StatusCode::OK);
+    let gone = crate::wallet::tests::call(&st, "POST", "/people/remove", &"t".repeat(64), Some(json!({ "id": "sam" }))).await;
+    assert_eq!(gone.status, StatusCode::NO_CONTENT, "{}", gone.text);
+    assert_eq!(get(&st, &key, "/me", &sam).await.status, StatusCode::UNAUTHORIZED, "their sessions ended");
+    assert_eq!(st.door.as_ref().unwrap().member("cloud-sam"), None, "the door forgot the account");
+    // Someone else called Sam is added at home: the old account's tickets still open nothing.
+    st.people.add("Sam", "first-password-3", people::MEMBER).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for app in [true, false] {
+        let ticket = door::mint_test_ticket(&key, "home", "cloud-sam", &crate::random_hex(8), now + 60, app);
+        let req = if app {
+            edge_req(&key, "POST", "/home/api/v1/enter").header(header::CONTENT_TYPE, "application/json").body(Body::from(json!({ "t": ticket }).to_string())).unwrap()
+        } else {
+            edge_req(&key, "GET", &format!("/home/enter?t={ticket}")).body(Body::empty()).unwrap()
+        };
+        let res = door::router(st.clone()).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "app ticket: {app}");
+        assert!(res.headers().get(header::SET_COOKIE).is_none());
+    }
+    // A mapping left by an older box to someone who is gone is refused the same way.
+    st.door.as_ref().unwrap().remember("cloud-ghost", Some("nobody-here")).unwrap();
+    let ticket = door::mint_test_ticket(&key, "home", "cloud-ghost", &crate::random_hex(8), now + 60, false);
+    let res = door::router(st.clone()).oneshot(edge_req(&key, "GET", &format!("/home/enter?t={ticket}")).body(Body::empty()).unwrap()).await.unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Looking only: an invite that opens Shared to read changes nothing anywhere.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_look_only_member_changes_nothing() {
@@ -387,6 +423,10 @@ async fn everything_that_is_the_boxs_is_refused_to_a_member() {
     assert_eq!(ask(&st, &key, "PUT", "/people/sam/grants", &sam, Some(serde_json::to_value(grants::Grants::home_default()).unwrap())).await.status, StatusCode::FORBIDDEN);
     assert_eq!(post(&st, &key, "/people/rename", &sam, json!({ "id": "owner", "name": "Sam" })).await.status, StatusCode::FORBIDDEN);
     assert_eq!(st.grants.of("sam", true), given);
+    // The door says it is a castle to anyone (that is how castle.dogs.red tells an app the box
+    // answers), and nothing else without a door session.
+    let hello = get(&st, &key, "/hello", "").await;
+    assert_eq!((hello.status, hello.body["name"].as_str()), (StatusCode::OK, Some("castle")), "{}", hello.text);
     // The box token and a session started at home do not open the door either.
     for stranger in ["t".repeat(64), crate::wallet::tests::sign_in(&st, "alex", ALEX_PASSWORD).await, String::new()] {
         assert_eq!(get(&st, &key, "/me", &stranger).await.status, StatusCode::UNAUTHORIZED);

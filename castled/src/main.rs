@@ -5456,6 +5456,7 @@ async fn people_remove(State(st): State<Shared>, Extension(who): Extension<Who>,
         return Err(ApiError(StatusCode::FORBIDDEN, "an admin removes other people, not themselves".into()));
     }
     let done = st.clone();
+    let removed = b.id.clone();
     let _ = security_call(st, move |st| {
         st.people.remove(&b.id)?;
         end_master_of(st, &b.id);
@@ -5470,6 +5471,18 @@ async fn people_remove(State(st): State<Shared>, Extension(who): Extension<Who>,
         Ok(())
     })
     .await?;
+    // The Castle account that was them is no longer let in: whoever is given their name next
+    // is someone else. castle.dogs.red is told, off this call.
+    if let Some(door) = done.door.clone() {
+        let gone = door.forget_local(&removed);
+        if !gone.is_empty() {
+            tokio::spawn(async move {
+                for cloud in gone {
+                    door.tell_gone(&cloud).await;
+                }
+            });
+        }
+    }
     homes_changed(&done);
     Ok(StatusCode::NO_CONTENT)
 }

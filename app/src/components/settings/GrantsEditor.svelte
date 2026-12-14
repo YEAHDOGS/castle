@@ -7,7 +7,7 @@
   import { onMount, untrack } from 'svelte';
   import { LoaderCircle, Plus, X, ShieldAlert } from '@lucide/svelte';
   import { SECTIONS } from '../../lib/sections.js';
-  import { cleanGrants, presetOf, presetGrants, PRESETS, withApp, appKey } from '../../lib/grants.js';
+  import { cleanGrants, presetOf, presetGrants, PRESETS, MEMBER_SECTIONS, withApp, appKey } from '../../lib/grants.js';
   import { door } from '../../lib/door.svelte.js';
   import { store } from '../../lib/store.svelte.js';
 
@@ -18,7 +18,7 @@
    */
   let { personId = '', name = '', grants = null, onclose = () => {}, onchange = null } = $props();
 
-  const MODE_WORDS = { none: 'No access', read: 'Look', write: 'Look and add' };
+  const MODE_WORDS = { none: 'No access', read: 'Look', write: 'Look and change' };
   const MODES = ['none', 'read', 'write'];
 
   // Read once: the editor is opened for one person, and keeps its own copy from then on.
@@ -33,8 +33,9 @@
   const preset = $derived(presetOf(g));
   // An owner-only app (Money24) is never given to anyone: the Owner has every app already.
   const apps = $derived(door.registry.filter((a) => !a.ownerOnly));
-  // Sections as the wheel names them; the Owner's own tools are no one else's.
-  const offered = SECTIONS.filter((s) => s.id !== 'home' && s.id !== 'apps' && !s.adminOnly);
+  // Sections as the wheel names them: the ones the box serves a member (each keeps to the
+  // person asking). The Owner's own (Security, the Stable, Network, ...) are no one else's.
+  const offered = SECTIONS.filter((s) => MEMBER_SECTIONS.includes(s.id));
 
   onMount(async () => {
     if (!loading) return;
@@ -135,9 +136,10 @@
       </select>
       <button type="button" disabled={!newFolder.trim()} onclick={addFolder} class="micro expo t-hover flex h-9 items-center gap-1 border border-hairline px-3 text-text-dim hover:text-white disabled:opacity-40"><Plus size={13} /> ADD</button>
     </div>
-    <p class="mt-1.5 text-[12px] leading-relaxed text-text-dim">Away from home, “look and add” means adding only: renaming, moving and removing are done at home.</p>
+    <p class="mt-1.5 text-[12px] leading-relaxed text-text-dim">“Look and change” is adding, renaming, moving and deleting. Nobody opens anyone else's own folder.</p>
 
     <h4 class="micro mt-4 text-text-faint">PARTS OF CASTLE</h4>
+    <p class="mt-1 text-[12px] leading-relaxed text-text-dim">Each shows only their own, except Theater: every library not set to Admins.</p>
     <div class="mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 sm:grid-cols-3">
       {#each offered as section (section.id)}
         <label class="flex items-center gap-2 text-[13px] text-white">
