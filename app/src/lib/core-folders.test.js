@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { categories, categoryOf, categoryParent, moveTargets } from './core-folders.js';
+import { categories, categoryOf, categoryParent, distinguishNames, moveTargets } from './core-folders.js';
 import { DEFAULT_PRESET, presetGrants } from './grants.js';
 
 test('Storage opens on the four categories and the move picker hides source tags', () => {
@@ -17,6 +17,13 @@ test('moving keeps the existing source even with duplicate folder names', () => 
   assert.deepEqual(moveTargets(['core:Documents/shared/note'], folders), [folders[0]]);
   assert.deepEqual(moveTargets(['core:Games/mine/a', 'core:Games/mine/b'], folders), [folders[1]]);
   assert.deepEqual(moveTargets(['core:Games/mine/a', 'core:Games/fast/b'], folders), []);
+});
+
+test('duplicate names are labelled without exposing filesystem paths', () => {
+  const items = ['mine', 'shared', 'fast'].map((tag) => ({ id: 'core:Games/' + tag + '/save', name: 'save' }));
+  items.push({ id: 'core:Games/mine/map', name: 'map' });
+  distinguishNames(items);
+  assert.deepEqual(items.map((item) => item.where), ['My files', 'Shared', 'Core', undefined]);
 });
 
 test('new personal invitations grant storage only and existing Shared presets stay limited', () => {

@@ -169,7 +169,7 @@
           <button class="tile hud-corners group" style:--ink={artwork[name].color} data-autofocus={i === 0 ? '' : undefined}
             onclick={() => store.openCategory(name)}>
             <span class="folder-art" aria-hidden="true">
-              <svg viewBox="0 0 112 88" fill="currentColor">
+              <svg class="w-full" viewBox="0 0 112 88" fill="currentColor">
                 <path opacity=".52" d="M2 12Q2 4 10 4H40L54 15H101Q109 15 109 23V74Q109 82 101 82H10Q2 82 2 74Z"/>
                 <path fill="white" opacity=".6" d="M11 22H101V42H11Z"/>
                 <path d="M2 28H110V74Q110 83 101 83H11Q2 83 2 74Z"/>

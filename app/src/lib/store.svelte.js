@@ -7,6 +7,7 @@ import { torrentNotices } from './torrents.svelte.js';
 import { startingAdapter, fixedDemoAdapter, connectBox, signInPerson, signInByTailnet, takeConnectLink, isDesktopApp, localBox, onTunnel, whenSignedOut, dropSession, upgradeKnownBoxes, doorAdapter } from './box.js';
 import { endAccount, markReenter } from './account-store.js';
 import { ruleInPlace } from './grants.js';
+import { distinguishNames } from './core-folders.js';
 import { SvelteSet } from 'svelte/reactivity';
 import { uid } from './format.js';
 import { ask } from './ask.svelte.js';
@@ -117,7 +118,7 @@ class DriveStore {
    */
   master = $state(this.adapter.isBox ? { may: false, on: false, until: null, needsPassword: true } : null);
   masterTimer = null;
-  /** The person's own folder in My Drive ({ id, name }), where Storage opens on a box; null elsewhere (shell.loadPeople). */
+  /** The person's own folder in My Drive ({ id, name }) on a box (shell.loadPeople). */
   myFolder = $state(null);
   boxUrl = $state(this.adapter.isBox ? this.adapter.url : null); // null = not on a box
   isDemo = $state(!!this.adapter.isDemo); // true on /demo: fixed sample files, nothing saved
@@ -213,7 +214,8 @@ class DriveStore {
     if (!this.adapter.isBox) {
       const roots = await this.adapter.listChildren('root');
       const folder = roots.find((n) => n.kind === 'folder' && (n.name === name || (name === 'Pictures' && n.name === 'Photos')));
-      id = (folder || await this.adapter.createFolder(name, 'root')).id;
+      if (folder) id = folder.id;
+      else if (!SHOWCASE) id = (await this.adapter.createFolder(name, 'root')).id;
     }
     if (this.atFolders) await this.openNode({ id, name, kind: 'folder' });
   }
@@ -877,6 +879,7 @@ class DriveStore {
     if (this.atFolders) return [];
     if (this.inFolders) {
       const items = await this.adapter.listChildren(this.cwd.id);
+      if (this.coreFiles && this.path.length === 2) distinguishNames(items);
       const q = this.query.trim().toLowerCase();
       return q ? items.filter((item) => item.name.toLowerCase().includes(q)) : items;
     }

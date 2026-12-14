@@ -69,8 +69,8 @@ forwarded from the router.
   elsewhere cannot aim a name of its own at the box (DNS rebinding).
 - **A strict content policy on everything it serves.** Code loads only from the box, Castle
   cannot be shown inside another site's frame, and no address is sent as a referrer.
-- **Nothing leaves the vault.** Names are validated, `..` and hidden names are refused, and
-  symlinks are never followed.
+- **Storage paths stay within their roots.** Names are validated and `..`, hidden names
+  and links are refused for vault and core folder requests.
 - **No overwrites.** An upload, new folder or restore whose name is taken becomes
   `name (2)`.
 - **Whole files only.** Uploads stream to a temp file and are renamed into place.
@@ -219,6 +219,42 @@ The Owner's calls, on the full API (admins only):
 The box asks castle.dogs.red for join requests every 20 seconds; each new one is a `door.join-request`
 entry in the Global log, which the Owner's app turns into an Approve / Deny prompt.
 
+## Storage folders
+
+Storage opens on Documents, Games, Music and Pictures. More opens the existing browser.
+The web app (serve its build with `--web`) and installed apps use the same calls. For
+example, `GET /list?path=core:Documents` returns separate items even when names match.
+Each returned id includes a source tag. Use the whole id for file operations. The box
+derives the person from the session and checks grants, folder rules and links on disk.
+Moves between categories keep the source and sharing status. Deletion from this
+view is permanent and the app asks first.
+
+For a box with `--places /srv/castle/drives` and `--state`, each category gathers
+
+- `bigship/Castle/user/<id>/<category>` and `bigship/Castle/shared/<category>`
+- `ssd/People/<id>/<category>` and equivalent People folders on configured personal drives
+- the vault's `People/<id>/<category>` when unlocked and `Shared/<category>`
+
+Use the stable Castle account id, independent of display names and home pins. For an
+existing owner folder named differently, set `CASTLE_OWNER_FOLDER` to that single
+directory name **before inviting members**. It defaults to `owner`. Reserve this name
+for the owner. Never reuse another person's id for a new account while their files remain.
+
+Uploads at the category root use the first personal drive (`storage.peopleDrive`,
+normally `ssd`, then `data`), or BIGSHIP if it is the only drive, or the private vault
+without drives. Select `bigship` to put new files under `Castle/user/<id>`. Drive folders
+are ordinary files, outside vault encryption. Inside an existing subfolder, uploads
+stay in that subfolder. Missing category directories are made on the first write.
+No migration or copy is required.
+
+BIGSHIP is sealed in the example box configuration. To enable edits there, provision
+`Castle/user` and `Castle/shared` as real directories writable by the daemon and add
+`open` entries for just those two absolute paths in `/etc/castle/folders.json` (or
+narrower category paths). Leave the drive and all other directories sealed. The
+new invitation preset gives Storage access with home and Shared write. Existing
+grants stay unchanged. For a Shared-only member enable write access to their own
+files in People to allow personal uploads. Members cannot turn on Master.
+
 ## Storage layout (needs `--layout`)
 
 ```text
@@ -286,10 +322,10 @@ as links (`src/home.rs`). Nothing is copied; the files stay on their drives.
   `ExecStartPre=+` in `castle.service`) makes each missing home and gives it to the `castle`
   account. People are read from the vault the daemon would use. A person added while the box
   runs gets their home at the next start.
-- **Names.** A home is called by the person's id; anyone may choose another with
+- **Names.** A home is called by the person's id. Admins may choose another with
   `POST /home/pin {"home": "sam"}` (lower-case; not someone else's). The Owner's id is
   `owner`, so that is how `/home/sam` comes about.
-- **Pins** (`POST /home/pin {"name": "Videos/movies", "path": "/mount/bigship/Videos/Movies"}`,
+- **Pins** (admins, `POST /home/pin {"name": "Videos/movies", "path": "/mount/bigship/Videos/Movies"}`,
   no `path` to take one away; kept in `.castle/homes.json`): only somewhere the person could
   open themselves. In the vault: their own Drive, Shared, their spaces. On the drives: their own
   folder on each, or anything for someone who may have Master. Never another person's space or
@@ -297,7 +333,7 @@ as links (`src/home.rs`). Nothing is copied; the files stay on their drives.
 - **A link opens nothing by itself.** The `private` links lead into an encrypted space: on the
   box's own desktop they show sealed files, and only Castle opens them, for their person.
 - Every private Drive gets `Documents`, `Music`, `Pictures`, `Videos`, `Games` and `Projects`
-  where they are missing, with or without `--homes`, and Storage in the app opens there.
+  where they are missing, with or without `--homes`.
 - **Drives in `/mount`.** Homes link the drives under `--places`. A box whose drives are mounted
   at `/mount/<drive>` sets `CASTLE_PLACES=/mount` (and `ReadWritePaths`, the arcade folder and the
   folder rules to match).

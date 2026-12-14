@@ -113,6 +113,11 @@ Start and B still get you out.
 
 ### Storage
 
+Storage opens on Documents, Games, Music and Pictures. Shared items have a badge.
+More opens the drive browser. In a category, moves keep the file in its original
+location and sharing scope. Delete asks before removing the item permanently.
+
+
 | Keys | Does |
 |---|---|
 | `Ctrl/⌘ + Shift + N` (or `Ctrl/⌘ + N`) | New folder, name already being edited |
