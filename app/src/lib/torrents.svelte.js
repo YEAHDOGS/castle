@@ -78,7 +78,7 @@ class TorrentNotices {
       const opened = Date.now();
       try {
         const how = await adapter.followTorrents((event, data) => this.#heard(adapter.url, event, data), controller.signal);
-        if (how === 'refused') return; // not an admin, or signed out
+        if (how === 'refused' || how === 'off') return; // not an admin, signed out, or no live line here
       } catch {
         /* the line dropped: tried again below */
       }

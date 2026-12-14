@@ -251,6 +251,9 @@ class ${SERVICE} : Service() {
     /** The box pings every 20 seconds: a line quiet for this long is dead. */
     private const val READ_TIMEOUT_MS = 50_000
     private val RETRY_MS = longArrayOf(3_000, 5_000, 10_000, 20_000, 30_000)
+    /** A self-hosted castle reached through castle.dogs.red holds no line open
+     *  (notes/self-host.md): the phone asks again this seldom, and says nothing about it. */
+    private const val LIVE_OFF_MS = 30 * 60_000L
 
     fun prefs(context: Context): SharedPreferences = context.getSharedPreferences("castle-watch", Context.MODE_PRIVATE)
 
@@ -346,6 +349,14 @@ class ${SERVICE} : Service() {
           p.edit().remove("session").apply()
           stopSelf()
           return
+        }
+        if (code == 409 && c.getHeaderField("X-Castle-Live") == "off") {
+          try {
+            Thread.sleep(LIVE_OFF_MS)
+          } catch (e: InterruptedException) {
+            return
+          }
+          continue
         }
         if (code != 200) throw java.io.IOException("the box answered $code")
         val reader = BufferedReader(InputStreamReader(c.inputStream, Charsets.UTF_8))
@@ -622,6 +633,8 @@ class ${SERVICE} : Service() {
         val code = c.responseCode
         // A box from before torrents (404), or not this person's to see: nothing to follow.
         if (code == 401 || code == 403 || code == 404) return
+        // A self-hosted castle reached through castle.dogs.red: no line may stay open.
+        if (code == 409 && c.getHeaderField("X-Castle-Live") == "off") return
         if (code != 200) throw java.io.IOException("the box answered $code")
         val reader = BufferedReader(InputStreamReader(c.inputStream, Charsets.UTF_8))
         var event = ""

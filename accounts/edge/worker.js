@@ -242,6 +242,7 @@ const SCHEMA_SQL = [
     user_hash TEXT NOT NULL UNIQUE,
     box_key TEXT NOT NULL,
     host TEXT NOT NULL,
+    place TEXT NOT NULL DEFAULT '',
     castle TEXT,
     title TEXT,
     person TEXT,
@@ -534,15 +535,16 @@ export class SessionStore {
     // ---- A box pairing itself (notes/self-host.md): its secret waits here for its owner ----
 
     if (action === 'pair/start') {
-      const { hash, userHash, key, host } = body;
+      const { hash, userHash, key, host, place } = body;
       this.sql.exec('DELETE FROM pair_codes WHERE expires <= ?', at);
       if (this.first('SELECT hash FROM pair_codes WHERE user_hash = ?', userHash)) return json({ ok: false, collision: true });
       this.sql.exec(
-        'INSERT INTO pair_codes (hash, user_hash, box_key, host, created, expires) VALUES (?, ?, ?, ?, ?, ?)',
+        'INSERT INTO pair_codes (hash, user_hash, box_key, host, place, created, expires) VALUES (?, ?, ?, ?, ?, ?, ?)',
         hash,
         userHash,
         key,
         cleanLabel(host, 60) || 'A computer',
+        cleanLabel(place, 80),
         at,
         at + PAIR_SECONDS,
       );
@@ -550,8 +552,8 @@ export class SessionStore {
     }
 
     if (action === 'pair/lookup') {
-      const row = this.first('SELECT host, person FROM pair_codes WHERE user_hash = ? AND expires > ?', body.userHash, at);
-      return row ? json({ found: true, host: row.host, approved: !!row.person }) : json({ found: false });
+      const row = this.first('SELECT host, place, person FROM pair_codes WHERE user_hash = ? AND expires > ?', body.userHash, at);
+      return row ? json({ found: true, host: row.host, place: row.place || '', approved: !!row.person }) : json({ found: false });
     }
 
     if (action === 'pair/approve') {
@@ -810,7 +812,7 @@ async function handleSessionRpc(request, env, action) {
     const hash = await sha256(pairCode);
     for (let tries = 0; tries < 4; tries++) {
       const code = userCode();
-      const res = await doCall(env, 'lookup', 'pair/start', { hash, userHash: await sha256(`pair:${code}`), key, host: body.host || '', now: at });
+      const res = await doCall(env, 'lookup', 'pair/start', { hash, userHash: await sha256(`pair:${code}`), key, host: body.host || '', place: body.place || '', now: at });
       if (res.ok) return json({ ok: true, pairCode, userCode: code, expiresIn: PAIR_SECONDS });
     }
     return json({ ok: false }, 503);
@@ -820,7 +822,7 @@ async function handleSessionRpc(request, env, action) {
     const code = tidyUserCode(body.code);
     if (!code) return json({ found: false });
     const res = await doCall(env, 'lookup', 'pair/lookup', { userHash: await sha256(`pair:${code}`), now: at });
-    return res.found ? json({ found: true, code, host: res.host, approved: !!res.approved }) : json({ found: false });
+    return res.found ? json({ found: true, code, host: res.host, place: res.place || '', approved: !!res.approved }) : json({ found: false });
   }
 
   if (action === 'pair/approve') {
@@ -932,6 +934,14 @@ async function handleDoorProxy(request, env) {
   for (const [name, value] of request.headers.entries()) {
     if (!isStrippedHeader(name.toLowerCase())) outbound.append(name, value);
   }
+  if (reach === 'uplink') {
+    // A self-hosted box is not trusted with anything of castle.dogs.red's: it sees only its
+    // own door cookie, never the account session or another castle's (uplinkGuard below).
+    const own = ownDoorCookies(request.headers.get('Cookie'));
+    if (own) outbound.set('Cookie', own);
+    else outbound.delete('Cookie');
+    if (wantsEventStream(request)) return liveOff(request);
+  }
   if (clientIp) outbound.set('X-Forwarded-For', clientIp);
   const place = visitorPlace(request);
   if (place) outbound.set('X-Castle-Place', place);
@@ -956,10 +966,131 @@ async function handleDoorProxy(request, env) {
   }
 
   try {
-    return await through.fetch(new Request(upstreamUrl, init));
+    const res = await through.fetch(new Request(upstreamUrl, init));
+    return reach === 'uplink' ? uplinkGuard(res, castle, env, request) : res;
   } catch {
     return json({ error: 'This castle could not be reached right now. Check that its box is online.' }, 502);
   }
+}
+
+// ---- What a self-hosted (uplink) box may send to a browser at castle.dogs.red ----
+//
+// Its answers share castle.dogs.red's origin, so none of them may run anything there or touch
+// another castle's or the account's cookies (notes/self-host.md, "Untrusted boxes"):
+// - only its own door cookie goes to it, and only that cookie, path-scoped to /<castle>/, may
+//   come back;
+// - every answer is `Content-Security-Policy: sandbox` (no script, an opaque origin) and
+//   nosniff; a file a browser would render as a page is a download;
+// - headers that reach past the castle are dropped (Clear-Site-Data, Refresh, ...), and a
+//   redirect may only go somewhere inside the castle;
+// - the app page itself (/<castle>/ and its scripts) is castle.dogs.red's own build, never the
+//   box's (accounts/lib/routes.js `uplinkShell`);
+// - live updates (text/event-stream) are off: they would keep the castle's object awake.
+
+const DOOR_COOKIE = '__Secure-castle';
+const ACTIVE_TYPES = /^(text\/html|application\/xhtml\+xml|image\/svg\+xml|text\/xml|application\/xml|text\/xsl|application\/x-shockwave-flash|application\/pdf)/i;
+const SCRIPT_TYPES = /(java|ecma)script|wasm|x-javascript|jscript|livescript/i;
+const DROPPED_FROM_BOX = new Set([
+  'set-cookie',
+  'clear-site-data',
+  'refresh',
+  'link',
+  'service-worker-allowed',
+  'content-security-policy',
+  'content-security-policy-report-only',
+  'x-content-type-options',
+  'origin-agent-cluster',
+  'cross-origin-opener-policy',
+  'cross-origin-embedder-policy',
+  'permissions-policy',
+  'set-login',
+  'supports-loading-mode',
+  'location',
+]);
+
+/** The visitor's cookies a box may see: its own door cookie only. */
+export function ownDoorCookies(header) {
+  return String(header || '')
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => part.startsWith(`${DOOR_COOKIE}=`))
+    .join('; ');
+}
+
+/** A Set-Cookie a box may send: its door cookie, path-scoped to its castle, no Domain. */
+export function allowedBoxCookie(line, castle) {
+  const [pair, ...attrs] = String(line || '').split(';').map((part) => part.trim());
+  if (!pair.startsWith(`${DOOR_COOKIE}=`)) return false;
+  let path = '';
+  for (const attr of attrs) {
+    const [key, ...rest] = attr.split('=');
+    const name = key.trim().toLowerCase();
+    if (name === 'domain') return false;
+    if (name === 'path') path = rest.join('=').trim();
+  }
+  return path === `/${castle}/` || path === `/${castle}`;
+}
+
+function wantsEventStream(request) {
+  return (request.headers.get('Accept') || '').toLowerCase().includes('text/event-stream');
+}
+
+function liveOff(request) {
+  const headers = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Castle-Live': 'off' };
+  // The desktop and phone apps ask from their own origin: they must be able to read this.
+  // Nothing in it is private, and no credentials go with it.
+  const origin = request?.headers.get('Origin');
+  if (origin) Object.assign(headers, { 'Access-Control-Allow-Origin': origin, 'Access-Control-Expose-Headers': 'X-Castle-Live', Vary: 'Origin' });
+  return new Response(JSON.stringify({ error: 'Live updates are off on self-hosted castles: ask again in a while.', live: false }), { status: 409, headers });
+}
+
+/** A redirect from a box may only stay inside its castle. */
+function insideCastle(location, castle, env) {
+  try {
+    const base = `https://${canonicalHost(env)}`;
+    const to = new URL(location, `${base}/${castle}/`);
+    return to.origin === base && (to.pathname === `/${castle}` || to.pathname.startsWith(`/${castle}/`)) ? `${to.pathname}${to.search}${to.hash}` : null;
+  } catch {
+    return null;
+  }
+}
+
+export function uplinkGuard(res, castle, env, request) {
+  const type = res.headers.get('Content-Type') || '';
+  if (type.toLowerCase().startsWith('text/event-stream')) {
+    try {
+      res.body?.cancel();
+    } catch {
+      /* already done */
+    }
+    return liveOff(request);
+  }
+  const headers = new Headers();
+  for (const [name, value] of res.headers) {
+    if (!DROPPED_FROM_BOX.has(name.toLowerCase())) headers.append(name, value);
+  }
+  const cookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [res.headers.get('Set-Cookie')].filter(Boolean);
+  for (const line of cookies) if (allowedBoxCookie(line, castle)) headers.append('Set-Cookie', line);
+  const location = res.headers.get('Location');
+  if (location) {
+    const inside = insideCastle(location, castle, env);
+    headers.set('Location', inside || `/${castle}/`);
+  }
+  // No script a page on castle.dogs.red could load: nosniff then refuses it as text.
+  if (!type) headers.set('Content-Type', 'application/octet-stream');
+  else if (SCRIPT_TYPES.test(type)) headers.set('Content-Type', 'text/plain; charset=utf-8');
+  headers.set('Content-Security-Policy', 'sandbox');
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+  // Anything a browser would render as a page is a download, but for the box's own short
+  // error pages (link expired, busy), which the sandbox above already keeps script-free.
+  const errorPage = res.status >= 400 && /^text\/html/i.test(type);
+  if (!type || (ACTIVE_TYPES.test(type) && !errorPage)) {
+    // Its file name is kept; "inline" is not.
+    const given = res.headers.get('Content-Disposition') || '';
+    headers.set('Content-Disposition', /^\s*attachment/i.test(given) ? given : `attachment${given.replace(/^\s*[^;]*/, '')}`);
+  }
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
 // ---- Uplink: a paired box's own WebSocket (uplink.js) ----

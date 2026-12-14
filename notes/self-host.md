@@ -45,7 +45,7 @@ server, the vault's `.castle` folder in the desktop app). Read once at start; a 
 
 | Choice | What castled does |
 | --- | --- |
-| Rest of this computer: off | Storage's host view reaches only the vault and the chosen folders, by path and by where links lead (`host.rs` `guard`), and lists those folders as its drives. |
+| Rest of this computer: off | Storage's host view reaches only the vault and the chosen folders, by path and by where links lead (`host.rs` `guard`), and lists those folders as its drives. Theater's library folders (`host.stat`) and where downloads land (`host.folder_for_new`) go through the same guard. |
 | USB drives: off | Not listed; nothing on one opens. |
 | Phones: off | Every `/docked` call is refused. |
 | Stable: off | Every `/clones` call is refused. |
@@ -55,9 +55,20 @@ server, the vault's `.castle` folder in the desktop app). Read once at start; a 
 No `setup.json` (every box before this): everything as before. The installer writes one for
 servers: own folders only, USB when opened, remote on, phones and Stable off, updates on.
 
+**Setup changes only at the computer.** `PUT /setup` and `POST /door/pair` are refused unless
+they come from the computer itself (loopback, not through a proxy, the door or the tailnet):
+an admin signed in through castle.dogs.red cannot turn "Rest of this computer" back on
+(`main.rs` `LOCAL_ONLY_CALLS`).
+
+**Admins still reach the whole machine** through what is made for that: the Box section's
+terminal and console, and the AI's tools. Those run as the box's own account, so "Rest of this
+computer: off" does not bound them: it bounds Storage, Theater and downloads, for everyone. Only
+make admins of people you would hand the computer to.
+
 The desktop app (`app/src-tauri/src/host_here.rs`) does what only it can: start at sign-in, keep
 running with the window closed, keep the computer awake (Windows: the power plan never sleeps on
-power, lid closed included, via powercfg with no window; Linux: a `systemd-inhibit` child while
+power, lid closed included, via powercfg with no window, and turning it off puts back what the
+power plan said before (kept in `power-before.json`); Linux: a `systemd-inhibit` child while
 Castle runs; macOS: `caffeinate`), and move the vault (`box.json` `data`). A box that exits with
 code 75 is started again quietly (pairing, a setup change).
 
@@ -74,6 +85,11 @@ Device-flow style, the box's own secret never shown to anyone (`castled/src/door
    person its owner, and nudges the box.
 4. The box polls (`/api/door/pair/poll`), writes `door-pair.json` (castle, title, owner), and
    restarts with its door on. The owner's account is the box's Owner at the door.
+
+The page says, under the machine's name and where it asked from (city and country, as
+Cloudflare saw it): **"Only continue if you are setting up this machine right now."** A code
+is a request to own a machine: someone else's code, sent to you, would make you the owner of
+a box they control, and your castle's members their visitors.
 
 `castled pair` does this on a server with no screen (the installer runs it; `sudo castle-pair`
 again later). `POST /api/v1/door/pair` does it for the app.
@@ -96,6 +112,72 @@ travels down it.** `accounts/edge/uplink.js` (`BoxUplink`, one object per castle
   stream each way, 256 KiB pieces, 64 streams. A film streams without piling up in the object.
 - The edge signs every request with `X-Castle-Edge` exactly as for the Workers VPC path, so the
   box's door checks it the same way; the uplink is only transport.
+
+### Untrusted boxes
+
+Anyone can pair a box, so a self-hosted box is not trusted with castle.dogs.red. Its answers
+come back under castle.dogs.red's own origin, where the account session (`__Host-door`) and
+every other castle's door cookie live. So, for `reach = 'uplink'` only
+(`accounts/edge/worker.js` `uplinkGuard`, `accounts/lib/shell.js`):
+
+- **Cookies in**: the box sees only `__Secure-castle`, its own door cookie (the browser only
+  sends the one scoped to `/<castle>/`). Never `__Host-door`, never another castle's.
+- **Cookies out**: only `__Secure-castle` with `Path=/<castle>/` and no `Domain` gets through.
+- **Nothing it sends runs**: every answer gets `Content-Security-Policy: sandbox` and
+  `X-Content-Type-Options: nosniff`; anything a browser would render as a page (HTML, SVG, XML,
+  PDF, or no type) is `Content-Disposition: attachment`, but for its own short error pages
+  (status 400+, still sandboxed); a script type is relabelled `text/plain`, so no page on
+  castle.dogs.red can load it as a script. `Clear-Site-Data`, `Refresh`, `Link`, its own CSP
+  and similar are dropped; a redirect may only stay inside `/<castle>/`.
+- **The app page is ours**: `/<castle>/` is castle.dogs.red's own build of the app
+  (`static/shell/`, built by `scripts/build-site.mjs`), with the castle's name put in; its
+  scripts may only come from `/static/shell/assets/`. `/<castle>/assets/*` and root files come
+  from that build too. The box only ever answers the app's calls.
+- **Apps behind the door** (`/<castle>/apps/...`) are refused on self-hosted castles: an app's
+  pages would need to run scripts.
+
+**Next step (needs the owner, DNS):** each self-hosted castle on its own origin, e.g.
+`<castle>.box.dogs.red` (a wildcard on a separate registrable domain is better still: no shared
+cookies at all). Then a box's pages could run as they do on the owner's box, apps included, and
+the rules above become defence in depth.
+
+### Limits on the free plan
+
+One castle must never use up what every castle shares, above all the sign-in (Workers and
+Durable Objects run out together; 2026-12-14 showed what that looks like).
+
+- **Durable Object time**: the free plan gives 13,000 GB-s a day for the whole account. An
+  object is billed 128 MB (0.125 GB) for as long as it is awake: 13,000 / 0.125 = 104,000
+  seconds, about **28.9 hours of awake objects a day, for everything** (SessionStore included).
+  A held-open stream (live alerts, a film) keeps a `BoxUplink` awake the whole time: one admin
+  window left open would be 24 hours alone.
+- So each castle's `BoxUplink` has a **daily share** (`DAILY` in `uplink.js`): **2 hours
+  awake** (900 GB-s, 7% of the account), **10 GiB**, **10,000 calls**; past any of them it
+  answers 429 "used today's share" until 00:00 UTC. The count rides on the box's socket
+  (`serializeAttachment`, kept through hibernation at no cost) and is written to storage every
+  10 minutes and on each new socket.
+- **Requests**: the free plan gives 100,000 Workers requests a day for the account. Each call to
+  a self-hosted castle is about 3 (the Pages Function, castle-edge, the Durable Object), so a
+  castle's 10,000 calls are about 30,000 requests at most. Several busy self-hosted castles can
+  still use up the day: watch the Cloudflare dashboard, and Workers Paid ($5 a month, with
+  10M requests and 400,000 GB-s a month included) is the real answer once there are customers.
+- **Stalls**: a box that sends nothing for 60 s is cut off (504 before its answer starts, the
+  stream ends after). A big upload is never cut while it moves: the wait counts from the last
+  progress, not from the start.
+- **Memory**: a box gets 2 MiB of credit per stream; past it the stream is reset. All streams
+  together may hold at most 32 MiB waiting in the object.
+
+### Live updates
+
+castle.dogs.red refuses held-open streams (`text/event-stream`) to self-hosted castles:
+409 with `X-Castle-Live: off`, before the box is reached when the app says it wants one
+(`Accept: text/event-stream`). The app then asks instead:
+
+- Alerts: `GET /alerts?after=<seq>` every 3 minutes, only while the window is in view
+  (about 480 calls a day for a window left open all day; nothing while it is hidden).
+- Downloads: the list every 20 s while Downloads is open.
+- Torrent notices: off.
+- The phone's watcher: tries again every 30 minutes and says nothing (no phone alerts there).
 
 Rejected: `trycloudflare` quick tunnels (testing only, no uptime promise, random hostnames);
 named tunnels created per box through the API (a privileged account token on the server side,
@@ -123,12 +205,18 @@ curl -fsSL https://castle.dogs.red/install.sh | sudo bash
 For an old laptop with a screen, the desktop app is simpler: install it, sign in, *Use this as a
 Castle*.
 
-Releases: `.github/workflows/box-build.yml` now publishes `box-<run>` (latest=false) on every
-master push touching `castled/` or `app/`. The owner's box still takes builds by hand.
+### Updates
+
+`.github/workflows/box-build.yml` publishes `box-<run>` as a **pre-release** (never latest) on
+every master push touching `castled/` or `app/`. The installer and the nightly updater take only
+**full** releases: a build reaches self-hosted castles once the owner promotes it (GitHub >
+Releases > the box-N > Edit > untick "Set as a pre-release"). The newest promoted box-N wins.
+The owner's box still takes builds by hand.
 
 ## What the owner must do (Cloudflare, nothing on Clerk)
 
-1. D1: apply `accounts/migrations/0004_self_host.sql` to `castle-accounts` (and preview).
+1. D1: apply `accounts/migrations/0004_self_host.sql` to `castle-accounts` (and preview). Until
+   then, castle pages still work (`castleByName` falls back when `reach` is missing).
 2. `castle-edge` (`accounts/edge/wrangler.jsonc`): set the D1 binding `DB`'s `database_id` (it says
    `REPLACE_WITH_CASTLE_ACCOUNTS_ID`), then deploy: it adds the `UPLINK` Durable Object
    (`BoxUplink`, migration tag `v2`, `new_sqlite_classes`).
@@ -161,6 +249,9 @@ master push touching `castled/` or `app/`. The owner's box still takes builds by
 - USB "ask" means "listed, opened when someone opens it", not a prompt to the owner.
 - Theater folders are saved in setup.json but Theater does not yet read them from there.
 - Castle hardware: coming soon.
+- Each self-hosted castle on its own origin (see "Untrusted boxes"); until then no apps behind
+  the door, no live updates, no torrent notices or phone alerts on self-hosted castles.
+- A box-N must be promoted by hand before any self-hosted castle gets it.
 - macOS desktop hosting: keep-awake only (no lid handling).
 - Multi-castle: the app lists every castle the account is in and + NEW CASTLE adds more; a
   person can own several; nothing else changed.

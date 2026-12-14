@@ -21,12 +21,25 @@
 // Each side may have at most WINDOW body bytes in flight per stream until the other gives
 // CREDIT, so a fast box and a slow phone never pile a film up in this object's memory.
 // Text messages: 'ping' / 'pong' (keep-alive), 'nudge' (edge -> box: look for join requests).
+//
+// Limits, so one castle can never use up the account's free Durable Object time (and with it
+// everyone's sign-in; notes/self-host.md has the arithmetic):
+// - a box that stops answering is cut off after HEAD_WAIT_MS with no progress at all (an upload
+//   that keeps moving may take as long as it takes);
+// - at most MAX_QUEUED bytes wait in this object for slow readers, all streams together;
+// - each castle has a daily share (DAILY): time this object is kept busy, bytes, and calls.
+//   Past any of them it answers 429 until the next day (UTC). The count rides on the box's
+//   socket (serializeAttachment, kept through hibernation for free) and is written to storage
+//   now and then.
 
 export const T = Object.freeze({ OPEN: 1, BODY: 2, END: 3, HEAD: 4, RESET: 5, CREDIT: 6 });
 export const WINDOW = 2 * 1024 * 1024;
 export const CHUNK = 256 * 1024;
 export const MAX_STREAMS = 64;
 export const HEAD_WAIT_MS = 60_000;
+export const MAX_QUEUED = 32 * 1024 * 1024;
+export const DAILY = Object.freeze({ seconds: 2 * 3600, bytes: 10 * 1024 ** 3, requests: 10_000 });
+const STORE_EVERY_MS = 10 * 60_000;
 const MAX_HEAD_BYTES = 64 * 1024;
 const NULL_BODY = new Set([101, 204, 205, 304]);
 const HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'content-length']);
@@ -63,6 +76,16 @@ function json(body, status) {
 }
 
 const unreachable = () => json({ error: 'This castle could not be reached right now. Check that its box is online.' }, 502);
+const spent = () => json({ error: "This castle has used today's share. It opens again tomorrow.", spent: true }, 429);
+const dayOf = (ms) => Math.floor(ms / 86_400_000);
+const freshUsage = (now) => ({ day: dayOf(now), seconds: 0, bytes: 0, requests: 0 });
+
+/** The day's usage that was kept, if it is today's and well formed. */
+function usageFrom(saved, now) {
+  if (!saved || typeof saved !== 'object' || saved.day !== dayOf(now)) return null;
+  const n = (v) => (Number.isFinite(v) && v >= 0 ? v : 0);
+  return { day: saved.day, seconds: n(saved.seconds), bytes: n(saved.bytes), requests: n(saved.requests) };
+}
 
 export class BoxUplink {
   constructor(ctx, env) {
@@ -71,6 +94,14 @@ export class BoxUplink {
     /** @type {Map<number, object>} streams in flight, by id */
     this.streams = new Map();
     this.next = 1;
+    /** bytes from the box waiting for readers, all streams together */
+    this.queued = 0;
+    /** today's share used: { day, seconds, bytes, requests } (see `usage`) */
+    this.usageNow = null;
+    this.storedAt = 0;
+    this.busySince = null;
+    this.now = () => Date.now();
+    this.waitMs = HEAD_WAIT_MS;
     // Keep-alive without waking the object (or billing it).
     if (typeof ctx.setWebSocketAutoResponse === 'function' && typeof WebSocketRequestResponsePair === 'function') {
       ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
@@ -107,6 +138,8 @@ export class BoxUplink {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server, ['box']);
+    // The day's count goes on with the new socket.
+    if (this.usageNow) this.keepUsage(true);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -120,8 +153,7 @@ export class BoxUplink {
   }
 
   failAll(why) {
-    for (const st of this.streams.values()) this.fail(st, why);
-    this.streams.clear();
+    for (const st of [...this.streams.values()]) this.fail(st, why);
   }
 
   fail(st, why) {
@@ -131,7 +163,96 @@ export class BoxUplink {
     st.rejectHead?.(new Error(st.error));
     for (const wake of st.creditWaiters.splice(0)) wake();
     st.wake?.();
+    this.drop(st);
+  }
+
+  /** A stream is over: its waiting bytes are let go, and an idle object stops counting time. */
+  drop(st) {
+    this.queued -= st.queued;
+    st.queued = 0;
+    st.queue.length = 0;
     this.streams.delete(st.id);
+    if (this.streams.size === 0 && this.busySince !== null) {
+      const u = this.usage();
+      u.seconds += Math.max(0, this.now() - this.busySince) / 1000;
+      this.busySince = null;
+      this.keepUsage(false);
+    }
+  }
+
+  // ---- Today's share ----
+
+  /** Today's usage, from memory, else from the box's socket where it rides through hibernation. */
+  usage() {
+    const now = this.now();
+    if (!this.usageNow) {
+      let saved = null;
+      try {
+        saved = this.socket()?.deserializeAttachment?.();
+      } catch {
+        /* nothing kept */
+      }
+      this.usageNow = usageFrom(saved, now) || freshUsage(now);
+    }
+    if (this.usageNow.day !== dayOf(now)) {
+      this.usageNow = freshUsage(now);
+      if (this.busySince !== null) this.busySince = now;
+    }
+    return this.usageNow;
+  }
+
+  /** Once per wake: storage may know more than the socket (a new socket, a restarted object). */
+  async loadUsage() {
+    if (this.usageLoaded) return;
+    this.usageLoaded = true;
+    try {
+      const stored = usageFrom(await this.ctx.storage?.get?.('usage'), this.now());
+      if (!stored) return;
+      const u = this.usage();
+      for (const key of ['seconds', 'bytes', 'requests']) u[key] = Math.max(u[key], stored[key]);
+    } catch {
+      /* the count goes on from memory */
+    }
+  }
+
+  keepUsage(force) {
+    const u = this.usageNow;
+    if (!u) return;
+    try {
+      this.socket()?.serializeAttachment?.(u);
+    } catch {
+      /* the socket went */
+    }
+    if (force || this.now() - this.storedAt >= STORE_EVERY_MS) {
+      this.storedAt = this.now();
+      try {
+        this.ctx.storage?.put?.('usage', { ...u })?.catch?.(() => {});
+      } catch {
+        /* kept on the socket at least */
+      }
+    }
+  }
+
+  /** Whether today's share is used up, counting the time this object has been busy so far. */
+  overShare() {
+    const u = this.usage();
+    const busy = this.busySince === null ? 0 : (this.now() - this.busySince) / 1000;
+    return u.seconds + busy >= DAILY.seconds || u.bytes >= DAILY.bytes || u.requests >= DAILY.requests;
+  }
+
+  /** Waits for `st.wake` or `ms`: true if the time ran out first. */
+  waitOn(st, ms) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        st.wake = null;
+        resolve(true);
+      }, ms);
+      st.wake = () => {
+        clearTimeout(timer);
+        st.wake = null;
+        resolve(false);
+      };
+    });
   }
 
   reset(st, why) {
@@ -143,14 +264,18 @@ export class BoxUplink {
     const ws = this.socket();
     if (!ws) return unreachable();
     if (this.streams.size >= MAX_STREAMS) return json({ error: 'This castle is busy. Try again in a moment.' }, 503);
+    await this.loadUsage();
+    if (this.overShare()) return spent();
+    this.usage().requests += 1;
     const id = this.next;
     this.next = this.next >= 0x7fffffff ? 1 : this.next + 1;
-    const st = { id, ws, sendCredit: WINDOW, creditWaiters: [], queue: [], ended: false, done: false, error: '', wake: null, resolveHead: null, rejectHead: null };
+    const st = { id, ws, sendCredit: WINDOW, creditWaiters: [], queue: [], queued: 0, ended: false, done: false, error: '', wake: null, resolveHead: null, rejectHead: null, progressAt: this.now() };
     const head = new Promise((resolve, reject) => {
       st.resolveHead = resolve;
       st.rejectHead = reject;
     });
     this.streams.set(id, st);
+    if (this.busySince === null) this.busySince = this.now();
     const headers = [];
     for (const [name, value] of request.headers) headers.push([name, value]);
     if (!this.send(ws, frame(T.OPEN, id, JSON.stringify({ m: request.method, p: `${url.pathname}${url.search}`, h: headers })))) {
@@ -159,9 +284,16 @@ export class BoxUplink {
     }
     // The request's body goes down while the answer is awaited (an upload's answer comes after it).
     this.pump(st, request.method === 'GET' || request.method === 'HEAD' ? null : request.body);
+    // Timed from the last sign of life, not from the start: an upload's answer comes only
+    // after its last byte, and a big one may take far longer than HEAD_WAIT_MS to send.
     let timer;
     const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error('timeout')), HEAD_WAIT_MS);
+      const watch = () => {
+        const idle = this.now() - st.progressAt;
+        if (idle >= this.waitMs) reject(new Error('timeout'));
+        else timer = setTimeout(watch, this.waitMs - idle);
+      };
+      timer = setTimeout(watch, this.waitMs);
     });
     let said;
     try {
@@ -201,21 +333,22 @@ export class BoxUplink {
 
   async pull(st, controller) {
     while (!st.queue.length && !st.ended && !st.done) {
-      await new Promise((resolve) => {
-        st.wake = resolve;
-      });
-      st.wake = null;
+      // A box that goes quiet mid-answer is let go, not waited on forever.
+      if (await this.waitOn(st, this.waitMs)) this.reset(st, 'stalled');
     }
-    if (st.queue.length) {
+    if (st.queue.length && !st.done && this.overShare()) this.reset(st, "today's share is used");
+    if (st.queue.length && !st.done) {
       const chunk = st.queue.shift();
+      st.queued -= chunk.length;
+      this.queued -= chunk.length;
       controller.enqueue(chunk);
-      if (!st.done) this.send(st.ws, creditFrame(st.id, chunk.length));
+      this.send(st.ws, creditFrame(st.id, chunk.length));
       return;
     }
-    if (st.ended) {
+    if (st.ended && !st.done) {
       controller.close();
-      this.streams.delete(st.id);
       st.done = true;
+      this.drop(st);
       return;
     }
     controller.error(new Error(st.error || 'the box stopped answering'));
@@ -244,11 +377,15 @@ export class BoxUplink {
             await reader.cancel().catch(() => {});
             return;
           }
+          if (this.overShare()) return this.reset(st, "today's share is used");
           st.sendCredit -= piece.length;
           if (!this.send(st.ws, frame(T.BODY, st.id, piece))) return this.fail(st, 'send failed');
+          st.progressAt = this.now();
+          this.usage().bytes += piece.length;
         }
       }
       if (!st.done) this.send(st.ws, frame(T.END, st.id));
+      st.progressAt = this.now();
     } catch {
       this.reset(st, 'the request body broke off');
     }
@@ -283,16 +420,27 @@ export class BoxUplink {
         st.rejectHead = null;
         return;
       }
-      case T.BODY:
-        if (got.payload.length > CHUNK) return this.reset(st, 'chunk too large');
+      case T.BODY: {
+        const n = got.payload.length;
+        if (n > CHUNK) return this.reset(st, 'chunk too large');
+        // The box sent past the credit it was given.
+        if (st.queued + n > WINDOW) return this.reset(st, 'past the window');
+        // Every stream's waiting bytes together stay small, whatever the box does.
+        if (this.queued + n > MAX_QUEUED) return this.reset(st, 'too much waiting');
         st.queue.push(got.payload.slice());
+        st.queued += n;
+        this.queued += n;
+        st.progressAt = this.now();
+        this.usage().bytes += n;
         st.wake?.();
         return;
+      }
       case T.END:
         st.ended = true;
         st.wake?.();
         return;
       case T.CREDIT:
+        st.progressAt = this.now();
         st.sendCredit = Math.min(WINDOW, st.sendCredit + readU32(got.payload));
         for (const wake of st.creditWaiters.splice(0)) wake();
         return;

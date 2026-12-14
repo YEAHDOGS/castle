@@ -17,6 +17,7 @@
 import { allow } from './limits.js';
 import { appTarget } from './apppath.js';
 import { readPage } from './basepage.js';
+import { serveShellFile, shellFile, uplinkShell } from './shell.js';
 import { clerkConfig } from './clerk.js';
 import {
   castleByName,
@@ -344,6 +345,8 @@ export async function castleHome({ request, env, params, next }) {
   if (join) return redirect(`/${castle.name}/invite?k=${encodeURIComponent(join)}`, {}, 301);
   // An already-entered browser hitting /<castle>/ with its door cookie goes straight to the box.
   if (url.pathname === `/${castle.name}/` && hasDoorCookie(request) && env.EDGE) {
+    // A self-hosted box never sends the page itself: castle.dogs.red's own build does (shell.js).
+    if (castle.reach === 'uplink') return uplinkShell(env, request, castle);
     return env.EDGE.fetch(request);
   }
   const db = env.DB;
@@ -450,6 +453,8 @@ export async function castleApp({ request, env, params, next }) {
   const castle = await castleOf(env, rawName);
   if (!castle) return next();
   if (!onSite(request, env)) return toCanonical(request, env);
+  // A self-hosted box's apps would run on castle.dogs.red: not until each box has its own address.
+  if (castle.reach === 'uplink') return messagePage('Not here yet', 'Apps open on castles Castle hosts, for now.', 404);
   // Already-signed-in browsers, app bearer calls, non-GETs, and WebSockets pass straight to VPC door.
   const isWs = (request.headers.get('Upgrade') || '').toLowerCase() === 'websocket';
   if (hasDoorCookie(request) || bearer(request) || isWs || (request.method !== 'GET' && request.method !== 'HEAD')) {
@@ -501,6 +506,10 @@ export async function castleDoorProxy({ request, env, params, next }) {
   }
   if (parts[0] === 'apps') {
     return castleApp({ request, env, params, next });
+  }
+  if (castle.reach === 'uplink' && (request.method === 'GET' || request.method === 'HEAD')) {
+    const file = shellFile(parts);
+    if (file) return serveShellFile(env, request, file);
   }
   if (!env.EDGE) return notReady();
   return env.EDGE.fetch(request);

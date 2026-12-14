@@ -4315,11 +4315,25 @@ async fn global_session(State(st): State<Shared>, Query(q): Query<SessionQuery>)
     .await
 }
 
+#[derive(Deserialize)]
+struct AlertsQuery {
+    after: Option<u64>,
+}
+
 /// `/alerts`: a stream (text/event-stream) that stays open while an app watches the box.
 /// It opens with `hello` (this boot, when it began, the latest box and Castle entries), then
 /// sends every new global log entry as `entry`, a `ping` every STREAM_PING so a dead line is
 /// noticed, and `stopping` just before Castle goes, after which it ends.
-async fn alerts_stream(State(st): State<Shared>) -> Response {
+///
+/// `/alerts?after=<seq>` answers once instead: `hello` and the entries after that one, oldest
+/// first. For an app that may not hold a line open: a self-hosted castle reached through
+/// castle.dogs.red (notes/self-host.md, "Live updates").
+async fn alerts_stream(State(st): State<Shared>, Query(q): Query<AlertsQuery>) -> Response {
+    if let Some(after) = q.after {
+        let mut entries: Vec<_> = st.global.entries(100, None).into_iter().filter(|e| e.seq > after).collect();
+        entries.reverse();
+        return Json(serde_json::json!({ "hello": st.global.hello(), "entries": entries })).into_response();
+    }
     let (entries, stopping) = st.global.subscribe();
     let hello = sse("hello", &serde_json::to_value(st.global.hello()).unwrap_or_default());
     enum Step {
@@ -7479,6 +7493,27 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn alerts_answer_once_with_what_came_after_for_an_app_that_may_not_hold_a_line() {
+        let root = std::env::temp_dir().join(format!("castled-alerts-{}", random_hex(6)));
+        let st = crate::wallet::tests::test_box(&root);
+        st.global.note("download.finished", "first");
+        let seq = st.global.entries(1, None)[0].seq;
+        st.global.note("download.finished", "second");
+        st.global.note("stable.waiting", "third");
+        let res = alerts_stream(State(st.clone()), Query(AlertsQuery { after: Some(seq) })).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers()[header::CONTENT_TYPE].to_str().unwrap().starts_with("application/json"));
+        let said: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap()).unwrap();
+        let details: Vec<&str> = said["entries"].as_array().unwrap().iter().map(|e| e["detail"].as_str().unwrap()).collect();
+        assert_eq!(details, ["second", "third"], "oldest first, only after the one asked from");
+        assert!(said["hello"]["boot"].is_string());
+        // Without `after`, the stream as before.
+        let live = alerts_stream(State(st.clone()), Query(AlertsQuery { after: None })).await;
+        assert_eq!(live.headers()[header::CONTENT_TYPE], "text/event-stream");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[tokio::test]
     async fn each_person_sees_their_own_stars_on_every_device_and_they_follow_a_rename() {

@@ -496,7 +496,11 @@ async function pairStart(env, request) {
   const body = await readBody(request, 2048);
   const key = String(body?.fields.key || '').toLowerCase();
   if (!PAIR_KEY.test(key)) return json({ error: 'key must be 64 hex characters' }, 400);
-  const made = await startPair(env, key, String(body.fields.host || ''));
+  // Where the machine asked from, as Cloudflare saw it: shown beside its name when the code is
+  // opened, so a code sent by someone else, from somewhere else, gives itself away.
+  const cf = request.cf || {};
+  const place = [cf.city, cf.country].filter((v) => typeof v === 'string' && v.trim()).join(', ');
+  const made = await startPair(env, key, String(body.fields.host || ''), place);
   if (!made) return json({ error: 'try again' }, 503);
   return json({
     pair_code: made.pairCode,

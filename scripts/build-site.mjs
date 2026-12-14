@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-// Builds castle.dogs.red in one folder: the landing page (landing/) at the top, and the
-// public, read-only demo of the app (app/, `npm run build:showcase`) under demo/.
+// Builds castle.dogs.red in one folder: the landing page (landing/) at the top, the public,
+// read-only demo of the app (app/, `npm run build:showcase`) under demo/, and the app itself
+// (`npm run build`) under static/shell/, the page self-hosted castles open with
+// (accounts/lib/shell.js: a box that hosts itself never sends castle.dogs.red a page).
 //
-//   node scripts/build-site.mjs              build the demo, then put the site together
-//   node scripts/build-site.mjs --no-build   reuse app/dist-showcase as it is
+//   node scripts/build-site.mjs              build the demo and the app, then put the site together
+//   node scripts/build-site.mjs --no-build   reuse app/dist-showcase and app/dist as they are
 //
 // The result is site-dist/ (not committed), to look at before you push. Nothing uploads it by
 // hand: the Cloudflare Pages project "castle" is connected to the repo and runs this same build
@@ -19,6 +21,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const app = join(root, 'app');
 const landing = join(root, 'landing');
 const showcase = join(app, 'dist-showcase');
+const shell = join(app, 'dist');
 const out = join(root, 'site-dist');
 
 function fail(message) {
@@ -31,15 +34,20 @@ if (!process.argv.includes('--no-build')) {
   // npm is npm.cmd on Windows, which only a shell can start.
   const built = spawnSync('npm', ['run', 'build:showcase'], { cwd: app, stdio: 'inherit', shell: process.platform === 'win32' });
   if (built.status !== 0) fail('the showcase build failed');
+  const plain = spawnSync('npm', ['run', 'build'], { cwd: app, stdio: 'inherit', shell: process.platform === 'win32' });
+  if (plain.status !== 0) fail('the app build failed');
 }
 if (!existsSync(join(showcase, 'index.html'))) fail('app/dist-showcase is missing: build it first');
 // A demo built without --mode showcase would look for its files at / and show a blank page.
 if (!readFileSync(join(showcase, 'index.html'), 'utf8').includes('/demo/assets/')) fail('app/dist-showcase was not built for /demo/');
+if (!existsSync(join(shell, 'index.html'))) fail('app/dist is missing: build it first');
+if (!readFileSync(join(shell, 'index.html'), 'utf8').includes('"./assets/')) fail('app/dist was not built with relative paths');
 
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
 cpSync(landing, out, { recursive: true });
 cpSync(showcase, join(out, 'demo'), { recursive: true });
+cpSync(shell, join(out, 'static', 'shell'), { recursive: true });
 // The self-host installer, at castle.dogs.red/install.sh (notes/self-host.md).
 cpSync(join(root, 'scripts', 'install-castle.sh'), join(out, 'install.sh'));
 

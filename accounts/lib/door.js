@@ -46,7 +46,14 @@ export async function note(db, castle, person, what, detail = '') {
 /** The castle by its address name, or null. */
 export async function castleByName(db, name) {
   if (!isAllowedCastleName(name)) return null;
-  return db.prepare('SELECT name, title, door, reach FROM castles WHERE name = ?').bind(name).first();
+  try {
+    return await db.prepare('SELECT name, title, door, reach FROM castles WHERE name = ?').bind(name).first();
+  } catch (err) {
+    // Migration 0004 (castles.reach) not applied yet: every castle is reached as before.
+    if (!/no such column/i.test(String(err?.message || err))) throw err;
+    const row = await db.prepare('SELECT name, title, door FROM castles WHERE name = ?').bind(name).first();
+    return row ? { ...row, reach: 'vpc' } : null;
+  }
 }
 
 // ---- People, handles, and 30-day handle redirects ----

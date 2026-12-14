@@ -217,13 +217,16 @@
       } catch (err) {
         problem = err?.message || 'Downloads could not be read';
       }
+      let live = true;
       while (!controller.signal.aborted && typeof from.followDownloads === 'function') {
         try {
-          await from.followDownloads((next) => (overview = next), controller.signal);
+          if (live) live = (await from.followDownloads((next) => (overview = next), controller.signal)) !== 'off';
+          // No live line (a self-hosted castle through castle.dogs.red): the list, every 20 s.
+          else overview = await from.downloads();
         } catch {
           /* the line dropped: follow again shortly */
         }
-        await new Promise((done) => setTimeout(done, 3000));
+        await new Promise((done) => setTimeout(done, live ? 3000 : 20_000));
       }
     });
     return () => controller.abort();

@@ -7,6 +7,11 @@
 //
 // Everywhere else (the desktop app, a browser) the open window watches the same stream and
 // shows a toast. Only admins watch: the stream is theirs.
+//
+// A self-hosted castle reached through castle.dogs.red may not hold a line open (each open
+// minute is the free plan's time: notes/self-host.md). There the stream is refused with
+// `X-Castle-Live: off`, and the window asks `/alerts?after=<seq>` every POLL_MS instead, only
+// while it is in view.
 
 import { store } from './store.svelte.js';
 import { heardEntry, heardLog } from './outage.js';
@@ -14,6 +19,7 @@ import { door } from './door.svelte.js';
 import { stableWaiting } from './stable-waiting.svelte.js';
 import { prefs } from './prefs.svelte.js';
 import { SETTINGS } from './settings.js';
+import { liveOff } from './live.js';
 
 const API_BASE = '/api/v1';
 /** No answer for this long while nothing was announced: the box stopped answering. */
@@ -21,6 +27,9 @@ const SILENT_MS = 60_000;
 /** The box pings every 20 s; a line quiet for this long is dead. */
 const DEAD_LINE_MS = 50_000;
 const RETRY_MS = [3_000, 5_000, 10_000, 20_000, 30_000];
+/** Where the stream is refused: one ask every 3 minutes, about 480 a day for a window left open. */
+export const POLL_MS = 180_000;
+
 
 const native = () => (typeof window !== 'undefined' ? window.CastleWatch : null);
 const clock = (ms) => new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
@@ -63,6 +72,7 @@ class Alerts {
   #announced = false;
   #downSince = 0;
   #told = false;
+  #seq = -1;
 
   /** Starts watching the box this window is signed in to, if the person is an admin. */
   follow(adapter, admin) {
@@ -90,6 +100,7 @@ class Alerts {
     this.#controller?.abort();
     this.#controller = null;
     this.#url = '';
+    this.#seq = -1;
     try {
       native()?.stop(false);
     } catch {
@@ -131,10 +142,16 @@ class Alerts {
     const controller = new AbortController();
     this.#controller = controller;
     let attempt = 0;
+    let polling = false;
     while (!controller.signal.aborted) {
       const opened = Date.now();
       try {
-        await this.#listen(url, session, controller);
+        if (polling) await this.#ask(url, session, controller);
+        else polling = (await this.#listen(url, session, controller)) === 'poll';
+        if (polling) {
+          await this.#nextAsk(controller);
+          continue;
+        }
       } catch {
         /* the line dropped; said below if it stays down */
       }
@@ -145,15 +162,43 @@ class Alerts {
         store.toast(`Castle stopped answering at ${clock(this.#downSince)}. The box may be off, or this device cannot reach it.`);
       }
       attempt = Date.now() - opened > 60_000 ? 0 : attempt + 1;
-      await new Promise((done) => setTimeout(done, RETRY_MS[Math.min(attempt, RETRY_MS.length - 1)]));
+      await new Promise((done) => setTimeout(done, polling ? POLL_MS : RETRY_MS[Math.min(attempt, RETRY_MS.length - 1)]));
     }
   }
 
+  /** Waits POLL_MS, and then until the window is in view. */
+  async #nextAsk(controller) {
+    await new Promise((done) => setTimeout(done, POLL_MS));
+    while (!controller.signal.aborted && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      await new Promise((done) => document.addEventListener('visibilitychange', done, { once: true }));
+    }
+  }
+
+  /** Once: what the box said since the last ask. The first ask only learns where the log is. */
+  async #ask(url, session, controller) {
+    const after = Math.max(this.#seq, 0);
+    const res = await fetch(`${url}${API_BASE}/alerts?after=${after}`, { headers: { Authorization: `Bearer ${session}` }, signal: controller.signal, cache: 'no-store' });
+    if (res.status === 401 || res.status === 403) return controller.abort();
+    if (!res.ok) throw new Error('no answer');
+    const { hello, entries } = await res.json();
+    this.#heard('hello', hello);
+    const first = this.#seq < 0;
+    for (const entry of Array.isArray(entries) ? entries : []) {
+      if (typeof entry?.seq === 'number') this.#seq = Math.max(this.#seq, entry.seq);
+      if (!first) this.#heard('entry', entry);
+    }
+    if (first) this.#seq = Math.max(this.#seq, 0, ...(hello?.recent || []).map((e) => e?.seq || 0));
+  }
+
   async #listen(url, session, controller) {
-    const res = await fetch(url + API_BASE + '/alerts', { headers: { Authorization: `Bearer ${session}` }, signal: controller.signal, cache: 'no-store' });
+    const res = await fetch(url + API_BASE + '/alerts', { headers: { Authorization: `Bearer ${session}`, Accept: 'text/event-stream' }, signal: controller.signal, cache: 'no-store' });
     if (res.status === 401 || res.status === 403) {
       controller.abort(); // signed out or not an admin: nothing to watch
       return;
+    }
+    if (liveOff(res)) {
+      await this.#ask(url, session, controller);
+      return 'poll';
     }
     if (!res.ok || !res.body) throw new Error('no stream');
     const reader = res.body.getReader();

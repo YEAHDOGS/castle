@@ -59,6 +59,7 @@ form { margin: 0; }
 .link { background: none; border: 0; padding: 0; font: inherit; font-size: 15px; color: var(--soft); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 .quiet { display: inline-block; margin-top: 22px; color: var(--soft); font-size: 15px; text-underline-offset: 3px; }
 .note { font-size: 14px; color: var(--soft); margin: 18px 0 0; min-height: 1.5em; }
+.warn { font-size: 14px; font-weight: 600; color: var(--accent); margin: 10px 0 0; }
 .pulse { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--accent); margin-right: 10px; animation: pulse 1.6s ease-in-out infinite; }
 .signin { margin: 8px 0 0; }
 .signin .clerk { margin: 0 -4px; }
@@ -797,7 +798,8 @@ export function pairPage({ person, waiting }) {
   return page({
     title: 'Name your castle',
     body: `<h1 id="head">Name your castle</h1>
-<p id="about">${e(waiting.host)} becomes yours.</p>
+<p id="about"><b>${e(waiting.host)}</b>${waiting.place ? ` · ${e(waiting.place)}` : ''}</p>
+<p class="warn" id="warn">Only continue if you are setting up this machine right now.</p>
 <form id="form" class="actions" autocomplete="off">
 <input class="field" id="name" maxlength="60" required autofocus placeholder="Home" aria-label="Castle name">
 <p class="slug" id="slug" aria-live="polite"></p>

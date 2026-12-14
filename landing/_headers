@@ -5,3 +5,9 @@
 /alive.txt
   Access-Control-Allow-Origin: *
   Cache-Control: no-store
+
+# The app build that self-hosted castles open with (accounts/lib/shell.js). Its files have
+# hashed names, so they keep; nosniff so nothing here is ever taken for another type.
+/static/shell/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+  X-Content-Type-Options: nosniff

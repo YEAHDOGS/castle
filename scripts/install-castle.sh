@@ -101,9 +101,14 @@ if [ "${1:-}" != "--install" ] && [ -r "$SETUP" ] && grep -Eq '"updates"[[:space
   say "updates are off in Castle setup"; exit 0
 fi
 
-# Releases come newest first; box-N are the box's (never marked latest).
+# box-N are the box's (never marked latest). Each is published as a pre-release; only one the
+# owner has promoted to a full release is installed (each release's tag_name comes before its
+# prerelease in GitHub's answer).
 tag=$(curl -fsSL -m 30 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases?per_page=50" \
-  | grep -Eo '"tag_name"[[:space:]]*:[[:space:]]*"box-[0-9]+"' | grep -Eo 'box-[0-9]+' | sort -t- -k2 -n | tail -n 1) || true
+  | grep -Eo '"(tag_name|prerelease)"[[:space:]]*:[[:space:]]*("[^"]*"|true|false)' \
+  | awk -F: '/"tag_name"/ { t = $2; gsub(/[" \t]/, "", t); next }
+             /"prerelease"/ { p = $2; gsub(/[ \t]/, "", p); if (p == "false" && t ~ /^box-[0-9]+$/) print t; t = "" }' \
+  | sort -t- -k2 -n | tail -n 1) || true
 [ -n "${tag:-}" ] || { say "no box release found"; exit 1; }
 have=$(cat "$VERSION_FILE" 2>/dev/null || true)
 if [ "${1:-}" != "--install" ] && [ "$tag" = "$have" ]; then

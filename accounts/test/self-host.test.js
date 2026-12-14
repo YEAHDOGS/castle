@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { doorApi } from '../lib/api.js';
 import { pair, newCastle, userHub } from '../lib/routes.js';
 import { startSession } from '../lib/sessions.js';
-import { BoxUplink, T, WINDOW, CHUNK, frame, parseFrame, creditFrame } from '../edge/uplink.js';
+import { BoxUplink, DAILY, MAX_QUEUED, T, WINDOW, CHUNK, frame, parseFrame, creditFrame } from '../edge/uplink.js';
 import { addPerson, boxReq, makeD1, makeEdge, makeEnv, req } from './helpers.js';
 import { fromHex, hex, hmac, sha256 } from '../lib/util.js';
 
@@ -34,7 +34,9 @@ test('a box pairs itself: code, named castle, owner approved, secret in D1, box 
   const env = makeEnv(db, { EDGE: edgeWithUplink(db) });
   const { person, headers } = await signedIn(env, db);
 
-  const started = await api(env, 'pair/start', { method: 'POST', body: { key: PAIRED_KEY, host: 'old-laptop' } });
+  const ask = req(`${SITE}/api/door/pair/start`, { method: 'POST', body: { key: PAIRED_KEY, host: 'old-laptop' } });
+  Object.defineProperty(ask, 'cf', { value: { city: 'Dallas', country: 'US' } });
+  const started = await doorApi({ request: ask, env, params: { path: ['pair', 'start'] } });
   assert.equal(started.status, 200);
   const begun = await started.json();
   assert.match(begun.user_code, /^[A-Z0-9]{8}$/);
@@ -50,7 +52,8 @@ test('a box pairs itself: code, named castle, owner approved, secret in D1, box 
   const page = await pair({ request: req(`${SITE}/pair?code=${begun.user_code}`, { headers }), env });
   const html = await page.text();
   assert.match(html, /Name your castle/);
-  assert.match(html, /old-laptop/);
+  assert.match(html, /<b>old-laptop<\/b> · Dallas, US/);
+  assert.match(html, /Only continue if you are setting up this machine right now\./);
   assert.doesNotMatch(html, new RegExp(PAIRED_KEY));
 
   // A bad name and a reserved one are refused; the code still waits.
@@ -268,6 +271,95 @@ test('BoxUplink answers 502 with no box, 204 with no body, and fails streams whe
   const reading = res.arrayBuffer();
   gone.webSocketClose(socketRef);
   await assert.rejects(reading);
+});
+
+test('BoxUplink waits on a slow upload that keeps moving, and lets a silent box go', async () => {
+  const { uplink } = fakeUplink((data, socket) => {
+    const f = parseFrame(data);
+    if (f.type === T.BODY) socket.reply(creditFrame(f.stream, f.payload.length));
+    if (f.type === T.END) {
+      socket.reply(frame(T.HEAD, f.stream, json({ s: 201, h: [] })));
+      socket.reply(frame(T.END, f.stream));
+    }
+  });
+  uplink.waitMs = 60;
+  // Seven pieces 25 ms apart: 175 ms in all, far past the 60 ms wait, never 60 ms without progress.
+  let sent = 0;
+  const trickle = new ReadableStream({
+    async pull(controller) {
+      if (sent === 7) return controller.close();
+      await new Promise((r) => setTimeout(r, 25));
+      sent += 1;
+      controller.enqueue(new Uint8Array(1000));
+    },
+  });
+  const res = await uplink.fetch(new Request(`${SITE}/x-castle/api/v1/upload`, { method: 'POST', body: trickle, duplex: 'half' }));
+  assert.equal(res.status, 201);
+
+  const { uplink: silent } = fakeUplink(() => {});
+  silent.waitMs = 40;
+  const late = await silent.fetch(new Request(`${SITE}/x-castle/api/v1/hello`));
+  assert.equal(late.status, 504);
+  assert.equal(silent.streams.size, 0);
+});
+
+test('BoxUplink cuts off a box that sends past its credit, or more than the object may hold', async () => {
+  const { uplink } = fakeUplink((data, socket) => {
+    const f = parseFrame(data);
+    if (f.type !== T.END) return;
+    socket.reply(frame(T.HEAD, f.stream, json({ s: 200, h: [] })));
+    for (let i = 0; i <= WINDOW / CHUNK; i += 1) socket.reply(frame(T.BODY, f.stream, new Uint8Array(CHUNK)));
+  });
+  const res = await uplink.fetch(new Request(`${SITE}/x-castle/api/v1/film`));
+  await assert.rejects(res.arrayBuffer());
+  assert.equal(uplink.queued, 0, 'what waited is let go');
+
+  const { uplink: full } = fakeUplink((data, socket) => {
+    const f = parseFrame(data);
+    if (f.type === T.END) socket.reply(frame(T.HEAD, f.stream, json({ s: 200, h: [] })));
+  });
+  full.queued = MAX_QUEUED - 10;
+  const res2 = await full.fetch(new Request(`${SITE}/x-castle/api/v1/film`));
+  const reading = res2.arrayBuffer();
+  const [id] = full.streams.keys();
+  full.webSocketMessage(full.socket(), frame(T.BODY, id, new Uint8Array(100)));
+  await assert.rejects(reading);
+  assert.equal(full.streams.size, 0);
+});
+
+test("BoxUplink keeps each castle to its day's share, carried on the box's socket", async () => {
+  let clock = 1_000 * 86_400_000;
+  const { uplink, socket } = fakeUplink((data, sock) => {
+    const f = parseFrame(data);
+    if (f.type !== T.END) return;
+    clock += 30_000; // the box takes 30 s to answer
+    sock.reply(frame(T.HEAD, f.stream, json({ s: 200, h: [] })));
+    sock.reply(frame(T.BODY, f.stream, new Uint8Array(10)));
+    sock.reply(frame(T.END, f.stream));
+  });
+  let attached = null;
+  socket.serializeAttachment = (v) => { attached = structuredClone(v); };
+  socket.deserializeAttachment = () => attached;
+  uplink.now = () => clock;
+  const res = await uplink.fetch(new Request(`${SITE}/x-castle/api/v1/a`));
+  await res.arrayBuffer();
+  assert.deepEqual(attached, { day: 1000, seconds: 30, bytes: 10, requests: 1 });
+
+  // A new object (after hibernation) takes the count from the socket.
+  const again = new BoxUplink(uplink.ctx, {});
+  again.now = () => clock;
+  socket.reply = (bytes) => again.webSocketMessage(socket, bytes);
+  attached = { ...attached, seconds: DAILY.seconds };
+  const refused = await again.fetch(new Request(`${SITE}/x-castle/api/v1/b`));
+  assert.equal(refused.status, 429);
+  assert.equal((await refused.json()).spent, true);
+
+  // A new day starts again.
+  clock += 86_400_000;
+  const next = await again.fetch(new Request(`${SITE}/x-castle/api/v1/c`));
+  assert.equal(next.status, 200);
+  await next.arrayBuffer();
+  assert.equal(attached.requests, 1);
 });
 
 test('frames round-trip', () => {

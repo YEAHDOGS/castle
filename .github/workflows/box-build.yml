@@ -2,9 +2,10 @@ name: Box build
 
 # Builds what a box installs: castled for Linux x86-64, the web app as web.tgz, and SHA256SUMS
 # over both. Every master push that touches castled or the app publishes them as a public
-# release, box-<run number> (never marked latest: that stays the newest Android build).
-# Self-hosted boxes install and update from these releases (scripts/install-castle.sh, its
-# castle-self-update); the owner's box still takes them by hand into
+# pre-release, box-<run number> (never marked latest: that stays the newest Android build).
+# Self-hosted boxes install and update only from full releases (scripts/install-castle.sh, its
+# castle-self-update): a box-N reaches them once the owner promotes it (untick "Set as a
+# pre-release" on GitHub; notes/self-host.md, "Updates"). The owner's box still takes them by hand into
 # /var/lib/castle-update/incoming for os/tools/castle/box/castle-update.
 # ubuntu-24.04 keeps castled on glibc 2.39: Ubuntu 24.04+ and Debian 13+ run it.
 
@@ -80,6 +81,6 @@ jobs:
           gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1 || \
             gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" out/castled out/web.tgz out/SHA256SUMS \
-            --verify-tag --latest=false \
+            --verify-tag --latest=false --prerelease \
             --title "Castle box build ${{ github.run_number }}" \
-            --notes "castled (Linux x86-64) and the web app, built from $GITHUB_SHA. Self-hosted castles install this by themselves overnight."
+            --notes "castled (Linux x86-64) and the web app, built from $GITHUB_SHA. A pre-release until the owner promotes it; then self-hosted castles install it by themselves overnight."

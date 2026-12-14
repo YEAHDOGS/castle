@@ -23,6 +23,7 @@ import { SHOWCASE, readOnly } from './showcase.js';
 import { foundLine, parentOf } from './inside-search.js';
 import { sendInPieces, isNoPieces, PIECE_BYTES } from './upload-pieces.js';
 import { downloadWatch } from './download-watch.svelte.js';
+import { liveOff } from './live.js';
 
 const BOX_KEY = 'castle-box-v1';
 const API_BASE = '/api/v1';
@@ -1418,7 +1419,9 @@ export class HttpAdapter extends StorageAdapter {
    * aborts or the line drops (then it resolves; the caller decides whether to follow again).
    */
   async followDownloads(onData, signal) {
-    const res = await fetch(this.url + API_BASE + '/downloads/stream', { headers: { Authorization: `Bearer ${this.token}` }, signal, cache: 'no-store' });
+    const res = await fetch(this.url + API_BASE + '/downloads/stream', { headers: { Authorization: `Bearer ${this.token}`, Accept: 'text/event-stream' }, signal, cache: 'no-store' });
+    // A self-hosted castle reached through castle.dogs.red holds no line open: ask now and then instead.
+    if (liveOff(res)) return 'off';
     if (!res.ok || !res.body) throw new Error(res.status === 403 ? 'Only an admin can see downloads' : 'The box did not answer');
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -1510,8 +1513,9 @@ export class HttpAdapter extends StorageAdapter {
    * notice and progress until `signal` aborts or the line drops (then it resolves).
    */
   async followTorrents(on, signal) {
-    const res = await fetch(this.url + API_BASE + '/torrents/notices', { headers: { Authorization: `Bearer ${this.token}` }, signal, cache: 'no-store' });
+    const res = await fetch(this.url + API_BASE + '/torrents/notices', { headers: { Authorization: `Bearer ${this.token}`, Accept: 'text/event-stream' }, signal, cache: 'no-store' });
     if (res.status === 401 || res.status === 403) return 'refused';
+    if (liveOff(res)) return 'off';
     if (!res.ok || !res.body) throw new Error('The box did not answer');
     const reader = res.body.getReader();
     const decoder = new TextDecoder();

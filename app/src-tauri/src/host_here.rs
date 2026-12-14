@@ -6,9 +6,10 @@
 //! - `host_here`: all three on (or off) at once: a castle must run day and night.
 //! - `set_vault`: where the box keeps its files (`box.json` `data`). The box is restarted there.
 //!
-//! Keeping awake: on Windows the power plan's "sleep after" and "when I close the lid" while on
-//! power are set to never (powercfg, no administrator needed, no window); off sets them back to
-//! Windows' defaults. On Linux a `systemd-inhibit` child blocks sleep and the lid switch while
+//! Keeping awake: on Windows the power plan's "sleep after", "hibernate after" and "when I close
+//! the lid" while on power are set to never (powercfg, no administrator needed, no window). What
+//! they were is kept first (`power-before.json` in the app's settings folder), and off puts those
+//! back (Windows' defaults only if nothing was kept). On Linux a `systemd-inhibit` child blocks sleep and the lid switch while
 //! the app runs; on macOS `caffeinate`. Both end with the app.
 
 use std::path::PathBuf;
@@ -65,7 +66,7 @@ pub(crate) fn host_here(app: tauri::AppHandle, on: bool) -> Result<HostState, St
   {
     crate::set_start_at_sign_in(&app, on);
     crate::set_keep_running(&app, on);
-    keep_awake(on)?;
+    keep_awake(&app, on)?;
     set_awake_setting(&app, on);
     hold_awake(&app, on);
   }
@@ -113,36 +114,77 @@ pub(crate) fn set_vault(app: tauri::AppHandle, path: String) -> Result<crate::Lo
   crate::start_box(&app)
 }
 
-/// Sets the power plan (Windows) so a computer on power never sleeps, lid closed included.
+/// The power settings keeping awake changes, on power (AC): (subgroup, setting, Windows' default).
+/// Sleep and hibernate are in seconds; the lid's 1 is "sleep".
+#[cfg_attr(not(windows), allow(dead_code))]
+const POWER: [(&str, &str, u32); 3] = [("SUB_SLEEP", "STANDBYIDLE", 1800), ("SUB_SLEEP", "HIBERNATEIDLE", 10800), ("SUB_BUTTONS", "LIDACTION", 1)];
+#[cfg_attr(not(windows), allow(dead_code))]
+const POWER_BEFORE: &str = "power-before.json";
+
+/// The "on power" value in `powercfg /query` output. The labels are in Windows' own language,
+/// so it is read by shape: the last two hex values are the AC and then the DC setting.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ac_value(query: &str) -> Option<u32> {
+  let hex: Vec<u32> = query.lines().filter_map(|line| line.rsplit_once(": 0x").and_then(|(_, v)| u32::from_str_radix(v.trim(), 16).ok())).collect();
+  (hex.len() >= 2).then(|| hex[hex.len() - 2])
+}
+
 #[cfg(windows)]
-fn keep_awake(on: bool) -> Result<(), String> {
+fn powercfg(args: &[&str]) -> Option<String> {
   use std::os::windows::process::CommandExt;
-  let (standby, lid) = if on { ("0", "0") } else { ("30", "1") };
-  let steps: [&[&str]; 4] = [
-    &["/change", "standby-timeout-ac", standby],
-    &["/change", "hibernate-timeout-ac", if on { "0" } else { "180" }],
-    &["/setacvalueindex", "SCHEME_CURRENT", "SUB_BUTTONS", "LIDACTION", lid],
-    &["/setactive", "SCHEME_CURRENT"],
-  ];
-  for args in steps {
-    let ok = Command::new("powercfg.exe")
-      .args(args)
-      .stdin(Stdio::null())
-      .stdout(Stdio::null())
-      .stderr(Stdio::null())
-      .creation_flags(crate::CREATE_NO_WINDOW)
-      .status()
-      .is_ok_and(|s| s.success());
-    if !ok {
-      return Err("Windows would not change its power settings. Settings > System > Power: never sleep on power.".into());
+  let out = Command::new("powercfg.exe").args(args).stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(crate::CREATE_NO_WINDOW).output().ok()?;
+  out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Sets the power plan (Windows) so a computer on power never sleeps, lid closed included, and
+/// puts back what it was when turned off.
+#[cfg(windows)]
+fn keep_awake(app: &tauri::AppHandle, on: bool) -> Result<(), String> {
+  let kept = app.path().app_config_dir().map_err(|e| e.to_string())?.join(POWER_BEFORE);
+  let before: Option<Vec<u32>> = std::fs::read(&kept).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(|v: &Vec<u32>| v.len() == POWER.len());
+  let values: Vec<u32> = if on {
+    // Kept only the first time: turning it on again must not keep the "never" it set.
+    if before.is_none() {
+      let now: Option<Vec<u32>> = POWER.iter().map(|(sub, setting, _)| powercfg(&["/query", "SCHEME_CURRENT", sub, setting]).as_deref().and_then(ac_value)).collect();
+      if let Some(now) = now {
+        if let Some(dir) = kept.parent() {
+          let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&kept, serde_json::to_vec(&now).unwrap_or_default());
+      }
     }
+    vec![0; POWER.len()]
+  } else {
+    before.unwrap_or_else(|| POWER.iter().map(|(_, _, default)| *default).collect())
+  };
+  for ((sub, setting, _), value) in POWER.iter().zip(&values) {
+    powercfg(&["/setacvalueindex", "SCHEME_CURRENT", sub, setting, &value.to_string()])
+      .ok_or("Windows would not change its power settings. Settings > System > Power: never sleep on power.")?;
+  }
+  powercfg(&["/setactive", "SCHEME_CURRENT"]).ok_or("Windows would not change its power settings.")?;
+  if !on {
+    let _ = std::fs::remove_file(&kept);
   }
   Ok(())
 }
 
 #[cfg(not(windows))]
-fn keep_awake(_on: bool) -> Result<(), String> {
+fn keep_awake(_app: &tauri::AppHandle, _on: bool) -> Result<(), String> {
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::ac_value;
+
+  #[test]
+  fn the_on_power_value_is_read_whatever_the_language() {
+    let english = "Power Setting GUID: 29f6c1db-86da-48c5-9fdb-f2b67b1f44da  (Sleep after)\n    Minimum Possible Setting: 0x00000000\n    Maximum Possible Setting: 0xffffffff\n    Possible Settings increment: 0x00000001\n    Possible Settings units: Seconds\n  Current AC Power Setting Index: 0x00000708\n  Current DC Power Setting Index: 0x00000384\n";
+    assert_eq!(ac_value(english), Some(1800));
+    let german = "  Index der aktuellen Wechselstromeinstellung: 0x00000001\n  Index der aktuellen Gleichstromeinstellung: 0x00000000\n";
+    assert_eq!(ac_value(german), Some(1));
+    assert_eq!(ac_value("nothing here"), None);
+  }
 }
 
 /// The child that keeps Linux or macOS awake while Castle runs.

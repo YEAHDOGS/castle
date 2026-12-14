@@ -248,8 +248,8 @@ export async function consumeNonce(env, kind, nonce, exp) {
 export const PAIR_INTERVAL = 3;
 
 /** A box asks to be paired, giving its secret: { pairCode (the box keeps it), userCode (shown to a person) }. */
-export async function startPair(env, key, host) {
-  const res = await rpc(env, 'pair/start', { key, host });
+export async function startPair(env, key, host, place = '') {
+  const res = await rpc(env, 'pair/start', { key, host, place });
   return res?.ok ? { pairCode: res.pairCode, userCode: res.userCode, expiresIn: res.expiresIn } : null;
 }
 
@@ -258,7 +258,7 @@ export async function pairByCode(env, given) {
   const code = tidyUserCode(given);
   if (!code) return null;
   const res = await rpc(env, 'pair/lookup', { code });
-  return res?.found ? { code: res.code, host: res.host, approved: !!res.approved } : null;
+  return res?.found ? { code: res.code, host: res.host, place: res.place || '', approved: !!res.approved } : null;
 }
 
 /** Marks the code approved for `castle` and hands back the box's secret (hex), or null. */
