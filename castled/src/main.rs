@@ -2431,7 +2431,16 @@ async fn media(State(st): State<Shared>, UrlPath(ticket): UrlPath<String>, heade
     }
     let path = st.theater.ticket_file(&ticket).ok_or_else(ApiError::not_found)?;
     if st.theater.ticket_owner(&ticket).is_some_and(|id| member_ticket(&st, &id)) {
-        recheck_storage(&st, &path)?;
+        // A Theater library may live outside the vault and drives (a folder chosen in setup):
+        // walk again from that library's folder, refusing links, as storage does from its root.
+        match st.theater.library_root_of(&path) {
+            Some(root) => {
+                let relative = path.strip_prefix(&root).map_err(|_| ApiError::not_found())?;
+                let parts: Option<Vec<_>> = relative.iter().map(|s| s.to_str()).collect();
+                resolve(&root, &parts.ok_or_else(ApiError::not_found)?.join("/"))?;
+            }
+            None => recheck_storage(&st, &path)?,
+        }
     }
     let mime = theater::media_type(&path.to_string_lossy());
     match st.theater.ticket_key(&ticket).filter(|_| space::is_sealed_file(&path)) {

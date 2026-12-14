@@ -955,6 +955,12 @@ impl Theater {
     }
 
     /// Who asked for a play link (see `Ticket::owner`), if the link is still good.
+    /// The library folder that holds `path`, if any: where a played file is checked from again.
+    pub fn library_root_of(&self, path: &Path) -> Option<PathBuf> {
+        let libraries = self.index.lock().map(|i| i.libraries.clone()).unwrap_or_default();
+        libraries.into_iter().map(|l| PathBuf::from(l.path)).filter(|root| path.starts_with(root)).max_by_key(|root| root.as_os_str().len())
+    }
+
     pub fn ticket_owner(&self, ticket: &str) -> Option<String> {
         let tickets = self.tickets.lock().ok()?;
         tickets.get(ticket).filter(|t| t.made.elapsed() < TICKET_LIFE).map(|t| t.owner.clone())
