@@ -172,6 +172,10 @@ export const RESERVED_CASTLE_NAMES = new Set([
   'thanks',
   'derp',
   'cdn-cgi',
+  // Self-hosting (notes/self-host.md)
+  'new',
+  'pair',
+  'install',
   // Existing landing / route segments
   'd',
   'index',

@@ -27,6 +27,7 @@ import {
   liveInvite,
   membership,
   note,
+  pairCastle,
   personFor,
   revokeInvite,
   setName,
@@ -37,17 +38,21 @@ import {
   DEVICE_INTERVAL,
   DEVICE_SECONDS,
   LINK_SECONDS,
+  PAIR_INTERVAL,
   SESSION_COOKIE,
   approveDevice,
   cancelDevice,
   endSession,
   makeLink,
+  nudgeBox,
   pollDevice,
+  pollPair,
   revokeAllSessions,
   revokeBrowserSession,
   revokeToken,
   sessionState,
   startDevice,
+  startPair,
   startSession,
   tidyUserCode,
   tokenState,
@@ -115,18 +120,20 @@ export async function whoCalls(env, request, { rotateToken = false, forceRotateS
 
 // ---- Signing in (the site's pages) ----
 
-export async function nextAfterSignIn(db, person, fields, { askName = false } = {}) {
+export async function nextAfterSignIn(db, person, fields, { askName = false, env = null } = {}) {
   let next = hubUrlFor(person);
   const castle = validCastleName(fields.castle) ? await castleByName(db, fields.castle) : null;
   const device = tidyUserCode(fields.device);
   const claimCode = typeof fields.claim === 'string' && fields.claim.length <= MAX_CODE ? fields.claim : '';
   const invite = typeof fields.invite === 'string' && fields.invite.length <= MAX_CODE ? fields.invite : '';
   const to = localPath(typeof fields.to === 'string' ? fields.to : '');
+  const pair = tidyUserCode(fields.pair);
   if (device) next = `/link?code=${device}`;
+  else if (pair) next = `/pair?code=${pair}`;
   else if (claimCode) next = `/claim?code=${encodeURIComponent(claimCode)}`;
   else if (castle && invite) {
     const live = await liveInvite(db, castle.name, invite, person.id);
-    if (live) await useInvite(db, live, castle.name, person.id);
+    if (live && (await useInvite(db, live, castle.name, person.id)) === 'pending' && env) await nudgeBox(env, castle.name);
     next = `/${castle.name}/invite?k=${encodeURIComponent(invite)}`;
   } else if (to && castle && isCastlePath(to, castle.name)) next = to;
   else if (castle) next = `/${castle.name}`;
@@ -160,7 +167,7 @@ async function session(env, request) {
   await endSession(env, request);
   const started = await startSession(env, person.id, request);
   if (person.fresh) await note(db, null, person.id, 'person.made');
-  const next = await nextAfterSignIn(db, person, body.fields, { askName: person.fresh && seen?.nameFrom !== 'name' });
+  const next = await nextAfterSignIn(db, person, body.fields, { askName: person.fresh && seen?.nameFrom !== 'name', env });
   return withCookies(json({ ok: true, next }), [started.cookie]);
 }
 
@@ -265,6 +272,7 @@ async function claimCall(env, request, caller) {
   if (done.error) return json({ error: 'This link has ended. Make a new one in the Castle app at home.' }, 410);
   // Rotate the browser session cookie on privilege change (claiming castle ownership).
   const rotated = caller.rotatedCookie ? null : await sessionState(env, db, request, { forceRotate: true });
+  await nudgeBox(env, done.castle);
   const res = json({ ok: true, castle: done.castle });
   return rotated?.rotatedCookie ? withCookies(res, [rotated.rotatedCookie]) : res;
 }
@@ -317,7 +325,7 @@ async function joinCall(env, request, caller) {
   const back = `/${castle.name}/invite?k=${encodeURIComponent(key)}`;
   if (!caller.person) return redirect(back, {}, 303);
   const invite = await liveInvite(db, castle.name, key, caller.person.id);
-  if (invite) await useInvite(db, invite, castle.name, caller.person.id);
+  if (invite && (await useInvite(db, invite, castle.name, caller.person.id)) === 'pending') await nudgeBox(env, castle.name);
   return redirect(back, {}, 303);
 }
 
@@ -330,7 +338,7 @@ async function askCall(env, request, caller) {
   const back = `/${castle.name}`;
   if (!caller.person) return redirect(back, {}, 303);
   const doc = await readPage(db, castle.name);
-  if (doc.published === true && doc.showAskToJoin === true) await askToJoin(db, castle.name, caller.person.id);
+  if (doc.published === true && doc.showAskToJoin === true && (await askToJoin(db, castle.name, caller.person.id)) === 'pending') await nudgeBox(env, castle.name);
   return redirect(back, {}, 303);
 }
 
@@ -473,6 +481,72 @@ async function boxCall(env, request, rest) {
   return json({ error: 'no such call' }, 404);
 }
 
+// ---- A box that sets itself up (notes/self-host.md) ----
+
+const PAIR_KEY = /^[0-9a-f]{64}$/;
+
+/**
+ * POST /api/door/pair/start { key, host }: a box with no castle yet (the installer, or "Use
+ * this as a Castle" in the app) hands over the secret it made and gets a short code to show.
+ * No sign-in: the code does nothing until a signed-in person approves it.
+ */
+async function pairStart(env, request) {
+  if (!env.EDGE) return json({ error: 'Session store is not connected yet.' }, 503);
+  if (!(await allow(env.DB, 'device', clientIp(request)))) return slow();
+  const body = await readBody(request, 2048);
+  const key = String(body?.fields.key || '').toLowerCase();
+  if (!PAIR_KEY.test(key)) return json({ error: 'key must be 64 hex characters' }, 400);
+  const made = await startPair(env, key, String(body.fields.host || ''));
+  if (!made) return json({ error: 'try again' }, 503);
+  return json({
+    pair_code: made.pairCode,
+    user_code: made.userCode,
+    url: `${siteOf(env)}/pair?code=${made.userCode}`,
+    interval: PAIR_INTERVAL,
+    expires_in: made.expiresIn,
+  });
+}
+
+/** POST /api/door/pair/poll { pair_code }: pending, expired, or approved with the castle and its owner. */
+async function pairPoll(env, request) {
+  if (!env.EDGE) return json({ error: 'Session store is not connected yet.' }, 503);
+  if (!(await allow(env.DB, 'poll', clientIp(request)))) return slow();
+  const body = await readBody(request, 2048);
+  const res = await pollPair(env, String(body?.fields.pair_code || ''));
+  if (res?.status !== 'approved') return json({ status: res?.status || 'expired' });
+  return json({ status: 'approved', castle: res.castle, title: res.title, door: castleDoorUrl(env, res.castle), owner: { id: res.person, name: res.personName || '' } });
+}
+
+/** POST /api/door/pair { code, name, title? }: the signed-in person takes the box and names its castle. */
+async function pairCall(env, request, caller) {
+  const db = env.DB;
+  if (!(await allow(db, 'auth', clientIp(request)))) return slow();
+  if (!caller.person) return json({ error: 'Sign in first.' }, 401);
+  const body = await readBody(request, 2048);
+  const done = await pairCastle(env, db, String(body?.fields.code || ''), caller.person, {
+    name: String(body?.fields.name || '').slice(0, 64),
+    title: String(body?.fields.title || '').slice(0, 200),
+  });
+  if (done.error === 'ended') return json({ error: 'That code has ended. Start again on the box.' }, 410);
+  if (done.error) return json({ error: done.why || 'Pick another name.' }, done.error === 'taken' ? 409 : 400);
+  return json({ ok: true, castle: done.castle, title: done.title, door: castleDoorUrl(env, done.castle) });
+}
+
+/**
+ * GET /api/door/uplink (WebSocket), signed by a box like its other calls: the box's one
+ * connection that castle.dogs.red/<castle>/... is carried over (accounts/edge/uplink.js).
+ */
+async function uplink(env, request) {
+  if ((request.headers.get('Upgrade') || '').toLowerCase() !== 'websocket') return json({ error: 'a WebSocket only' }, 426);
+  const castle = await boxCaller(env, request, '');
+  if (!castle) return json({ error: 'not a box this site knows' }, 401);
+  if (!(await allow(env.DB, 'box', castle))) return json({ error: 'slow down' }, 429);
+  const row = await castleByName(env.DB, castle);
+  if (!row) return json({ error: 'no such castle' }, 404);
+  if (!env.EDGE) return json({ error: 'Session store is not connected yet.' }, 503);
+  return env.EDGE.fetch(new Request(`https://edge.internal/_uplink/${castle}/connect`, { headers: { Upgrade: 'websocket', 'X-Edge-Internal': '1' } }));
+}
+
 // ---- The door's switchboard ----
 
 function preflight(request) {
@@ -481,7 +555,7 @@ function preflight(request) {
   return new Response(null, { status: 204, headers: corsHeaders(origin) });
 }
 
-const APP_CALLS = new Set(['GET me', 'POST enter', 'POST signout', 'POST device/start', 'POST device/poll', 'GET reach']);
+const APP_CALLS = new Set(['GET me', 'POST enter', 'POST signout', 'POST device/start', 'POST device/poll', 'GET reach', 'POST pair']);
 /** How long the box gets to answer a reach check. */
 const REACH_MS = 6000;
 
@@ -530,6 +604,9 @@ export async function doorApi({ request, env, params }) {
     if (route === 'POST device/poll') return answer(await devicePoll(env, request));
     if (route === 'GET cover') return await cover(env, request);
     if (route === 'GET reach') return answer(await reach(env, request));
+    if (route === 'POST pair/start') return await pairStart(env, request);
+    if (route === 'POST pair/poll') return await pairPoll(env, request);
+    if (route === 'GET uplink') return await uplink(env, request);
     const known = [
       'GET me',
       'POST enter',
@@ -538,6 +615,7 @@ export async function doorApi({ request, env, params }) {
       'POST device/approve',
       'POST device/cancel',
       'POST claim',
+      'POST pair',
       'POST name',
       'POST sync',
       'POST join',
@@ -560,6 +638,7 @@ export async function doorApi({ request, env, params }) {
     if (route === 'POST device/approve') return answer(await deviceAnswer(env, request, caller, true), caller);
     if (route === 'POST device/cancel') return answer(await deviceAnswer(env, request, caller, false), caller);
     if (route === 'POST claim') return answer(await claimCall(env, request, caller), caller);
+    if (route === 'POST pair') return answer(await pairCall(env, request, caller), caller);
     if (route === 'POST name') return answer(await nameCall(env, request, caller), caller);
     if (route === 'POST sync') return answer(await syncCall(env, request, caller), caller);
     if (route === 'POST join') return answer(await joinCall(env, request, caller), caller);

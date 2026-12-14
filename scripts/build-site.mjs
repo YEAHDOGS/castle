@@ -40,6 +40,8 @@ rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
 cpSync(landing, out, { recursive: true });
 cpSync(showcase, join(out, 'demo'), { recursive: true });
+// The self-host installer, at castle.dogs.red/install.sh (notes/self-host.md).
+cpSync(join(root, 'scripts', 'install-castle.sh'), join(out, 'install.sh'));
 
 // Browsers keep the landing page's own CSS and JS for hours (Cloudflare sends max-age=14400),
 // so a deploy could pair new HTML with yesterday's stylesheet. Each page asks for them as
@@ -55,12 +57,12 @@ for (const page of readdirSync(out).filter((f) => f.endsWith('.html'))) {
 }
 
 // Which addresses run the Pages Functions (functions/):
-// Dynamic cloud routes (/account, /u/*, /sso-callback, /link, /claim, /api/door/*, and
+// Dynamic cloud routes (/account, /u/*, /sso-callback, /link, /claim, /pair, /new, /api/door/*, and
 // /<castle>/*) are served by Pages Functions via `include: ['/*']`.
 // The landing page (/), the static demo (/demo/*), and top-level static files stay excluded
 // so they are served straight from Cloudflare's static edge with zero function invocations.
 const ROUTE_RULES_MAX = 100;
-const DYNAMIC_PREFIXES = new Set(['/account', '/u', '/sso-callback', '/link', '/claim', '/api']);
+const DYNAMIC_PREFIXES = new Set(['/account', '/u', '/sso-callback', '/link', '/claim', '/pair', '/new', '/api']);
 const excluded = ['/'];
 for (const entry of readdirSync(out, { withFileTypes: true })) {
   const base = `/${entry.name}`;

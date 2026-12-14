@@ -36,6 +36,9 @@ export const RESERVED_CASTLE_NAMES = Object.freeze([
   'apps',
   'static',
   '_',
+  'new',
+  'pair',
+  'install',
 ]);
 const CASTLE_CHARS = /^[a-z0-9-]+$/;
 

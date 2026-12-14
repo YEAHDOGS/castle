@@ -100,7 +100,7 @@ export function makeSessionsNamespace(edgeEnvRef) {
  * Real castle-edge Service Binding harness: runs accounts/edge/worker.js with real SQLite
  * SessionStore DOs and an optional mock VPC DOOR fetcher.
  */
-export function makeEdge({ doorBoxKeys = JSON.stringify({ home: [BOX_KEY] }), doorFetch, allowTestClock = true } = {}) {
+export function makeEdge({ doorBoxKeys = JSON.stringify({ home: [BOX_KEY] }), doorFetch, allowTestClock = true, db = null, uplinkFetch = null } = {}) {
   const received = [];
   const defaultDoorFetch = async (request) => {
     received.push({
@@ -122,11 +122,26 @@ export function makeEdge({ doorBoxKeys = JSON.stringify({ home: [BOX_KEY] }), do
     DOOR: { fetch: doorFetch || defaultDoorFetch },
     ALLOW_TEST_CLOCK: allowTestClock ? '1' : '0',
   };
+  // A paired box's uplink: every castle's stub hands its requests to `uplinkFetch(castle, request)`.
+  const uplinks = [];
+  if (db) edgeEnv.DB = db;
+  if (uplinkFetch) {
+    edgeEnv.UPLINK = {
+      idFromName: (name) => ({ name }),
+      get: (id) => ({
+        fetch: async (request) => {
+          uplinks.push({ castle: id.name, url: request.url, headers: Object.fromEntries(request.headers.entries()) });
+          return uplinkFetch(id.name, request);
+        },
+      }),
+    };
+  }
   edgeEnvRef.current = edgeEnv;
   return {
     sessions,
     edgeEnv,
     received,
+    uplinks,
     fetch: (input, init) => {
       const request = input instanceof Request ? input : new Request(input, init);
       return edgeWorker.fetch(request, edgeEnv);

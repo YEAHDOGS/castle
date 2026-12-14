@@ -135,7 +135,7 @@ const MIN_CASTLE_NAME: usize = 4;
 const MAX_CASTLE_NAME: usize = 30;
 const RESERVED_CASTLE_NAMES: &[&str] = &[
     "u", "account", "link", "claim", "sso-callback", "demo", "api", "assets", "invite", "apps", "static", "_", "admin", "login", "signin", "signup", "join", "auth", "settings", "health", "status",
-    "privacy", "docs", "thanks", "derp", "cdn-cgi",
+    "privacy", "docs", "thanks", "derp", "cdn-cgi", "new", "pair", "install",
 ];
 
 /// Validates and normalizes a castle name:

@@ -11,11 +11,25 @@
       "remote": true
     }
   ],
+  // castle-accounts: the box_keys and castles.reach a paired box needs (notes/self-host.md).
+  // Same database as the Pages project's DB binding; put its id here (wrangler d1 list).
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "castle-accounts",
+      "database_id": "REPLACE_WITH_CASTLE_ACCOUNTS_ID"
+    }
+  ],
   "durable_objects": {
     "bindings": [
       {
         "name": "SESSIONS",
         "class_name": "SessionStore"
+      },
+      {
+        // One per castle whose box dials out (accounts/edge/uplink.js).
+        "name": "UPLINK",
+        "class_name": "BoxUplink"
       }
     ]
   },
@@ -23,6 +37,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["SessionStore"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["BoxUplink"]
     }
   ]
 }

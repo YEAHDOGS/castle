@@ -83,6 +83,19 @@ a.row:active { transform: scale(.98); }
 .invite-grants { margin: 0 0 20px; padding: 14px 16px; border-radius: 12px; border: 1px solid var(--line); background: var(--cream); }
 .invite-grants ul { margin: 0; padding-left: 20px; color: var(--ink); }
 .invite-grants li { margin: 4px 0; overflow-wrap: anywhere; }
+.choice { display: grid; gap: 10px; margin: 20px 0 0; }
+.pick { display: block; padding: 16px 18px; border-radius: 14px; border: 1px solid var(--line); background: var(--card); color: var(--ink); text-decoration: none; }
+a.pick:hover, .pick.open { border-color: var(--accent); }
+.pick b { display: block; font-weight: 650; }
+.pick small { display: block; font-size: 14px; color: var(--soft); margin-top: 2px; }
+.pick.off { opacity: .55; }
+.pick .soon { float: right; font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: var(--soft); }
+.steps { margin: 14px 0 0; padding-left: 22px; color: var(--ink); }
+.steps li { margin: 0 0 10px; }
+.steps li::marker { color: var(--accent); font-weight: 700; }
+.cmd { display: flex; gap: 8px; align-items: center; margin: 8px 0 0; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--cream); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; overflow-x: auto; white-space: nowrap; }
+.cmd code { flex: 1; }
+.slug { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14px; color: var(--soft); margin: 8px 0 0; min-height: 1.4em; }
 @keyframes rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
 @keyframes pulse { 0%, 100% { opacity: .25; transform: scale(.8); } 50% { opacity: 1; transform: scale(1); } }
 @media (prefers-reduced-motion: reduce) { .spine, .sheet, .pulse { animation: none; } .btn, .row { transition: none; } }
@@ -210,6 +223,7 @@ export function doneUrl(ctx) {
   if (ctx.castle) q.set('castle', ctx.castle);
   if (ctx.invite) q.set('k', ctx.invite);
   if (ctx.device) q.set('d', ctx.device);
+  if (ctx.pair) q.set('p', ctx.pair);
   if (ctx.claim) q.set('claim', ctx.claim);
   if (ctx.to) q.set('to', ctx.to);
   if (ctx.account) q.set('account', '1');
@@ -430,7 +444,7 @@ ${ways.length ? `<p>Sign-in methods: ${e(ways.join(', '))}</p>` : ''}
 
   const castlesSection = `<section id="castles">
 <h2>Your castles</h2>
-${approved.length ? `<ul class="rows">${approved.map(castleRow).join('')}</ul>` : '<p>You are not in a castle yet. Ask a castle\'s owner for an invite link, and open it in this browser.</p>'}
+${approved.length ? `<ul class="rows">${approved.map(castleRow).join('')}<li><a class="row" href="/new"><span><b>New castle</b></span><span class="go">+</span></a></li></ul>` : '<p>No castles yet.</p><div class="actions"><a class="btn primary" href="/new">Create one</a></div><p class="note">Or open an invite link from a castle’s owner.</p>'}
 ${pendingOrOther.length ? `<h2>Pending invites &amp; requests</h2><ul class="rows">${pendingOrOther.map(castleRow).join('')}</ul>` : ''}
 </section>`;
 
@@ -711,6 +725,91 @@ export function claimPage({ person, castle, code }) {
     yes.disabled = true;
     post('/api/door/claim', { code: code }).then(function (r) {
       if (r.ok && r.said.castle) { location.assign('/' + encodeURIComponent(r.said.castle)); return; }
+      yes.disabled = false; said.textContent = r.said.error || 'That did not work. Try again.';
+    }).catch(function () { yes.disabled = false; said.textContent = 'That did not work. Check the connection and try again.'; });
+  });
+})();`,
+  });
+}
+
+// ---- A new castle (/new) and a box naming itself (/pair) ----
+
+export const INSTALL_COMMAND = 'curl -fsSL https://castle.dogs.red/install.sh | sudo bash';
+
+/** castle.dogs.red/new: the three ways to a castle. In a browser "Use this as a Castle" needs the app. */
+export function newCastlePage({ person = null } = {}) {
+  const accountLink = person?.handle ? `/u/${e(person.handle)}` : '/account';
+  return page({
+    title: 'Create a castle',
+    body: `<h1>Create a castle</h1>
+<div class="choice">
+<div class="pick off" aria-disabled="true"><span class="soon">Coming soon</span><b>I bought Castle hardware</b></div>
+<details class="pick open" open>
+<summary><b>Host my own on another machine</b><small>An old laptop or desktop, on 24/7.</small></summary>
+<ol class="steps">
+<li>On that machine, <a href="${APP_DOWNLOAD}">get the Castle app</a>.</li>
+<li>Sign in. Pick <b>Use this as a Castle</b>.</li>
+</ol>
+<p class="note">No screen? Linux server:</p>
+<div class="cmd"><code id="cmd">${e(INSTALL_COMMAND)}</code><button class="link" type="button" id="copy">Copy</button></div>
+<form class="inline-form" action="/pair" method="get"><input class="field" name="code" maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="Code it shows" aria-label="Code the machine shows"><button class="btn" type="submit">Next</button></form>
+</details>
+<div class="pick off" aria-disabled="true"><b>Use this as a Castle</b><small>Needs the Castle app on this machine.</small></div>
+</div>
+<a class="quiet" href="${accountLink}">Back</a>`,
+    script: `(function () {
+  var copy = document.getElementById('copy');
+  copy.addEventListener('click', function () {
+    navigator.clipboard.writeText(document.getElementById('cmd').textContent).then(function () { copy.textContent = 'Copied'; setTimeout(function () { copy.textContent = 'Copy'; }, 1600); });
+  });
+})();`,
+  });
+}
+
+/** castle.dogs.red/pair?code=: a box waits to become the signed-in person's castle. One field: its name. */
+export function pairPage({ person, waiting }) {
+  const accountLink = person?.handle ? `/u/${e(person.handle)}` : '/account';
+  return page({
+    title: 'Name your castle',
+    body: `<h1 id="head">Name your castle</h1>
+<p id="about">${e(waiting.host)} becomes yours.</p>
+<form id="form" class="actions" autocomplete="off">
+<input class="field" id="name" maxlength="60" required autofocus placeholder="Home" aria-label="Castle name">
+<p class="slug" id="slug" aria-live="polite"></p>
+<button class="btn primary" id="yes" type="submit">Create castle</button>
+</form>
+<p class="note" id="said" aria-live="polite"></p>
+<a class="quiet" id="back" href="${accountLink}">Cancel</a>`,
+    script: `(function () {
+  var code = ${scriptValue(waiting.code)};
+  var form = document.getElementById('form'), name = document.getElementById('name'), slug = document.getElementById('slug'), said = document.getElementById('said'), yes = document.getElementById('yes');
+  ${postJson}
+  function fold(text) {
+    return String(text || '').toLowerCase().replace(/[\\s_]+/g, '-').replace(/[^a-z0-9-]+/g, '').replace(/-{2,}/g, '-').replace(/^-+/, '').slice(0, 30).replace(/-+$/, '');
+  }
+  function show() { var s = fold(name.value); slug.textContent = s ? 'castle.dogs.red/' + s : ''; return s; }
+  name.addEventListener('input', show);
+  function wait(castle, tries) {
+    fetch('/api/door/reach?castle=' + encodeURIComponent(castle), { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (r) {
+      if (r.box) { location.assign('/' + encodeURIComponent(castle)); return; }
+      if (tries > 40) { said.textContent = 'Your castle is made. Its machine is not online yet.'; return; }
+      setTimeout(function () { wait(castle, tries + 1); }, 3000);
+    }).catch(function () { setTimeout(function () { wait(castle, tries + 1); }, 3000); });
+  }
+  form.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var s = show();
+    if (s.length < 4) { said.textContent = 'At least 4 letters or numbers.'; return; }
+    yes.disabled = true; said.textContent = '';
+    post('/api/door/pair', { code: code, name: s, title: name.value.trim() }).then(function (r) {
+      if (r.ok && r.said.castle) {
+        document.getElementById('head').textContent = 'Done';
+        document.getElementById('about').textContent = 'castle.dogs.red/' + r.said.castle;
+        form.hidden = true; document.getElementById('back').hidden = true;
+        said.innerHTML = '<span class="pulse" aria-hidden="true"></span>Connecting…';
+        wait(r.said.castle, 0);
+        return;
+      }
       yes.disabled = false; said.textContent = r.said.error || 'That did not work. Try again.';
     }).catch(function () { yes.disabled = false; said.textContent = 'That did not work. Check the connection and try again.'; });
   });
