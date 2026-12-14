@@ -329,15 +329,20 @@ pub async fn begin(State(st): State<Shared>, Extension(who): Extension<crate::Wh
         match done {
             Ok(Some(paired)) => {
                 st2.global.note("door.paired", &format!("this computer is now the castle {} (castle.dogs.red/{}); restarting to open its door", paired.title, paired.castle));
-                RESTART.store(true, Ordering::Relaxed);
                 // A moment for the app to hear "paired" before the box goes.
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                st2.stop.notify_one();
+                restart_box(&st2);
             }
             Ok(None) | Err(_) => {}
         }
     });
     Ok(Json(serde_json::to_value(WAITING.lock().ok().and_then(|w| w.clone())).unwrap_or_default()))
+}
+
+/// Stops the box asking to be started again (RESTART_CODE): systemd and the desktop app do.
+pub fn restart_box(st: &crate::AppState) {
+    RESTART.store(true, Ordering::Relaxed);
+    st.stop.notify_one();
 }
 
 /// At start: the owner named in `door-pair.json` is the box's Owner at the door.

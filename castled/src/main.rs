@@ -16,6 +16,7 @@
 //!     never leaves half a file where a whole one is expected.
 
 mod breaks;
+mod setup;
 mod runs;
 mod access;
 mod audit;
@@ -259,6 +260,8 @@ struct AppState {
     door: Option<Arc<door::Door>>,
     /// What each person may reach (grants.rs).
     grants: grants::Store,
+    /// What Castle may touch on this computer (setup.rs), as read at start.
+    setup: setup::Setup,
     /// Built web app directory (--web / CASTLE_WEB_DIR), served on both the private box and the public door.
     web_dir: Option<PathBuf>,
     /// Uploads arriving in pieces (parts.rs).
@@ -1591,7 +1594,7 @@ async fn host_drives(State(st): State<Shared>) -> ApiResult<Json<serde_json::Val
         Ok(Json(serde_json::json!({
             "vault": host.vault(),
             "separator": std::path::MAIN_SEPARATOR.to_string(),
-            "drives": report.drives,
+            "drives": host.shown_drives(report.drives),
             "gone": report.gone,
             "at": report.at,
             "smartctl": report.smartctl,
@@ -5906,6 +5909,9 @@ pub(crate) async fn run_checked(st: Shared, caller: Caller, mut who: Who, path: 
         let device = st.sessions.get(caller.session()).map(|s| s.device).unwrap_or_default();
         note.set(via, caller.session(), &device, &who.person, !who.admin);
     }
+    if let Some(why) = st.setup.refuses(&path) {
+        return ApiError(StatusCode::FORBIDDEN, why.into()).into_response();
+    }
     let need = if via == "door" { grants::door_need_of(&path).or_else(|| grants::need_of(&path)) } else { grants::need_of(&path) };
     if let Err(refused) = needs_met(&mut who, need) {
         return refused.into_response();
@@ -6411,6 +6417,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/door/page", get(door::page_get).put(door::page_put).layer(DefaultBodyLimit::max(door::page::MAX_REQUEST)))
         .route("/door/link", post(door::link))
         .route("/door/pair", get(door::pair::status).post(door::pair::begin))
+        .route("/setup", get(setup::get).put(setup::put))
         .route("/door/apps", get(door::apps_status))
         .route("/door/apps/decide", post(door::apps_decide))
         .route("/people/{id}/grants", get(grants_get).put(grants_put))
@@ -6650,6 +6657,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // none, the vault's own private folder (door/pair.rs).
     let key_dir = state_dir.clone().unwrap_or_else(|| root.join(META_DIR));
     door::pair::set_key_dir(key_dir.clone());
+    // What Castle may touch here (setup.rs); a box set up before there was a choice keeps all.
+    let box_setup = setup::Setup::read(&key_dir).unwrap_or_default();
     let door_config = match door::Config::from_env_in(state_dir.as_deref(), Some(&key_dir)) {
         Ok(config) => config,
         Err(why) => {
@@ -6724,7 +6733,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         system: system::System::new(),
         saves: saves::Saves::new(root.join(META_DIR).join("saves")),
         game_notes: wiki::Shelf::open(root.join(META_DIR).join("arcade").join("about.json")),
-        host: (addr.ip().is_loopback() || cfg.host_files).then(|| host::Host::new(&root, folder_rules).with_layout(box_layout.clone())),
+        host: (addr.ip().is_loopback() || cfg.host_files).then(|| host::Host::new(&root, folder_rules).with_layout(box_layout.clone()).with_setup(&box_setup)),
         drives: drives::Drives::open(root.join(META_DIR).join("drives.json"), &root),
         theater: theater::Theater::open(root.join(META_DIR).join("theater")),
         contacts: contacts::Contacts::open(root.join(META_DIR).join("contacts")),
@@ -6755,6 +6764,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         stop: tokio::sync::Notify::new(),
         door: door_config.map(|config| Arc::new(door::Door::open(config, &root.join(META_DIR)))),
         grants: grants::Store::open(root.join(META_DIR).join("grants.json")),
+        setup: box_setup.clone(),
         web_dir: cfg.web.clone(),
         parts: parts::Parts::default(),
     });

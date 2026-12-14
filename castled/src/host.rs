@@ -165,6 +165,12 @@ pub struct Host {
     /// The box's storage layout, when it has one: every person's folder and the box's secrets
     /// stay closed from here too (layout.rs, `is_private`).
     layout: Option<crate::layout::Layout>,
+    /// Castle setup (setup.rs): when the rest of the computer is off, only these folders (by
+    /// name), each as given and as its links really lead.
+    allowed: Option<Vec<(String, PathBuf, PathBuf)>>,
+    /// Castle setup: USB drives are off. `removable` is where they are, as last listed.
+    usb_off: bool,
+    removable: std::sync::RwLock<Vec<PathBuf>>,
 }
 
 /// A search looks through this many names at most; a drive with more is searched in part.
@@ -289,7 +295,61 @@ impl Host {
         let vault = vault.canonicalize().unwrap_or_else(|_| vault.to_path_buf());
         let keep_out = crate::plain_path(&vault.join(crate::META_DIR));
         let people = crate::plain_path(&vault.join("People"));
-        Self { keep_out, people, vault: crate::plain_path(&vault), names: Arc::default(), rules, layout: None }
+        Self {
+            keep_out,
+            people,
+            vault: crate::plain_path(&vault),
+            names: Arc::default(),
+            rules,
+            layout: None,
+            allowed: None,
+            usb_off: false,
+            removable: std::sync::RwLock::default(),
+        }
+    }
+
+    /// Castle setup (setup.rs): what this view may reach. `places` are (name, folder).
+    pub fn with_setup(mut self, setup: &crate::setup::Setup) -> Self {
+        self.usb_off = setup.usb == crate::setup::Usb::Off;
+        if let Some(roots) = setup.allowed(&self.vault) {
+            let named = |root: &PathBuf| {
+                if *root == self.vault {
+                    return "Castle".to_string();
+                }
+                let text = root.to_string_lossy();
+                setup.places.iter().find(|p| p.path == text).map(|p| p.name.clone()).unwrap_or_else(|| root.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| text.to_string()))
+            };
+            self.allowed = Some(roots.iter().map(|root| (named(root), crate::plain_path(root), Self::real(root))).collect());
+        }
+        self
+    }
+
+    /// Where USB drives are now, from the latest list of drives.
+    pub fn note_removable(&self, drives: &[crate::drives::Drive]) {
+        if let Ok(mut removable) = self.removable.write() {
+            *removable = drives.iter().filter(|d| d.removable).map(|d| PathBuf::from(&d.path)).collect();
+        }
+    }
+
+    /// The drives this view shows under Castle setup: no USB drives when they are off, and only
+    /// the chosen folders (each shown as a drive of its own) when the rest of the computer is.
+    pub fn shown_drives(&self, drives: Vec<crate::drives::Drive>) -> Vec<crate::drives::Drive> {
+        self.note_removable(&drives);
+        let drives: Vec<_> = drives.into_iter().filter(|d| !(self.usb_off && d.removable)).collect();
+        let Some(allowed) = &self.allowed else { return drives };
+        allowed
+            .iter()
+            .filter_map(|(name, root, _)| {
+                let on = drives.iter().filter(|d| is_within(root, Path::new(&d.path))).max_by_key(|d| d.path.len())?;
+                let mut shown = on.clone();
+                shown.path = text_of(root);
+                shown.key = shown.path.clone();
+                shown.name = name.clone();
+                shown.label = name.clone();
+                shown.vault = *root == self.vault;
+                Some(shown)
+            })
+            .collect()
     }
 
     /// Keeps the private folders of the box's storage layout closed from this view as well.
@@ -328,6 +388,19 @@ impl Host {
 
     /// Refuses the vault's private folder, by its path or by any link leading into it.
     fn guard(&self, path: &Path) -> ApiResult<()> {
+        if let Some(allowed) = &self.allowed {
+            let real = Self::real(path);
+            if !allowed.iter().any(|(_, root, real_root)| is_within(path, root) && (is_within(&real, real_root) || is_within(&real, root))) {
+                return Err(refused("Castle setup keeps the rest of this computer closed."));
+            }
+        }
+        if self.usb_off {
+            let real = Self::real(path);
+            let on_usb = self.removable.read().is_ok_and(|usb| usb.iter().any(|d| is_within(path, d) || is_within(&real, d)));
+            if on_usb {
+                return Err(refused("USB drives are off in Castle setup."));
+            }
+        }
         if is_within(path, &self.keep_out) || is_within(&Self::real(path), &self.keep_out) {
             return Err(refused("Castle's own private folder cannot be opened from here."));
         }
@@ -700,6 +773,36 @@ mod tests {
     /// A host with no folder types file: everything is open.
     fn host_at(dir: &Path) -> Host {
         Host::new(&dir.join("vault"), Arc::new(Rules::open(None, &dir.join("vault"))))
+    }
+
+    /// Castle setup with the rest of the computer off: the vault and the chosen folders open,
+    /// nothing else does, a link out of a chosen folder included.
+    #[test]
+    fn castle_setup_keeps_the_rest_of_the_computer_closed() {
+        let dir = scratch().canonicalize().map(|d| crate::plain_path(&d)).unwrap();
+        std::fs::create_dir_all(dir.join("films")).unwrap();
+        std::fs::create_dir_all(dir.join("private")).unwrap();
+        std::fs::write(dir.join("private/diary.txt"), "no").unwrap();
+        std::fs::write(dir.join("films/a.mkv"), "film").unwrap();
+        let setup = crate::setup::Setup {
+            places: vec![crate::setup::Place { name: "Films".into(), path: dir.join("films").to_string_lossy().into(), default: false }],
+            ..crate::setup::Setup::recommended(false)
+        };
+        let host = host_at(&dir).with_setup(&setup);
+        assert!(host.stat(&dir.join("films/a.mkv")).is_ok());
+        assert!(host.list(&dir.join("films")).is_ok());
+        assert!(host.stat(&dir.join("vault")).is_ok());
+        assert!(host.stat(&dir.join("private/diary.txt")).is_err());
+        assert!(host.list(&dir).is_err(), "the folder above a chosen one");
+        assert!(host.list(&dir.join("films/..")).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("private"), dir.join("films/out")).unwrap();
+            assert!(host.list(&dir.join("films/out")).is_err(), "a link out of a chosen folder");
+        }
+        // Everything, as before, without the choice.
+        assert!(host_at(&dir).stat(&dir.join("private/diary.txt")).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

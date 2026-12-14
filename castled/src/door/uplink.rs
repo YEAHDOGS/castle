@@ -190,6 +190,10 @@ pub async fn run(st: Shared, mut stopping: tokio::sync::watch::Receiver<bool>) {
     if !door.config.uplink {
         return;
     }
+    if !st.setup.remote {
+        eprintln!("[castled] remote access is off in Castle setup: castle.dogs.red cannot reach this box");
+        return;
+    }
     let cloud = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .https_only(!door.config.cloud.starts_with("http://127.0.0.1"))
