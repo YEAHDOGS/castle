@@ -267,7 +267,7 @@ async fn a_member_reaches_nothing_of_anyone_elses() {
     }
 
     // The whole tree, a search of everything, the trash, the stars: only theirs and Shared.
-    for path in ["/tree", "/find/text?q=harbour", "/starred", "/spaces", "/shares", "/jobs", "/home"] {
+    for path in ["/tree", "/find/text?q=harbour", "/starred", "/spaces", "/shares", "/jobs"] {
         let a = get(&st, &key, path, &sam).await;
         assert_eq!(a.status, StatusCode::OK, "{path}: {}", a.text);
         for theirs in ["own.txt", "beach.jpg", "diary.txt", "route.txt", "plan.txt", "\"id\":\"Projects", "People/owner", "People/alex", "Spaces/trip"] {
@@ -286,7 +286,8 @@ async fn a_member_reaches_nothing_of_anyone_elses() {
     }
     // A shared space is made by someone whose grants reach Spaces: an invite's do not.
     assert_eq!(post(&st, &key, "/spaces/add", &sam, json!({ "name": "Mine", "members": ["alex"] })).await.status, StatusCode::FORBIDDEN);
-    // Their home's pins lead only into what is theirs.
+    // Home's links name disk paths: a member's way in is the core folders, so /home is closed.
+    assert_eq!(get(&st, &key, "/home", &sam).await.status, StatusCode::FORBIDDEN);
     let pin = post(&st, &key, "/home/pin", &sam, json!({ "name": "Videos/theirs", "path": st.root.join("People/alex").to_string_lossy() })).await;
     assert_ne!(pin.status, StatusCode::OK, "{}", pin.text);
     std::fs::remove_dir_all(root).unwrap();
@@ -394,7 +395,7 @@ async fn everything_that_is_the_boxs_is_refused_to_a_member() {
         "/apps/{app}/approval", "/calendar", "/calendar/delete", "/calendar/events", "/calendar/export", "/calendar/import", "/calendar/save", "/calendar/skip", "/calendar/upcoming",
         "/comms", "/comms/delete", "/comms/file", "/comms/import", "/comms/search", "/comms/thread",
         "/contacts", "/contacts/delete", "/contacts/duplicates", "/contacts/export", "/contacts/history", "/contacts/import", "/contacts/merge", "/contacts/photo", "/contacts/restore", "/contacts/save",
-        "/convert", "/copy", "/delete", "/download", "/download-progress", "/file", "/find/text", "/handoff", "/home", "/home/pin", "/jobs", "/jobs/stop",
+        "/convert", "/copy", "/delete", "/download", "/download-progress", "/file", "/find/text", "/handoff", "/jobs", "/jobs/stop",
         "/link/down", "/link/up", "/list", "/master", "/me", "/mkdir", "/move", "/people", "/people/password", "/people/rename", "/play", "/rename", "/restore", "/rules",
         "/session", "/session/end", "/share", "/share/end", "/shares", "/signout", "/spaces", "/spaces/add", "/spaces/members", "/spaces/remove", "/star", "/starred", "/stat", "/stats",
         "/thumb", "/trash", "/tree", "/upload", "/upload/parts/start", "/upload/parts/{id}",

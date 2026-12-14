@@ -140,6 +140,7 @@ async fn member_cannot_address_other_people_drives_or_system_files() {
     web.denied("PUT", "upload?parent=core:Documents/shared/%2E%2E%2Fuser/owner&name=x", Value::Null).await;
     let mut grants = grants::Grants::door_default();
     grants.storage.shared = grants::Level::Read;
+    grants.storage.home = grants::Level::None;
     st.grants.set("sam", grants).unwrap();
     let list = web.ok("GET", "list?path=core:Documents", Value::Null).await;
     assert_eq!(list.as_array().unwrap().len(), 1);

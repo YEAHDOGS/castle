@@ -302,7 +302,7 @@ async fn only_the_owner_grants_master_and_taking_it_back_closes_it_at_once() {
     // A member cannot be granted administrative storage, even explicitly.
     assert_eq!(post(&st, "/people/master", &owner, json!({ "id": "mom", "on": true })).await.status, StatusCode::CONFLICT);
     assert_eq!(master_on(&st, &mom, MOM_PASSWORD).await.status, StatusCode::FORBIDDEN);
-    for path in ["/security", "/settings", "/sessions", "/theater", "/host/console", "/home"] {
+    for path in ["/security", "/settings", "/sessions", "/theater/scan", "/host/console", "/home"] {
         let a = get(&st, path, &mom).await;
         assert_eq!((a.status, a.error()), (StatusCode::FORBIDDEN, crate::ADMINS_ONLY), "{path}");
     }
