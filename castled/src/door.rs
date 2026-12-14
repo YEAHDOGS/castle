@@ -1232,6 +1232,15 @@ fn holds_something(dir: &Path) -> bool {
     })
 }
 
+/// Whether a newcomer may not be given the id `id`: it is the owner's, the owner's own BIGSHIP
+/// folder's name, or any folder it would open as its own already holds something.
+pub(crate) fn passed_over(st: &crate::AppState, id: &str, owner_folder: Option<&str>) -> bool {
+    owner_folder.is_some_and(|f| f.eq_ignore_ascii_case(id))
+        || id.eq_ignore_ascii_case(people::OWNER)
+        || holds_something(&st.root.join(crate::PEOPLE_DIR).join(id))
+        || crate::core_folders::own_folders(st, id).iter().any(|dir| holds_something(dir))
+}
+
 /// Makes a member for someone let in through the door: their name if it is free (kept to the
 /// letters a name here may have), else Guest, Guest 2, ... They have no password on the box:
 /// they sign in by ticket, and nothing asks them to choose one (people.rs, `add_door`).
@@ -1246,7 +1255,11 @@ pub(crate) fn add_member(st: &crate::AppState, name: &str) -> Result<String, Str
     tries.push(GUEST.to_string());
     tries.extend((2..=MAX_GUESTS).map(|n| format!("{GUEST} {n}")));
     let people_dir = st.root.join(crate::PEOPLE_DIR);
-    let left_behind = |n: &String| holds_something(&people_dir.join(people::slug(n)));
+    // Every folder that id would open as its own (the vault, each drive, BIGSHIP), and never
+    // the owner's own BIGSHIP folder's name: a newcomer naming themselves after a folder that
+    // holds someone's files must not be handed it.
+    let owner_folder = crate::core_folders::owner_folder();
+    let left_behind = |n: &String| passed_over(st, &people::slug(n), owner_folder.as_deref());
     let person = tries.iter().filter(|n| !left_behind(n)).find_map(|n| st.people.add_door(n).ok()).ok_or("no free name was left for the new member")?;
     let own = people_dir.join(&person.id);
     std::fs::create_dir_all(&own).map_err(|_| "their folder could not be made".to_string())?;

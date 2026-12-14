@@ -20,8 +20,24 @@ struct Source {
 // Default destination first. The owner's existing BIGSHIP directory can have a different
 // name from their account. Only box configuration can bind it, never an editable home pin.
 fn sources(st: &AppState, who: &Who) -> Vec<Source> {
+    sources_for(st, &who.person)
+}
+
+/// Every folder of its own a person called `id` would open as theirs: in the vault, on each
+/// drive, and on BIGSHIP. A newcomer at the door must not be given an id any of these already
+/// belongs to (door.rs `add_member`).
+pub(crate) fn own_folders(st: &AppState, id: &str) -> Vec<PathBuf> {
+    sources_for(st, id).into_iter().filter(|s| !s.shared).map(|s| s.base.join(s.relative)).collect()
+}
+
+/// The owner's own BIGSHIP folder's name (CASTLE_OWNER_FOLDER), when it is set.
+pub(crate) fn owner_folder() -> Option<String> {
+    std::env::var("CASTLE_OWNER_FOLDER").ok().filter(|f| !f.trim().is_empty())
+}
+
+fn sources_for(st: &AppState, person: &str) -> Vec<Source> {
     let mut out = Vec::new();
-    let person = &who.person;
+    let person = &person.to_string();
     if let Some(places) = &st.places {
         let root = &places.places;
         let owner = std::env::var("CASTLE_OWNER_FOLDER").unwrap_or_else(|_| people::OWNER.into());

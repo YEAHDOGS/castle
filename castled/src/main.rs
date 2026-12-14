@@ -1016,12 +1016,22 @@ async fn receive_sealed(body: Body, tmp: &Path, key: space::Key) -> ApiResult<la
 /// Streams a request body into `tmp`, all of it on disk before this returns. A dropped
 /// connection removes what had arrived.
 async fn receive(body: Body, tmp: &Path) -> ApiResult<landing::Landed> {
+    receive_at_most(body, tmp, u64::MAX).await
+}
+
+/// `receive`, refusing a body past `max` bytes (and removing what came of it).
+async fn receive_at_most(body: Body, tmp: &Path, max: u64) -> ApiResult<landing::Landed> {
     let written: ApiResult<landing::Landed> = async {
         let mut file = tokio::fs::File::create(tmp).await?;
         let mut stream = body.into_data_stream();
         let mut counter = landing::Counter::default();
+        let mut seen: u64 = 0;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|_| ApiError::bad("upload interrupted"))?;
+            seen += chunk.len() as u64;
+            if seen > max {
+                return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, format!("at most {} GB", max / (1 << 30))));
+            }
             counter.add(&chunk);
             file.write_all(&chunk).await?;
         }
@@ -2750,7 +2760,20 @@ async fn links_delete(State(st): State<Shared>, Json(b): Json<PersonIdBody>) -> 
 /// An export from a phone or a service, streamed to disk, then read in the background:
 /// a whole Takeout can take minutes. The app watches /comms until it is done. Contacts
 /// files found inside go to Contacts.
-async fn comms_import(State(st): State<Shared>, Extension(who): Extension<Who>, Query(mut q): Query<CommsImportQuery>, body: Body) -> ApiResult<Json<serde_json::Value>> {
+/// The largest messages export one import takes (it is unpacked and read on the box).
+const COMMS_IMPORT_MAX: u64 = 2 << 30;
+
+async fn comms_import(
+    State(st): State<Shared>,
+    Extension(who): Extension<Who>,
+    Query(mut q): Query<CommsImportQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult<Json<serde_json::Value>> {
+    let said = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    if said.is_some_and(|n| n > COMMS_IMPORT_MAX) {
+        return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "a messages export of at most 2 GB".into()));
+    }
     let name: String = q.name.chars().filter(|c| !c.is_control() && *c != '/' && *c != '\\').take(200).collect();
     if name.trim().is_empty() {
         return Err(ApiError::bad("the file needs a name"));
@@ -2761,7 +2784,7 @@ async fn comms_import(State(st): State<Shared>, Extension(who): Extension<Who>, 
     let tmp = tmp_dir.join(random_hex(16));
     let received = async {
         tokio::fs::create_dir_all(&tmp_dir).await?;
-        receive(body, &tmp).await.map(|_| ())
+        receive_at_most(body, &tmp, COMMS_IMPORT_MAX).await.map(|_| ())
     }
     .await;
     if let Err(e) = received {
@@ -6139,10 +6162,24 @@ async fn checked_call(st: Shared, req: Request, next: Next) -> Response {
 /// (grants.rs; a call it does not know is an admin's), then the call runs and, unless it only
 /// reads, is recorded. `path` is the call's path under `/api/v1`; `via` names how the caller
 /// came in, for the access log.
+/// Calls that change what the box may touch on its own computer (setup.rs, door/pair.rs).
+const LOCAL_ONLY_CALLS: [&str; 2] = ["/setup", "/door/pair"];
+
 pub(crate) async fn run_checked(st: Shared, caller: Caller, mut who: Who, path: String, via: &'static str, mut req: Request, next: Next) -> Response {
     if let Some(note) = req.extensions().get::<access::Note>() {
         let device = st.sessions.get(caller.session()).map(|s| s.device).unwrap_or_default();
         note.set(via, caller.session(), &device, &who.person, !who.admin);
+    }
+    // What Castle may touch, and making this computer a castle, change only at the computer
+    // itself (the desktop app, or a shell on it): never from castle.dogs.red or the tailnet.
+    if req.method() != Method::GET && LOCAL_ONLY_CALLS.contains(&path.as_str()) {
+        let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
+        // Anything a proxy brought (a tunnel, Tailscale) says where it came from: not here.
+        let proxied = req.headers().contains_key("x-forwarded-for") || tailnet::caller(peer.unwrap_or(SocketAddr::from(([0, 0, 0, 0], 0))), req.headers()).is_some();
+        let here = peer.is_some_and(|p| p.ip().is_loopback()) && !proxied;
+        if via == "door" || !here {
+            return ApiError(StatusCode::FORBIDDEN, "Only on the computer itself, in the Castle app.".into()).into_response();
+        }
     }
     if let Some(why) = st.setup.refuses(&path) {
         return ApiError(StatusCode::FORBIDDEN, why.into()).into_response();

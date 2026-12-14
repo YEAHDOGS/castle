@@ -199,3 +199,24 @@ async fn shared_links_never_lead_to_another_person() {
     assert!(!private.join("x").exists());
     fs::remove_dir_all(root).unwrap();
 }
+
+/// A newcomer at the door who calls themselves after a folder that already holds someone's
+/// files (on a drive, on BIGSHIP, or the owner's own BIGSHIP folder) gets another name.
+#[tokio::test]
+async fn a_newcomer_never_gets_a_folder_that_holds_someone_s_files() {
+    let (root, st, _web) = setup();
+    for folder in ["places/ssd/People/alex/Documents", "places/bigship/Castle/user/jamie/Documents"] {
+        let path = root.join(folder);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("left.txt"), "not yours").unwrap();
+    }
+    let alex = door::add_member(&st, "Alex").unwrap();
+    assert_ne!(alex, "alex", "alex's files on the SSD stay alex's");
+    let jamie = door::add_member(&st, "Jamie").unwrap();
+    assert_ne!(jamie, "jamie", "jamie's files on BIGSHIP stay jamie's");
+    let robin = door::add_member(&st, "Robin").unwrap();
+    assert_eq!(robin, "robin", "a free name is used as it is");
+    assert!(door::passed_over(&st, "casey", Some("Casey")), "never the owner's own BIGSHIP folder");
+    assert!(door::passed_over(&st, "owner", None));
+    assert!(!door::passed_over(&st, "casey", None));
+}
