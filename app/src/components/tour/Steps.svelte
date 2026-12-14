@@ -286,15 +286,11 @@
   .bubble {
     position: relative;
     padding: 14px 18px 16px;
-    /* The tour's own pink, warmed toward the chiral accent and lit from the top left. */
-    background:
-      radial-gradient(120% 140% at 0% 0%, rgba(255, 255, 255, 0.55), transparent 55%),
-      linear-gradient(135deg, var(--color-tour), color-mix(in srgb, var(--color-tour) 62%, var(--color-chiral)) 58%, color-mix(in srgb, var(--color-tour) 55%, var(--color-bridge)));
-    /* two sets of radii, so no two corners match: a line drawn by hand */
-    border-radius: 20px 24px 18px 26px / 24px 18px 26px 20px;
-    border: 1px solid rgba(255, 255, 255, 0.45);
+    /* Castle orange, the same as its main buttons. */
+    background: var(--color-tour);
+    border-radius: 2px;
+    border: 1px solid color-mix(in srgb, var(--color-tour) 70%, white);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.55),
       4px 4px 0 color-mix(in srgb, var(--color-tour) 30%, transparent),
       0 18px 44px color-mix(in srgb, var(--color-abyss) 70%, transparent),
       0 0 32px color-mix(in srgb, var(--color-tour) 28%, transparent);
@@ -357,10 +353,10 @@
   .arrow {
     position: fixed;
     z-index: 51;
-    background: linear-gradient(135deg, var(--color-tour), color-mix(in srgb, var(--color-tour) 60%, var(--color-chiral)));
-    border: 1px solid rgba(255, 255, 255, 0.4);
+    background: var(--color-tour);
+    border: 1px solid color-mix(in srgb, var(--color-tour) 70%, white);
     color: var(--color-void);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5), 0 10px 28px color-mix(in srgb, var(--color-abyss) 70%, transparent), 0 0 22px color-mix(in srgb, var(--color-tour) 25%, transparent);
+    box-shadow: 0 10px 28px color-mix(in srgb, var(--color-abyss) 70%, transparent), 0 0 22px color-mix(in srgb, var(--color-tour) 25%, transparent);
   }
   .skip:hover,
   .arrow:hover:not(:disabled) { filter: brightness(1.15); }

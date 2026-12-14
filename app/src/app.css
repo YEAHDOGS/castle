@@ -22,7 +22,7 @@
   --color-violet: #a78bfa; /* third person tone in the people menu */
   --color-live: #4ade80; /* running / healthy state dots in Clones and AI */
   --color-down: #ff3b4e; /* a box that stopped answering: the outage clock, its beacon and its button on Home (components/home/OutageView.svelte) */
-  --color-tour: #ff4fa8; /* the tutorial's own colour: its pop-up, arrows, ring and Skip button (components/tour). Nothing else uses it, so the tutorial reads as a layer apart */
+  --color-tour: var(--color-chiral); /* the tutorial's own colour: its pop-up, arrows, ring and Skip button (components/tour). Nothing else uses it, so the tutorial reads as a layer apart */
 
   --font-hud: "Inter", "Outfit", system-ui, sans-serif;
   --font-mono2: "Roboto Mono", ui-monospace, SFMono-Regular, monospace;
