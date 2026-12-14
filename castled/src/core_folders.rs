@@ -3,6 +3,9 @@
 use super::*;
 use std::fs;
 
+#[cfg(test)]
+mod tests;
+
 pub const PREFIX: &str = "core:";
 const KINDS: [&str; 4] = ["Documents", "Games", "Music", "Pictures"];
 
@@ -129,7 +132,7 @@ impl Location {
     }
 
     fn describe(&self, st: &AppState, id: &str, path: &Path, meta: &fs::Metadata) -> ApiResult<Node> {
-        if !meta.is_file() && !meta.is_dir() {
+        if storage_link(meta) || (!meta.is_file() && !meta.is_dir()) {
             return Err(refused());
         }
         let rule = st.rules.kind_of(if meta.is_dir() { path } else { path.parent().unwrap() });
@@ -149,6 +152,7 @@ impl Location {
 pub fn list(st: &AppState, who: &Who, id: &str) -> ApiResult<Vec<Node>> {
     let (kind, tag, tail) = parse(id)?;
     let mut nodes = Vec::new();
+    let mut found = false;
     for source in sources(st, who) {
         if tag.is_some_and(|t| t != source.tag) {
             continue;
@@ -158,6 +162,7 @@ pub fn list(st: &AppState, who: &Who, id: &str) -> ApiResult<Vec<Node>> {
             Err(_) if tag.is_none() => continue,
             Err(e) => return Err(e),
         };
+        found = true;
         let entries = match fs::read_dir(&dir.path) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && tail.is_empty() => continue,
@@ -174,9 +179,7 @@ pub fn list(st: &AppState, who: &Who, id: &str) -> ApiResult<Vec<Node>> {
             }
         }
     }
-    if tag.is_some() {
-        locate(st, who, id)?;
-    }
+    if tag.is_some() && !found { return Err(refused()); }
     Ok(nodes)
 }
 
@@ -205,7 +208,7 @@ pub fn mkdir(st: &AppState, who: &Who, parent: &str, name: &str) -> ApiResult<No
 pub fn relocate(st: &AppState, who: &Who, id: &str, target: &str, name: &str) -> ApiResult<Node> {
     let (_, tag, tail) = parse(id)?;
     if tail.is_empty() || !valid_name(name) { return Err(refused()); }
-    let src = locate(st, who, id)?;
+    let src = item(st, who, id)?;
     let (kind, to, _) = parse(target)?;
     if to.is_some() && to != tag {
         return Err(ApiError::conflict("choose a folder in the same location"));
@@ -226,7 +229,7 @@ pub fn item(st: &AppState, who: &Who, id: &str) -> ApiResult<Location> {
     if parse(id)?.2.is_empty() { return Err(refused()); }
     let item = locate(st, who, id)?;
     let meta = fs::symlink_metadata(&item.path)?;
-    if !meta.is_file() && !meta.is_dir() { return Err(refused()); }
+    if storage_link(&meta) || (!meta.is_file() && !meta.is_dir()) { return Err(refused()); }
     Ok(item)
 }
 

@@ -1,0 +1,164 @@
+use super::*;
+use crate::tests::{edge_req, test_box_with_door};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+struct Browser {
+    app: Router,
+    key: Vec<u8>,
+    cookie: String,
+}
+
+impl Browser {
+    async fn call(&self, method: &str, path: &str, body: &str) -> (StatusCode, String) {
+        let req = edge_req(&self.key, method, &format!("/home/api/v1/{path}"))
+            .header(header::COOKIE, &self.cookie)
+            .header(header::ORIGIN, "https://castle.dogs.red")
+            .header("x-castle-door", "1")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_owned())).unwrap();
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), 1 << 16).await.unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    async fn ok(&self, method: &str, path: &str, body: Value) -> Value {
+        let (status, answer) = self.call(method, path, &body.to_string()).await;
+        assert!(status.is_success(), "{path} {status} {answer}");
+        serde_json::from_str(&answer).unwrap_or(Value::Null)
+    }
+
+    async fn denied(&self, method: &str, path: &str, body: Value) {
+        let (status, answer) = self.call(method, path, &body.to_string()).await;
+        assert!(status.is_client_error(), "{path} {status} {answer}");
+        assert!(!answer.contains("owner-secret"));
+    }
+}
+
+fn setup() -> (PathBuf, Shared, Browser) {
+    let root = crate::wallet::tests::scratch();
+    let vault = root.join("vault");
+    let places = root.join("places");
+    for folder in ["bigship/Castle/user/sam", "bigship/Castle/shared", "ssd/People/sam"] {
+        let path = places.join(folder).join("Documents");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("same.txt"), folder).unwrap();
+    }
+    for folder in ["places/bigship/Castle/user/owner/Documents", "places/ssd/People/owner/Documents", "vault/People/owner/Documents", "vault/Projects", "vault/LifeData", "vault/VST"] {
+        let path = root.join(folder);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("secret.txt"), "owner-secret").unwrap();
+    }
+    let (mut st, key) = test_box_with_door(&vault, "https://castle.dogs.red", None);
+    Arc::get_mut(&mut st).unwrap().places = Some(places::Places { places, state: root.join("state"), default: vault });
+    st.people.add("Sam", "sam-password-1", people::MEMBER).unwrap();
+    st.door.as_ref().unwrap().remember("cloud-sam", Some("sam")).unwrap();
+    st.grants.set("sam", grants::Grants::home_default()).unwrap();
+    let session = st.sessions.start_door("browser", "sam", "").unwrap();
+    let browser = Browser { app: door::router(st.clone()), key, cookie: format!("__Secure-castle={}", session.secret) };
+    (root, st, browser)
+}
+
+#[tokio::test]
+async fn merged_files_and_mutations_through_the_public_door() {
+    let (root, st, web) = setup();
+    let items = web.ok("GET", "list?path=core%3ADocuments", Value::Null).await;
+    let items = items.as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    assert!(items.iter().all(|i| i["name"] == "same.txt"));
+    assert_eq!(items.iter().filter(|i| i["shared"] == true).count(), 1);
+    for (tag, value) in [("mine", "bigship/Castle/user/sam"), ("shared", "bigship/Castle/shared"), ("fast", "ssd/People/sam")] {
+        let id = format!("core:Documents/{tag}/same.txt");
+        assert!(items.iter().any(|i| i["id"] == id));
+        assert_eq!(web.call("GET", &format!("file?path={id}"), "").await, (StatusCode::OK, value.to_string()));
+    }
+    let (status, _) = web.call("PUT", "upload?parent=core:Games&name=play.txt", "play").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fs::read(root.join("places/ssd/People/sam/Games/play.txt")).unwrap(), b"play");
+    let file = web.ok("POST", "rename", json!({"id":"core:Games/fast/play.txt", "name":"score.txt"})).await;
+    let moved = web.ok("POST", "move", json!({"id":file["id"],"target":"core:Music"})).await;
+    let link = web.ok("POST", "download", json!({"ids":[moved["id"]]})).await;
+    let path = link["url"].as_str().unwrap().trim_start_matches("/api/v1/");
+    assert_eq!(web.call("GET", path, "").await, (StatusCode::OK, "play".into()));
+    web.ok("POST", "delete", json!({"id":moved["id"]})).await;
+    assert!(!root.join("places/ssd/People/sam/Music/score.txt").exists());
+    fs::write(settings_file(&st.root), r#"{"storage.peopleDrive":"bigship"}"#).unwrap();
+    let dir = web.ok("POST", "mkdir", json!({"parent":"core:Pictures","name":"album"})).await;
+    assert_eq!(dir["id"], "core:Pictures/mine/album");
+    let start = web.ok("POST", "upload/parts/start", json!({"parent":dir["id"],"name":"one.jpg","size":4})).await;
+    let (status, _) = web.call("PUT", &format!("upload/parts/{}?at=0", start["id"].as_str().unwrap()), "data").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fs::read(root.join("places/bigship/Castle/user/sam/Pictures/album/one.jpg")).unwrap(), b"data");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn member_cannot_address_other_people_drives_or_system_files() {
+    let (root, st, web) = setup();
+    web.ok("GET", "list?path=core:Documents", Value::Null).await;
+    for path in ["host/drives", "storage/places", "storage/layout", "home", "list?path=People/owner", "file?path=Projects/secret.txt",
+        "list?path=core:Projects", "list?path=core:LifeData", "list?path=core:VST", "list?path=core:Documents/owner",
+        "file?path=core:Documents/shared/../user/owner/Documents/secret.txt",
+        "file?path=core%3ADocuments%2Fshared%2F%2e%2e%2f%2E%2E%2fuser%2Fowner%2FDocuments%2Fsecret.txt",
+        "file?path=core:Documents/mine/%252e%252e%252fowner/secret.txt", "list?path=core:Documents/mine/..%5Cowner",
+        "list?path=core:Music/fast//etc", "stat?path=core:Documents/fast/../../owner/Documents/secret.txt"] {
+        web.denied("GET", path, Value::Null).await;
+    }
+    for id in ["People", "People/owner", "core:Documents/shared/../../user/owner/Documents", "core:Documents/fast/../../owner/Documents", "core:Documents/owner", "core:Music/mine/../.."] {
+        web.denied("POST", "download", json!({"ids":[id]})).await;
+        web.denied("POST", "mkdir", json!({"parent":id,"name":"new"})).await;
+        web.denied("POST", "move", json!({"id":"core:Documents/shared/same.txt","target":id})).await;
+        web.denied("POST", "delete", json!({"id":id})).await;
+    }
+    web.denied("POST", "rename", json!({"id":"core:Documents/shared/same.txt","name":"../escape"})).await;
+    web.denied("PUT", "upload?parent=core:Documents/shared/%2E%2E%2Fuser/owner&name=x", Value::Null).await;
+    let mut grants = grants::Grants::door_default();
+    grants.storage.shared = grants::Level::Read;
+    st.grants.set("sam", grants).unwrap();
+    let list = web.ok("GET", "list?path=core:Documents", Value::Null).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["shared"], true);
+    web.denied("GET", "file?path=core:Documents/mine/same.txt", Value::Null).await;
+    web.denied("PUT", "upload?parent=core:Documents&name=x", Value::Null).await;
+    web.denied("POST", "delete", json!({"id":"core:Documents/shared/same.txt"})).await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn shared_links_never_lead_to_another_person() {
+    let (root, _, web) = setup();
+    let castle = root.join("places/bigship/Castle");
+    let private = castle.join("user/owner/Documents");
+    let shared = castle.join("shared");
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as link;
+    // Creating symlinks needs developer mode on Windows. Junctions work without
+    // elevation and exercise the same directory escape through a reparse point.
+    #[cfg(windows)]
+    fn link(target: &Path, at: PathBuf) -> std::io::Result<()> {
+        use std::os::windows::process::CommandExt;
+        let status = std::process::Command::new("powershell.exe")
+            .creation_flags(0x08000000)
+            .args(["-NoProfile", "-NonInteractive", "-Command", "New-Item -ItemType Junction -Path $env:LINK_AT -Target $env:LINK_TO -ErrorAction Stop | Out-Null"])
+            .env("LINK_AT", at).env("LINK_TO", target).status()?;
+        assert!(status.success());
+        Ok(())
+    }
+    for path in ["Documents/escape", "Games"] {
+        link(&private, shared.join(path)).unwrap();
+    }
+    let list = web.ok("GET", "list?path=core:Documents", Value::Null).await;
+    assert!(!list.to_string().contains("escape"));
+    for id in ["core:Documents/shared/escape", "core:Games/shared"] {
+        web.denied("GET", &format!("list?path={id}"), Value::Null).await;
+        web.denied("GET", &format!("file?path={id}/secret.txt"), Value::Null).await;
+        web.denied("PUT", &format!("upload?parent={id}&name=x"), Value::Null).await;
+        web.denied("POST", "download", json!({"ids":[format!("{id}/secret.txt")]})).await;
+        web.denied("POST", "move", json!({"id":"core:Documents/shared/same.txt","target":id})).await;
+        web.denied("POST", "delete", json!({"id":format!("{id}/secret.txt")})).await;
+    }
+    assert_eq!(fs::read(private.join("secret.txt")).unwrap(), b"owner-secret");
+    assert!(!private.join("x").exists());
+    fs::remove_dir_all(root).unwrap();
+}

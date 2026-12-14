@@ -357,16 +357,28 @@ fn split_id(id: &str) -> ApiResult<Vec<&str>> {
     }
 }
 
+// A Windows junction is a reparse point too, but is_symlink alone misses it.
+fn storage_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    meta.file_type().is_symlink()
+}
+
 /// Turns a vault id into a real path, refusing any symlink along the way so a link planted
 /// in the vault cannot point a request at the rest of the disk.
 fn resolve(root: &Path, id: &str) -> ApiResult<PathBuf> {
     let mut path = root.to_path_buf();
     for part in split_id(id)? {
         path.push(part);
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            if meta.file_type().is_symlink() {
-                return Err(ApiError::bad("invalid path"));
-            }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if storage_link(&meta) => return Err(ApiError::bad("invalid path")),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
         }
     }
     Ok(path)
@@ -502,7 +514,7 @@ fn list_dir(st: &AppState, who: &Who, id: &str) -> ApiResult<Vec<Node>> {
             continue;
         }
         let meta = entry.metadata()?;
-        if meta.file_type().is_symlink() {
+        if storage_link(&meta) {
             continue;
         }
         let child = join_id(id, &name);

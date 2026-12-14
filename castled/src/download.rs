@@ -302,7 +302,7 @@ fn walk(path: &Path, name: &str, host: bool, key: Option<crate::space::Key>, met
         return;
     }
     let Ok(meta) = std::fs::symlink_metadata(path) else { return };
-    if meta.file_type().is_symlink() {
+    if crate::storage_link(&meta) {
         return;
     }
     if meta.is_file() {
