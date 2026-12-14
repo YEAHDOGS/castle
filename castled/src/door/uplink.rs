@@ -626,4 +626,94 @@ mod tests {
         let mut r = &wire[..];
         assert!(WsReader::default().next(&mut r).await.is_err());
     }
+
+    /// The whole client against a pretend castle.dogs.red: the signed WebSocket handshake,
+    /// a request carried down to the door on this computer and its answer back up, a nudge,
+    /// and a clean close when castled stops.
+    #[tokio::test]
+    async fn the_uplink_carries_a_request_end_to_end() {
+        use axum::{Router, routing::get};
+        use tokio::io::AsyncWriteExt;
+        // The door on this computer.
+        let door_app = Router::new().route("/home/hello", get(|| async { "hi from the box" }));
+        let door_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = door_listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(door_listener, door_app).await.unwrap() });
+        // castle.dogs.red.
+        let cloud = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cloud_url = format!("http://{}", cloud.local_addr().unwrap());
+
+        let dir = std::env::temp_dir().join(format!("castle-uplink-{}", crate::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = super::super::Config {
+            name: "home".into(),
+            url: "https://castle.dogs.red/home".into(),
+            origin: "https://castle.dogs.red".into(),
+            bind,
+            cloud: cloud_url,
+            keys: vec![vec![7u8; 32]],
+            apps: None,
+            uplink: true,
+            owner: None,
+            title: None,
+        };
+        let door = Arc::new(Door::open(config, &dir));
+
+        let edge = tokio::spawn(async move {
+            let (mut sock, _) = cloud.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                sock.read_exact(&mut byte).await.unwrap();
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+            assert!(head.starts_with("get /api/door/uplink http/1.1"), "{head}");
+            for needed in ["upgrade: websocket", "sec-websocket-version: 13", "x-castle-name: home", "x-castle-sig: ", "x-castle-time: "] {
+                assert!(head.contains(needed), "{needed} in {head}");
+            }
+            sock.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: x\r\n\r\n").await.unwrap();
+            let server = |op: u8, payload: &[u8]| {
+                let mut out = vec![0x80 | op, payload.len() as u8];
+                out.extend_from_slice(payload);
+                out
+            };
+            let open = serde_json::json!({ "m": "GET", "p": "/home/hello", "h": [["x-castle-edge", "signed"]] }).to_string();
+            sock.write_all(&server(OP_BINARY, &frame(t::OPEN, 5, open.as_bytes()))).await.unwrap();
+            sock.write_all(&server(OP_BINARY, &frame(t::END, 5, &[]))).await.unwrap();
+            sock.write_all(&server(OP_TEXT, b"nudge")).await.unwrap();
+            let mut ws = WsReader::default();
+            let (mut status, mut body, mut ended) = (0, Vec::new(), false);
+            while !ended {
+                let (op, data) = ws.next(&mut sock).await.unwrap();
+                if op != OP_BINARY {
+                    continue;
+                }
+                let (kind, id, payload) = parse(&data).unwrap();
+                assert_eq!(id, 5);
+                match kind {
+                    t::HEAD => status = serde_json::from_slice::<serde_json::Value>(payload).unwrap()["s"].as_u64().unwrap(),
+                    t::BODY => body.extend_from_slice(payload),
+                    t::END => ended = true,
+                    _ => {}
+                }
+            }
+            (status, body)
+        });
+
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let cloud_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let local = reqwest::Client::builder().no_proxy().build().unwrap();
+        let socket = connect(&cloud_client, &door).await.expect("the uplink opens");
+        let door2 = door.clone();
+        let carrying = tokio::spawn(async move { carry(&door2, &local, socket, &mut stop_rx).await });
+        let (status, body) = tokio::time::timeout(Duration::from_secs(10), edge).await.unwrap().unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"hi from the box");
+        tokio::time::timeout(Duration::from_secs(5), door.nudge.notified()).await.expect("the nudge reaches the door");
+        stop_tx.send(true).unwrap();
+        let why = tokio::time::timeout(Duration::from_secs(5), carrying).await.unwrap().unwrap();
+        assert!(why.contains("stopping") || why.contains("ended") || why.contains("broke"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
