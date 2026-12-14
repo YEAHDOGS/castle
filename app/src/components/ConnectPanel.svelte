@@ -40,7 +40,7 @@
   // What the Tailscale list shows: the boxes found, and the spare address when it was not found
   // (it is listed even when Tailscale is off, so the person knows that is the way in).
   const tailnetRows = $derived.by(() => {
-    const rows = (onTailnet || []).map((f) => ({ ...f, answers: true }));
+    const rows = (onTailnet || []).map((f) => ({ ...f }));
     if (spare && !rows.some((r) => r.url === spare)) rows.unshift({ url: spare, name: 'castle', answers: states[spare] === 'up' });
     return rows.filter((r) => !boxes.some((b) => b.url === r.url && secretOf(b)) || (down && r.url === spare));
   });
@@ -156,7 +156,7 @@
               <span class="grid h-9 w-9 shrink-0 place-items-center border border-hairline {found.answers ? 'text-live' : 'text-text-faint'}"><Network class="h-4 w-4" strokeWidth={1.75} /></span>
               <div class="min-w-0 flex-1">
                 <p class="truncate text-[14px] font-semibold text-white">{found.name}</p>
-                <p class="micro truncate {found.answers ? 'text-live' : 'text-text-faint'}">{found.answers ? 'FOUND · ANSWERING' : 'NOT ANSWERING'}</p>
+                <p class="micro truncate {found.answers ? 'text-live' : 'text-chiral'}">{found.answers ? 'FOUND · ANSWERING' : 'FOUND · NOT ANSWERING THIS DEVICE'}</p>
                 <p class="truncate text-[11px] text-text-faint">{short(found.url)}</p>
               </div>
               <button class="micro expo t-hover h-10 shrink-0 bg-chiral px-3.5 font-bold text-black hover:brightness-110 disabled:opacity-40" onclick={() => viaTailnet(found.url)} disabled={!!connecting}>
@@ -165,7 +165,11 @@
             </li>
           {/each}
         </ul>
-        <p class="mt-2 text-[12px] leading-relaxed text-text-dim">One tap: your box asks Tailscale whose device this is and lets you in. Nothing to type.</p>
+        {#if tailnetRows.some((r) => !r.answers)}
+          <p class="mt-2 text-[12px] leading-relaxed text-text-dim">Tailscale knows your box, but lets nothing from this device through to it. Your tailnet's access rules (Tailscale's website, Access controls) must let your own devices reach each other. If Tailscale is off on this device, switch it on. This page looks again by itself.</p>
+        {:else}
+          <p class="mt-2 text-[12px] leading-relaxed text-text-dim">One tap: your box asks Tailscale whose device this is and lets you in. Nothing to type.</p>
+        {/if}
       {:else if looking}
         <p class="flex items-center gap-2 text-[13px] text-text-dim"><LoaderCircle class="h-4 w-4 animate-spin" />Asking Tailscale for your box…</p>
       {:else}

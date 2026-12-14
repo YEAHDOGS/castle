@@ -10,7 +10,7 @@ import { isDesktopApp, probeBox } from './box.js';
 
 const WAIT_MS = 15_000;
 
-/** Resolves to [{ url, name }] of the Castle boxes on the tailnet, or null where the device cannot look. */
+/** Resolves to [{ url, name, answers }] of the Castle boxes Tailscale names, or null where the device cannot look. */
 export async function findOnTailnet() {
   let named = null;
   if (isDesktopApp()) {
@@ -24,8 +24,8 @@ export async function findOnTailnet() {
     named = await askThePhone();
   }
   if (!Array.isArray(named)) return null;
-  const answering = await Promise.all(named.map(async (box) => ((await probeBox(box.url)) ? box : null)));
-  return answering.filter(Boolean);
+  // Found by name but not answering is still listed: it says what is in the way.
+  return Promise.all(named.map(async (box) => ({ ...box, answers: !!(await probeBox(box.url)) })));
 }
 
 function askThePhone() {
