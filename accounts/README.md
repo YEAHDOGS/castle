@@ -24,7 +24,8 @@ and a Workers VPC reverse proxy under `https://castle.dogs.red/<castle>/`.
 | Pages Functions | `functions/_middleware.js`, `functions/account.js`, `functions/u/[handle].js`, `functions/u/[handle]/[[section]].js`, `functions/[name].js`, `functions/[name]/invite.js`, `functions/[name]/apps/[[path]].js`, `functions/[name]/[segment]/[[rest]].js`, `functions/api/door/[[path]].js`, `functions/sso-callback.js`, `functions/link.js`, `functions/claim.js` |
 | Cloud libraries | `accounts/lib/` (`util.js`, `clerk.js`, `sessions.js`, `door.js`, `box.js`, `basepage.js`, `markdown.js`, `apppath.js`, `pages.js`, `routes.js`, `api.js`, `limits.js`) |
 | Dedicated Edge Worker | `accounts/edge/wrangler.jsonc` + `accounts/edge/worker.js` (`castle-edge`: Workers VPC `DOOR` binding + SQLite-backed `SessionStore` Durable Object) |
-| D1 Schema | `accounts/migrations/` (`0001_accounts.sql`, `0002_clerk_accounts.sql`, `0003_handles_invites_edge.sql`) |
+| D1 Schema | `accounts/migrations/` (`0001_accounts.sql`, `0002_clerk_accounts.sql`, `0003_handles_invites_edge.sql`, `0004_self_host.sql`) |
+| Self-hosted boxes | `accounts/edge/uplink.js` (`BoxUplink` Durable Object: a paired box's own WebSocket), pairing at `/pair` and `/new` (`notes/self-host.md`) |
 
 ## Session Store (`SessionStore` SQLite Durable Object)
 
@@ -36,10 +37,12 @@ and a Workers VPC reverse proxy under `https://castle.dogs.red/<castle>/`.
 
 ## Cloudflare Deployment Checklist
 
-1. **Apply D1 migration** `0003_handles_invites_edge.sql` to `castle-accounts` (and preview DB).
+1. **Apply D1 migrations** `0003_handles_invites_edge.sql` and `0004_self_host.sql` (box keys in D1, `castles.reach`) to `castle-accounts` (and preview DB).
 2. **Deploy `castle-edge` Worker** (`cd accounts/edge && wrangler deploy`):
    - Workers VPC binding `DOOR` -> service ID `01a25cc7-d9cd-71d1-8d63-ff7255acc6f1`
    - SQLite Durable Object `SESSIONS` -> `SessionStore` (`migrations` tag `v1`, `new_sqlite_classes`)
+   - SQLite Durable Object `UPLINK` -> `BoxUplink` (`migrations` tag `v2`): self-hosted boxes
+   - D1 binding `DB` -> `castle-accounts` (fill in `database_id`: the file says `REPLACE_WITH_CASTLE_ACCOUNTS_ID`)
    - Secret `DOOR_BOX_KEYS` (same JSON map `{"<castle>": ["<64 hex>"]}` as on Pages)
 3. **Pages Project (`castle`) Bindings & Secrets**:
    - D1 binding: `DB` -> `castle-accounts`

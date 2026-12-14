@@ -337,7 +337,7 @@
   {:else if step === 'name'}
     <p class="mb-3 text-[14px] text-text-dim">Name your castle.</p>
     <!-- svelte-ignore a11y_autofocus -->
-    <input class="h-12 w-full border border-hairline bg-white/[0.03] px-3 text-[16px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" placeholder="Sam's Place" maxlength="60" autofocus bind:value={title} onkeydown={(e) => e.key === 'Enter' && make()} />
+    <input class="h-12 w-full border border-hairline bg-white/[0.03] px-3 text-[16px] text-white outline-none placeholder:text-text-faint focus:border-chiral/60" placeholder="Sam's Place" maxlength="60" autofocus bind:value={title} onkeydown={(e) => e.key === 'Enter' && make()} />
     <p class="mt-2 font-mono text-[12px] {slug.problem && title ? 'text-chiral' : 'text-text-dim'}">{slug.problem && title ? slug.problem : `castle.dogs.red/${slug.name || '…'}`}</p>
     <button class="primary expo t-hover mt-5" onclick={make} disabled={!!slug.problem}>Make it</button>
   {:else if step === 'done'}

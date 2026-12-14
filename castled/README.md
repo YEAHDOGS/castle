@@ -216,8 +216,28 @@ The Owner's calls, on the full API (admins only):
 | `GET /door/apps`, `POST /door/apps/decide` | Lists apps behind the door and approves or refuses devices for sensitive apps. |
 | `GET/PUT /people/{id}/grants` | Reads or sets a person's grants (narrowing ends their door sessions immediately). |
 
-The box asks castle.dogs.red for join requests every 20 seconds; each new one is a `door.join-request`
+The box asks castle.dogs.red for join requests every 20 seconds (every 5 minutes with its uplink
+open, which says `nudge` the moment someone asks); each new one is a `door.join-request`
 entry in the Global log, which the Owner's app turns into an Approve / Deny prompt.
+
+### A self-hosted box: pairing and the uplink
+
+A box with no tunnel of its own (`notes/self-host.md`). `castled pair --state DIR` (or
+`POST /api/v1/door/pair` from the app) makes `door.key`, gets a code from castle.dogs.red and
+waits until a signed-in person approves it; then `door-pair.json` beside the key names the
+castle and its owner, and from the next start the door is on without `CASTLE_DOOR_NAME`. The
+box dials out one WebSocket (`src/door/uplink.rs`) that carries castle.dogs.red/<castle>/...
+to the door on `127.0.0.1:8788`; nothing listens to the internet. castled exits 75 to be
+started again after pairing or a setup change (systemd `Restart=always`; the desktop app
+restarts it quietly).
+
+### Castle setup (`setup.json`)
+
+What the box may touch (`src/setup.rs`, `GET/PUT /api/v1/setup`, Owner only): with the rest of
+the computer off, the host view reaches only the vault and the chosen folders (by path and by
+where links lead) and lists them as its drives; USB drives off hides and refuses them; phones
+and Stable off refuse `/docked` and `/clones`; remote off keeps the uplink shut. Read at start;
+no file means everything as before.
 
 ## Storage layout (needs `--layout`)
 
