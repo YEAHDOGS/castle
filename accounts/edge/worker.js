@@ -988,25 +988,31 @@ async function handleDoorProxy(request, env) {
 // - live updates (text/event-stream) are off: they would keep the castle's object awake.
 
 const DOOR_COOKIE = '__Secure-castle';
-const ACTIVE_TYPES = /^(text\/html|application\/xhtml\+xml|image\/svg\+xml|text\/xml|application\/xml|text\/xsl|application\/x-shockwave-flash|application\/pdf)/i;
+const ACTIVE_TYPES = /^(text\/html|application\/xhtml\+xml|text\/xml|application\/xml|text\/xsl|application\/x-shockwave-flash|application\/pdf|multipart\/)|\+xml\b/i;
 const SCRIPT_TYPES = /(java|ecma)script|wasm|x-javascript|jscript|livescript/i;
-const DROPPED_FROM_BOX = new Set([
-  'set-cookie',
-  'clear-site-data',
-  'refresh',
-  'link',
-  'service-worker-allowed',
-  'content-security-policy',
-  'content-security-policy-report-only',
-  'x-content-type-options',
-  'origin-agent-cluster',
-  'cross-origin-opener-policy',
-  'cross-origin-embedder-policy',
-  'permissions-policy',
-  'set-login',
-  'supports-loading-mode',
-  'location',
+// Only these headers come back from a box: anything else (NEL, Report-To, HSTS, Alt-Svc,
+// Accept-CH, Speculation-Rules, ...) could set a policy for all of castle.dogs.red.
+const ALLOWED_FROM_BOX = new Set([
+  'content-type',
+  'content-length',
+  'content-disposition',
+  'content-range',
+  'content-encoding',
+  'content-language',
+  'accept-ranges',
+  'etag',
+  'last-modified',
+  'cache-control',
+  'expires',
+  'vary',
+  'date',
+  'retry-after',
+  'www-authenticate',
 ]);
+const fromBox = (name) => {
+  const n = name.toLowerCase();
+  return ALLOWED_FROM_BOX.has(n) || (n.startsWith('x-castle-') && n !== 'x-castle-edge') || n.startsWith('access-control-');
+};
 
 /** The visitor's cookies a box may see: its own door cookie only. */
 export function ownDoorCookies(header) {
@@ -1067,7 +1073,7 @@ export function uplinkGuard(res, castle, env, request) {
   }
   const headers = new Headers();
   for (const [name, value] of res.headers) {
-    if (!DROPPED_FROM_BOX.has(name.toLowerCase())) headers.append(name, value);
+    if (fromBox(name)) headers.append(name, value);
   }
   const cookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [res.headers.get('Set-Cookie')].filter(Boolean);
   for (const line of cookies) if (allowedBoxCookie(line, castle)) headers.append('Set-Cookie', line);
@@ -1085,7 +1091,9 @@ export function uplinkGuard(res, castle, env, request) {
   // Anything a browser would render as a page is a download, but for the box's own short
   // error pages (link expired, busy), which the sandbox above already keeps script-free.
   const errorPage = res.status >= 400 && /^text\/html/i.test(type);
-  if (!type || (ACTIVE_TYPES.test(type) && !errorPage)) {
+  // An error page shows as its words only: no styled page at a castle.dogs.red address.
+  if (errorPage) headers.set('Content-Type', 'text/plain; charset=utf-8');
+  else if (!type || ACTIVE_TYPES.test(type)) {
     // Its file name is kept; "inline" is not.
     const given = res.headers.get('Content-Disposition') || '';
     headers.set('Content-Disposition', /^\s*attachment/i.test(given) ? given : `attachment${given.replace(/^\s*[^;]*/, '')}`);

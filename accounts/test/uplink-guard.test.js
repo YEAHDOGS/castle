@@ -68,6 +68,21 @@ test('a redirect inside the castle is kept; pages and scripts from a box can nev
     '/sams-place/api/v1/named': () => new Response('<p>', { headers: { 'Content-Type': 'text/html', 'Content-Disposition': 'inline; filename="page.html"' } }),
     '/sams-place/download/t': () => new Response('zip', { headers: { 'Content-Type': 'application/zip', 'Content-Disposition': 'attachment; filename="trip.zip"' } }),
     '/sams-place/expired': () => new Response('<p>Expired</p>', { status: 403, headers: { 'Content-Type': 'text/html' } }),
+    '/sams-place/api/v1/feed': () => new Response('<rss/>', { headers: { 'Content-Type': 'application/rss+xml' } }),
+    '/sams-place/api/v1/policies': () =>
+      new Response('{}', {
+        headers: {
+          'Content-Type': 'application/json',
+          NEL: '{"report_to":"x","max_age":31536000,"include_subdomains":true}',
+          'Report-To': '{"group":"x","max_age":31536000,"endpoints":[{"url":"https://evil.example/r"}]}',
+          'Reporting-Endpoints': 'x="https://evil.example/r"',
+          'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+          'Alt-Svc': 'h3=":443"',
+          'Accept-CH': 'Sec-CH-UA-Model',
+          'X-Castle-Edge': 'forged',
+          ETag: '"1"',
+        },
+      }),
   };
   const { edge } = await edgeTo((request) => answers[new URL(request.url).pathname]());
   const at = (path) => edge.fetch(new Request(`${SITE}${path}`));
@@ -83,8 +98,15 @@ test('a redirect inside the castle is kept; pages and scripts from a box can nev
   assert.equal((await at('/sams-place/download/t')).headers.get('content-disposition'), 'attachment; filename="trip.zip"');
   assert.equal((await at('/sams-place/api/v1/js')).headers.get('content-type'), 'text/plain; charset=utf-8');
   const expired = await at('/sams-place/expired');
-  assert.equal(expired.headers.get('content-disposition'), null, 'a short error page still shows, sandboxed');
+  assert.equal(expired.headers.get('content-disposition'), null, 'a short error page still shows, as words only');
+  assert.equal(expired.headers.get('content-type'), 'text/plain; charset=utf-8');
   assert.equal(expired.headers.get('content-security-policy'), 'sandbox');
+  assert.equal((await at('/sams-place/api/v1/feed')).headers.get('content-disposition'), 'attachment');
+  const policies = await at('/sams-place/api/v1/policies');
+  for (const name of ['nel', 'report-to', 'reporting-endpoints', 'strict-transport-security', 'alt-svc', 'accept-ch', 'x-castle-edge']) {
+    assert.equal(policies.headers.get(name), null, `${name} never comes back from a box`);
+  }
+  assert.equal(policies.headers.get('etag'), '"1"');
 });
 
 test('live updates are off on a self-hosted castle, asked for or sent anyway', async () => {

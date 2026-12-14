@@ -61,7 +61,8 @@ export async function uplinkShell(env, request, castle) {
 /** `/<castle>/assets/...` and `/<castle>/<file.ext>`: the shell's files, never the box's. */
 export function shellFile(parts) {
   if (parts[0] === 'assets' && parts.length > 1) return parts.join('/');
-  if (parts.length === 1 && /^[\w-]+\.[a-z0-9]+$/i.test(parts[0])) return parts[0];
+  // A page (index.html) is never served raw: only uplinkShell sends it, with its policy.
+  if (parts.length === 1 && /^[\w-]+\.[a-z0-9]+$/i.test(parts[0]) && !/\.x?html?$/i.test(parts[0])) return parts[0];
   return null;
 }
 

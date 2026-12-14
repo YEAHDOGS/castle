@@ -124,8 +124,12 @@ export class BoxUplink {
     return this.proxy(request, url);
   }
 
-  accept(request) {
+  async accept(request) {
     if ((request.headers.get('Upgrade') || '').toLowerCase() !== 'websocket') return json({ error: 'websocket only' }, 426);
+    // Read the day's count off the old socket and storage before the old socket goes, so a
+    // reconnect never starts the day over.
+    this.usage();
+    await this.loadUsage();
     // The newest connection wins: a box that restarted must not wait for its old socket to time out.
     for (const old of this.ctx.getWebSockets('box')) {
       try {
@@ -138,8 +142,8 @@ export class BoxUplink {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server, ['box']);
-    // The day's count goes on with the new socket.
-    if (this.usageNow) this.keepUsage(true);
+    // The day's count goes on with the new socket, and is stored now.
+    this.keepUsage(true);
     return new Response(null, { status: 101, webSocket: client });
   }
 
