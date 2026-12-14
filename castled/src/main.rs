@@ -384,6 +384,20 @@ fn resolve(root: &Path, id: &str) -> ApiResult<PathBuf> {
     Ok(path)
 }
 
+/// Links can change while an upload is in flight or a player holds a download ticket.
+/// Walk from a configured root again before using the previously authorised location.
+fn recheck_storage(st: &AppState, path: &Path) -> ApiResult<()> {
+    let root = st.places.as_ref().map(|p| &p.places).filter(|p| path.starts_with(p)).unwrap_or(&st.root);
+    let relative = path.strip_prefix(root).map_err(|_| ApiError::not_found())?;
+    let parts: Option<Vec<_>> = relative.iter().map(|s| s.to_str()).collect();
+    resolve(root, &parts.ok_or_else(ApiError::not_found)?.join("/"))?;
+    Ok(())
+}
+
+fn member_ticket(st: &AppState, session: &str) -> bool {
+    !session.is_empty() && !st.sessions.get(session).and_then(|s| st.people.get(&s.person)).is_some_and(|p| p.is_admin())
+}
+
 fn join_id(parent: &str, name: &str) -> String {
     if parent.is_empty() { name.to_string() } else { format!("{parent}/{name}") }
 }
@@ -1159,6 +1173,10 @@ async fn upload_into_vault(st: &AppState, body: Body, dir: &Path, key: Option<sp
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, msg));
     }
+    if let Err(error) = recheck_storage(st, dir).and_then(|_| st.rules.may_add(dir)) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(error);
+    }
     let dir = dir.to_path_buf();
 
     let name = free_name(&dir, &q.name);
@@ -1582,6 +1600,12 @@ async fn download_get(State(st): State<Shared>, UrlPath(ticket): UrlPath<String>
     if !owner.is_empty() && !st.sessions.alive_id(&owner) {
         return Err(ApiError::not_found());
     }
+    let member = member_ticket(&st, &owner);
+    if member {
+        for item in &items {
+            recheck_storage(&st, &item.path)?;
+        }
+    }
     // The transfer history: who saves what, from where on the box. A part of a file (a
     // resumed download) is one more transfer of the same file.
     let session = st.sessions.get(&owner);
@@ -1625,7 +1649,13 @@ async fn download_get(State(st): State<Shared>, UrlPath(ticket): UrlPath<String>
     } else {
         let st2 = st.clone();
         let (files, size) = tokio::task::spawn_blocking(move || {
-            let allowed = |item: &download::Item| !item.host || st2.host.as_ref().is_some_and(|h| h.readable_file(&item.path).is_ok());
+            let allowed = |item: &download::Item| {
+                if item.host {
+                    st2.host.as_ref().is_some_and(|h| h.readable_file(&item.path).is_ok())
+                } else {
+                    !member || st2.rules.kind_of(&item.path) != rules::Kind::System
+                }
+            };
             let files = download::files_of(&items, META_DIR, &allowed);
             let size = download::zip_size(&files);
             (files, size)
@@ -2357,6 +2387,9 @@ async fn media(State(st): State<Shared>, UrlPath(ticket): UrlPath<String>, heade
         return Err(ApiError::not_found());
     }
     let path = st.theater.ticket_file(&ticket).ok_or_else(ApiError::not_found)?;
+    if st.theater.ticket_owner(&ticket).is_some_and(|id| member_ticket(&st, &id)) {
+        recheck_storage(&st, &path)?;
+    }
     let mime = theater::media_type(&path.to_string_lossy());
     match st.theater.ticket_key(&ticket).filter(|_| space::is_sealed_file(&path)) {
         Some(key) => Ok(stream::sealed(&path, key, headers.get(header::RANGE), &mime, stream::Offer::Inline).await?),

@@ -319,7 +319,7 @@ fn walk(path: &Path, name: &str, host: bool, key: Option<crate::space::Key>, met
     children.sort_by_key(|e| e.file_name());
     for entry in children {
         let child = entry.file_name().to_string_lossy().to_string();
-        if child == meta_dir {
+        if child == meta_dir || (!host && !crate::valid_name(&child)) {
             continue;
         }
         walk(&entry.path(), &format!("{name}/{child}"), host, key, meta_dir, allowed, out);

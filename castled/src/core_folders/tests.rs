@@ -94,6 +94,31 @@ async fn merged_files_and_mutations_through_the_public_door() {
 }
 
 #[tokio::test]
+async fn owner_and_member_use_the_same_ids_but_different_roots() {
+    let (root, st, web) = setup();
+    let private = crate::router(st.clone(), None);
+    let owner = |path: &str| {
+        let req = Request::builder().uri(format!("/api/v1/{path}")).header(header::HOST, "127.0.0.1")
+            .header(header::AUTHORIZATION, format!("Bearer {}", "t".repeat(64))).body(Body::empty()).unwrap();
+        private.clone().oneshot(req)
+    };
+    let list = owner("list?path=core:Documents").await.unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    let list: Value = serde_json::from_slice(&axum::body::to_bytes(list.into_body(), 1 << 16).await.unwrap()).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 4);
+    for tag in ["mine", "fast", "private"] {
+        let path = format!("file?path=core:Documents/{tag}/secret.txt");
+        let file = owner(&path).await.unwrap();
+        assert_eq!(file.status(), StatusCode::OK);
+        web.denied("GET", &path, Value::Null).await;
+    }
+    let path = "file?path=core:Documents/shared/same.txt";
+    assert_eq!(owner(path).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(web.call("GET", path, "").await.0, StatusCode::OK);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn member_cannot_address_other_people_drives_or_system_files() {
     let (root, st, web) = setup();
     web.ok("GET", "list?path=core:Documents", Value::Null).await;
@@ -158,6 +183,17 @@ async fn shared_links_never_lead_to_another_person() {
         web.denied("POST", "move", json!({"id":"core:Documents/shared/same.txt","target":id})).await;
         web.denied("POST", "delete", json!({"id":format!("{id}/secret.txt")})).await;
     }
+    // A directory replaced between requests must invalidate both kinds of transfer.
+    let album = shared.join("Documents/album");
+    fs::create_dir(&album).unwrap();
+    fs::write(album.join("secret.txt"), "public").unwrap();
+    let id = "core:Documents/shared/album";
+    let download = web.ok("POST", "download", json!({"ids":[format!("{id}/secret.txt")]})).await;
+    let upload = web.ok("POST", "upload/parts/start", json!({"parent":id,"name":"x","size":4})).await;
+    fs::rename(&album, shared.join("Documents/old")).unwrap();
+    link(&private, album).unwrap();
+    web.denied("GET", download["url"].as_str().unwrap().trim_start_matches("/api/v1/"), Value::Null).await;
+    web.denied("PUT", &format!("upload/parts/{}?at=0", upload["id"].as_str().unwrap()), Value::Null).await;
     assert_eq!(fs::read(private.join("secret.txt")).unwrap(), b"owner-secret");
     assert!(!private.join("x").exists());
     fs::remove_dir_all(root).unwrap();
