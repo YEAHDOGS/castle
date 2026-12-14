@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "build:showcase": "vite build --mode showcase",
+    "test": "node --test",
     "preview": "vite preview",
     "tauri": "tauri",
     "daemon": "node scripts/daemon.js",

@@ -197,9 +197,20 @@
         {/if}
         {#key step.id}
           <div in:fly={viewSwap(tour.dir)}>
-            <p class="micro count">{count(tour.at + 1)} / {count(steps.length)}</p>
+            <div class="head">
+              <p class="micro eyebrow">{tour.mode === 'overview' ? 'THE TOUR' : LABEL}</p>
+              <p class="micro count">{count(tour.at + 1)} / {count(steps.length)}</p>
+            </div>
+            <div class="bar" aria-hidden="true"><span style="width: {steps.length ? ((tour.at + 1) / steps.length) * 100 : 0}%"></span></div>
             <h2 class="title">{step.title}</h2>
             <p class="text">{text}</p>
+            {#if steps.length > 1}
+              <div class="dots" role="group" aria-label="Tutorial steps">
+                {#each steps as s, i (s.id)}
+                  <button class="dot" class:on={i === tour.at} class:done={i < tour.at} onclick={() => tour.goTo(i)} aria-label={`Step ${i + 1}: ${s.title}`} aria-current={i === tour.at ? 'step' : undefined} data-nav-skip></button>
+                {/each}
+              </div>
+            {/if}
           </div>
         {/key}
       </div>
@@ -239,8 +250,8 @@
     position: fixed;
     inset: 0;
     z-index: 46;
-    background: color-mix(in srgb, var(--color-void) 30%, transparent);
-    backdrop-filter: blur(2px);
+    background: radial-gradient(120% 90% at 50% 0%, color-mix(in srgb, var(--color-tour) 10%, transparent), transparent 60%), color-mix(in srgb, var(--color-void) 34%, transparent);
+    backdrop-filter: blur(3px) saturate(130%);
     -webkit-backdrop-filter: blur(2px);
     pointer-events: none; /* the page still works underneath */
   }
@@ -274,14 +285,31 @@
 
   .bubble {
     position: relative;
-    padding: 12px 16px 14px;
-    background: var(--color-tour);
+    padding: 14px 18px 16px;
+    /* The tour's own pink, warmed toward the chiral accent and lit from the top left. */
+    background:
+      radial-gradient(120% 140% at 0% 0%, rgba(255, 255, 255, 0.55), transparent 55%),
+      linear-gradient(135deg, var(--color-tour), color-mix(in srgb, var(--color-tour) 62%, var(--color-chiral)) 58%, color-mix(in srgb, var(--color-tour) 55%, var(--color-bridge)));
     /* two sets of radii, so no two corners match: a line drawn by hand */
-    border-radius: 18px 22px 16px 24px / 22px 16px 24px 18px;
-    box-shadow: 4px 4px 0 color-mix(in srgb, var(--color-tour) 35%, transparent), 0 12px 32px color-mix(in srgb, var(--color-abyss) 65%, transparent);
+    border-radius: 20px 24px 18px 26px / 24px 18px 26px 20px;
+    border: 1px solid rgba(255, 255, 255, 0.45);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.55),
+      4px 4px 0 color-mix(in srgb, var(--color-tour) 30%, transparent),
+      0 18px 44px color-mix(in srgb, var(--color-abyss) 70%, transparent),
+      0 0 32px color-mix(in srgb, var(--color-tour) 28%, transparent);
     color: var(--color-void);
     user-select: none;
   }
+  .head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .eyebrow { margin: 0; font-weight: 700; letter-spacing: 0.18em; opacity: 0.75; }
+  .bar { height: 3px; margin-top: 8px; overflow: hidden; border-radius: 999px; background: color-mix(in srgb, var(--color-void) 22%, transparent); }
+  .bar span { display: block; height: 100%; border-radius: inherit; background: var(--color-void); transition: width 320ms var(--ease-expo); }
+  .dots { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+  .dot { width: 8px; height: 8px; padding: 0; border-radius: 999px; background: color-mix(in srgb, var(--color-void) 28%, transparent); transition: transform 150ms var(--ease-expo), background-color 150ms var(--ease-expo), width 250ms var(--ease-expo); }
+  .dot.done { background: color-mix(in srgb, var(--color-void) 55%, transparent); }
+  .dot.on { width: 22px; background: var(--color-void); }
+  .dot:hover { transform: scale(1.25); }
   /* it grows from its tail */
   .bubble.up { transform-origin: var(--tx) 0; }
   .bubble.down { transform-origin: var(--tx) 100%; }
@@ -291,20 +319,26 @@
   .count {
     margin: 0;
     font-weight: 700;
+    opacity: 0.75;
   }
   .title {
-    margin: 4px 0 0;
-    font-size: 18px;
+    margin: 8px 0 0;
+    font-size: 21px;
     font-weight: 900;
-    line-height: 1.1;
-    letter-spacing: 0.05em;
+    line-height: 1.05;
+    letter-spacing: 0.04em;
     text-transform: uppercase;
   }
   .text {
-    margin: 6px 0 0;
-    font-size: 13px;
-    font-weight: 500;
-    line-height: 1.45;
+    margin: 7px 0 0;
+    font-size: 13.5px;
+    font-weight: 550;
+    line-height: 1.5;
+  }
+  @media (max-width: 480px) {
+    .bubble { padding: 12px 14px 14px; }
+    .title { font-size: 18px; }
+    .text { font-size: 13px; }
   }
 
   /* ---- the tail: the pop-up's colour, its base just inside the pop-up's edge ---- */
@@ -323,9 +357,10 @@
   .arrow {
     position: fixed;
     z-index: 51;
-    background: var(--color-tour);
+    background: linear-gradient(135deg, var(--color-tour), color-mix(in srgb, var(--color-tour) 60%, var(--color-chiral)));
+    border: 1px solid rgba(255, 255, 255, 0.4);
     color: var(--color-void);
-    box-shadow: 0 6px 24px color-mix(in srgb, var(--color-abyss) 70%, transparent);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5), 0 10px 28px color-mix(in srgb, var(--color-abyss) 70%, transparent), 0 0 22px color-mix(in srgb, var(--color-tour) 25%, transparent);
   }
   .skip:hover,
   .arrow:hover:not(:disabled) { filter: brightness(1.15); }

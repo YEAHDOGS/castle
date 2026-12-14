@@ -3,7 +3,8 @@
      Solid, so the section under it does not show through. An admin also gets the box's
      screen and terminal. -->
 <script>
-  import { X, UserRound, Server } from '@lucide/svelte';
+  import { X, UserRound, Server, Compass } from '@lucide/svelte';
+  import { tour } from './tour/tour.svelte.js';
   import BoxDoors from './BoxDoors.svelte';
   import { scale, fade } from 'svelte/transition';
   import { shell } from '../lib/shell.svelte.js';
@@ -54,6 +55,12 @@
 
       <div class="p-2 pb-3">
         <PeopleList ondone={close} />
+      </div>
+
+      <div class="border-t border-hairline px-3 py-3">
+        <p class="micro mb-2 text-text-faint">HELP</p>
+        <button class="micro expo t-hover flex h-9 w-full items-center justify-center gap-1.5 border border-tour/60 font-bold text-tour hover:bg-tour hover:text-black" onclick={() => { close(); tour.startOverview(shell.sections.filter((s) => !s.app)); }}><Compass size={13} /> TOUR — SEE HOW CASTLE WORKS</button>
+        <p class="mt-2 text-[12px] leading-relaxed text-text-faint">A short walk through every section you can use.</p>
       </div>
 
       {#if store.master?.may && !store.master.always}

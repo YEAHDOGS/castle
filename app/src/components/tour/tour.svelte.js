@@ -1,14 +1,13 @@
-// The tour: a short tutorial on each section, as a stepper. One pop-up at a time, Back and
-// Next at the left and right edges of the window, four pop-ups at most (Steps.svelte draws
-// it; the words are steps.js).
+// The tour: a short tutorial on each section, as a stepper, plus one full Tour that walks
+// every section a person may open (steps.js overviewSteps). One pop-up at a time, Back and
+// Next at the left and right edges of the window (Steps.svelte draws it; the words are steps.js).
 //
 // Which sections have been toured is kept in localStorage, so each section's tutorial shows
-// once. The showcase (the public demo, lib/showcase.js) starts a section's tutorial by itself
-// on a first visit to that section; the everyday app only does after Settings > Look and
-// feel > Show the tutorial again was pressed.
+// once, on a first visit. The full Tour is started from the person menu (UserMenu) and only
+// ever names sections the person may open, so owner-only sections never appear for a member.
+// Settings > Look and feel > Show the tutorial again replays the per-section ones.
 
-import { SHOWCASE } from '../../lib/showcase.js';
-import { TOURS } from './steps.js';
+import { TOURS, overviewSteps } from './steps.js';
 
 const KEY = 'castle-tour-v2';
 export const MAX_STEPS = 4;
@@ -31,27 +30,56 @@ class Tour {
   dir = $state(1);
   /** The section showing, whose tutorial this is. */
   section = $state('');
+  /** 'section': one section's tutorial. 'overview': the full Tour across sections. */
+  mode = $state('section');
+  /** The full Tour's steps, built for the person who started it. */
+  overview = $state([]);
 
-  /** A section's steps, never more than MAX_STEPS. */
+  /** The steps now showing: the full Tour's, or this section's (never more than MAX_STEPS). */
   steps(section = this.section) {
+    if (this.mode === 'overview') return this.overview;
     return (TOURS[section] || []).slice(0, MAX_STEPS);
   }
 
   /**
-   * Tour.svelte calls this with every section shown. Leaving a section in the middle of its
-   * tutorial counts as skipping it; a first visit to the new one starts its own.
+   * Tour.svelte calls this with every section shown and the sections this person may open.
+   * Leaving a section in the middle of its tutorial counts as skipping it; a first visit to
+   * the new one starts its own. During the full Tour this only tracks where we are.
+   * @param {string} section
+   * @param {string[]} [allowed] ids this person may open; a section outside them never starts
    */
-  arrive(section) {
+  arrive(section, allowed = null) {
+    if (this.mode === 'overview') {
+      this.section = section;
+      return;
+    }
     if (section === this.section) return;
     if (this.on) this.finish();
     this.section = section;
+    if (allowed && !allowed.includes(section)) return;
     const saved = readSaved();
-    if ((SHOWCASE || saved.asked) && !saved.seen?.[section]) this.start();
+    if (!saved.seen?.[section]) this.start();
   }
 
   /** This section's tutorial, from its first step. A section without one shows nothing. */
   start() {
     if (!this.steps().length) return;
+    this.mode = 'section';
+    this.at = 0;
+    this.dir = 1;
+    this.on = true;
+  }
+
+  /**
+   * The full Tour, from the person menu: welcome, one step per section this person may
+   * open, what self-hosting means, goodbye. Steps.svelte opens each step's section (`go`).
+   * @param {{ id: string }[]} sections shell.sections for this person
+   */
+  startOverview(sections) {
+    const steps = overviewSteps(sections);
+    if (steps.length < 2) return;
+    this.mode = 'overview';
+    this.overview = steps;
     this.at = 0;
     this.dir = 1;
     this.on = true;
@@ -60,7 +88,18 @@ class Tour {
   /** Settings > Show the tutorial again: every section is new again, and this one's replays now. */
   restart() {
     this.save({ asked: true, seen: {} });
+    this.mode = 'section';
     this.start();
+  }
+
+  /** Jump to a step (the progress dots). */
+  goTo(i) {
+    const n = this.steps().length;
+    if (!n) return;
+    const next = Math.min(Math.max(i, 0), n - 1);
+    if (next === this.at) return;
+    this.dir = next > this.at ? 1 : -1;
+    this.at = next;
   }
 
   /** One step on. Past the last one, the tutorial is over. */
@@ -82,6 +121,11 @@ class Tour {
   /** Ends the tutorial (read to the end, or skipped) and remembers this section had it. */
   finish() {
     this.on = false;
+    if (this.mode === 'overview') {
+      this.mode = 'section';
+      this.overview = [];
+      return;
+    }
     this.save({ seen: { ...readSaved().seen, [this.section]: true } });
   }
 
