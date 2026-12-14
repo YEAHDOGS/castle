@@ -11,6 +11,8 @@
   import { isBucketId } from '../lib/bucket.js';
   import { reducedMotion } from '../lib/motion.js';
 
+  import { categories, categoryOf, categoryParent, moveTargets } from '../lib/core-folders.js';
+
   const ROOT = 'root';
   const PLACES = null; // above every top: the list of places
   const OPEN = { rule: 'open', add: true, change: true };
@@ -29,16 +31,18 @@
   // A move stays on one side for now: within My Drive, or within the computer.
   const sameSideOnly = $derived(picker?.mode === 'move');
   const fromHost = $derived(!!picker && (picker.mode === 'download' || isHostId(picker.ids[0])));
-  const name = $derived(at === PLACES ? 'Places' : at === ROOT ? 'My Drive' : isHostId(at) ? hostTrail(hostPath(at)).at(-1).name : at.split('/').pop());
+  const core = $derived(!!picker?.ids[0]?.startsWith('core:'));
+  const name = $derived(at === PLACES ? (core ? 'Storage' : 'Places') : core && !at.includes('/') ? categoryOf(at) : at === ROOT ? 'My Drive' : isHostId(at) ? hostTrail(hostPath(at)).at(-1).name : at.split('/').pop());
   // Not into itself, and not into the folder it is already in (a move there does nothing).
   const intoItself = $derived(!!picker && at !== PLACES && picker.ids.some((id) => at === id || at.startsWith(`${id}/`) || at.startsWith(`${id}\\`)));
   const alreadyHere = $derived(!!picker && picker.mode === 'move' && at === store.cwd.id);
   const allowed = $derived(at !== PLACES && rule.add && !intoItself && !alreadyHere);
   const why = $derived(
-    at === PLACES ? 'CHOOSE A PLACE' : intoItself ? 'A FOLDER CANNOT GO INSIDE ITSELF' : alreadyHere ? 'IT IS ALREADY HERE' : !rule.add ? 'THIS FOLDER IS SEALED' : rule.rule === 'add' ? 'THIS FOLDER ONLY TAKES NEW FILES: A COPY STAYS FOR GOOD' : '',
+    at === PLACES ? (core ? '' : 'CHOOSE A PLACE') : intoItself ? 'A FOLDER CANNOT GO INSIDE ITSELF' : alreadyHere ? 'IT IS ALREADY HERE' : !rule.add ? 'THIS FOLDER IS SEALED' : rule.rule === 'add' ? 'THIS FOLDER ONLY TAKES NEW FILES: A COPY STAYS FOR GOOD' : '',
   );
 
   const places = $derived.by(() => {
+    if (core) return categories.map((name) => ({ id: 'core:' + name, name, icon: Folder }));
     const list = [];
     if (!downloading && (!sameSideOnly || !fromHost)) list.push({ id: ROOT, name: 'My Drive', icon: HardDrive });
     if (store.computer && (!sameSideOnly || fromHost)) {
@@ -51,17 +55,22 @@
     at = id;
     folders = [];
     rule = OPEN;
-    if (id === PLACES) return;
     const mine = ++run;
+    if (id === PLACES) {
+      loading = false;
+      return;
+    }
     loading = true;
     try {
       const [items, found] = await Promise.all([
         store.adapter.listChildren(id),
         typeof store.adapter.folderRule === 'function' ? store.adapter.folderRule(id).catch(() => OPEN) : OPEN,
       ]);
-      if (mine !== run) return;
+      if (mine !== run || !picker) return;
       folders = items.filter((i) => i.kind === 'folder' && !i.trashed && !i.hidden).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
-      rule = found;
+      if (core) folders = moveTargets(picker.ids, folders);
+      // The merged root preserves each item's source when moving between categories.
+      rule = core && !id.includes('/') ? OPEN : found;
     } catch (err) {
       if (mine === run) store.toast(err?.message || 'That folder could not be opened');
     } finally {
@@ -71,6 +80,7 @@
 
   function up() {
     if (at === PLACES) return;
+    if (core) return open(categoryParent(at));
     if (at === ROOT) return open(PLACES);
     if (isHostId(at)) {
       const parent = hostParent(hostPath(at));
@@ -122,6 +132,7 @@
             <button class="expo t-hover flex w-full items-center gap-3 border-b border-hairline-faint px-4 py-3.5 text-left hover:bg-white/[0.04]" onclick={() => open(folder.id)}>
               <Folder class="h-[18px] w-[18px] shrink-0 text-chiral" strokeWidth={1.75} />
               <span class="min-w-0 flex-1 truncate text-[14px] text-white">{folder.name}</span>
+              {#if folder.shared}<span class="micro text-bridge">SHARED</span>{/if}
               {#if folder.rule === 'sealed'}<Lock class="h-3.5 w-3.5 shrink-0 text-text-faint" aria-label="Sealed" />{:else if folder.rule === 'add'}<FilePlus2 class="h-3.5 w-3.5 shrink-0 text-text-faint" aria-label="Add only" />{/if}
             </button>
           {/each}

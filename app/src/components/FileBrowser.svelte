@@ -255,7 +255,7 @@
                   <span class="micro absolute bottom-1.5 right-1.5 flex items-center gap-1 bg-black/70 px-1.5 py-0.5 text-text-dim"><FilePlus2 class="h-3 w-3" />ADD ONLY</span>
                 {/if}
                 {#if node.shared}
-                  <span class="micro absolute left-2 top-2 bg-black/60 px-1.5 py-0.5 text-bridge">LINKED</span>
+                  <span class="micro absolute left-2 top-2 bg-black/60 px-1.5 py-0.5 text-bridge">SHARED</span>
                 {/if}
                 {#if node.link}
                   <span class="micro absolute left-2 top-2 flex items-center gap-1 bg-black/60 px-1.5 py-0.5 text-bridge"><Link2 class="h-3 w-3" />LINK</span>
@@ -351,6 +351,7 @@
                 {/if}
               </div>
               {#if node.kind === 'folder' && node.rule === 'system'}<ShieldCheck class="h-3.5 w-3.5 shrink-0 text-system" aria-label="System files" />{:else if node.kind === 'folder' && node.rule === 'sealed'}<Lock class="h-3.5 w-3.5 shrink-0 text-text-faint" aria-label="Sealed" />{:else if node.kind === 'folder' && node.rule === 'add'}<FilePlus2 class="h-3.5 w-3.5 shrink-0 text-text-faint" aria-label="Add only" />{/if}
+              {#if node.shared}<span class="micro shrink-0 bg-bridge/10 px-1.5 py-1 text-bridge">SHARED</span>{/if}
               {#if node.starred}<Star class="h-3.5 w-3.5 shrink-0 fill-chiral text-chiral" />{/if}
               <span class="micro hidden w-24 shrink-0 text-right text-text-faint sm:block">{node.modified ? fmtDate(node.modified) : '—'}</span>
               <span class="micro hidden w-20 shrink-0 text-right text-text-faint md:block">

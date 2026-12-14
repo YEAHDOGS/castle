@@ -64,21 +64,21 @@
     }
     // What the folder's type allows: a sealed one offers no rename, move or delete.
     const canChange = !store.browsing || store.canChange;
-    const canCopy = typeof store.adapter.copy === 'function';
+    const canCopy = !store.coreFiles && typeof store.adapter.copy === 'function';
     const many = store.selected.size > 1 ? ` ${store.selected.size}` : '';
     const rows = [{ label: node.kind === 'folder' ? 'Open' : 'Preview', icon: FolderOpen, fn: () => store.openNode(node) }];
     if (canChange) rows.push({ label: 'Rename', hint: 'F2', icon: PenLine, fn: () => store.startRename(node.id) });
-    rows.push(node.starred ? { label: 'Unstar', icon: StarOff, fn: () => store.toggleStar(node.id) } : { label: 'Star', icon: Star, fn: () => store.toggleStar(node.id) });
+    if (!store.coreFiles) rows.push(node.starred ? { label: 'Unstar', icon: StarOff, fn: () => store.toggleStar(node.id) } : { label: 'Star', icon: Star, fn: () => store.toggleStar(node.id) });
     if (canCopy) rows.push({ label: `Copy${many} to…`, icon: Copy, fn: () => store.openPicker('copy') });
     if (canChange) rows.push({ label: `Move${many} to…`, icon: FolderInput, fn: () => store.openPicker('move') });
     const zips = typeof store.adapter.downloadLink === 'function';
     if (node.kind === 'file' || zips) rows.push({ label: node.kind === 'folder' ? 'Download as zip' : `Download${many}`, icon: Download, fn: () => (store.selected.size > 1 ? store.downloadSelection() : store.download(node.id)) });
     if (zips && (node.kind === 'file' || store.selected.size > 1)) rows.push({ label: `Download${many} as zip`, icon: FileArchive, fn: () => store.downloadSelection({ zip: true }) });
-    if (node.kind === 'file' && typeof store.adapter.convert === 'function' && /\.(mkv|avi|wmv|flv|mov|m4v|mpg|mpeg|ts|m2ts|webm|vob|divx|3gp|ogv|mp4)$/i.test(node.name)) {
+    if (!store.coreFiles && node.kind === 'file' && typeof store.adapter.convert === 'function' && /\.(mkv|avi|wmv|flv|mov|m4v|mpg|mpeg|ts|m2ts|webm|vob|divx|3gp|ogv|mp4)$/i.test(node.name)) {
       rows.push({ label: 'Convert to MP4 (720p)', icon: Clapperboard, fn: () => store.convert(node.id, '720') });
       rows.push({ label: 'Convert to MP4 (full size)', icon: Clapperboard, fn: () => store.convert(node.id, '') });
     }
-    if (node.kind === 'file' && typeof store.adapter.shareLink === 'function' && !isHostId(node.id)) {
+    if (!store.coreFiles && node.kind === 'file' && typeof store.adapter.shareLink === 'function' && !isHostId(node.id)) {
       rows.push({ label: 'Copy a share link', icon: Link2, fn: () => shareLink(node.id) });
     }
     rows.push({ label: 'Pick several', icon: CheckCheck, fn: () => store.startSelecting(node.id) });
@@ -95,7 +95,7 @@
       rows.push({ label: 'Delete forever', icon: XOctagon, danger: true, fn: () => store.deleteForeverSelection() });
       return rows;
     }
-    rows.push({ label: 'Move to Trash', hint: 'DEL', icon: Trash2, danger: true, fn: () => store.trashSelection() });
+    rows.push({ label: store.coreFiles ? 'Delete forever' : 'Move to Trash', hint: 'DEL', icon: Trash2, danger: true, fn: () => store.trashSelection() });
     return rows;
   });
 </script>

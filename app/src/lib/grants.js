@@ -29,9 +29,10 @@ export const DEFAULT_GRANTS = Object.freeze({ storage: { shared: 'write', home: 
 export const PRESETS = [
   { id: 'look', label: 'Look only', about: 'See what is in Shared. Cannot add or change anything.', grants: { storage: { shared: 'read', home: 'none', folders: [] }, apps: ['storage'] } },
   { id: 'shared', label: 'Shared files', about: 'See Shared and add to it: photos, videos, files.', grants: DEFAULT_GRANTS },
+  { id: 'personal', label: 'My files + Shared', about: 'Their own files and Shared.', grants: { storage: { shared: 'write', home: 'write', folders: [] }, apps: ['storage'] } },
   { id: 'family', label: 'Family', about: 'Shared, a folder of their own, Theater and Calendar.', grants: { storage: { shared: 'write', home: 'write', folders: [] }, apps: ['storage', 'theater', 'calendar'] } },
 ];
-export const DEFAULT_PRESET = 'shared';
+export const DEFAULT_PRESET = 'personal';
 
 const cleanPath = (raw) =>
   String(raw || '')
