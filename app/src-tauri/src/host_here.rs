@@ -74,11 +74,15 @@ pub(crate) fn host_here(app: tauri::AppHandle, on: bool) -> Result<HostState, St
 
 fn set_awake_setting(app: &tauri::AppHandle, on: bool) {
   let state = app.state::<crate::ServerState>();
-  if let Ok(mut settings) = state.settings.lock() {
-    settings.keep_awake = on;
-    if let Ok(dir) = app.path().app_config_dir() {
-      let _ = crate::server::save_settings(&dir, *settings);
+  let saved = match state.settings.lock() {
+    Ok(mut settings) => {
+      settings.keep_awake = on;
+      Some(*settings)
     }
+    Err(_) => None,
+  };
+  if let (Some(settings), Ok(dir)) = (saved, app.path().app_config_dir()) {
+    let _ = crate::server::save_settings(&dir, settings);
   }
 }
 
