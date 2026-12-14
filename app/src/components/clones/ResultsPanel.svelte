@@ -30,6 +30,7 @@
   let showPages = $state(false);
   /** A kept page open in the viewer: its name and HTML (shown in a frame with no scripts). */
   let page = $state(null);
+  let pageView = $state('picture');
   let pageProblem = $state('');
 
   const latest = $derived(results?.runs?.[0]);
@@ -68,10 +69,14 @@
   }
   const size = (n) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 
-  async function openPage(run, p) {
+  /** Opens a kept page: its picture (when the run took one under the same name) and its HTML,
+      with the site's own address for when it is wanted (it may need the run's session). */
+  async function openPage(run, p, link = '') {
     pageProblem = '';
+    const shot = run.shots?.find((s) => s.label === p.name);
     try {
-      page = { name: p.name, html: await source.cloneResultPage(`${run.id}/${p.n}`) };
+      page = { name: p.name, link, picture: shot ? shots[`${run.id}/${shot.n}`] || '' : '', html: await source.cloneResultPage(`${run.id}/${p.n}`) };
+      pageView = page.picture ? 'picture' : 'page';
     } catch (err) {
       pageProblem = err?.message || 'That page could not be read';
     }
@@ -206,8 +211,12 @@
                         {#if isLink(row[c])}
                           {@const kept = keptFor(row)}
                           <span class="flex items-center gap-3 whitespace-nowrap">
-                            {#if kept && source.cloneResultPage}<button type="button" class="text-white underline" onclick={() => openPage(latest, kept)} title="The page as the run saw it">kept page</button>{/if}
-                            <button type="button" class="text-bridge underline" title={row[c]} onclick={() => { linkNote = 'Opened in your browser. A site that wants its own check (a court portal) may show its home page there instead: the kept page is what the run saw.'; openLink(row[c]); }}>site ↗</button>
+                            {#if kept && source.cloneResultPage}
+                              <!-- The run's own copy: a court's case page shows only inside the session that searched for it. -->
+                              <button type="button" class="text-white underline" onclick={() => openPage(latest, kept, row[c])} title="The page as the run saw it">open {kept.name}</button>
+                            {:else}
+                              <button type="button" class="text-bridge underline" title={row[c]} onclick={() => { linkNote = 'Opened in your browser. A site that wants its own check (a court portal) may show its home page there instead.'; openLink(row[c]); }}>site ↗</button>
+                            {/if}
                           </span>
                         {:else}{cell(row[c])}{/if}
                       </td>
@@ -254,11 +263,25 @@
   <div class="fixed inset-0 z-50 flex flex-col bg-black/90 p-3 sm:p-6" role="dialog" aria-modal="true" aria-label={page.name}>
     <div class="mb-2 flex items-center gap-2">
       <p class="min-w-0 flex-1 truncate text-[13px] text-white">{page.name}</p>
+      {#if page.picture}
+        <button type="button" class={BTN} aria-pressed={pageView === 'picture'} onclick={() => (pageView = 'picture')}>PICTURE</button>
+        <button type="button" class={BTN} aria-pressed={pageView === 'page'} onclick={() => (pageView = 'page')}>PAGE</button>
+      {/if}
       <button type="button" class={BTN} onclick={savePage}><Download class="h-3.5 w-3.5" /> SAVE</button>
       <button type="button" class={BTN} onclick={() => (page = null)}>CLOSE</button>
     </div>
-    <!-- Another site's HTML: sandboxed, so none of its scripts run and it reaches nothing of Castle. -->
-    <iframe title={page.name} sandbox="" srcdoc={page.html} class="min-h-0 w-full flex-1 border border-hairline bg-white"></iframe>
+    {#if pageView === 'picture' && page.picture}
+      <div class="min-h-0 flex-1 overflow-auto border border-hairline bg-white"><img src={page.picture} alt={page.name} class="w-full" /></div>
+    {:else}
+      <!-- Another site's HTML: sandboxed, so none of its scripts run and it reaches nothing of Castle. -->
+      <iframe title={page.name} sandbox="" srcdoc={page.html} class="min-h-0 w-full flex-1 border border-hairline bg-white"></iframe>
+    {/if}
+    {#if page.link}
+      <p class="micro mt-2 text-text-faint">
+        KEPT BY THE RUN. THE SITE'S OWN ADDRESS ONLY WORKS INSIDE A SEARCH ON THAT SITE:
+        <button type="button" class="text-bridge underline" onclick={() => openLink(page.link)}>OPEN IT THERE ↗</button>
+      </p>
+    {/if}
   </div>
 {/if}
 

@@ -218,10 +218,11 @@ class Run:
             return
         self._send({"kind": "metric", "name": name, "value": n, "better": better})
 
-    def screenshot(self, label=""):
-        if self.web is None:
-            raise StepFailed("there is no browser to take a picture of yet")
-        png = self.web.screenshot()
+    def screenshot(self, label="", png=None):
+        if png is None:
+            if self.web is None:
+                raise StepFailed("there is no browser to take a picture of yet")
+            png = self.web.screenshot()
         self.shots += 1
         self._send({"kind": "shot", "label": label or f"picture {self.shots}", "png": base64.b64encode(png).decode("ascii")})
 
@@ -251,11 +252,21 @@ class Run:
         if not links:
             self.say(f"no {field} to open")
             return
+        strays = []
         for i, row in enumerate(links, 1):
             name = str(row.get(label_field) or row.get(field))
-            html = self.web.open_in_tab(row[field])
-            self.save_page(name, html)
-            self.say(f"saved {name} ({i} of {len(links)})")
+            html, png, landed = self.web.open_in_tab(row[field])
+            if _same_page(landed, row[field]):
+                self.save_page(name, html)
+                self.screenshot(name, png)
+                self.say(f"saved {name} ({i} of {len(links)})")
+            else:
+                # The site sent the link somewhere else (an error page, its sign-in): that is
+                # not this row's page, so it is not kept under its name.
+                strays.append(name)
+                self.say(f"{name}: the link went to {landed[:160]} instead ({i} of {len(links)})")
+        if strays:
+            self.say(f"{len(strays)} of {len(links)} links did not open their own page: {', '.join(strays[:10])}")
 
     def fail_if_empty(self, value, message):
         if value is None or value == "" or (isinstance(value, (list, dict)) and not value):
@@ -278,6 +289,14 @@ class Run:
         self._close()
         self._send({"kind": "finish", "said": self.last_said})
         print("[castle] finished", flush=True)
+
+
+def _same_page(landed, link):
+    """True when the tab ended on the link's own page: the same address, or the same path and
+    query once the site's letter case and a trailing slash are set aside."""
+    from urllib.parse import urlsplit
+    a, b = urlsplit(landed or ""), urlsplit(link or "")
+    return (a.netloc.lower(), a.path.lower().rstrip("/"), a.query) == (b.netloc.lower(), b.path.lower().rstrip("/"), b.query)
 
 
 def _explain(err):

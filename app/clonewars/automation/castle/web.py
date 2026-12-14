@@ -176,8 +176,9 @@ class Browser:
         return f"<!-- saved by Castle from {self.page.url} -->\n" + self.page.content()
 
     def open_in_tab(self, url):
-        """Opens a link in a new tab, waits for it, and gives back its page. The tab is closed
-        after; the page the run was on stays as it was. While the tab is open the watches
+        """Opens a link in a new tab, waits for it, and gives back its page, a picture of it and
+        the address it ended on (a site can send a link it will not show elsewhere). The tab is
+        closed after; the page the run was on stays as it was. While the tab is open the watches
         ("pause whenever") look at it, so a check shown there waits for a person too."""
         time.sleep(random.uniform(*TAB_PAUSE_S))
         main = self.page
@@ -187,7 +188,12 @@ class Browser:
             self._polite_goto(tab, url)
             self._settle()
             self.check_guards()
-            return self.page_html()
+            html = self.page_html()
+            try:
+                png = tab.screenshot(type="png", full_page=True)
+            except Exception:  # noqa: BLE001 - a page too big to picture whole: its first screen
+                png = tab.screenshot(type="png")
+            return html, png, tab.url
         finally:
             self.page = main
             try:
