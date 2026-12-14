@@ -8408,7 +8408,8 @@ break"))] {
         std::fs::write(&apps_file, r#"{"money24":{"title":"Money24","upstream":"http://127.0.0.1:8025","sensitive":true}}"#).unwrap();
         let (st, key) = test_box_with_door(&root, &format!("http://{cloud_addr}"), Some(apps_file));
         let joining = door::devices::tests::Client::new();
-        assert_eq!(joining.enter(&st,&key,"join","cloud-mom").await.status(),202);
+        let join_ticket = door::mint_test_ticket_of(&key, "home", "cloud-mom", &random_hex(16), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 60, Some("join"));
+        assert_eq!(joining.enter(&st, &key, "join", &join_ticket).await.status(), 202);
 
         // 1. Create invite with grants, note, maxUses, onePerson, label.
         let make = router(st.clone(), None)

@@ -69,8 +69,9 @@ struct Stored {
     /// Started through the public door: valid on the door's router alone (door.rs).
     #[serde(default)]
     door: bool,
-    /// None only on sessions written before device approval. An empty value is a
-    /// private session, otherwise this is the box's random device registration id.
+    /// The device this session signed in on, as the door knows it (door/devices.rs): its
+    /// registration id. "" for a private session (never through castle.dogs.red). None only
+    /// for a session a box from before device approval wrote.
     #[serde(default)]
     registration: Option<String>,
     /// Where it signed in from: "47.223.253.156 Dallas, US" (door sessions; empty before).
@@ -252,26 +253,50 @@ impl Sessions {
         Some(id)
     }
 
-    /// Inspect a credential without refreshing it. A stolen bearer with no
-    /// device proof must not keep a door session alive.
+    /// The door session `secret` names, if it is still good. Does not count as a use: a
+    /// session read on its way and sent without its device's proof must not even stay alive
+    /// (door/devices.rs checks the proof first, then `check` counts the use).
     pub fn inspect_door(&self, secret: &str) -> Option<SessionView> {
-        if secret.len() != SECRET_BYTES * 2 { return None; }
+        if secret.len() != SECRET_BYTES * 2 {
+            return None;
+        }
         let inner = self.inner.lock().ok()?;
         inner.by_hash.get(&sha256_hex(secret)).filter(|s| s.door && alive(s, now_ms())).map(|s| view(s, None))
     }
 
+    /// The device registration a session is bound to: None for one from before device
+    /// approval, "" for a private session, else the door's id for the device.
     pub fn registration(&self, id: &str) -> Option<String> {
         let inner = self.inner.lock().ok()?;
         inner.by_hash.values().find(|s| s.id == id && alive(s, now_ms()))?.registration.clone()
     }
 
-    /// Compare and set under the session lock, including the durable write.
+    /// Binds a session from before device approval to a registration, once: it is refused for
+    /// a session that has one. Checked and written under the one lock, so of two tries at the
+    /// same moment one wins; if the write fails the session stays as it was.
     pub fn migrate(&self, id: &str, registration: &str) -> Result<(), String> {
         let mut inner = self.lock()?;
-        let old = inner.by_hash.values_mut().find(|s| s.id == id && alive(s, now_ms()) && s.registration.is_none())
-            .ok_or_else(|| "session cannot be migrated".to_string())?;
+        let now = now_ms();
+        let old = inner.by_hash.values_mut().find(|s| s.id == id && alive(s, now) && s.registration.is_none()).ok_or_else(|| "this session cannot keep its device".to_string())?;
         old.registration = Some(registration.into());
-        self.write(&mut inner, now_ms())
+        let hash = old.hash.clone();
+        let written = self.write(&mut inner, now);
+        if written.is_err() {
+            if let Some(stored) = inner.by_hash.get_mut(&hash) {
+                stored.registration = None;
+            }
+        }
+        written
+    }
+
+    /// Makes a session look as a box from before device approval kept it.
+    #[cfg(test)]
+    pub fn forget_registration(&self, id: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if let Some(stored) = inner.by_hash.values_mut().find(|s| s.id == id) {
+                stored.registration = None;
+            }
+        }
     }
 
     /// Whether `secret` names a door session that is still good. Does not count as a use (the

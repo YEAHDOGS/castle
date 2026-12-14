@@ -94,7 +94,7 @@ async fn merged_files_and_mutations_through_the_public_door() {
     let (status, _) = web.call("PUT", &format!("upload/parts/{}?at=0", start["id"].as_str().unwrap()), "data").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(fs::read(root.join("places/bigship/Castle/user/sam/Pictures/album/one.jpg")).unwrap(), b"data");
-    fs::remove_dir_all(root).unwrap();
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -119,7 +119,7 @@ async fn owner_and_member_use_the_same_ids_but_different_roots() {
     let path = "file?path=core:Documents/shared/same.txt";
     assert_eq!(owner(path).await.unwrap().status(), StatusCode::OK);
     assert_eq!(web.call("GET", path, "").await.0, StatusCode::OK);
-    fs::remove_dir_all(root).unwrap();
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -152,7 +152,7 @@ async fn member_cannot_address_other_people_drives_or_system_files() {
     web.denied("GET", "file?path=core:Documents/mine/same.txt", Value::Null).await;
     web.denied("PUT", "upload?parent=core:Documents&name=x", Value::Null).await;
     web.denied("POST", "delete", json!({"id":"core:Documents/shared/same.txt"})).await;
-    fs::remove_dir_all(root).unwrap();
+    let _ = fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -201,7 +201,7 @@ async fn shared_links_never_lead_to_another_person() {
     web.denied("PUT", &format!("upload/parts/{}?at=0", upload["id"].as_str().unwrap()), Value::Null).await;
     assert_eq!(fs::read(private.join("secret.txt")).unwrap(), b"owner-secret");
     assert!(!private.join("x").exists());
-    fs::remove_dir_all(root).unwrap();
+    let _ = fs::remove_dir_all(root);
 }
 
 /// A newcomer at the door who calls themselves after a folder that already holds someone's
