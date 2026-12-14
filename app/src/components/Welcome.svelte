@@ -4,8 +4,8 @@
      a password field of its own and never sees one. In a plain browser the buttons are links
      to castle.dogs.red, which does all of it.
 
-     Under them, folded away: the Local box emergency sign-in (a box's address and token, or a
-     name and password at home), kept for development and for a home network with no internet. -->
+     Under them, the way in when castle.dogs.red is down: over Tailscale, one tap, nothing
+     typed (ConnectPanel). Nowhere on this screen is there a text box to fill in. -->
 <script>
   import { onMount } from 'svelte';
   import { fade } from 'svelte/transition';
@@ -21,8 +21,6 @@
   const BUSY_WORDS = { starting: 'Opening your browser…', loading: 'Finding your castles…', entered: 'Opening your castle…' };
 
   const s = $derived(account.state);
-  // Opened by the desktop app's tunnel with its door's address: the box token form is wanted.
-  let emergencyOpen = $state(!!store.connectUrl);
   let copied = $state(false);
 
   const linkFor = (provider) => `${ACCOUNT_URL}${provider ? `?provider=${provider}` : ''}`;
@@ -34,10 +32,6 @@
   }
   const castleTitle = (name) => s.castles.find((c) => c.name === name)?.title || name;
   const busy = $derived(s.phase in BUSY_WORDS || s.phase === 'entering');
-
-  $effect(() => {
-    if (store.connectUrl) emergencyOpen = true;
-  });
 
   onMount(() => {
     account.resume();
@@ -170,17 +164,10 @@
         or <a class="text-bridge hover:underline" href={DEMO_URL} onclick={launchDemo}>launch demo</a>
       </p>
 
-      <details class="emergency mt-8 border-t border-hairline-faint pt-4" bind:open={emergencyOpen}>
-        <summary class="micro expo t-hover flex cursor-pointer list-none items-center justify-center gap-1.5 text-text-faint hover:text-text-dim">
-          <ChevronRight size={12} class="chev" /> LOCAL BOX EMERGENCY SIGN-IN
-        </summary>
-        {#if emergencyOpen}
-          <div class="mt-4">
-            <p class="mb-3 text-[12px] leading-relaxed text-text-dim">For a box on this network when Castle accounts cannot be reached: its address and token, or your name and password on it.</p>
-            <ConnectPanel />
-          </div>
-        {/if}
-      </details>
+      <div class="mt-8 border-t border-hairline-faint pt-5">
+        <p class="mb-3 text-center text-[12px] leading-relaxed text-text-faint">castle.dogs.red down? Your box is still one tap away over Tailscale.</p>
+        <ConnectPanel />
+      </div>
     {/if}
   </div>
 </main>
@@ -217,11 +204,5 @@
   }
   .code {
     font-variant-numeric: tabular-nums;
-  }
-  .emergency[open] :global(.chev) {
-    transform: rotate(90deg);
-  }
-  summary::-webkit-details-marker {
-    display: none;
   }
 </style>

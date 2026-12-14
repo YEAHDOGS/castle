@@ -5,9 +5,11 @@
 //! caller's word for who it is: it asks tailscaled itself (`tailscale whois`), which knows
 //! which Tailscale account each tailnet address belongs to.
 //!
-//! The rule (castled/src/main.rs, session_signin): an admin (the Owner) signs in over the
-//! tailnet only from a device on the box owner's own Tailscale account, and still needs their
-//! Castle password. So neither a stolen Tailscale login nor a known password is enough alone.
+//! Two rules. With a name and password (main.rs, session_signin): an admin signs in over the
+//! tailnet only from a device on the box owner's own Tailscale account. With nothing typed
+//! (main.rs, session_tailnet; `owner_device` here): a device on the box owner's own Tailscale
+//! account is the Owner. The owner chose this on 2026-12-14 ("no passwords"): their Tailscale
+//! account, with its own sign-in and device keys, is the proof.
 //! Members (family on the owner's tailnet, or with the box shared to their own account) may
 //! come from any Tailscale account the box can see, with their own password.
 //!
@@ -108,6 +110,69 @@ pub fn may_sign_in(ip: IpAddr, admin: bool) -> Result<String, String> {
     }
 }
 
+/// Whether the box's owner may come in from the tailnet address `ip` with nothing typed: the
+/// call must have come through tailscaled itself (`opened_by_tailscaled`), and Tailscale must say
+/// the device is signed in to the same Tailscale account as the box. Ok(login) when yes.
+///
+/// This is the way in when castle.dogs.red is down: the device is already proven by Tailscale
+/// (its own sign-in, its own keys), so no Castle password is asked. Only the Owner comes in
+/// this way; anyone else signs in through their Castle account.
+pub fn owner_device(peer: SocketAddr, ip: IpAddr) -> Result<String, String> {
+    if !opened_by_tailscaled(peer) {
+        return Err("this call did not come through Tailscale".into());
+    }
+    let login = whois(ip)?;
+    let owner = box_login()?;
+    if login.eq_ignore_ascii_case(&owner) {
+        Ok(login)
+    } else {
+        Err(format!("this device is on Tailscale as {login}, not as the box owner's account"))
+    }
+}
+
+/// Whether the loopback connection from `peer` was opened by root. On the box only tailscaled
+/// runs as root and calls Castle, so a call another local program makes (which could write
+/// any X-Forwarded-For it likes) is not taken for a tailnet device. Linux reads it from
+/// /proc/net/tcp; elsewhere nothing can be told, and the answer is no.
+pub fn opened_by_tailscaled(peer: SocketAddr) -> bool {
+    if !peer.ip().is_loopback() {
+        return false;
+    }
+    let mut uids = Vec::new();
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if let Ok(text) = std::fs::read_to_string(table) {
+            uids.extend(uids_on_port(&text, peer.port()));
+        }
+    }
+    !uids.is_empty() && uids.iter().all(|&uid| uid == 0)
+}
+
+/// The owners (uid) of the sockets in a /proc/net/tcp table whose own end is on loopback `port`.
+fn uids_on_port(table: &str, port: u16) -> Vec<u32> {
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let local = fields.get(1)?;
+            let (addr, hex_port) = local.split_once(':')?;
+            if u16::from_str_radix(hex_port, 16).ok()? != port || !loopback_hex(addr) {
+                return None;
+            }
+            fields.get(7)?.parse().ok()
+        })
+        .collect()
+}
+
+/// 127.x.x.x as /proc writes it (little-endian hex), or ::1 and ::ffff:127.x.x.x.
+fn loopback_hex(addr: &str) -> bool {
+    match addr.len() {
+        8 => addr.ends_with("7F"),
+        32 => addr == "00000000000000000000000001000000" || (addr.starts_with("0000000000000000FFFF0000") && addr.ends_with("7F")),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +189,18 @@ mod tests {
         assert_eq!(caller(local, &headers), None, "not a tailnet address");
         assert!(in_tailnet("fd7a:115c:a1e0::f239:1523".parse().unwrap()));
         assert!(!in_tailnet("100.128.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn only_root_sockets_on_loopback_count_as_tailscaled() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+   0: 0100007F:D431 0100007F:2253 01 00000000:00000000 00:00000000 00000000     0        0 1 1\n\
+   1: 0100007F:D432 0100007F:2253 01 00000000:00000000 00:00000000 00000000   970        0 2 1\n\
+   2: 2115007E:D433 0100007F:2253 01 00000000:00000000 00:00000000 00000000     0        0 3 1\n";
+        assert_eq!(uids_on_port(table, 0xD431), vec![0], "tailscaled's own socket");
+        assert_eq!(uids_on_port(table, 0xD432), vec![970], "another program's socket");
+        assert!(uids_on_port(table, 0xD433).is_empty(), "not on loopback");
+        assert!(loopback_hex("0000000000000000FFFF00000100007F"));
+        assert!(!opened_by_tailscaled("192.168.1.5:5000".parse().unwrap()));
     }
 }

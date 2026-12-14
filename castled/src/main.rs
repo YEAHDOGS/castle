@@ -4878,6 +4878,43 @@ async fn session_signin(State(st): State<Shared>, peer: Option<Extension<Connect
 }
 
 #[derive(Deserialize)]
+struct TailnetSignInBody {
+    #[serde(default)]
+    device: String,
+}
+
+/// Signs the Owner's device in with nothing typed, over Tailscale (tailnet.rs, owner_device):
+/// the way in when castle.dogs.red cannot be reached. Tailscale proves the device; no password.
+async fn session_tailnet(State(st): State<Shared>, peer: Option<Extension<ConnectInfo<SocketAddr>>>, headers: HeaderMap, Json(b): Json<TailnetSignInBody>) -> ApiResult<Json<serde_json::Value>> {
+    let Some(Extension(ConnectInfo(peer))) = peer else {
+        return Err(ApiError(StatusCode::FORBIDDEN, "this works only over Tailscale".into()));
+    };
+    let Some(ip) = tailnet::caller(peer, &headers) else {
+        st.security.note_denied("/session/tailnet");
+        return Err(ApiError(StatusCode::FORBIDDEN, "this works only over Tailscale".into()));
+    };
+    let device: String = if b.device.trim().is_empty() { "a device".into() } else { b.device.trim().chars().take(80).collect() };
+    let asked = device.clone();
+    let login = match tokio::task::spawn_blocking(move || tailnet::owner_device(peer, ip)).await {
+        Ok(Ok(login)) => login,
+        Ok(Err(why)) => {
+            st.security.note_denied("/session/tailnet");
+            st.global.note("signin.castle.refused", &format!("A Tailscale sign-in on {asked} was refused: {why}."));
+            return Err(ApiError(StatusCode::FORBIDDEN, why));
+        }
+        Err(_) => return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "Tailscale could not be asked".into())),
+    };
+    security_call(st, move |st| {
+        let person = st.people.get(people::OWNER).ok_or_else(|| "this box has no owner yet".to_string())?;
+        let started = st.sessions.start(&device, &person.id, None)?;
+        st.global.note("signin.castle", &format!("{} signed in to Castle on {device}, over Tailscale as {login}, nothing typed.", person.id));
+        st.security.record("session.tailnet", &format!("200 by={}", person.id));
+        Ok(serde_json::json!({ "session": started.secret, "id": started.view.id, "ends": started.view.ends, "person": person }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
 struct RecoverBody {
     name: String,
     recovery: String,
@@ -6484,6 +6521,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/clones/report", post(clones_report).layer(DefaultBodyLimit::max(CLONES_REPORT_MAX)))
         .route("/download/{ticket}", get(download_get))
         .route("/session/signin", post(session_signin))
+        .route("/session/tailnet", post(session_tailnet))
         .route("/people/recover", post(people_recover))
         .route("/share/{token}", get(share_open))
         .merge(

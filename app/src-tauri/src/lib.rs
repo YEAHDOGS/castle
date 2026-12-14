@@ -27,6 +27,7 @@
 //! running is on (the monitor then stays where it is).
 
 mod server;
+mod tailnet;
 mod update;
 mod watch;
 
@@ -905,7 +906,7 @@ pub fn run() {
     .manage(Tunnel::default())
     .manage(MonitorState::default())
     .manage(ServerState::default())
-    .invoke_handler(tauri::generate_handler![local_box, open_castle_page, open_web_page, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable])
+    .invoke_handler(tauri::generate_handler![local_box, open_castle_page, open_web_page, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable, tailnet::tailnet_find])
     .on_window_event(|_window, _event| {
       #[cfg(desktop)]
       on_window_event(_window, _event);

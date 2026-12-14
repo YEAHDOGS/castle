@@ -161,6 +161,42 @@ export async function signInPerson(rawUrl, name, password) {
   return adapter;
 }
 
+/**
+ * Signs this device in to the box at `url` over Tailscale, with nothing typed: the box asks
+ * Tailscale whose device this is, and lets its owner in (castled/src/tailnet.rs, owner_device).
+ * Throws with a message fit to show.
+ * @returns {Promise<HttpAdapter>}
+ */
+export async function signInByTailnet(rawUrl) {
+  const url = cleanBoxUrl(rawUrl);
+  let res;
+  try {
+    res = await fetch(url + API_BASE + '/session/tailnet', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ device: deviceName() }),
+      cache: 'no-store',
+    });
+  } catch {
+    throw new Error(`${UNREACHABLE}: is Tailscale on on this device?`);
+  }
+  if (!res.ok) {
+    let message = res.status === 404 ? 'This box is too old to let you in over Tailscale' : `Box error ${res.status}`;
+    try {
+      message = (await res.json()).error || message;
+    } catch {
+      /* no JSON body */
+    }
+    throw new Error(message.charAt(0).toUpperCase() + message.slice(1));
+  }
+  const { session } = await res.json();
+  const box = { url, session };
+  const adapter = new HttpAdapter(box);
+  writeBox(box);
+  adapter.guarded = true;
+  return adapter;
+}
+
 /** The MCP door on a box, for an AI assistant (castled/src/mcp.rs). */
 export function mcpAddress(url) {
   return cleanBoxUrl(url) + API_BASE + '/mcp';
@@ -296,14 +332,7 @@ export function whenSignedOut(handler) {
 // only; Forget signs out and takes it off this device.
 
 const BOXES_KEY = 'castle-boxes-v1';
-const BOX_PORT = 8787;
 const PROBE_MS = 4000;
-// Looking around the home network: how long one address gets to answer, how many are asked
-// at once, and the ranges most home routers hand out.
-const SCAN_PROBE_MS = 1500;
-const SCAN_AT_ONCE = 48;
-const HOME_RANGES = ['192.168.1', '192.168.0', '10.0.0', '192.168.68'];
-const LAST_IN_RANGE = 254;
 
 /**
  * A box with neither a session nor a token has been signed out of: it is listed so it can
@@ -364,46 +393,6 @@ export async function probeBox(url, ms = PROBE_MS, signal = null) {
     clearTimeout(timer);
     signal?.removeEventListener('abort', onOuter);
   }
-}
-
-/**
- * Only the installed apps can look around. A page in a browser cannot: one served by a box
- * is held to that box by its own rules, and one served over https may not ask the plain
- * http addresses a home network is made of.
- */
-export const canScan = () => isDesktopApp();
-
-/**
- * Looks for Castle boxes on this device and on the home network: asks every address in
- * the usual home ranges (and the ranges of boxes connected to before) on Castle's port.
- * A box that listens only on its own computer, the safe default, cannot be found this way.
- * @param {(checked: number, total: number, found: string[]) => void} onProgress
- * @param {AbortSignal} signal stops the search
- * @returns {Promise<string[]>} the addresses that answered
- */
-export async function scanForBoxes(onProgress, signal) {
-  const ranges = new Set(HOME_RANGES);
-  for (const box of knownBoxes()) {
-    const host = /^https?:\/\/(\d+\.\d+\.\d+)\.\d+(?::\d+)?$/.exec(box.url)?.[1];
-    if (host && /^(10|192\.168|172\.(1[6-9]|2\d|3[01]))\./.test(`${host}.`)) ranges.add(host);
-  }
-  const asked = [`http://127.0.0.1:${BOX_PORT}`];
-  for (const range of ranges) {
-    for (let n = 1; n <= LAST_IN_RANGE; n++) asked.push(`http://${range}.${n}:${BOX_PORT}`);
-  }
-  const found = [];
-  let next = 0;
-  let checked = 0;
-  const worker = async () => {
-    while (next < asked.length && !signal?.aborted) {
-      const url = asked[next++];
-      if (await probeBox(url, SCAN_PROBE_MS, signal)) found.push(url);
-      checked += 1;
-      onProgress?.(checked, asked.length, [...found]);
-    }
-  };
-  await Promise.all(Array.from({ length: SCAN_AT_ONCE }, worker));
-  return found;
 }
 
 export function forgetBox() {

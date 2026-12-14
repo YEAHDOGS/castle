@@ -4,7 +4,7 @@
 
 import { alerts } from './alerts.svelte.js';
 import { torrentNotices } from './torrents.svelte.js';
-import { startingAdapter, fixedDemoAdapter, connectBox, signInPerson, takeConnectLink, isDesktopApp, localBox, onTunnel, whenSignedOut, dropSession, upgradeKnownBoxes, doorAdapter } from './box.js';
+import { startingAdapter, fixedDemoAdapter, connectBox, signInPerson, signInByTailnet, takeConnectLink, isDesktopApp, localBox, onTunnel, whenSignedOut, dropSession, upgradeKnownBoxes, doorAdapter } from './box.js';
 import { endAccount, markReenter } from './account-store.js';
 import { ruleInPlace } from './grants.js';
 import { SvelteSet } from 'svelte/reactivity';
@@ -122,8 +122,6 @@ class DriveStore {
   boxUrl = $state(this.adapter.isBox ? this.adapter.url : null); // null = not on a box
   isDemo = $state(!!this.adapter.isDemo); // true on /demo: fixed sample files, nothing saved
   connectOpen = $state(false);
-  /** The address the Connect form starts with (the tunnel's door when it needs the token). */
-  connectUrl = $state('');
 
   view = $state('drive');
   path = $state([{ id: 'root', name: 'My Drive' }]);
@@ -318,11 +316,14 @@ class DriveStore {
       return true;
     } catch (err) {
       if (box?.tunnel && !box.token && err?.message === 'The box token is required') {
-        // Through the tunnel the app holds no token: the box token is typed once, for a session.
-        this.connectUrl = box.url;
-        this.connectOpen = true;
-        this.toast('The tunnel is up. Enter the box token once to sign this computer in.');
-        return false;
+        // Through the tunnel the app holds no token: Tailscale vouches for this computer instead.
+        try {
+          await this.signInTailnet(box.url);
+          return true;
+        } catch (why) {
+          this.toast(why?.message || GENERIC_ERROR);
+          return false;
+        }
       }
       const said = typeof err === 'string' ? err : err?.message || GENERIC_ERROR;
       // The phone app (and any build without the box in it) has no box of its own to start:
@@ -365,6 +366,24 @@ class DriveStore {
     this.connectOpen = false;
     await this.refresh();
     this.toast(`Signed in as ${name}`);
+  }
+
+  /** Into the box at `url` over Tailscale, nothing typed (box.js, signInByTailnet). Throws with a message fit to show. */
+  async signInTailnet(url) {
+    this.adapter.guarded = false; // replaced on purpose, as in signInAs
+    const adapter = await signInByTailnet(url);
+    try {
+      localStorage.removeItem(STAY_OUT_KEY);
+      localStorage.removeItem(WELCOME_KEY);
+    } catch {
+      /* storage blocked */
+    }
+    if (this.isDemo) history.replaceState(null, '', '/');
+    this.useAdapter(adapter);
+    this.boxUrl = adapter.url;
+    this.connectOpen = false;
+    await this.refresh();
+    this.toast('In over Tailscale');
   }
 
   /** Switch to a real box. Throws (with a message fit to show) if the address or token is wrong. */

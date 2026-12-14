@@ -1,14 +1,34 @@
-// Finding the person's Castle boxes on their Tailscale network, with nothing typed.
+// Finding the person's Castle box on their Tailscale network, with nothing typed.
 //
-// On Android the phone itself looks (app/scripts/android-watch.mjs, window.CastleFind):
-// Tailscale's DNS answers the names "castle", "castle-2", ... and a reverse lookup gives each
-// box's full tailnet name, which its certificate matches. Elsewhere there is nothing to ask,
-// and this answers null (the Connect screen then shows only the usual ways in).
+// The installed apps (desktop and Android) ask Tailscale's own name server for "castle"
+// (app/src-tauri/src/tailnet.rs): it answers the box's full tailnet name, which its HTTPS
+// certificate is for. Each one found must say at /api/v1/hello that it is Castle. An older
+// Android app without that asks the phone (window.CastleFind, app/scripts/android-watch.mjs).
+// In a plain browser there is nothing to ask, and this answers null.
+
+import { isDesktopApp, probeBox } from './box.js';
 
 const WAIT_MS = 15_000;
 
-/** Resolves to [{ url, name }] found on the tailnet, or null where the device cannot look. */
-export function findOnTailnet() {
+/** Resolves to [{ url, name }] of the Castle boxes on the tailnet, or null where the device cannot look. */
+export async function findOnTailnet() {
+  let named = null;
+  if (isDesktopApp()) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      named = await invoke('tailnet_find');
+    } catch {
+      named = await askThePhone();
+    }
+  } else {
+    named = await askThePhone();
+  }
+  if (!Array.isArray(named)) return null;
+  const answering = await Promise.all(named.map(async (box) => ((await probeBox(box.url)) ? box : null)));
+  return answering.filter(Boolean);
+}
+
+function askThePhone() {
   const finder = typeof window !== 'undefined' ? window.CastleFind : null;
   if (!finder?.find) return Promise.resolve(null);
   return new Promise((resolve) => {
