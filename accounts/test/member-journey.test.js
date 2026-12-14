@@ -109,7 +109,7 @@ test('a new member goes from an emailed invite to inside the castle, and gets ba
     const entered = await invitePage(link, cookie);
     assert.equal(entered.status, 302);
     const to = new URL(entered.headers.get('Location'));
-    assert.equal(`${to.origin}${to.pathname}`, `${SITE}/home/enter`);
+    assert.equal(`${to.origin}${to.pathname}`, 'https://home.box.dogs.red/home/enter');
     const claims = ticketClaims(to.searchParams.get('t'));
     assert.equal(claims.c, 'home');
     assert.equal(claims.p, request.person);
@@ -135,7 +135,7 @@ test('a new member goes from an emailed invite to inside the castle, and gets ba
     assert.equal((await invitePage(link, laptop)).status, 302, 'the link opens the castle for them');
     const home = await castleHome({ request: req(`${SITE}/home`, { headers: { Cookie: laptop } }), env, params: { name: 'home' }, next: nextFn });
     assert.equal(home.status, 302, 'and so does the castle\'s own address');
-    assert.match(home.headers.get('Location'), /^https:\/\/castle\.dogs\.red\/home\/enter\?t=/);
+    assert.match(home.headers.get('Location'), /^https:\/\/home\.box\.dogs\.red\/home\/enter\?t=/);
 
     // 8. Nobody else gets in by that link: a stranger who signs in is told it has ended.
     await db.prepare("INSERT INTO people (id, name, handle, providers, created) VALUES ('p_other', 'Other', 'other', 'password', unixepoch())").run();

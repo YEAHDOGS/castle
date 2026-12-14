@@ -62,7 +62,7 @@ test('a box pairs itself: code, named castle, owner approved, secret in D1, box 
 
   const done = await api(env, 'pair', { method: 'POST', headers, body: { code: begun.user_code, name: 'sams-place', title: "Sam's Place" } });
   assert.equal(done.status, 200);
-  assert.deepEqual(await done.json(), { ok: true, castle: 'sams-place', title: "Sam's Place", door: `${SITE}/sams-place` });
+  assert.deepEqual(await done.json(), { ok: true, castle: 'sams-place', title: "Sam's Place", door: 'https://sams-place.box.dogs.red/sams-place' });
 
   const castle = await db.prepare('SELECT name, title, reach FROM castles WHERE name = ?').bind('sams-place').first();
   assert.deepEqual(castle, { name: 'sams-place', title: "Sam's Place", reach: 'uplink' });
@@ -72,7 +72,7 @@ test('a box pairs itself: code, named castle, owner approved, secret in D1, box 
   // Used once: a second approval fails, the box hears exactly once.
   assert.equal((await api(env, 'pair', { method: 'POST', headers, body: { code: begun.user_code, name: 'other-name' } })).status, 410);
   const heard = await (await api(env, 'pair/poll', { method: 'POST', body: { pair_code: begun.pair_code } })).json();
-  assert.deepEqual(heard, { status: 'approved', castle: 'sams-place', title: "Sam's Place", door: `${SITE}/sams-place`, owner: { id: person.id, name: 'Sam' } });
+  assert.deepEqual(heard, { status: 'approved', castle: 'sams-place', title: "Sam's Place", door: 'https://sams-place.box.dogs.red/sams-place', owner: { id: person.id, name: 'Sam' } });
   assert.equal((await (await api(env, 'pair/poll', { method: 'POST', body: { pair_code: begun.pair_code } })).json()).status, 'expired');
 
   // The box's secret from D1 now signs its calls, and tickets are minted with it.
@@ -163,7 +163,7 @@ test('castle-edge sends an uplink castle through its BoxUplink, signed with the 
   await db.prepare("INSERT INTO castles (name, title, door, created, reach) VALUES ('sams-place', 'S', 'x', 1, 'uplink')").run();
   await db.prepare('INSERT INTO box_keys (castle, key, created) VALUES (?, ?, 1)').bind('sams-place', PAIRED_KEY).run();
   const edge = edgeWithUplink(db, async (castle, request) => Response.json({ castle, path: new URL(request.url).pathname }));
-  const res = await edge.fetch(new Request(`${SITE}/sams-place/api/v1/hello`, { headers: { 'X-Castle-Edge': 'spoofed', 'CF-Connecting-IP': '198.51.100.7' } }));
+  const res = await edge.fetch(new Request('https://sams-place.box.dogs.red/sams-place/api/v1/hello', { headers: { 'X-Castle-Edge': 'spoofed', 'CF-Connecting-IP': '198.51.100.7' } }));
   assert.deepEqual(await res.json(), { castle: 'sams-place', path: '/sams-place/api/v1/hello' });
   const sent = edge.uplinks[0].headers;
   assert.equal(sent['x-forwarded-for'], '198.51.100.7');

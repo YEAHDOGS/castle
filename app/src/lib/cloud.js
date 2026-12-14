@@ -142,6 +142,7 @@ async function ask(fetcher, url, { method = 'GET', token = '', body } = {}) {
       headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: 'no-store',
+      redirect: 'error',
       credentials: 'omit', // the app is never signed in by a cookie
       signal: stop.signal,
     });
@@ -192,34 +193,33 @@ export function linkAddress(url, provider = '') {
   return `${url}${url.includes('?') ? '&' : '?'}provider=${encodeURIComponent(provider)}`;
 }
 
-const DOOR_PATH = /^(\/[A-Za-z0-9._~-]{1,64}){0,4}$/;
-
-/**
- * A door address from castle.dogs.red, checked before the app follows it: https only, no
- * credentials, and its path kept (a castle's door lives at castle.dogs.red/<castle>), with
- * no query, fragment or trailing slash. Every call then goes to <door>/api/v1/…. Throws on
- * anything else.
- */
-export function cleanDoor(raw) {
+// The account host is for sign-in only. Migrate remembered pre-split addresses locally:
+// following a cross-origin HTTP redirect would discard the app's Authorization header.
+export function cleanDoor(raw, expectedCastle = '') {
   const refuse = () => new CloudError('That castle has no door to come in by yet.', 'failed');
-  let parsed;
+  let url;
   try {
-    parsed = new URL(String(raw || ''));
+    url = new URL(String(raw || ''));
   } catch {
     throw refuse();
   }
-  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) throw refuse();
-  const path = parsed.pathname.replace(/\/+$/, '');
-  if (!DOOR_PATH.test(path) || path.split('/').some((part) => part === '.' || part === '..')) throw refuse();
-  return parsed.origin + path;
+  if (url.protocol !== 'https:' || url.username || url.password) throw refuse();
+  let end = url.pathname.length;
+  while (end && url.pathname[end - 1] === '/') end--;
+  const path = url.pathname.slice(0, end);
+  const castle = path.slice(1);
+  if (!isValidCastleName(castle) || (expectedCastle && castle !== expectedCastle)) throw refuse();
+  const origin = `https://${castle}.box.dogs.red`;
+  if (![origin, CLOUD_URL, 'https://c.dogs.red'].includes(url.origin)) throw refuse();
+  return origin + path;
 }
 
 /**
  * Hands a ticket to a castle's door for a session of this device's own.
  * @returns {Promise<{ url: string, session: string, person: { id: string, name: string } | null, castle: string, grants: object | null }>}
  */
-export async function enterDoor(door, ticket, { fetch: fetcher = (...a) => globalThis.fetch(...a), title = 'That castle' } = {}) {
-  const url = cleanDoor(door);
+export async function enterDoor(door, ticket, { fetch: fetcher = (...a) => globalThis.fetch(...a), title = 'That castle', castle = '' } = {}) {
+  const url = cleanDoor(door, castle);
   let answer;
   try {
     answer = await ask(fetcher, `${url}/api/v1/enter`, { method: 'POST', body: { t: ticket } });

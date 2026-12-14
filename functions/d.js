@@ -15,7 +15,9 @@
 // Today what is behind the door is the public demo, so the password guards nothing secret
 // yet. It is here so the address and the habit exist before /d leads to a real box.
 
-const COOKIE = 'castle_tv';
+import { sameOrigin, onSite } from '../accounts/lib/util.js';
+
+const COOKIE = '__Host-castle-tv';
 const KEEP_DAYS = 30;
 const DAY_SECONDS = 86400;
 const WRONG_WAIT_MS = 1200;
@@ -83,6 +85,7 @@ small { display: block; margin-top: 24px; font-size: 13px; line-height: 1.5; col
 }
 
 export async function onRequest({ request, env }) {
+  if (!onSite(request, env)) return new Response('Not found', { status: 404 });
   const secret = tidy(env.CASTLE_TV_PASSWORD);
   const agent = request.headers.get('User-Agent') || '';
   if (!secret) return page({ message: SHUT, status: 503, agent });
@@ -93,6 +96,7 @@ export async function onRequest({ request, env }) {
   }
   if (request.method !== 'POST') return new Response('Method not allowed', { status: 405, headers: { Allow: 'GET, HEAD, POST' } });
 
+  if (!sameOrigin(request, env)) return new Response('Forbidden', { status: 403 });
   const body = (await request.text()).slice(0, MAX_BODY);
   const given = tidy(new URLSearchParams(body).get('p'));
   if (!given || !(await same(secret, given, secret))) {
@@ -102,6 +106,6 @@ export async function onRequest({ request, env }) {
   // Which browser a TV really runs is worth knowing when the app misbehaves on it.
   console.log(`castle tv door opened by: ${agent}`);
   const expires = Math.floor(Date.now() / 1000) + KEEP_DAYS * DAY_SECONDS;
-  const cookie = `${COOKIE}=${expires}.${await sign(secret, `tv:${expires}`)}; Path=/; Max-Age=${KEEP_DAYS * DAY_SECONDS}; HttpOnly; Secure; SameSite=Lax`;
+  const cookie = `${COOKIE}=${expires}.${await sign(secret, `tv:${expires}`)}; Path=/; Max-Age=${KEEP_DAYS * DAY_SECONDS}; HttpOnly; Secure; SameSite=Strict`;
   return new Response(null, { status: 303, headers: { Location: AFTER, 'Set-Cookie': cookie, 'Cache-Control': 'no-store' } });
 }

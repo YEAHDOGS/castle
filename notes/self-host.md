@@ -96,8 +96,7 @@ again later). `POST /api/v1/door/pair` does it for the app.
 
 ## Reachability: the uplink (decision)
 
-**Chosen: the box dials out one WebSocket to a Durable Object, and castle.dogs.red/<castle>
-travels down it.** `accounts/edge/uplink.js` (`BoxUplink`, one object per castle) and
+**The box dials out one WebSocket to a Durable Object. The castle origin sends requests down it.** `accounts/edge/uplink.js` (`BoxUplink`, one object per castle) and
 `castled/src/door/uplink.rs` (in-house RFC 6455 client over reqwest's HTTP/1.1 upgrade).
 
 - Nothing on the box listens to the internet, no tunnel program, no DNS record, no Cloudflare
@@ -113,33 +112,72 @@ travels down it.** `accounts/edge/uplink.js` (`BoxUplink`, one object per castle
 - The edge signs every request with `X-Castle-Edge` exactly as for the Workers VPC path, so the
   box's door checks it the same way; the uplink is only transport.
 
+## Per-castle origins
+
+`https://castle.dogs.red/home` and `/home/` sign in on Pages. An approved visitor gets a
+one-use, 60-second ticket at `https://home.box.dogs.red/home/enter?t=…`. The box consumes it
+and redirects to `/home/` or the requested app. The path keeps the castle name so existing
+box routes, HMACs and links still work. The Worker requires the exact HTTPS host and matching
+first path segment. A visit to the bare host goes to the friendly link. Invites, account pages
+and `/api/door/*` stay on Pages. Old deep links redirect with their path and query intact.
+No writes or WebSockets are forwarded from the account site. See [client URLs](zero-trust.md).
+
+### Cloudflare cutover
+
+1. In the `dogs.red` zone, SSL/TLS → Edge Certificates, ensure an **active** certificate
+   explicitly covering `*.box.dogs.red`. On a full DNS setup, [Universal SSL](https://developers.cloudflare.com/ssl/edge-certificates/universal-ssl/limitations/)
+   covers only the first subdomain level. Order an advanced certificate including
+   `*.box.dogs.red` with Advanced Certificate Manager (paid), or use existing suitable
+   custom coverage. Do not enable redirects to the new hosts before TLS is ready.
+2. In DNS → Records add one [wildcard](https://developers.cloudflare.com/dns/manage-dns-records/reference/wildcard-dns-records/)
+   **A** record, name `*.box`, IPv4 `192.0.2.0`, **Proxied** (orange cloud), TTL Auto.
+   This is Cloudflare's [originless placeholder](https://developers.cloudflare.com/dns/manage-dns-records/how-to/create-dns-records/#originless-setups).
+   Check for conflicting more-specific records. Leave `castle.dogs.red` on Pages.
+3. From the repository root run `npm --prefix app ci` and `npm --prefix app run build`.
+   Deploy from `accounts/edge` with `wrangler deploy`. This publishes the app build with
+   the Worker. Repeat that build and Worker deploy to update the uplink shell. Keep the
+   existing D1, VPC, secret, DOs and Pages EDGE service binding. The checked-in
+   `accounts/edge/wrangler.jsonc` installs this [Worker route](https://developers.cloudflare.com/workers/configuration/routing/routes/)
+   on `castle-edge` and [assets binding](https://developers.cloudflare.com/workers/static-assets/binding/).
+
+   ```jsonc
+   {
+     "workers_dev": false,
+     "preview_urls": false,
+     "routes": [{ "pattern": "*.box.dogs.red/*", "zone_name": "dogs.red" }],
+     "assets": { "directory": "../../app/dist", "binding": "ASSETS", "run_worker_first": true }
+   }
+   ```
+
+4. Deploy Pages from the matching revision immediately after the Worker. The new Worker
+   refuses old Pages proxy requests. Update installed clients and the VPC box's web build.
+   Test a VPC and an uplink castle from the friendly link, then reload each, submit a
+   change, and sign out. Verify `/account` and `/_sessions/` return 404 on a castle host.
+   Existing path cookies are ignored. Already installed apps with saved account-host URLs
+   need the new client or a fresh sign-in.
+
 ### Untrusted boxes
 
-Anyone can pair a box, so a self-hosted box is not trusted with castle.dogs.red. Its answers
-come back under castle.dogs.red's own origin, where the account session (`__Host-door`) and
-every other castle's door cookie live. So, for `reach = 'uplink'` only
-(`accounts/edge/worker.js` `uplinkGuard`, `accounts/lib/shell.js`):
-
-- **Cookies in**: the box sees only `__Secure-castle`, its own door cookie (the browser only
-  sends the one scoped to `/<castle>/`). Never `__Host-door`, never another castle's.
-- **Cookies out**: only `__Secure-castle` with `Path=/<castle>/` and no `Domain` gets through.
-- **Nothing it sends runs**: every answer gets `Content-Security-Policy: sandbox` and
-  `X-Content-Type-Options: nosniff`; anything a browser would render as a page (HTML, SVG, XML,
-  PDF, or no type) is `Content-Disposition: attachment`, but for its own short error pages
-  (status 400+, still sandboxed); a script type is relabelled `text/plain`, so no page on
-  castle.dogs.red can load it as a script. `Clear-Site-Data`, `Refresh`, `Link`, its own CSP
-  and similar are dropped; a redirect may only stay inside `/<castle>/`.
-- **The app page is ours**: `/<castle>/` is castle.dogs.red's own build of the app
-  (`static/shell/`, built by `scripts/build-site.mjs`), with the castle's name put in; its
-  scripts may only come from `/static/shell/assets/`. `/<castle>/assets/*` and root files come
-  from that build too. The box only ever answers the app's calls.
-- **Apps behind the door** (`/<castle>/apps/...`) are refused on self-hosted castles: an app's
-  pages would need to run scripts.
-
-**Next step (needs the owner, DNS):** each self-hosted castle on its own origin, e.g.
-`<castle>.box.dogs.red` (a wildcard on a separate registrable domain is better still: no shared
-cookies at all). Then a box's pages could run as they do on the owner's box, apps included, and
-the rules above become defence in depth.
+- Castle sets [host-only cookies](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie#cookie_prefixes)
+  (`__Host-door` on Pages, `__Host-castle` on a castle) with `Path=/`, `Secure`, `HttpOnly`,
+  `SameSite=Strict` and no Domain. The Worker translates the door cookie to castled's
+  private `__Secure-castle` format. VPC app cookies get host-prefixed names and are
+  restored only for their own app path. Cookie writes and WebSockets require an exact
+  Origin. Native clients without a browser Origin use explicit tokens, tickets, signed
+  box requests or pairing codes, never browser cookies.
+- Keep castled's existing `CASTLE_DOOR_URL` and `CASTLE_DOOR_CLOUD` settings. The edge
+  translates a verified same-origin request to the host and Origin castled expects.
+  Only the service binding's `edge.internal` host can dispatch sessions and uplink RPC.
+- `uplinkGuard` still sandboxes answers, blocks active content, filters headers and
+  redirects, and disables live streams. The Worker serves the trusted uplink shell and
+  assets from `app/dist`. Scripted apps remain disabled for uplink castles.
+- **A separate registrable domain for boxes would materially improve account isolation.**
+  Sibling hosts on `dogs.red` are same-site. Strict cookies can still accompany requests
+  initiated by a sibling, and a sibling could set ordinary parent-domain cookies.
+  A separate site removes those risks for the account host and permits first-level
+  wildcard TLS on the new zone. Castles there would still be same-site with each other.
+  The owner decides whether to buy a domain. Retest ticket redirects, sign-out and
+  Strict cookie behavior across sites before switching.
 
 ### Limits on the free plan
 
@@ -156,9 +194,9 @@ Durable Objects run out together; 2026-12-14 showed what that looks like).
   answers 429 "used today's share" until 00:00 UTC. The count rides on the box's socket
   (`serializeAttachment`, kept through hibernation at no cost) and is written to storage every
   10 minutes and on each new socket.
-- **Requests**: the free plan gives 100,000 Workers requests a day for the account. Each call to
-  a self-hosted castle is about 3 (the Pages Function, castle-edge, the Durable Object), so a
-  castle's 10,000 calls are about 30,000 requests at most. Several busy self-hosted castles can
+- **Requests**: the free plan gives 100,000 Workers requests a day for the account. Each box call goes
+  straight to castle-edge and then its Durable Object. Pages is only involved in sign-in and
+  account operations. Static shell files use the Worker's local asset binding. Several busy self-hosted castles can
   still use up the day: watch the Cloudflare dashboard, and Workers Paid ($5 a month, with
   10M requests and 400,000 GB-s a month included) is the real answer once there are customers.
 - **Stalls**: a box that sends nothing for 60 s is cut off (504 before its answer starts, the
@@ -169,7 +207,7 @@ Durable Objects run out together; 2026-12-14 showed what that looks like).
 
 ### Live updates
 
-castle.dogs.red refuses held-open streams (`text/event-stream`) to self-hosted castles:
+castle-edge refuses held-open streams (`text/event-stream`) to self-hosted castles:
 409 with `X-Castle-Live: off`, before the box is reached when the app says it wants one
 (`Accept: text/event-stream`). The app then asks instead:
 
@@ -217,9 +255,8 @@ The owner's box still takes builds by hand.
 
 1. D1: apply `accounts/migrations/0004_self_host.sql` to `castle-accounts` (and preview). Until
    then, castle pages still work (`castleByName` falls back when `reach` is missing).
-2. `castle-edge` (`accounts/edge/wrangler.jsonc`): set the D1 binding `DB`'s `database_id` (it says
-   `REPLACE_WITH_CASTLE_ACCOUNTS_ID`), then deploy: it adds the `UPLINK` Durable Object
-   (`BoxUplink`, migration tag `v2`, `new_sqlite_classes`).
+2. Follow [Per-castle origins](#per-castle-origins) for TLS, DNS, app assets and the
+   `castle-edge` deploy. The D1 ID is in the config. Keep `UPLINK` and migration `v2`.
 3. Pages: no new bindings or secrets (`DB` and `EDGE` exist). Pushing to master deploys it.
 4. Clerk: nothing.
 
@@ -249,8 +286,8 @@ The owner's box still takes builds by hand.
 - USB "ask" means "listed, opened when someone opens it", not a prompt to the owner.
 - Theater folders are saved in setup.json but Theater does not yet read them from there.
 - Castle hardware: coming soon.
-- Each self-hosted castle on its own origin (see "Untrusted boxes"); until then no apps behind
-  the door, no live updates, no torrent notices or phone alerts on self-hosted castles.
+- Wildcard TLS, DNS and deployment need the owner. Apps behind the door, live updates,
+  torrent notices and phone alerts remain off on self-hosted castles.
 - A box-N must be promoted by hand before any self-hosted castle gets it.
 - macOS desktop hosting: keep-awake only (no lid handling).
 - Multi-castle: the app lists every castle the account is in and + NEW CASTLE adds more; a

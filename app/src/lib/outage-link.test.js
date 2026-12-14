@@ -9,6 +9,8 @@ const fake = (answers) => async (url) => {
 
 test('a door address names its castle; others are not doors', () => {
   assert.deepEqual(doorOf('https://castle.dogs.red/dogs'), { site: 'https://castle.dogs.red', castle: 'dogs' });
+  assert.deepEqual(doorOf('https://dogs.box.dogs.red/dogs'), { site: 'https://castle.dogs.red', castle: 'dogs' });
+  assert.equal(doorOf('https://other.box.dogs.red/dogs'), null);
   assert.equal(doorOf('https://castle.tail4d7038.ts.net'), null);
   assert.equal(doorOf('https://castle.dogs.red/'), null);
 });

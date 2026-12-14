@@ -7,16 +7,12 @@
 import { bearer, cleanText, clientIp, cookie, setCookie } from './util.js';
 
 export const SESSION_COOKIE = '__Host-door';
-export const DOOR_COOKIE = '__Secure-castle';
 export const DEVICE_SECONDS = 600;
 export const DEVICE_INTERVAL = 3;
 export const LINK_SECONDS = 600;
 export const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTVWXYZ23456789';
 export const USER_CODE_CHARS = 8;
 const MAX_KEY_CHARS = 128;
-
-/** Whether the request already carries the box's door session cookie for a castle. */
-export const hasDoorCookie = (request) => !!cookie(request, DOOR_COOKIE);
 
 /** A typed or linked user code, tidied (case, dashes, spaces); '' when it cannot be one. */
 export function tidyUserCode(given) {

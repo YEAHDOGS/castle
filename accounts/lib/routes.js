@@ -12,12 +12,11 @@
 //   /pair?code=                 a box that set itself up becomes the signed-in person's castle
 //   /<castle>                   approved member -> ticket redirect; else castle base page
 //   /<castle>/invite?k=         invite page (only ?k= read; note + grant summary escaped)
-//   /<castle>/<rest>            proxied through env.EDGE (VPC door) to the castle's box
+//   /<castle>/<rest>            old link -> same path at the castle origin
 
 import { allow } from './limits.js';
 import { appTarget } from './apppath.js';
 import { readPage } from './basepage.js';
-import { serveShellFile, shellFile, uplinkShell } from './shell.js';
 import { clerkConfig } from './clerk.js';
 import {
   castleByName,
@@ -30,7 +29,6 @@ import {
 } from './door.js';
 import {
   deviceByCode,
-  hasDoorCookie,
   pairByCode,
   listPersonSessions,
   sessionState,
@@ -46,12 +44,14 @@ import {
   namePage,
   newCastlePage,
   notFoundPage,
+  page,
   pairPage,
   signInBlock,
   welcomePage,
 } from './pages.js';
 import {
-  bearer,
+  BOX_SUFFIX,
+  castleOrigin,
   clientIp,
   isAllowedCastleName,
   isLegacyHost,
@@ -111,15 +111,13 @@ async function castleContext(env, request, castle) {
 
 export async function canonicalMiddleware({ request, env, next }) {
   if (isLegacyHost(request)) return toCanonical(request, env);
+  if (new URL(request.url).hostname.endsWith(BOX_SUFFIX)) return new Response('Not found', { status: 404 });
   return next();
 }
 
 // ---- / (static landing on castle.dogs.red; 301 on c.dogs.red) ----
 
-export async function home({ request, env, next }) {
-  if (isLegacyHost(request)) return toCanonical(request, env);
-  return next();
-}
+export const home = canonicalMiddleware;
 
 // ---- /account ----
 
@@ -133,10 +131,16 @@ export async function account({ request, env }) {
   const session = await sessionState(env, db, request);
   const person = session?.person || null;
 
-  // ?out: the app's Sign out. The session here is already ended; Clerk's is ended on the page
-  // too (the sign-in script signs out before it shows sign-in), so nothing signs back in.
+  // The castle cannot POST with the account cookie. Confirm here before ending the account
+  // session, then ?out with no session also signs out Clerk.
   const out = q.has('out');
-  if (!person || q.has('again') || out) {
+  if (person && out) {
+    return withSessionCookie(page({
+      title: 'Sign out of Castle?',
+      body: '<h1>Sign out of Castle?</h1><form method="post" action="/api/door/signout?out"><button class="btn" type="submit">Sign out</button></form><a href="/account">Back to my account</a>',
+    }), session);
+  }
+  if (!person || q.has('again')) {
     const here = person ? '/account?again' : '/account';
     return withSessionCookie(
       welcomePage({
@@ -329,7 +333,7 @@ export async function pair({ request, env }) {
   });
 }
 
-// ---- /<castle> (and /<castle>/ when carrying __Secure-castle) ----
+// ---- /<castle> and /<castle>/ ----
 
 export async function castleHome({ request, env, params, next }) {
   if (isLegacyHost(request)) return toCanonical(request, env);
@@ -343,12 +347,6 @@ export async function castleHome({ request, env, params, next }) {
   // Legacy /<castle>?join=<key> redirects to /<castle>/invite?k=<key>, ignoring other params.
   const join = url.searchParams.get('join');
   if (join) return redirect(`/${castle.name}/invite?k=${encodeURIComponent(join)}`, {}, 301);
-  // An already-entered browser hitting /<castle>/ with its door cookie goes straight to the box.
-  if (url.pathname === `/${castle.name}/` && hasDoorCookie(request) && env.EDGE) {
-    // A self-hosted box never sends the page itself: castle.dogs.red's own build does (shell.js).
-    if (castle.reach === 'uplink') return uplinkShell(env, request, castle);
-    return env.EDGE.fetch(request);
-  }
   const db = env.DB;
   if (!(await allow(db, 'page', clientIp(request)))) return slowDown();
   const { session, person, member, doc, clerk } = await castleContext(env, request, castle);
@@ -443,7 +441,7 @@ export async function castleInvite({ request, env, params, next }) {
   return castlePage({ castle, page: doc, state: 'invite', signIn, inviteInfo });
 }
 
-// ---- /<castle>/apps/<app>/... (direct link entry without door cookie) ----
+// ---- /<castle>/apps/<app>/... (direct link entry) ----
 
 export async function castleApp({ request, env, params, next }) {
   if (isLegacyHost(request)) return toCanonical(request, env);
@@ -453,14 +451,9 @@ export async function castleApp({ request, env, params, next }) {
   const castle = await castleOf(env, rawName);
   if (!castle) return next();
   if (!onSite(request, env)) return toCanonical(request, env);
-  // A self-hosted box's apps would run on castle.dogs.red: not until each box has its own address.
+  // The uplink guard still refuses scripted apps.
   if (castle.reach === 'uplink') return messagePage('Not here yet', 'Apps open on castles Castle hosts, for now.', 404);
-  // Already-signed-in browsers, app bearer calls, non-GETs, and WebSockets pass straight to VPC door.
-  const isWs = (request.headers.get('Upgrade') || '').toLowerCase() === 'websocket';
-  if (hasDoorCookie(request) || bearer(request) || isWs || (request.method !== 'GET' && request.method !== 'HEAD')) {
-    if (!env.EDGE) return notReady();
-    return env.EDGE.fetch(request);
-  }
+  if (!isLink(request)) return new Response('Method not allowed', { status: 405 });
   const db = env.DB;
   if (!(await allow(db, 'page', clientIp(request)))) return slowDown();
   const url = new URL(request.url);
@@ -486,7 +479,10 @@ export async function castleApp({ request, env, params, next }) {
   return withSessionCookie(castlePage({ castle, page: doc, state: stateFor(member), person, role: member?.role }), session);
 }
 
-// ---- /<castle>/<rest> : catch-all door proxy via env.EDGE ----
+// Only redirect links. Never forward write bodies, cookies, bearer credentials or upgrades.
+function isLink(request) {
+  return ['GET', 'HEAD'].includes(request.method) && !request.headers.has('Upgrade');
+}
 
 export async function castleDoorProxy({ request, env, params, next }) {
   if (isLegacyHost(request)) return toCanonical(request, env);
@@ -507,10 +503,7 @@ export async function castleDoorProxy({ request, env, params, next }) {
   if (parts[0] === 'apps') {
     return castleApp({ request, env, params, next });
   }
-  if (castle.reach === 'uplink' && (request.method === 'GET' || request.method === 'HEAD')) {
-    const file = shellFile(parts);
-    if (file) return serveShellFile(env, request, file);
-  }
-  if (!env.EDGE) return notReady();
-  return env.EDGE.fetch(request);
+  if (!isLink(request)) return new Response('Method not allowed', { status: 405 });
+  const url = new URL(request.url);
+  return redirect(`${castleOrigin(castle.name)}${url.pathname}${url.search}`);
 }

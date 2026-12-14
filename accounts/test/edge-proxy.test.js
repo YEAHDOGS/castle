@@ -1,6 +1,6 @@
 // Edge Door Proxy tests: header stripping (X-Castle-*, X-Forwarded-*, Forwarded, CF-*),
 // X-Castle-Edge HMAC-SHA256 verification, unchanged path forwarding, 100 MB 413 limit,
-// WebSocket upgrade passthrough, and /<castle>/apps/<app>/* ticket vs __Secure-castle flow.
+// WebSocket upgrade passthrough, and /<castle>/apps/<app>/* ticket redirects.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -15,28 +15,24 @@ test('edge proxy strips spoofed headers, forwards path unchanged, and sets valid
   const env = makeEnv(db);
   await addCastle(db, 'home', 'Home');
 
-  const res = await castleDoorProxy({
-    request: req('https://castle.dogs.red/home/api/v1/files?dir=%2FShared', {
-      method: 'POST',
-      headers: {
-        'CF-Connecting-IP': '198.51.100.42',
-        'CF-Ray': 'spoofed-ray',
-        'CF-IPCountry': 'XX',
-        'X-Castle-Edge': '9999999999.forged',
-        'X-Castle-Person': 'admin',
-        'X-Forwarded-For': '127.0.0.1',
-        'X-Forwarded-Host': 'evil.example',
-        'X-Forwarded-Proto': 'http',
-        Forwarded: 'for=127.0.0.1',
-        'X-Custom-Ok': 'keep-me',
-        Cookie: '__Secure-castle=door-cookie-val',
-      },
-      body: '{"hello":"world"}',
-    }),
-    env,
-    params: { name: 'home', path: ['api', 'v1', 'files'] },
-    next: nextFn,
-  });
+  const res = await env.EDGE.fetch(req('https://home.box.dogs.red/home/api/v1/files?dir=%2FShared', {
+    method: 'POST',
+    headers: {
+      'CF-Connecting-IP': '198.51.100.42',
+      'CF-Ray': 'spoofed-ray',
+      'CF-IPCountry': 'XX',
+      'X-Castle-Edge': '9999999999.forged',
+      'X-Castle-Person': 'admin',
+      'X-Forwarded-For': '127.0.0.1',
+      'X-Forwarded-Host': 'evil.example',
+      'X-Forwarded-Proto': 'http',
+      Forwarded: 'for=127.0.0.1',
+      'X-Custom-Ok': 'keep-me',
+      Origin: 'https://home.box.dogs.red',
+      Cookie: '__Host-castle=door-cookie-val',
+    },
+    body: '{"hello":"world"}',
+  }));
 
   assert.equal(res.status, 200);
   assert.equal(env.EDGE.received.length, 1);
@@ -76,16 +72,11 @@ test('edge proxy tells the box where the visitor is, and drops a place the visit
   const db = makeD1();
   const env = makeEnv(db);
   await addCastle(db, 'home', 'Home');
-  await castleDoorProxy({
-    request: req('https://castle.dogs.red/home/api/v1/enter', {
-      method: 'POST',
-      headers: { 'CF-Connecting-IP': '198.51.100.42', 'CF-IPCity': 'São Paulo', 'CF-IPCountry': 'BR', 'X-Castle-Place': 'Nowhere' },
-      body: '{}',
-    }),
-    env,
-    params: { name: 'home', path: ['api', 'v1', 'enter'] },
-    next: nextFn,
-  });
+  await env.EDGE.fetch(req('https://home.box.dogs.red/home/api/v1/enter', {
+    method: 'POST',
+    headers: { 'CF-Connecting-IP': '198.51.100.42', 'CF-IPCity': 'São Paulo', 'CF-IPCountry': 'BR', 'X-Castle-Place': 'Nowhere' },
+    body: '{}',
+  }));
   const hit = env.EDGE.received[0];
   assert.equal(decodeURIComponent(hit.headers['x-castle-place']), 'São Paulo, BR');
 });
@@ -95,29 +86,19 @@ test('edge proxy rejects uploads larger than 100 MB with a clean 413 JSON or HTM
   const env = makeEnv(db);
   await addCastle(db, 'home', 'Home');
 
-  const jsonRes = await castleDoorProxy({
-    request: req('https://castle.dogs.red/home/api/v1/upload', {
-      method: 'POST',
-      headers: { 'Content-Length': String(MAX_UPLOAD_BYTES + 1), Accept: 'application/json' },
-    }),
-    env,
-    params: { name: 'home', path: ['api', 'v1', 'upload'] },
-    next: nextFn,
-  });
+  const jsonRes = await env.EDGE.fetch(req('https://home.box.dogs.red/home/api/v1/upload', {
+    method: 'POST',
+    headers: { 'Content-Length': String(MAX_UPLOAD_BYTES + 1), Accept: 'application/json' },
+  }));
   assert.equal(jsonRes.status, 413);
   assert.match(jsonRes.headers.get('Content-Type'), /application\/json/);
   assert.match((await jsonRes.json()).error, /100 MB/);
   assert.equal(env.EDGE.received.length, 0, 'oversized request must never reach VPC');
 
-  const htmlRes = await castleDoorProxy({
-    request: req('https://castle.dogs.red/home/upload', {
-      method: 'POST',
-      headers: { 'Content-Length': String(MAX_UPLOAD_BYTES + 1), Accept: 'text/html' },
-    }),
-    env,
-    params: { name: 'home', path: ['upload'] },
-    next: nextFn,
-  });
+  const htmlRes = await env.EDGE.fetch(req('https://home.box.dogs.red/home/upload', {
+    method: 'POST',
+    headers: { 'Content-Length': String(MAX_UPLOAD_BYTES + 1), Accept: 'text/html' },
+  }));
   assert.equal(htmlRes.status, 413);
   assert.match(htmlRes.headers.get('Content-Type'), /text\/html/);
   assert.match(await htmlRes.text(), /100 MB/);
@@ -128,21 +109,16 @@ test('edge proxy passes WebSocket upgrade headers through to the box', async () 
   const env = makeEnv(db);
   await addCastle(db, 'home', 'Home');
 
-  const res = await castleApp({
-    request: req('https://castle.dogs.red/home/apps/money24/ws', {
-      headers: { Upgrade: 'websocket', Connection: 'Upgrade', Cookie: '__Secure-castle=abc' },
-    }),
-    env,
-    params: { name: 'home', path: ['money24', 'ws'] },
-    next: nextFn,
-  });
+  const res = await env.EDGE.fetch(req('https://home.box.dogs.red/home/apps/money24/ws', {
+    headers: { Origin: 'https://home.box.dogs.red', Upgrade: 'websocket', Connection: 'Upgrade', Cookie: '__Host-castle=abc' },
+  }));
   assert.equal(res.status, 200);
   assert.equal(env.EDGE.received.length, 1);
   assert.equal(env.EDGE.received[0].headers['upgrade'], 'websocket');
   assert.equal(env.EDGE.received[0].url, 'http://127.0.0.1:8788/home/apps/money24/ws');
 });
 
-test('/<castle>/apps/<app>/* does cloud ticket redirect without __Secure-castle and proxies with __Secure-castle', async () => {
+test('/<castle>/apps/<app>/* and /<castle>/ always enter via the account site', async () => {
   const db = makeD1();
   const env = makeEnv(db);
   await addCastle(db, 'home', 'Home');
@@ -162,13 +138,13 @@ test('/<castle>/apps/<app>/* does cloud ticket redirect without __Secure-castle 
   });
   assert.equal(direct.status, 302);
   const loc = new URL(direct.headers.get('Location'));
-  assert.equal(loc.origin, 'https://castle.dogs.red');
+  assert.equal(loc.origin, 'https://home.box.dogs.red');
   assert.equal(loc.pathname, '/home/enter');
   assert.equal(loc.searchParams.get('next'), '/home/apps/money24/desk/btc?range=1d');
   assert.equal(ticketClaims(loc.searchParams.get('t')).p, person.id);
   assert.equal(env.EDGE.received.length, 0);
 
-  // 2. Subsequent browser request WITH __Secure-castle -> proxies straight through to VPC!
+  // Even a leftover cookie on the account site never opens a box connection.
   const signedIn = await castleApp({
     request: req('https://castle.dogs.red/home/apps/money24/assets/desk.js', {
       headers: { Cookie: `${cloudCookie}; __Secure-castle=box-door-sess` },
@@ -177,11 +153,10 @@ test('/<castle>/apps/<app>/* does cloud ticket redirect without __Secure-castle 
     params: { name: 'home', path: ['money24', 'assets', 'desk.js'] },
     next: nextFn,
   });
-  assert.equal(signedIn.status, 200);
-  assert.equal(env.EDGE.received.length, 1);
-  assert.equal(env.EDGE.received[0].url, 'http://127.0.0.1:8788/home/apps/money24/assets/desk.js');
+  assert.equal(signedIn.status, 302);
+  assert.equal(new URL(signedIn.headers.get('Location')).origin, loc.origin);
 
-  // 3. Trailing-slash /home/ WITH __Secure-castle proxies to box instead of looping back to /home/enter!
+  // A trailing slash is also an account entry.
   const doorRoot = await castleHome({
     request: req('https://castle.dogs.red/home/', {
       headers: { Cookie: `${cloudCookie}; __Secure-castle=box-door-sess` },
@@ -190,9 +165,9 @@ test('/<castle>/apps/<app>/* does cloud ticket redirect without __Secure-castle 
     params: { name: 'home' },
     next: nextFn,
   });
-  assert.equal(doorRoot.status, 200);
-  assert.equal(env.EDGE.received.length, 2);
-  assert.equal(env.EDGE.received[1].url, 'http://127.0.0.1:8788/home/');
+  assert.equal(doorRoot.status, 302);
+  assert.equal(new URL(doorRoot.headers.get('Location')).origin, loc.origin);
+  assert.equal(env.EDGE.received.length, 0);
 });
 
 test('unknown castle path never proxies to VPC and falls through to static site', async () => {
@@ -223,14 +198,14 @@ test('castleDoorProxy accepts [segment]/[[rest]] params for invite and deep path
   assert.equal(invRes.status, 410);
   assert.equal(env.EDGE.received.length, 0);
 
-  // /home/api/v1/hello proxies straight through env.EDGE.
+  // A legacy deep link redirects without forwarding credentials.
   const apiRes = await castleDoorProxy({
     request: req('https://castle.dogs.red/home/api/v1/hello'),
     env,
     params: { name: 'home', segment: 'api', rest: ['v1', 'hello'] },
     next: nextFn,
   });
-  assert.equal(apiRes.status, 200);
-  assert.equal(env.EDGE.received.length, 1);
-  assert.equal(env.EDGE.received[0].url, 'http://127.0.0.1:8788/home/api/v1/hello');
+  assert.equal(apiRes.status, 302);
+  assert.equal(apiRes.headers.get('Location'), 'https://home.box.dogs.red/home/api/v1/hello');
+  assert.equal(env.EDGE.received.length, 0);
 });

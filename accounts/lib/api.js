@@ -62,8 +62,10 @@ import {
   bearer,
   clientIp,
   corsHeaders,
+  castleFromOrigin,
   isAppOrigin,
   isLegacyHost,
+  onSite,
   json,
   localPath,
   now,
@@ -189,7 +191,8 @@ async function signOut(env, request, caller) {
     return json({ ok: true });
   }
   const cleared = await endSession(env, request);
-  return withCookies(fromForm(request) ? redirect('/account', {}, 303) : json({ ok: true }), [cleared]);
+  const next = new URL(request.url).searchParams.has('out') ? '/account?out' : '/account';
+  return withCookies(fromForm(request) ? redirect(next, {}, 303) : json({ ok: true }), [cleared]);
 }
 
 /** An app opens a castle: mints an app ticket and returns the rotated app token. */
@@ -576,7 +579,7 @@ async function reach(env, request) {
   if (!castle) return json({ site: true, castle: false, box: false });
   if (!env.EDGE) return json({ site: true, castle: true, box: false, why: 'edge' });
   try {
-    const res = await env.EDGE.fetch(new Request(`${siteOf(env)}/${castle.name}/api/v1/hello`), { signal: AbortSignal.timeout(REACH_MS) });
+    const res = await env.EDGE.fetch(new Request(`${castleDoorUrl(env, castle.name)}/api/v1/hello`), { signal: AbortSignal.timeout(REACH_MS) });
     const hello = res.ok ? await res.json().catch(() => null) : null;
     return json({ site: true, castle: true, box: hello?.name === 'castle', status: res.status });
   } catch (err) {
@@ -586,13 +589,24 @@ async function reach(env, request) {
 
 export async function doorApi({ request, env, params }) {
   if (isLegacyHost(request)) return toCanonical(request, env);
+  if (!onSite(request, env)) return refused();
   if (!env.DB) return json({ error: 'Castle accounts are not switched on here.' }, 503);
   const parts = Array.isArray(params?.path) ? params.path : [params?.path].filter(Boolean);
   const path = parts.join('/');
   const method = request.method;
   const route = `${method} ${path}`;
   const origin = request.headers.get('Origin') || '';
-  const cors = APP_CALLS.has(route) ? corsHeaders(origin) : {};
+  // A castle may read only the public reachability check. No credentialed CORS.
+  const cors = route === 'GET reach' && castleFromOrigin(origin)
+    ? { 'Access-Control-Allow-Origin': origin, Vary: 'Origin' }
+    : APP_CALLS.has(route) ? corsHeaders(origin) : {};
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) || request.headers.has('Upgrade')) {
+    // Native box/device protocols have no browser Origin and never authenticate with cookies.
+    // Browser mutations must have an exact Origin, including anonymous pairing and login calls.
+    const native = !request.headers.has('Origin') && !request.headers.has('Cookie') && !request.headers.has('Sec-Fetch-Site') &&
+      (parts[0] === 'box' || ['pair/start', 'pair/poll', 'uplink'].includes(path) || (APP_CALLS.has(route) && bearer(request)));
+    if (!native && origin !== siteOf(env) && !(APP_CALLS.has(route) && isAppOrigin(origin) && !request.headers.has('Cookie'))) return refused();
+  }
   const answer = (res, caller = null) => {
     for (const [k, v] of Object.entries(cors)) res.headers.set(k, v);
     if (caller?.rotatedCookie && route !== 'POST signout' && route !== 'POST sessions/revoke-all') {

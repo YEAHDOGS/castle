@@ -1,26 +1,17 @@
-// The app page for a self-hosted (uplink) castle, from castle.dogs.red's own build.
-//
-// A box that hosts itself is not trusted: its answers share castle.dogs.red's origin, so the
-// page that runs scripts there must never be the box's. scripts/build-site.mjs puts the app's
-// own build at /static/shell/; this serves its index.html at /<castle>/ with the castle's name
-// in it, and its files, while the edge (accounts/edge/worker.js `uplinkGuard`) makes every
-// answer the box gives inert. notes/self-host.md, "Untrusted boxes".
-
-import { escapeHtml } from './util.js';
-import { messagePage } from './pages.js';
-
-export const SHELL = '/static/shell/';
+// The uplink shell and its files come from castle-edge's own app/dist asset binding.
+// Leave Vite's relative paths intact so the build stays under /<castle>/ on each origin.
+import { escapeHtml, SITE } from './util.js';
 
 /** Scripts only from the shell's own build folder: never a file a box handed out. */
-export function shellPolicy(origin) {
+export function shellPolicy(origin, castle) {
   return [
     "default-src 'self'",
-    `script-src ${origin}${SHELL}assets/`,
+    `script-src ${origin}/${castle}/assets/`,
     "style-src 'self' 'unsafe-inline'",
     "font-src 'self' data:",
     "img-src 'self' blob: data:",
     "media-src 'self' blob:",
-    "connect-src 'self'",
+    `connect-src 'self' ${SITE}`,
     "worker-src 'none'",
     "object-src 'none'",
     "base-uri 'none'",
@@ -29,7 +20,7 @@ export function shellPolicy(origin) {
   ].join('; ');
 }
 
-const missing = () => messagePage('This castle is not ready', 'Try again in a minute.', 503);
+const missing = () => new Response('This castle is not ready', { status: 503 });
 
 /** The castle's app page: the shell's index.html, told which castle it is for. */
 export async function uplinkShell(env, request, castle) {
@@ -37,20 +28,19 @@ export async function uplinkShell(env, request, castle) {
   const origin = new URL(request.url).origin;
   let html;
   try {
-    const res = await env.ASSETS.fetch(new Request(`${origin}${SHELL}`));
+    const res = await env.ASSETS.fetch(new Request(`${origin}/`));
     if (!res.ok) return missing();
     html = await res.text();
   } catch {
     return missing();
   }
   const metas = `<meta name="castle-door" content="/${escapeHtml(castle.name)}"><meta name="castle-door-title" content="${escapeHtml(castle.title || castle.name)}">`;
-  html = html.replace(/(\s(?:src|href))="\.\//g, `$1="${SHELL}`);
   html = html.includes('</head>') ? html.replace('</head>', `${metas}</head>`) : `${metas}${html}`;
   return new Response(html, {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-cache',
-      'Content-Security-Policy': shellPolicy(origin),
+      'Content-Security-Policy': shellPolicy(origin, castle.name),
       'X-Content-Type-Options': 'nosniff',
       'Referrer-Policy': 'same-origin',
       'X-Frame-Options': 'DENY',
@@ -69,7 +59,10 @@ export function shellFile(parts) {
 export async function serveShellFile(env, request, path) {
   if (!env?.ASSETS) return missing();
   const origin = new URL(request.url).origin;
-  const res = await env.ASSETS.fetch(new Request(`${origin}${SHELL}${path}`, { method: request.method }));
+  const res = await env.ASSETS.fetch(new Request(`${origin}/${path}`, { method: request.method }));
   if (!res.ok) return new Response('Not found', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
-  return res;
+  const headers = new Headers(res.headers);
+  headers.set('X-Content-Type-Options', 'nosniff');
+  if (path.startsWith('assets/')) headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+  return new Response(res.body, { status: res.status, headers });
 }

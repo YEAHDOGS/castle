@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 // Builds castle.dogs.red in one folder: the landing page (landing/) at the top, the public,
-// read-only demo of the app (app/, `npm run build:showcase`) under demo/, and the app itself
-// (`npm run build`) under static/shell/, the page self-hosted castles open with
-// (accounts/lib/shell.js: a box that hosts itself never sends castle.dogs.red a page).
+// read-only demo under demo/. The plain build is also prepared for castle-edge's ASSETS
+// binding. It stays in app/dist and is never published under the account site's origin.
 //
 //   node scripts/build-site.mjs              build the demo and the app, then put the site together
 //   node scripts/build-site.mjs --no-build   reuse app/dist-showcase and app/dist as they are
@@ -47,7 +46,6 @@ rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
 cpSync(landing, out, { recursive: true });
 cpSync(showcase, join(out, 'demo'), { recursive: true });
-cpSync(shell, join(out, 'static', 'shell'), { recursive: true });
 // The self-host installer, at castle.dogs.red/install.sh (notes/self-host.md).
 cpSync(join(root, 'scripts', 'install-castle.sh'), join(out, 'install.sh'));
 

@@ -9,7 +9,7 @@ export const LEGACY_HOST = 'c.dogs.red';
 const encoder = new TextEncoder();
 
 /**
- * The canonical origin for Castle accounts and doors. Always https://castle.dogs.red,
+ * The canonical origin for Castle accounts. Always https://castle.dogs.red,
  * unless DOOR_SITE names another (a local run: DOOR_SITE=http://localhost:8799 in .dev.vars;
  * never set in production).
  */
@@ -101,7 +101,7 @@ export function cookie(request, name) {
 }
 
 /** A Set-Cookie value. `__Host-` names are always Secure, Path=/ and have no Domain. */
-export function setCookie(name, value, { maxAge, sameSite = 'Lax' }) {
+export function setCookie(name, value, { maxAge, sameSite = 'Strict' }) {
   return `${name}=${encodeURIComponent(value)}; Path=/; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=${sameSite}`;
 }
 
@@ -211,6 +211,16 @@ export const isReservedCastleName = (name) => typeof name === 'string' && RESERV
 /** Valid castle name AND not in the reserved first-path-segment list. */
 export const isAllowedCastleName = (name) => validCastleName(name) && !RESERVED_CASTLE_NAMES.has(name);
 
+/** The public hostname selects the castle. The existing path prefix stays on the wire. */
+export const BOX_SUFFIX = '.box.dogs.red';
+export const castleOrigin = (name) => 'https://' + name + BOX_SUFFIX;
+
+export function castleFromOrigin(origin) {
+  if (!origin?.startsWith('https://') || !origin.endsWith(BOX_SUFFIX)) return '';
+  const name = origin.slice(8, -BOX_SUFFIX.length);
+  return isAllowedCastleName(name) ? name : '';
+}
+
 const HANDLE_RE = /^[a-z0-9](?:[a-z0-9_-]{0,38}[a-z0-9])?$/;
 
 /** Normalizes a Clerk username to a lowercase handle, or '' when invalid / looks like an email. */
@@ -278,10 +288,10 @@ export function corsHeaders(origin) {
 export function sameOrigin(request, env) {
   const origin = request.headers.get('Origin');
   const site = siteOf(env);
-  if (origin && origin !== 'null') return origin === site;
+  if (origin !== null) return origin === site;
   const fetchSite = request.headers.get('Sec-Fetch-Site');
   if (request.method !== 'GET' && request.method !== 'HEAD') {
-    return fetchSite === 'same-origin';
+    return false;
   }
   return !fetchSite || fetchSite === 'same-origin' || fetchSite === 'none';
 }

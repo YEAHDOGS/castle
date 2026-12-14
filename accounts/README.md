@@ -3,7 +3,7 @@
 How a person reaches a castle from a phone's browser or the Castle app with no Tailscale
 Funnel and no box password: Clerk sign-in (email/username + password, or Google, Apple,
 Facebook), strongly consistent Durable Object sessions, Owner approval on the private box,
-and a Workers VPC reverse proxy under `https://castle.dogs.red/<castle>/`.
+and a Workers VPC or uplink proxy under `https://<castle>.box.dogs.red/<castle>/`.
 
 ## Canonical URLs
 
@@ -12,9 +12,10 @@ and a Workers VPC reverse proxy under `https://castle.dogs.red/<castle>/`.
 - `https://castle.dogs.red/account` — Welcome to Castle when signed out; `302` to `/u/<handle>` when signed in
 - `https://castle.dogs.red/u/<username>` (+ `/castles`, `/devices`, `/security`) — strictly private user hub (identical plain `404` for anyone other than the signed-in owner; zero handle enumeration)
 - `https://castle.dogs.red/sso-callback`, `/link`, `/claim` — Clerk callback, device-flow approval, and Owner castle claim
-- `https://castle.dogs.red/<castle>` — approved member receives a browser ticket redirect to `/<castle>/enter?t=...`; everyone else sees the castle's customizable base page
+- `https://castle.dogs.red/<castle>` — approved member receives a browser ticket redirect to `https://<castle>.box.dogs.red/<castle>/enter?t=...`; everyone else sees the castle's customizable base page
 - `https://castle.dogs.red/<castle>/invite?k=<key>` — expiring invite page (only `?k=` is read; permissions live on the box; note and grant summary rendered escaped)
-- `https://castle.dogs.red/<castle>/<rest>` — proxied through the `castle-edge` Worker over Workers VPC to `http://127.0.0.1:8788` with path unchanged and `X-Castle-Edge` HMAC-SHA256 authentication
+- `https://castle.dogs.red/<castle>/<rest>` — old GET links redirect to the castle host. App links go through sign-in. Pages never proxies box content.
+- `https://<castle>.box.dogs.red/<castle>/<rest>` — `castle-edge` checks host, path and Origin and signs the unchanged request path with `X-Castle-Edge` before VPC or uplink forwarding. The browser cookie is `__Host-castle`. The shell for an uplink castle comes from Worker assets.
 - `https://c.dogs.red/<anything>` — `301` redirect to `https://castle.dogs.red/<same path and query>`
 
 ## Architecture
@@ -38,11 +39,11 @@ and a Workers VPC reverse proxy under `https://castle.dogs.red/<castle>/`.
 ## Cloudflare Deployment Checklist
 
 1. **Apply D1 migrations** `0003_handles_invites_edge.sql` and `0004_self_host.sql` (box keys in D1, `castles.reach`) to `castle-accounts` (and preview DB).
-2. **Deploy `castle-edge` Worker** (`cd accounts/edge && wrangler deploy`):
+2. **Configure wildcard TLS, DNS and the Worker route, then build the app and deploy `castle-edge`** per [Per-castle origins](../notes/self-host.md#per-castle-origins).
    - Workers VPC binding `DOOR` -> service ID `01a25cc7-d9cd-71d1-8d63-ff7255acc6f1`
    - SQLite Durable Object `SESSIONS` -> `SessionStore` (`migrations` tag `v1`, `new_sqlite_classes`)
    - SQLite Durable Object `UPLINK` -> `BoxUplink` (`migrations` tag `v2`): self-hosted boxes
-   - D1 binding `DB` -> `castle-accounts` (fill in `database_id`: the file says `REPLACE_WITH_CASTLE_ACCOUNTS_ID`)
+   - D1 binding `DB` -> `castle-accounts`
    - Secret `DOOR_BOX_KEYS` (same JSON map `{"<castle>": ["<64 hex>"]}` as on Pages)
 3. **Pages Project (`castle`) Bindings & Secrets**:
    - D1 binding: `DB` -> `castle-accounts`

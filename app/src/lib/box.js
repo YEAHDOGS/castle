@@ -23,6 +23,7 @@ import { SHOWCASE, readOnly } from './showcase.js';
 import { foundLine, parentOf } from './inside-search.js';
 import { sendInPieces, isNoPieces, PIECE_BYTES } from './upload-pieces.js';
 import { downloadWatch } from './download-watch.svelte.js';
+import { ACCOUNT_URL, cleanDoor } from './cloud.js';
 import { liveOff } from './live.js';
 
 const BOX_KEY = 'castle-box-v1';
@@ -75,6 +76,7 @@ export const secretOf = (box) => box?.session || box?.token || '';
 export function readBox() {
   try {
     const box = JSON.parse(localStorage.getItem(BOX_KEY));
+    if (box?.door) box.url = cleanDoor(box.url, box.castle);
     return box?.url && secretOf(box) ? box : null;
   } catch {
     return null;
@@ -847,7 +849,7 @@ export class HttpAdapter extends StorageAdapter {
 
   /**
    * The whole address of a path the box gave (a download, a share link, a film). A castle's
-   * door lives under its own path (castle.dogs.red/<castle>): a path the box gave with that
+   * door retains its path (<castle>.box.dogs.red/<castle>): a path the box gave with that
    * prefix already on it is not given it twice.
    */
   href(path) {
@@ -1787,14 +1789,7 @@ export class HttpAdapter extends StorageAdapter {
       } catch {
         /* redirect either way */
       }
-      if (typeof location !== 'undefined') {
-        if (account) {
-          await fetch(`${location.origin}/api/door/signout`, { method: 'POST', credentials: 'same-origin' }).catch(() => {});
-          location.assign(`${location.origin}/account?out`);
-        } else {
-          location.assign(`${location.origin}/account`);
-        }
-      }
+      if (typeof location !== 'undefined') location.assign(account ? `${ACCOUNT_URL}?out` : ACCOUNT_URL);
       return heard;
     }
     const box = { url: this.url, session: this.session, door: this.door };

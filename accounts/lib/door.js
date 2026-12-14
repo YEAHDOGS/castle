@@ -7,6 +7,7 @@
 import {
   DAY_SECONDS,
   RESERVED_CASTLE_NAMES,
+  castleOrigin,
   cleanText,
   isAllowedCastleName,
   normalizeHandle,
@@ -14,7 +15,6 @@ import {
   randomKey,
   redirect,
   sha256,
-  siteOf,
   validHandle,
 } from './util.js';
 import { mintTicket } from './box.js';
@@ -350,13 +350,13 @@ export async function askToJoin(db, castle, person) {
 }
 
 /**
- * Canonical door base URL for a castle: always https://castle.dogs.red/<castle> (never a
+ * Canonical door base URL for a castle: always https://<castle>.box.dogs.red/<castle> (never a
  * Tailscale Funnel address).
  */
-export const castleDoorUrl = (env, castleName) => `${siteOf(env)}/${castleName}`;
+export const castleDoorUrl = (env, castleName) => `${castleOrigin(castleName)}/${castleName}`;
 
 /**
- * Where an approved member's browser goes: https://castle.dogs.red/<castle>/enter?t=<ticket>[&next=...]
+ * Where an approved member's browser goes: https://<castle>.box.dogs.red/<castle>/enter?t=<ticket>[&next=...]
  * `next` is passed through only when it starts with `/<castle>/apps/` (already checked by appTarget).
  * Null when the castle has no door secret yet.
  */

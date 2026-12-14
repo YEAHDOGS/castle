@@ -137,7 +137,7 @@ test('app tokens enforce 14d idle, 30d absolute, and rotate on POST /api/door/en
   });
   assert.equal(res.status, 200);
   const body = await res.json();
-  assert.equal(body.door, 'https://castle.dogs.red/home');
+  assert.equal(body.door, 'https://home.box.dogs.red/home');
   assert.equal(ticketClaims(body.ticket).a, 'app');
   assert.ok(body.token && body.token !== t1, 'app token must rotate on POST enter');
 

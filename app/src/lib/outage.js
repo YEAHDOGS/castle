@@ -6,6 +6,8 @@
 // and its last words. A box that is down cannot be asked anything, so all of this has to be
 // kept beforehand, on the device.
 
+import { cleanDoor, CLOUD_URL } from './cloud.js';
+
 const KEY = 'castle.outage';
 /** The newest entries of the box's global log kept for the outage page. */
 const KEEP_ENTRIES = 20;
@@ -185,13 +187,11 @@ async function answers(url, json = false) {
   }
 }
 
-/** The castle a door address names: https://castle.dogs.red/dogs -> { site, castle: 'dogs' }, else null. */
+// Public health checks stay on the account site, even when this castle's origin is down.
 export function doorOf(url) {
   try {
-    const u = new URL(url);
-    if (!(u.hostname === 'dogs.red' || u.hostname.endsWith('.dogs.red'))) return null;
-    const castle = u.pathname.split('/').filter(Boolean)[0] || '';
-    return castle ? { site: u.origin, castle } : null;
+    const door = new URL(cleanDoor(url));
+    return { site: CLOUD_URL, castle: door.pathname.slice(1) };
   } catch {
     return null;
   }

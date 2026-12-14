@@ -200,7 +200,7 @@ export class SignIn {
     if (typeof pass?.token === 'string' && pass.token) this.deps.tokens.write({ token: pass.token, person: this.state.person || kept.person || null });
     // 2. The castle's own box decides, and gives this device a session.
     try {
-      const inside = await this.deps.enterDoor(pass.door, pass.ticket, { title });
+      const inside = await this.deps.enterDoor(pass.door, pass.ticket, { title, castle: name });
       if (!live()) return;
       await this.deps.entered({ ...inside, castle: name, title, person: inside.person || this.state.person });
       if (!live()) return;

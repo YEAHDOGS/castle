@@ -1,17 +1,12 @@
-// A self-hosted (uplink) box is not trusted with castle.dogs.red (notes/self-host.md,
-// "Untrusted boxes"): it sees only its own door cookie, sets only that one, nothing it sends
-// can run on castle.dogs.red, and the app page comes from castle.dogs.red's own build.
-
+// Uplink sandbox and shell restrictions still apply at each castle origin.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { castleApp, castleDoorProxy, castleHome } from '../lib/routes.js';
 import { castleByName } from '../lib/door.js';
 import { allowedBoxCookie, ownDoorCookies } from '../edge/worker.js';
-import { makeD1, makeEdge, makeEnv } from './helpers.js';
+import { makeD1, makeEdge } from './helpers.js';
 
-const SITE = 'https://castle.dogs.red';
+const SITE = 'https://sams-place.box.dogs.red';
 const KEY = 'cd'.repeat(32);
-const next = async () => new Response('next', { status: 404 });
 
 async function uplinkCastle(db, name = 'sams-place') {
   await db.prepare("INSERT INTO castles (name, title, door, created, reach) VALUES (?, 'Sam <b>Place</b>', 'x', 1, 'uplink')").bind(name).run();
@@ -29,14 +24,14 @@ async function edgeTo(answer) {
 
 test('a box sees only its own door cookie, never the account session or other cookies', async () => {
   const { edge, seen } = await edgeTo(() => Response.json({ ok: true }));
-  await edge.fetch(new Request(`${SITE}/sams-place/api/v1/hello`, { headers: { Cookie: '__Host-door=account; __Secure-castle=mine; ui=dark' } }));
+  await edge.fetch(new Request(`${SITE}/sams-place/api/v1/hello`, { headers: { Cookie: '__Host-door=account; __Host-castle=mine; ui=dark' } }));
   assert.equal(seen[0].headers.get('cookie'), '__Secure-castle=mine');
   await edge.fetch(new Request(`${SITE}/sams-place/api/v1/hello`, { headers: { Cookie: '__Host-door=account' } }));
   assert.equal(seen[1].headers.get('cookie'), null);
-  assert.equal(ownDoorCookies('a=1;__Secure-castle=x; __Secure-castlex=y'), '__Secure-castle=x');
+  assert.equal(ownDoorCookies('a=1;__Host-castle=x; __Host-castlex=y; __Secure-castle=old'), '__Secure-castle=x');
 });
 
-test('a box answer is sandboxed, nosniffed, sets only its own path-scoped cookie, and stays in its castle', async () => {
+test('a box answer is sandboxed, nosniffed, sets only its own host cookie, and stays in its castle', async () => {
   const { edge } = await edgeTo(() => {
     const headers = new Headers({ 'Content-Type': 'application/json', Location: 'https://evil.example/x', 'Clear-Site-Data': '"*"', 'Content-Security-Policy': "default-src *", Refresh: '0;url=https://evil.example' });
     headers.append('Set-Cookie', '__Secure-castle=ok; Path=/sams-place/; HttpOnly; Secure');
@@ -47,7 +42,7 @@ test('a box answer is sandboxed, nosniffed, sets only its own path-scoped cookie
     return new Response('{}', { status: 302, headers });
   });
   const res = await edge.fetch(new Request(`${SITE}/sams-place/api/v1/hello`));
-  assert.deepEqual(res.headers.getSetCookie(), ['__Secure-castle=ok; Path=/sams-place/; HttpOnly; Secure']);
+  assert.deepEqual(res.headers.getSetCookie(), ['__Host-castle=ok; Path=/; Secure; HttpOnly; SameSite=Strict']);
   assert.equal(res.headers.get('content-security-policy'), 'sandbox');
   assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(res.headers.get('location'), '/sams-place/');
@@ -124,13 +119,14 @@ test('live updates are off on a self-hosted castle, asked for or sent anyway', a
   assert.equal(cancelled, true);
 });
 
-test('a VPC castle answer is passed through as it was', async () => {
+test('a VPC response keeps its content policy but its cookie is also host-only', async () => {
   const edge = makeEdge({ doorFetch: async () => new Response('<p>hi</p>', { headers: { 'Content-Type': 'text/html', 'Set-Cookie': '__Secure-castle=a; Path=/home/' } }) });
-  const res = await edge.fetch(new Request(`${SITE}/home/`, { headers: { Cookie: '__Secure-castle=a; ui=1' } }));
+  const res = await edge.fetch(new Request('https://home.box.dogs.red/home/', { headers: { Cookie: '__Host-castle=a; ui=1' } }));
   assert.equal(res.headers.get('content-security-policy'), null);
+  assert.equal(res.headers.get('set-cookie'), '__Host-castle=a; Path=/; Secure; HttpOnly; SameSite=Strict');
 });
 
-// ---- Pages: the app page and its files come from castle.dogs.red's own build ----
+// Worker assets
 
 const SHELL_HTML = '<!doctype html><html><head><link rel="icon" href="./favicon.svg" /><script type="module" crossorigin src="./assets/index-1.js"></script></head><body><div id="app"></div></body></html>';
 
@@ -141,49 +137,31 @@ function assets() {
     fetch: async (request) => {
       const path = new URL(request.url).pathname;
       asked.push(path);
-      if (path === '/static/shell/') return new Response(SHELL_HTML, { headers: { 'Content-Type': 'text/html' } });
-      if (path === '/static/shell/assets/index-1.js') return new Response('app()', { headers: { 'Content-Type': 'text/javascript' } });
+      if (path === '/') return new Response(SHELL_HTML, { headers: { 'Content-Type': 'text/html' } });
+      if (path === '/assets/index-1.js') return new Response('app()', { headers: { 'Content-Type': 'text/javascript' } });
       return new Response('nope', { status: 404 });
     },
   };
 }
 
-async function pagesEnv() {
-  const db = makeD1();
-  await uplinkCastle(db);
-  const box = [];
-  const ASSETS = assets();
-  const env = makeEnv(db, { ASSETS, EDGE: { fetch: async (request) => { box.push(new URL(request.url).pathname); return new Response('from the box'); } } });
-  return { env, box, ASSETS };
-}
-
-const entered = (path, init = {}) => new Request(`${SITE}${path}`, { ...init, headers: { Cookie: '__Secure-castle=s', ...(init.headers || {}) } });
-
-test('the app page of a self-hosted castle is castle.dogs.red\'s own build, told which castle', async () => {
-  const { env, box } = await pagesEnv();
-  const res = await castleHome({ request: entered('/sams-place/'), env, params: { name: 'sams-place' }, next });
+test('the Worker serves the uplink shell and assets locally and refuses apps', async () => {
+  const { edge, seen } = await edgeTo(() => new Response('from the box'));
+  const files = edge.edgeEnv.ASSETS = assets();
+  const at = (path) => edge.fetch(new Request(`${SITE}/sams-place/${path}`, { headers: { Cookie: '__Host-castle=s' } }));
+  const res = await at('');
   assert.equal(res.status, 200);
   const html = await res.text();
   assert.match(html, /<meta name="castle-door" content="\/sams-place">/);
   assert.match(html, /<meta name="castle-door-title" content="Sam &#60;b&#62;Place&#60;\/b&#62;">/);
-  assert.match(html, /src="\/static\/shell\/assets\/index-1\.js"/);
-  assert.match(html, /href="\/static\/shell\/favicon\.svg"/);
-  assert.match(res.headers.get('content-security-policy'), /script-src https:\/\/castle\.dogs\.red\/static\/shell\/assets\//);
-  assert.deepEqual(box, [], 'the box was never asked for the page');
-});
-
-test('the shell\'s files come from the build; box calls still go to the box; apps wait', async () => {
-  const { env, box, ASSETS } = await pagesEnv();
-  const proxy = (path, init) => castleDoorProxy({ request: entered(path, init), env, params: { name: 'sams-place', path: path.split('/').filter(Boolean).slice(1) }, next });
-  assert.equal(await (await proxy('/sams-place/assets/index-1.js')).text(), 'app()');
-  assert.equal((await proxy('/sams-place/favicon.svg')).status, 404);
-  assert.deepEqual(ASSETS.asked, ['/static/shell/assets/index-1.js', '/static/shell/favicon.svg']);
-  assert.equal(await (await proxy('/sams-place/api/v1/hello')).text(), 'from the box');
-  assert.equal(await (await proxy('/sams-place/assets/x.js', { method: 'POST' })).text(), 'from the box');
-  assert.deepEqual(box, ['/sams-place/api/v1/hello', '/sams-place/assets/x.js']);
-
-  const app = await castleApp({ request: entered('/sams-place/apps/money24/'), env, params: { name: 'sams-place' }, next });
-  assert.equal(app.status, 404);
+  assert.match(html, /src="\.\/assets\/index-1\.js"/);
+  assert.ok(res.headers.get('content-security-policy').includes(`script-src ${SITE}/sams-place/assets/`));
+  assert.equal(await (await at('assets/index-1.js')).text(), 'app()');
+  assert.equal((await at('favicon.svg')).status, 404);
+  assert.deepEqual(files.asked, ['/', '/assets/index-1.js', '/favicon.svg']);
+  assert.equal((await at('apps/money24/')).status, 404);
+  assert.equal(seen.length, 0);
+  assert.equal(await (await at('api/v1/hello')).text(), 'from the box');
+  assert.equal(seen.length, 1);
 });
 
 test('castleByName still answers on a database from before the reach column', async () => {

@@ -72,7 +72,7 @@ test('updateCastle blocks reserved segments and D1 reserved table entries, accep
 
   const ok = await updateCastle(env, db, 'home', { title: 'Home' });
   assert.equal(ok.error, undefined);
-  assert.deepEqual(ok.castle, { name: 'home', title: 'Home', door: 'https://castle.dogs.red/home' });
+  assert.deepEqual(ok.castle, { name: 'home', title: 'Home', door: 'https://home.box.dogs.red/home' });
 });
 
 test('c.dogs.red/<anything> 301-redirects to https://castle.dogs.red/<same path and query>', async () => {
