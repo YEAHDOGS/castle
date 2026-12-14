@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -1089,7 +1089,7 @@ fn find_smartctl() -> Option<PathBuf> {
 /// Asks one disk. `-n standby` leaves a sleeping disk asleep rather than spinning it up
 /// to answer. No window opens on Windows, and a disk that hangs is given up on.
 fn ask_smartctl(tool: &Path, device: &str) -> Health {
-    let mut cmd = Command::new(tool);
+    let mut cmd = crate::service_paths::command(tool);
     cmd.args(["-j", "-i", "-H", "-A", "-n", "standby", device]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {

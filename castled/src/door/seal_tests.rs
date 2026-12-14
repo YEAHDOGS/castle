@@ -495,4 +495,11 @@ fn a_flood_of_hellos_never_pushes_out_a_session_in_use() {
     map.remove(&[3; SID_LEN]);
     map.insert([4; SID_LEN], session(1, Duration::from_secs(5), Duration::from_secs(1)));
     assert_eq!(evictee(&map), Some([1; SID_LEN]), "with none unused, the least recently used");
+    // A device's session outlasts sessions used by no device, however recently they were used.
+    map.get_mut(&[1; SID_LEN]).unwrap().device = Some("04ab".into());
+    map.insert([5; SID_LEN], session(3, Duration::from_secs(5), Duration::from_secs(0)));
+    assert_eq!(evictee(&map), Some([4; SID_LEN]), "the least recently used with no device first");
+    map.remove(&[4; SID_LEN]);
+    map.remove(&[5; SID_LEN]);
+    assert_eq!(evictee(&map), Some([1; SID_LEN]), "only devices' sessions left: the least recently used");
 }

@@ -22,8 +22,10 @@
 //! LocalSystem, not an account of its own: the box must read and write the vault wherever the
 //! owner put it (their own profile, another drive), see every drive, reach Docker and Tailscale's
 //! local API, and keep files the owner can open (files it makes take the folder's permissions,
-//! so the owner keeps full control of their vault). The child gets the owner's USERPROFILE,
-//! APPDATA and LOCALAPPDATA, so it finds what it found when the app ran it.
+//! so the owner keeps full control of their vault). The child keeps the service's own profile
+//! (SYSTEM's) and learns the owner's folder only as CASTLE_OWNER_PROFILE; its PATH holds only
+//! folders administrators alone can change (service_paths.rs), and nothing it starts is handed
+//! the owner's settings.
 //!
 //! Nothing here uses a crate: sc.exe for the setup, advapi32 directly for the service itself.
 
@@ -91,6 +93,11 @@ pub struct ServiceConfig {
     pub ai: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<PathBuf>,
+    /// Whole paths of other programs the box runs ("adb", "ffmpeg", "ffprobe", "python3", or one
+    /// installed somewhere other than its usual place), each in a folder only administrators can
+    /// change (service_paths::tool). Handed to the box as CASTLE_TOOL_<NAME>.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tools: std::collections::BTreeMap<String, PathBuf>,
 }
 
 pub fn install_dir() -> PathBuf {
@@ -118,19 +125,34 @@ pub fn child_args(cfg: &ServiceConfig) -> Vec<OsString> {
     args
 }
 
-/// The owner's folders, so the box finds what it found when the app ran it.
-pub fn child_env(cfg: &ServiceConfig) -> Vec<(&'static str, OsString)> {
-    let mut env = vec![(CHILD_ENV, OsString::from("1"))];
+/// What the box is told besides the service's own settings: that a service runs it, the owner's
+/// profile folder (for the box alone: service_paths::owner_home), and the programs service.json
+/// names. Never the owner's USERPROFILE, APPDATA or LOCALAPPDATA: those would reach every
+/// program the box starts as SYSTEM.
+pub fn child_env(cfg: &ServiceConfig) -> Vec<(String, OsString)> {
+    let mut env = vec![(CHILD_ENV.to_string(), OsString::from("1"))];
     if let Some(home) = &cfg.profile {
-        env.push(("USERPROFILE", home.clone().into()));
-        env.push(("HOME", home.clone().into()));
-        env.push(("APPDATA", home.join("AppData").join("Roaming").into()));
-        env.push(("LOCALAPPDATA", home.join("AppData").join("Local").into()));
+        env.push((crate::service_paths::OWNER_PROFILE_ENV.to_string(), home.clone().into()));
     }
     for (name, path) in [("CASTLE_PHOENIX_DIR", &cfg.phoenix), ("PHOENIX_UNATTEND_EXE", &cfg.phoenix_unattend), ("CASTLE_AI_DIR", &cfg.ai), ("CASTLE_NODE", &cfg.node)] {
         if let Some(path) = path {
-            env.push((name, path.clone().into()));
+            env.push((name.to_string(), path.clone().into()));
         }
+    }
+    for (name, path) in &cfg.tools {
+        env.push((crate::service_paths::tool_var(&name.to_ascii_lowercase()), path.clone().into()));
+    }
+    env
+}
+
+/// The box's PATH: System32 first, then only the service's PATH folders administrators alone can
+/// change. The rest are named to the box (CASTLE_PATH_DROPPED) for Health.
+pub fn child_path(path: Option<OsString>, system32: &Path, checked: impl FnOnce(&[PathBuf]) -> Vec<Result<(), String>>) -> Vec<(String, OsString)> {
+    let entries: Vec<PathBuf> = path.map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    let (kept, dropped) = crate::service_paths::clean_path(&entries, system32, checked);
+    let mut env = vec![("PATH".to_string(), std::env::join_paths(&kept).unwrap_or_default())];
+    if !dropped.is_empty() {
+        env.push((crate::service_paths::DROPPED_PATH_ENV.to_string(), std::env::join_paths(&dropped).unwrap_or_default()));
     }
     env
 }
@@ -285,6 +307,14 @@ fn install(cfg: &ServiceConfig, dry: bool) -> Result<(), String> {
             cfg.build = old.build;
         }
         cfg.refused = old.refused;
+        // What an administrator named in service.json stays named.
+        cfg.phoenix = cfg.phoenix.or(old.phoenix);
+        cfg.phoenix_unattend = cfg.phoenix_unattend.or(old.phoenix_unattend);
+        cfg.ai = cfg.ai.or(old.ai);
+        cfg.node = cfg.node.or(old.node);
+        if cfg.tools.is_empty() {
+            cfg.tools = old.tools;
+        }
     }
     carry_out(&steps, &cfg, dry)
 }
@@ -575,7 +605,9 @@ mod windows {
         let file = std::fs::OpenOptions::new().create(true).append(true).open(logs.join(LOG)).map_err(|e| e.to_string())?;
         let mut cmd = Command::new(dir.join(EXE));
         cmd.args(child_args(cfg)).stdin(Stdio::null()).stdout(file.try_clone().map_err(|e| e.to_string())?).stderr(file).creation_flags(CREATE_NO_WINDOW);
-        for (key, value) in child_env(cfg) {
+        let system32 = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("System32");
+        let path = child_path(std::env::var_os("PATH"), &system32, crate::service_paths::admin_only_folders);
+        for (key, value) in child_env(cfg).into_iter().chain(path) {
             cmd.env(key, value);
         }
         cmd.spawn().map_err(|e| format!("the box could not start: {e}"))
@@ -774,20 +806,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_box_runs_with_the_owners_folders() {
+    fn the_box_runs_with_the_owners_folder_named_never_handed_on() {
         let cfg = ServiceConfig { data: PathBuf::from(r"D:\Castle"), port: 8787, profile: Some(PathBuf::from(r"C:\Users\owner")), ..Default::default() };
         let args: Vec<String> = child_args(&cfg).iter().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["--data", r"D:\Castle", "--bind", "127.0.0.1:8787"]);
         let env = child_env(&cfg);
-        assert!(env.contains(&(CHILD_ENV, "1".into())));
-        assert!(env.iter().any(|(k, v)| *k == "LOCALAPPDATA" && Path::new(v).ends_with(Path::new("AppData").join("Local"))));
+        assert!(env.contains(&(CHILD_ENV.to_string(), "1".into())));
+        assert!(env.contains(&(crate::service_paths::OWNER_PROFILE_ENV.to_string(), r"C:\Users\owner".into())));
+        // The owner's own settings folders would reach every program the box starts as SYSTEM.
+        for name in ["USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "PATH"] {
+            assert!(!env.iter().any(|(k, _)| k == name), "{name}");
+        }
         assert_eq!(child_env(&ServiceConfig::default()).len(), 1, "no profile: only the marker");
         // What the box may run as SYSTEM comes from service.json, never from looking around.
-        let named = ServiceConfig { phoenix: Some(PathBuf::from(r"C:\Program Files\Phoenix")), node: Some(PathBuf::from(r"C:\Program Files\nodejs\node.exe")), ..Default::default() };
+        let mut named = ServiceConfig { phoenix: Some(PathBuf::from(r"C:\Program Files\Phoenix")), node: Some(PathBuf::from(r"C:\Program Files\nodejs\node.exe")), ..Default::default() };
+        named.tools.insert("ffmpeg".into(), PathBuf::from(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"));
         let env = child_env(&named);
-        assert!(env.contains(&("CASTLE_PHOENIX_DIR", r"C:\Program Files\Phoenix".into())));
-        assert!(env.contains(&("CASTLE_NODE", r"C:\Program Files\nodejs\node.exe".into())));
-        assert!(!env.iter().any(|(k, _)| *k == "CASTLE_AI_DIR"));
+        assert!(env.contains(&("CASTLE_PHOENIX_DIR".to_string(), r"C:\Program Files\Phoenix".into())));
+        assert!(env.contains(&("CASTLE_NODE".to_string(), r"C:\Program Files\nodejs\node.exe".into())));
+        assert!(env.contains(&("CASTLE_TOOL_FFMPEG".to_string(), r"C:\Program Files\ffmpeg\bin\ffmpeg.exe".into())));
+        assert!(!env.iter().any(|(k, _)| k == "CASTLE_AI_DIR"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_box_path_leaves_out_folders_others_can_change() {
+        let path = std::env::join_paths([r"C:\Users\owner\bin", r"C:\Program Files\Git\cmd", r"C:\Windows\System32"]).unwrap();
+        let env = child_path(Some(path), Path::new(r"C:\Windows\System32"), |asked| asked.iter().map(|p| if p.starts_with(r"C:\Program Files") { Ok(()) } else { Err("no".into()) }).collect());
+        assert_eq!(env[0], ("PATH".to_string(), OsString::from(r"C:\Windows\System32;C:\Program Files\Git\cmd")));
+        assert_eq!(env[1], (crate::service_paths::DROPPED_PATH_ENV.to_string(), OsString::from(r"C:\Users\owner\bin")));
     }
 
     #[test]

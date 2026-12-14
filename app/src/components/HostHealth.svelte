@@ -60,6 +60,9 @@
     {:else if updates?.problem}
       <p class="mt-2 text-[12px] text-chiral">{updates.problem}</p>
     {/if}
+    {#if updates?.droppedPath?.length}
+      <p class="mt-2 text-[12px] text-text-dim">Not on the service's PATH (others can change them): <span class="font-mono text-[11px] text-text-faint">{updates.droppedPath.join('; ')}</span></p>
+    {/if}
     {#if error}<p class="mt-2 text-[12px] text-chiral" role="alert">{error}</p>{/if}
   {/if}
 </div>

@@ -32,7 +32,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::Mutex,
 };
 
@@ -147,7 +147,7 @@ fn run(kit: &Path, work: &Path, command: &str, args: &Value) -> PhoenixResult<Va
     std::fs::write(&args_path, serde_json::to_vec(args).map_err(|e| e.to_string())?).map_err(|e| format!("Castle could not write the engine's arguments: {e}"))?;
     let mut cmd;
     if cfg!(windows) {
-        cmd = Command::new("powershell.exe");
+        cmd = crate::service_paths::command("powershell.exe");
         cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(kit.join("scripts").join("engine").join("phoenix.ps1"))
             .arg(command)
@@ -161,7 +161,7 @@ fn run(kit: &Path, work: &Path, command: &str, args: &Value) -> PhoenixResult<Va
         }
     } else {
         // -I: no PYTHON* variables, no user site folder; -B: no .pyc beside a read-only kit.
-        cmd = Command::new("python3");
+        cmd = crate::service_paths::command("python3");
         cmd.args(["-I", "-B"]).arg(linux_engine(kit)).arg(command).arg("--args-path").arg(&args_path);
         if let Some(path) = config_path() {
             cmd.env("PHOENIX_CONFIG", path);

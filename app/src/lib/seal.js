@@ -37,7 +37,7 @@ const FRESH_IDLE_MS = 100 * 60_000;
 const FRESH_LIFE_MS = 23 * 3600_000;
 /** castle.dogs.red's own errors, the only unsealed answers taken once the channel is up. */
 const RELAY_WORDS = {
-  429: "This castle has used today's share. It opens again tomorrow.",
+  429: 'Busy, try again in a minute.',
   502: "Can't reach the box",
   503: "Can't reach the box",
   504: "Can't reach the box",
@@ -288,14 +288,16 @@ export const pins = () => (defaultPins ||= typeof localStorage === 'undefined' &
  * box, or a box this device just signed in to over the tailnet); anything else (the home
  * network, a .local name) is pinned unchecked, until the person types the code.
  *
- * A pin is never replaced: a different key is kept aside as `next` and answers 'changed'
- * (the person checks the box's code to take it, `checkCode`). Answers true when pinned.
+ * A checked pin is never replaced: a different key is kept aside as `next` and answers
+ * 'changed' (the person checks the box's code to take it, `checkCode`). An unchecked pin gives
+ * way to a checked hello (this computer's own box, or one just signed in to over the tailnet
+ * says who it is): that is the check the unchecked pin was waiting for. Answers true when pinned.
  */
 export async function pinFromHello(seal, { verified = false, store = pins() } = {}) {
   if (!seal?.castle || typeof seal.key !== 'string' || !/^04[0-9a-f]{128}$/i.test(seal.key)) return false;
   const key = seal.key.toLowerCase();
   const pin = await store.get(seal.castle);
-  if (pin && pin.key !== key) {
+  if (pin && pin.key !== key && !(verified && !pin.verified)) {
     if (pin.next !== key) await store.set(seal.castle, { ...pin, next: key });
     return 'changed';
   }
@@ -354,9 +356,22 @@ export async function checkCode(castle, typed, store = pins()) {
   return true;
 }
 
-/** castle.dogs.red's own error, in this app's words: never its text or headers. */
-function relayError(status) {
-  return new Response(JSON.stringify({ error: RELAY_WORDS[status], relay: true }), { status, headers: { 'content-type': 'application/json' } });
+/** The 429 the relay sends when a castle has used today's share (accounts/edge/uplink.js `spent`). */
+const SPENT = "This castle has used today's share. It opens again tomorrow.";
+
+/**
+ * castle.dogs.red's own error, in this app's words: never its text or headers. A 429 is only
+ * "today's share is used" when the relay's answer says `spent: true`; any other 429 (a rate
+ * limit, a busy edge) is a moment's wait.
+ */
+async function relayError(res) {
+  const { status } = res;
+  let error = RELAY_WORDS[status];
+  if (status === 429) {
+    const said = await res.json().catch(() => null);
+    if (said?.spent === true) error = SPENT;
+  }
+  return new Response(JSON.stringify({ error, relay: true }), { status, headers: { 'content-type': 'application/json' } });
 }
 
 // ---- the channel ----
@@ -445,7 +460,7 @@ export class Channel {
       // Never met: castle.dogs.red's answer is all there is (a box offline before first contact).
       if (!pin && !this.sealedOnce) return { plain: res };
       // A castle this device knows: only castle.dogs.red's own errors, in this app's words.
-      if (RELAY_WORDS[res.status]) return { plain: relayError(res.status) };
+      if (RELAY_WORDS[res.status]) return { plain: await relayError(res) };
       throw new SealError(ALTERED, 'altered');
     }
     const reply = new Uint8Array(await res.arrayBuffer());
@@ -563,7 +578,7 @@ export class Channel {
         return this.open(res, new Opener(rk, riv), init.signal);
       }
       // Not sealed: never the box's answer. castle.dogs.red's own errors, in this app's words.
-      if (RELAY_WORDS[res.status]) return relayError(res.status);
+      if (RELAY_WORDS[res.status]) return relayError(res);
       if (res.status === 409 && (await sealSays(res)) === 'again') {
         // The box no longer knows the session. Something in the way can say so too, after
         // the box did the request: only what does nothing twice is sent again.

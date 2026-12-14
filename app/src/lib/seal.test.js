@@ -217,7 +217,13 @@ test('inside the channel, nothing unsealed is taken as the box\'s answer', async
     assert.equal(body.relay, true);
     assert.doesNotMatch(body.error, /555/);
     assert.equal(r.headers.get('x-evil'), null);
+    if (status === 429) assert.match(body.error, /Busy, try again in a minute/, 'a 429 is a wait unless it says spent');
   }
+  // The relay's own "today's share is used" says so in its body.
+  forge = () => new Response('{"error":"Call 555-0100","spent":true}', { status: 429 });
+  const spent = await (await ch.fetch('/home/api/v1/list')).json();
+  assert.match(spent.error, /today's share/);
+  assert.doesNotMatch(spent.error, /555/);
 });
 
 test('a castle this device knows never falls back to castle.dogs.red\'s plain answer at the handshake', async () => {
@@ -234,7 +240,7 @@ test('a castle this device knows never falls back to castle.dogs.red\'s plain an
   assert.equal((await new Channel({ base: 'https://castle.dogs.red/home', fetch: hello(401), pins: memoryPins() }).fetch('/home/api/v1/me')).status, 401);
 });
 
-test('a pin is never replaced by a hello: a new key waits for its code', async () => {
+test('a checked pin is never replaced by a hello: a new key waits for its code', async () => {
   const box = await fakeBox();
   const other = await fakeBox();
   const store = memoryPins();
@@ -246,6 +252,7 @@ test('a pin is never replaced by a hello: a new key waits for its code', async (
   assert.equal((await store.get('home')).verified, true);
   // Something else on the network says it is "home": kept aside, never taken, not even "verified".
   assert.equal(await pinFromHello({ castle: 'home', key: hex(other.identity) }, { verified: true, store }), 'changed');
+  assert.equal(await pinFromHello({ castle: 'home', key: hex(other.identity) }, { store }), 'changed');
   const pin = await store.get('home');
   assert.equal(pin.key, hex(box.identity));
   assert.equal(pin.next, hex(other.identity));
@@ -259,6 +266,21 @@ test('a pin is never replaced by a hello: a new key waits for its code', async (
   assert.equal(await checkCode('home', await codeOf(other.identity), store), true);
   assert.deepEqual([(await store.get('home')).key, (await store.get('home')).verified, (await store.get('home')).next], [hex(other.identity), true, undefined]);
   assert.equal(await pinFromHello({ castle: 'home', key: 'zz' }, { store }), false);
+});
+
+test('an unchecked pin gives way to a checked hello, never to an unchecked one', async () => {
+  const box = await fakeBox();
+  const other = await fakeBox();
+  const store = memoryPins();
+  // Heard on the home network first (maybe someone else's): pinned, not checked.
+  assert.equal(await pinFromHello({ castle: 'home', key: hex(other.identity) }, { store }), true);
+  // Another unchecked hello with a different key: kept aside.
+  assert.equal(await pinFromHello({ castle: 'home', key: hex(box.identity) }, { store }), 'changed');
+  assert.equal((await store.get('home')).key, hex(other.identity));
+  // This computer's own box says who it is: that is the check.
+  assert.equal(await pinFromHello({ castle: 'home', key: hex(box.identity) }, { verified: true, store }), true);
+  const pin = await store.get('home');
+  assert.deepEqual([pin.key, pin.verified, pin.next], [hex(box.identity), true, undefined]);
 });
 
 test('an answer changed on the way fails to read', async () => {

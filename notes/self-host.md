@@ -79,10 +79,31 @@ restart, a power cut or a signed-out computer does not take the castle down
 - **LocalSystem, not an account of its own**: the box must read and write the vault wherever the
   owner put it (their profile, another drive), see every drive, reach Docker's and Tailscale's
   local APIs, and keep files the owner can open: what it writes takes the folder's permissions, so
-  the owner keeps full control of their vault. The child gets the owner's `USERPROFILE`, `APPDATA`
-  and `LOCALAPPDATA`, so it finds what it found when the app ran it (DOGS AI's shared folder
-  included). The cost: an admin's Box terminal on a Windows host is LocalSystem (see "Admins still
-  reach the whole machine").
+  the owner keeps full control of their vault. The cost: an admin's Box terminal on a Windows
+  host is LocalSystem (see "Admins still reach the whole machine").
+- **Nothing a person can change runs as SYSTEM** (`castled/src/service_paths.rs`). The box keeps
+  the service's own profile (SYSTEM's); the owner's folder reaches it only as
+  `CASTLE_OWNER_PROFILE` (Theater's suggested folders), never as `USERPROFILE`, `APPDATA` or
+  `LOCALAPPDATA`. The supervisor gives the box a PATH of System32 and only the folders that
+  administrators alone can change; Health lists the rest ("Not on the service's PATH"). Every
+  program the box starts (git, docker, pwsh, powershell, adb, ffmpeg/ffprobe, tailscale, node,
+  smartctl, ...) goes through one place, `service_paths::command`: by a whole path only, where
+  it installs itself (`%ProgramFiles%\Git\cmd\git.exe`, `Docker\Docker\resources\bin`,
+  `PowerShell\7`, `Tailscale`, `smartmontools\bin`, System32) or where `service.json` `tools`
+  names it (`"tools": { "adb": "C:\\Program Files\\Android\\platform-tools\\adb.exe", "ffmpeg":
+  ..., "ffprobe": ... }`), and only when the file, its own folder (new files included: Windows
+  loads a program's DLLs from there) and the folders above can be changed by administrators
+  alone. Never by name on the PATH. It starts with none of the box's settings but Windows' own
+  and Castle's (env cleared, a short list kept); git with no config and no hooks
+  (`GIT_CONFIG_GLOBAL=NUL`, `GIT_CONFIG_NOSYSTEM=1`, `core.hooksPath=NUL`, `core.fsmonitor=false`),
+  docker with `DOCKER_CONFIG` in `%ProgramFiles%\Castle Box\docker`. A program that fails the
+  check is not started (the box's log says why, once). Off the service none of this applies.
+- **DOGS AI and Phoenix under the service** use the service's own profile, never the owner's:
+  `%LOCALAPPDATA%\DOGS AI` (its ComfyUI runtime and custom nodes are programs) and
+  `%APPDATA%\Phoenix\phoenix.config.json` (packs, steps, programs to install) are SYSTEM's own
+  (`C:\Windows\System32\config\systemprofile\...`), which only administrators can change. A
+  hosted castle's DOGS AI downloads its own runtime and models once, and Phoenix's Set up starts
+  from its example; the owner's desktop copies are left as they are.
 - **Sleep, lid, network**: the power plan never sleeps on power, lid closed too (powercfg, as
   before; Health reads it back, since switching power plans undoes it), and the service holds the
   system awake besides. A network change or a castle.dogs.red outage only closes the uplink: it

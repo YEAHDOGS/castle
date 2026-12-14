@@ -241,6 +241,8 @@ pub async fn status(State(st): State<Shared>, Extension(who): Extension<crate::W
         "checked": known.checked,
         "ready": known.ready,
         "problem": known.problem,
+        // The Windows service's PATH folders others can change, which it does not use.
+        "droppedPath": crate::service_paths::dropped_path(),
     })))
 }
 

@@ -911,7 +911,7 @@ impl Clones {
         if let Some(known) = slot.as_ref() {
             return known.clone();
         }
-        let mut cmd = hidden(Command::new("pwsh"));
+        let mut cmd = hidden(crate::service_paths::command("pwsh"));
         cmd.current_dir(&self.dir).args(["-NoProfile", "-NonInteractive", "-Command", TARGETS_SCRIPT]);
         let list: Vec<Target> = cmd
             .output()
@@ -993,7 +993,7 @@ impl Clones {
         }
         #[cfg(windows)]
         let cmd = {
-            let mut cmd = hidden(Command::new("powershell"));
+            let mut cmd = hidden(crate::service_paths::command("powershell"));
             cmd.args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -1005,7 +1005,7 @@ impl Clones {
         // Linux and macOS: every process's full command line, the QEMU ones kept below.
         #[cfg(not(windows))]
         let cmd = {
-            let mut cmd = hidden(Command::new("ps"));
+            let mut cmd = hidden(crate::service_paths::command("ps"));
             cmd.args(["-axww", "-o", "command="]);
             cmd
         };
@@ -1049,7 +1049,7 @@ impl Clones {
 
     fn has_docker(&self) -> bool {
         *self.docker.get_or_init(|| {
-            let mut cmd = hidden(Command::new("docker"));
+            let mut cmd = hidden(crate::service_paths::command("docker"));
             cmd.args(["--version"]);
             cmd.output().is_ok_and(|o| o.status.success())
         })
@@ -1066,7 +1066,7 @@ impl Clones {
                 return s.all.clone();
             }
         }
-        let mut cmd = hidden(Command::new("docker"));
+        let mut cmd = hidden(crate::service_paths::command("docker"));
         cmd.args(["ps", "-a", "--filter", &format!("label={CONTAINER_LABEL}"), "--format", "{{.Names}}\t{{.State}}"]);
         let all: Vec<(String, bool)> = cmd
             .output()
@@ -1088,7 +1088,7 @@ impl Clones {
     }
 
     fn docker(&self, args: &[&str]) -> ClonesResult<std::process::Output> {
-        let mut cmd = hidden(Command::new("docker"));
+        let mut cmd = hidden(crate::service_paths::command("docker"));
         cmd.args(args);
         cmd.output().map_err(|_| "Docker is not installed on this box".to_string())
     }
@@ -1121,7 +1121,7 @@ impl Clones {
     }
 
     fn launcher(&self, script: &str) -> Command {
-        let mut cmd = hidden(Command::new("pwsh"));
+        let mut cmd = hidden(crate::service_paths::command("pwsh"));
         cmd.current_dir(&self.dir).args(["-NoProfile", "-NonInteractive", "-File", script]);
         cmd
     }
@@ -1163,7 +1163,7 @@ impl Clones {
         let log_err = log.try_clone().map_err(no_log)?;
         let first_boot = self.disk(unit).is_some_and(|disk| !disk.exists());
 
-        let mut cmd = hidden(Command::new("pwsh"));
+        let mut cmd = hidden(crate::service_paths::command("pwsh"));
         cmd.current_dir(&self.dir).args(["-NoProfile", "-NonInteractive", "-File", "start.ps1"]);
         match &plan.profile {
             Some(profile) => {
@@ -1300,7 +1300,7 @@ impl Clones {
                 }
                 let port = std::fs::read_to_string(self.android_state_dir().join(format!("{avd}.port"))).map_err(|_| not_running())?;
                 let adb = self.data().join("android-sdk").join("platform-tools").join(if cfg!(windows) { "adb.exe" } else { "adb" });
-                let mut cmd = hidden(Command::new(adb));
+                let mut cmd = hidden(crate::service_paths::command(adb));
                 cmd.args(["-s", &format!("emulator-{}", port.trim()), "exec-out", "screencap", "-p"]);
                 return png(cmd.output().map_err(|_| "adb is not installed in the Android SDK folder".to_string())?);
             }
@@ -1447,7 +1447,7 @@ impl Clones {
         if !trusted_source(url.trim()) {
             return Err(format!("projects are only fetched over https from {}", TRUSTED_HOSTS.join(", ")));
         }
-        let mut cmd = hidden(Command::new("git"));
+        let mut cmd = hidden(crate::service_paths::command("git"));
         cmd.args(["clone", "--depth", "1", url.trim()]).arg(&dir);
         match cmd.output() {
             Ok(out) if out.status.success() => Ok(()),

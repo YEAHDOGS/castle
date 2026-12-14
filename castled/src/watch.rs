@@ -43,7 +43,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::Write,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -432,14 +432,14 @@ pub fn look_here(since: u64) -> WatchResult<String> {
         return Err(reason.into());
     }
     let (mut cmd, script) = if cfg!(windows) {
-        let mut cmd = Command::new("powershell.exe");
+        let mut cmd = crate::service_paths::command("powershell.exe");
         cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "& ([scriptblock]::Create([Console]::In.ReadToEnd()))"])
             // Started from PowerShell 7, the box carries its module path, and Windows PowerShell
             // then cannot find its own commands. Without it, it uses its default.
             .env_remove("PSModulePath");
         (cmd, WINDOWS_SCRIPT.to_string())
     } else {
-        let mut cmd = Command::new("bash");
+        let mut cmd = crate::service_paths::command("bash");
         cmd.arg("-s").env("LC_ALL", "C");
         // Windows checkouts may carry CRLF; bash needs LF.
         (cmd, LINUX_SCRIPT.replace("\r\n", "\n"))

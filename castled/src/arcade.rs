@@ -23,7 +23,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -580,7 +580,7 @@ impl Arcade {
         if !disc.present || !disc.rom.starts_with(&self.root) {
             return Err("that game file is not on the drive".into());
         }
-        Command::new(&exe)
+        crate::service_paths::command(&exe)
             .current_dir(exe.parent().unwrap_or(&self.root))
             .args(&args)
             .arg(&disc.rom)

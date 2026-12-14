@@ -177,6 +177,18 @@ certificate. So origins don't keep castles apart. What does:
   the sign-in page are castle.dogs.red's own build. `accounts/test/one-origin.test.js` sends
   every active type from a box under every kind of path and checks none comes back live. The
   owner's own box (`reach = 'vpc'`) is trusted: its apps' pages run.
+- **The limit there, said plainly.** On the owner's box an app's pages (Money24) run as
+  castle.dogs.red itself, unsandboxed: such a page could frame `/<castle>/`, use the IndexedDB
+  device key (sign with it, not read it out: it is not extractable), and call anything that
+  key may. They are not sandboxed (`sandbox` without `allow-same-origin`) because that would
+  break them: Money24 keeps its state in `localStorage`, and a sandboxed page has an opaque
+  origin, so the device worker would never see (or sign) its calls and the box would refuse
+  every one. So an app on the owner's box is trusted as much as the owner's own code; only
+  apps the owner wrote or trusts that far go there.
+- **App links from elsewhere.** The device worker signs opening an app's page only when the
+  browser came from castle.dogs.red itself (its referrer), or when it is the app's front page
+  (`/<castle>/apps/<app>/`): another site's link can open an app, never one of its inner pages
+  as the person.
 - **Origin checks.** A browser's write or WebSocket that carries cookies must have
   `Origin: https://castle.dogs.red`. A sandboxed answer's `Origin: null` never passes. Installed
   apps send no cookies. The same holds for castle.dogs.red's own `/api/door/*`.

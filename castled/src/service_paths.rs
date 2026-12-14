@@ -5,15 +5,31 @@
 //!   the profile): only what `service.json` names (an administrator wrote it, and it lives
 //!   beside castled in Program Files);
 //! - a named folder or program is used only when nobody but administrators, SYSTEM and
-//!   Windows' own services can change it, its contents, or the folders above it.
+//!   Windows' own services can change it, its contents, or the folders above it;
+//! - every program the box starts goes through `command`: found once by a whole path (where it
+//!   installs itself, or `tools` in service.json), never by name on the PATH, and started with
+//!   none of the owner's settings (env_clear and a short list; git without any config or hooks,
+//!   docker with a config folder of the service's own);
+//! - the box's PATH holds only folders that passed the same check (the supervisor cleans it,
+//!   and Health names what it left out), and the owner's profile folder reaches the box only as
+//!   CASTLE_OWNER_PROFILE, which no program it starts is handed.
 //!
 //! Elsewhere (the desktop app, a box on Linux) the box runs as the person, and none of this
 //! applies.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// The owner's profile folder (service.json `profile`), for the box only: never for a program.
+pub const OWNER_PROFILE_ENV: &str = "CASTLE_OWNER_PROFILE";
+/// The PATH folders the supervisor left out of the box's PATH, joined like PATH.
+pub const DROPPED_PATH_ENV: &str = "CASTLE_PATH_DROPPED";
+/// `CASTLE_TOOL_<NAME>`: service.json `tools.<name>`, the whole path of a program the box runs.
+pub const TOOL_ENV_PREFIX: &str = "CASTLE_TOOL_";
 
 /// Whether this castled is the Windows service's child.
 pub fn as_service() -> bool {
@@ -30,12 +46,27 @@ pub fn places(named: Option<PathBuf>, around: impl FnOnce() -> Vec<PathBuf>, ser
     found
 }
 
+/// The owner's own profile folder (C:\Users\<name>, ~): as the service, the one service.json
+/// names; otherwise this person's.
+pub fn owner_home() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if as_service() {
+        return var(OWNER_PROFILE_ENV);
+    }
+    var(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+}
+
+/// The PATH folders the service left out of the box's PATH (others can change them).
+pub fn dropped_path() -> Vec<String> {
+    std::env::var_os(DROPPED_PATH_ENV).map(|v| std::env::split_paths(&v).map(|p| p.display().to_string()).collect()).unwrap_or_default()
+}
+
 const CHECKED_FOR: Duration = Duration::from_secs(600);
 static CHECKED: Mutex<Option<HashMap<PathBuf, Instant>>> = Mutex::new(None);
 
-/// As the service: Ok only when `path` (a folder and everything in it, or one file) and the
-/// folders above it can be changed by administrators, SYSTEM and Windows' services alone.
-/// Not the service: always Ok.
+/// As the service: Ok only when `path` (a folder and everything in it, or one file and its
+/// own folder) and the folders above it can be changed by administrators, SYSTEM and Windows'
+/// services alone. Not the service: always Ok.
 pub fn runnable(path: &Path) -> Result<(), String> {
     if !as_service() {
         return Ok(());
@@ -51,22 +82,209 @@ pub fn runnable(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The check itself, with Windows PowerShell's Get-Acl (by SID, so it reads the same in every
-/// language). Answers the first thing someone else could change.
-#[cfg(windows)]
+// ---------------------------------------------------------------------------------------
+// Programs the box starts
+// ---------------------------------------------------------------------------------------
+
+/// What a program is called, for finding it: its file name without .exe, in lower case.
+fn stem(name: &OsStr) -> String {
+    let name = Path::new(name).file_name().unwrap_or(name).to_string_lossy().to_ascii_lowercase();
+    name.strip_suffix(".exe").unwrap_or(&name).to_string()
+}
+
+/// `CASTLE_TOOL_<NAME>` for a program called `stem`.
+pub fn tool_var(stem: &str) -> String {
+    let upper: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
+    format!("{TOOL_ENV_PREFIX}{upper}")
+}
+
+/// Where a program installs itself on Windows. Anything else is Windows' own (System32).
+fn installed_at(stem: &str) -> Vec<PathBuf> {
+    let var = |name: &str, or: &str| std::env::var_os(name).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(or));
+    let system = var("SystemRoot", r"C:\Windows").join("System32");
+    let programs = var("ProgramFiles", r"C:\Program Files");
+    match stem {
+        "powershell" => vec![system.join("WindowsPowerShell").join("v1.0").join("powershell.exe")],
+        "pwsh" => vec![programs.join("PowerShell").join("7").join("pwsh.exe")],
+        "git" => vec![programs.join("Git").join("cmd").join("git.exe")],
+        "docker" => vec![programs.join("Docker").join("Docker").join("resources").join("bin").join("docker.exe")],
+        "tailscale" => vec![programs.join("Tailscale").join("tailscale.exe")],
+        "smartctl" => vec![programs.join("smartmontools").join("bin").join("smartctl.exe")],
+        _ => {
+            let exe = format!("{stem}.exe");
+            vec![system.join(&exe), system.join("Wbem").join(&exe), system.join("OpenSSH").join(&exe)]
+        }
+    }
+}
+
+/// Which program to start for `name`. Not the service: `name` as it is. As the service: a whole
+/// path given is used when `allowed`; a bare name is `named` (service.json `tools`) or where it
+/// installs itself, the first that is a file and `allowed`; never the PATH.
+fn resolve(name: &OsStr, service: bool, named: Option<PathBuf>, installed: Vec<PathBuf>, allowed: impl Fn(&Path) -> Result<(), String>) -> Result<PathBuf, String> {
+    let path = Path::new(name);
+    if !service {
+        return Ok(path.to_path_buf());
+    }
+    if path.is_absolute() {
+        allowed(path)?;
+        return Ok(path.to_path_buf());
+    }
+    let stem = stem(name);
+    if path.components().count() != 1 || stem.is_empty() {
+        return Err(format!("The Castle service does not run {} (not a whole path).", path.display()));
+    }
+    let mut why = None;
+    for found in named.into_iter().chain(installed).filter(|p| p.is_absolute() && p.is_file()) {
+        match allowed(&found) {
+            Ok(()) => return Ok(found),
+            Err(e) => why = why.or(Some(e)),
+        }
+    }
+    Err(why.unwrap_or_else(|| {
+        format!("The Castle service runs {stem} only from where it installs itself, or from tools.{stem} in service.json (a folder only administrators can change).")
+    }))
+}
+
+/// The program to start for `name` (see `resolve`).
+pub fn tool(name: impl AsRef<OsStr>) -> Result<PathBuf, String> {
+    let name = name.as_ref();
+    let stem = stem(name);
+    let named = std::env::var_os(tool_var(&stem)).filter(|v| !v.is_empty()).map(PathBuf::from);
+    resolve(name, as_service(), named, if cfg!(windows) { installed_at(&stem) } else { Vec::new() }, runnable)
+}
+
+/// The settings a program the service starts keeps: Windows' own and the service's own
+/// folders, the cleaned PATH, and Castle's own settings for it. Nothing that names the owner's
+/// profile, a module path or a config folder of someone else's.
+const KEPT: [&str; 26] = [
+    "SystemRoot", "windir", "SystemDrive", "ComSpec", "PATHEXT", "PATH", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "ProgramData",
+    "ALLUSERSPROFILE", "PUBLIC", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles", "CommonProgramFiles(x86)",
+    "CommonProgramW6432", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS", "COMPUTERNAME", "USERNAME", "USERDOMAIN",
+];
+
+/// Which of the box's own settings a program the service starts is handed.
+pub fn tool_env(from: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    from.into_iter()
+        .filter(|(key, _)| {
+            let key = key.to_string_lossy();
+            if key.eq_ignore_ascii_case(OWNER_PROFILE_ENV) {
+                return false;
+            }
+            KEPT.iter().any(|k| k.eq_ignore_ascii_case(&key)) || key.to_ascii_uppercase().starts_with("CASTLE_")
+        })
+        .collect()
+}
+
+static REFUSED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// A program to start, by name or whole path. Not the service: `Command::new(name)`, as ever.
+/// As the service: the program `tool` finds, with only `tool_env`; git with no config and no
+/// hooks, docker with the service's own config folder. A program the service may not run
+/// becomes one that is not there, so it fails to start as a missing one does (said once in the
+/// box's log).
+pub fn command(name: impl AsRef<OsStr>) -> Command {
+    let name = name.as_ref();
+    if !as_service() {
+        return Command::new(name);
+    }
+    let stem = stem(name);
+    let program = tool(name).unwrap_or_else(|why| {
+        let first = REFUSED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(stem.clone());
+        if first {
+            eprintln!("castled: {why}");
+        }
+        crate::winservice::install_dir().join("not-allowed").join(format!("{stem}.exe"))
+    });
+    let mut cmd = Command::new(&program);
+    cmd.env_clear().envs(tool_env(std::env::vars_os()));
+    match stem.as_str() {
+        "git" => {
+            cmd.env("GIT_CONFIG_GLOBAL", "NUL").env("GIT_CONFIG_NOSYSTEM", "1").args(["-c", "core.hooksPath=NUL", "-c", "core.fsmonitor=false"]);
+        }
+        "docker" => {
+            let config = crate::winservice::install_dir().join("docker");
+            let _ = std::fs::create_dir_all(&config);
+            cmd.env("DOCKER_CONFIG", config);
+        }
+        _ => {}
+    }
+    cmd
+}
+
+// ---------------------------------------------------------------------------------------
+// The box's PATH
+// ---------------------------------------------------------------------------------------
+
+/// The PATH the service's box gets: System32 first, then each whole, distinct folder of
+/// `entries` that `checked` (one answer per folder, in order) passes. Also what was left out.
+pub fn clean_path(entries: &[PathBuf], system32: &Path, checked: impl FnOnce(&[PathBuf]) -> Vec<Result<(), String>>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let key = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let mut seen: HashSet<String> = HashSet::from([key(system32)]);
+    let (mut asked, mut dropped) = (Vec::new(), Vec::new());
+    for entry in entries {
+        if entry.as_os_str().is_empty() || !seen.insert(key(entry)) {
+            continue;
+        }
+        if entry.is_absolute() {
+            asked.push(entry.clone());
+        } else {
+            dropped.push(entry.clone());
+        }
+    }
+    let answers = checked(&asked);
+    let mut kept = vec![system32.to_path_buf()];
+    for (i, entry) in asked.into_iter().enumerate() {
+        if matches!(answers.get(i), Some(Ok(()))) {
+            kept.push(entry);
+        } else {
+            dropped.push(entry);
+        }
+    }
+    (kept, dropped)
+}
+
+// ---------------------------------------------------------------------------------------
+// Who can change a folder or a program
+// ---------------------------------------------------------------------------------------
+
+/// The check itself (`runnable` without the memory): a folder with everything in it, or a file
+/// and the folder it is in.
 pub fn admin_only(path: &Path) -> Result<(), String> {
+    check(&[path.to_path_buf()], false, None).pop().unwrap_or_else(|| Err("Castle could not check this folder.".into()))
+}
+
+/// For PATH folders: each folder itself and the folders above it, not what is inside (a PATH
+/// folder such as System32 holds thousands of files; making a new one in it is what counts).
+pub fn admin_only_folders(paths: &[PathBuf]) -> Vec<Result<(), String>> {
+    check(paths, true, None)
+}
+
+/// With Windows PowerShell's Get-Acl (by SID, so it reads the same in every language), one
+/// answer per path: the first thing someone else could change. `suspect` (tests only): count
+/// only this SID as someone else, so a test can check which rights count where in folders of
+/// its own, whatever else this computer's temp folder allows.
+#[cfg(windows)]
+fn check(paths: &[PathBuf], shallow: bool, suspect: Option<&str>) -> Vec<Result<(), String>> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    // Rights that change what runs: on the thing itself, any write; on a folder above it,
-    // only what removes or renames what is inside (making new things beside it does not).
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    // Rights that change what runs: on the thing itself and the folder a program is in, any
+    // write, making new files and folders included (Windows loads a program's DLLs from its
+    // own folder); on the folders above that, only what removes or renames what is inside.
     // SYSTEM, Administrators, CREATOR OWNER (it lands as the creator's own SID), and service
     // SIDs (TrustedInstaller) are the only ones that may hold them.
     const SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
-$target = $env:CASTLE_CHECK_PATH
 $own = 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000
 $above = 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000
-function Trusted($sid) { $sid -eq 'S-1-5-18' -or $sid -eq 'S-1-5-32-544' -or $sid -eq 'S-1-3-0' -or $sid.StartsWith('S-1-5-80-') }
+$shallow = $env:CASTLE_CHECK_SHALLOW -eq '1'
+$suspect = $env:CASTLE_CHECK_SUSPECT
+function Trusted($sid) {
+  if ($suspect) { return $sid -ne $suspect }
+  $sid -eq 'S-1-5-18' -or $sid -eq 'S-1-5-32-544' -or $sid -eq 'S-1-3-0' -or $sid.StartsWith('S-1-5-80-')
+}
 function Check($item, $mask) {
   $acl = Get-Acl -LiteralPath $item
   $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
@@ -79,47 +297,64 @@ function Check($item, $mask) {
   }
   return $null
 }
-try {
-  $item = Get-Item -LiteralPath $target -Force
-  $why = Check $item.FullName $own
-  if (-not $why -and $item.PSIsContainer) {
-    foreach ($inside in Get-ChildItem -LiteralPath $item.FullName -Recurse -Force | Where-Object { $_.FullName -notmatch '\\\.git(\\|$)' }) {
-      $why = Check $inside.FullName $own
-      if ($why) { break }
+foreach ($target in ($env:CASTLE_CHECK_PATHS -split "`n")) {
+  if (-not $target) { continue }
+  try {
+    $item = Get-Item -LiteralPath $target -Force
+    $why = Check $item.FullName $own
+    if (-not $why -and $item.PSIsContainer -and -not $shallow) {
+      foreach ($inside in Get-ChildItem -LiteralPath $item.FullName -Recurse -Force | Where-Object { $_.FullName -notmatch '\\\.git(\\|$)' }) {
+        $why = Check $inside.FullName $own
+        if ($why) { break }
+      }
     }
-  }
-  $up = [System.IO.Path]::GetDirectoryName($item.FullName)
-  while (-not $why -and $up) {
-    $why = Check $up $above
-    $up = [System.IO.Path]::GetDirectoryName($up)
-  }
-  if ($why) { Write-Output "no: $why" } else { Write-Output 'ok' }
-} catch { Write-Output "no: $($_.Exception.Message)" }
+    $up = [System.IO.Path]::GetDirectoryName($item.FullName)
+    if (-not $why -and $up -and -not $item.PSIsContainer) {
+      $why = Check $up $own
+      $up = [System.IO.Path]::GetDirectoryName($up)
+    }
+    while (-not $why -and $up) {
+      $why = Check $up $above
+      $up = [System.IO.Path]::GetDirectoryName($up)
+    }
+    if ($why) { Write-Output "no: $why" } else { Write-Output 'ok' }
+  } catch { Write-Output "no: $($_.Exception.Message -replace '\r?\n', ' ')" }
+}
 "#;
+    let joined = paths.iter().map(|p| p.to_string_lossy().replace(['\r', '\n'], "")).collect::<Vec<_>>().join("\n");
     let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let ps = system.join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
-    let out = std::process::Command::new(ps)
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT])
-        .env("CASTLE_CHECK_PATH", path)
+    let mut cmd = Command::new(ps);
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT])
+        .env("CASTLE_CHECK_PATHS", joined)
+        .env("CASTLE_CHECK_SHALLOW", if shallow { "1" } else { "0" })
+        .env_remove("CASTLE_CHECK_SUSPECT")
+        .env_remove("PSModulePath")
         .stdin(std::process::Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("Castle could not check who can change {}: {e}", path.display()))?;
-    let said = String::from_utf8_lossy(&out.stdout);
-    let said = said.trim();
-    if said == "ok" {
-        Ok(())
-    } else {
-        Err(format!(
-            "The Castle service runs programs only from folders only administrators can change. {}",
-            said.strip_prefix("no: ").unwrap_or("Castle could not check this folder.")
-        ))
+        .creation_flags(CREATE_NO_WINDOW);
+    if let Some(sid) = suspect {
+        cmd.env("CASTLE_CHECK_SUSPECT", sid);
     }
+    let said = match cmd.output() {
+        Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Err(e) => return paths.iter().map(|p| Err(format!("Castle could not check who can change {}: {e}", p.display()))).collect(),
+    };
+    let mut lines = said.lines().map(str::trim).filter(|l| *l == "ok" || l.starts_with("no: "));
+    paths
+        .iter()
+        .map(|_| match lines.next() {
+            Some("ok") => Ok(()),
+            other => Err(format!(
+                "The Castle service runs programs only from folders only administrators can change. {}",
+                other.and_then(|l| l.strip_prefix("no: ")).unwrap_or("Castle could not check this folder.")
+            )),
+        })
+        .collect()
 }
 
 #[cfg(not(windows))]
-pub fn admin_only(_path: &Path) -> Result<(), String> {
-    Ok(())
+fn check(paths: &[PathBuf], _shallow: bool, _suspect: Option<&str>) -> Vec<Result<(), String>> {
+    paths.iter().map(|_| Ok(())).collect()
 }
 
 #[cfg(test)]
@@ -132,6 +367,66 @@ mod tests {
         assert_eq!(places(Some(PathBuf::from("/named")), around, true), vec![PathBuf::from("/named")]);
         assert!(places(None, around, true).is_empty());
         assert_eq!(places(Some(PathBuf::from("/named")), around, false).len(), 3);
+    }
+
+    #[test]
+    fn the_service_starts_programs_only_by_a_whole_checked_path() {
+        let dir = std::env::temp_dir().join(format!("castle-tool-{}", crate::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (good, bad) = (dir.join("good").join("git.exe"), dir.join("bad").join("git.exe"));
+        for exe in [&good, &bad] {
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            std::fs::write(exe, "").unwrap();
+        }
+        let allowed = |p: &Path| if p.starts_with(dir.join("good")) { Ok(()) } else { Err(format!("{} can be changed by someone", p.display())) };
+        let name = OsStr::new("git");
+        // Not the service: the name as it is, found on the PATH as ever.
+        assert_eq!(resolve(name, false, None, vec![], allowed).unwrap(), PathBuf::from("git"));
+        // The service: never the PATH. A bare name is only where it installs itself or tools.git.
+        assert!(resolve(name, true, None, vec![], allowed).is_err());
+        assert_eq!(resolve(name, true, None, vec![dir.join("missing.exe"), good.clone()], allowed).unwrap(), good);
+        assert_eq!(resolve(name, true, Some(good.clone()), vec![bad.clone()], allowed).unwrap(), good);
+        let why = resolve(name, true, Some(bad.clone()), vec![], allowed).unwrap_err();
+        assert!(why.contains("can be changed by"), "{why}");
+        // A whole path is checked like any other; a relative one is refused.
+        assert!(resolve(bad.as_os_str(), true, None, vec![], allowed).is_err());
+        assert_eq!(resolve(good.as_os_str(), true, None, vec![], allowed).unwrap(), good);
+        assert!(resolve(OsStr::new("tools/git.exe"), true, None, vec![good.clone()], allowed).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(tool_var("python3"), "CASTLE_TOOL_PYTHON3");
+        assert_eq!(stem(OsStr::new(r"C:\x\FFprobe.exe")), "ffprobe");
+    }
+
+    #[test]
+    fn programs_get_none_of_the_owners_settings() {
+        let env: Vec<(OsString, OsString)> = [
+            ("Path", r"C:\Windows\system32"),
+            ("SystemRoot", r"C:\Windows"),
+            ("USERPROFILE", r"C:\Windows\system32\config\systemprofile"),
+            ("CASTLE_OWNER_PROFILE", r"C:\Users\owner"),
+            ("CASTLE_VM_CORES", "4"),
+            ("PSModulePath", r"C:\Users\owner\Documents\PowerShell\Modules"),
+            ("GIT_CONFIG_GLOBAL", r"C:\Users\owner\.gitconfig"),
+            ("DOCKER_CONFIG", r"C:\Users\owner\.docker"),
+            ("JAVA_HOME", r"C:\jdk"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        let kept: Vec<String> = tool_env(env).into_iter().map(|(k, _)| k.to_string_lossy().into_owned()).collect();
+        assert_eq!(kept, ["Path", "SystemRoot", "USERPROFILE", "CASTLE_VM_CORES"]);
+    }
+
+    #[test]
+    fn the_box_path_keeps_only_checked_folders_system32_first() {
+        let system32 = PathBuf::from(r"C:\Windows\System32");
+        let entries: Vec<PathBuf> = [r"C:\Windows\system32\", r"C:\Program Files\Git\cmd", "", r"relative\bin", r"C:\Python312", r"C:\Program Files\Git\cmd"].into_iter().map(PathBuf::from).collect();
+        let (kept, dropped) = clean_path(&entries, &system32, |asked| asked.iter().map(|p| if p.starts_with(r"C:\Program Files") { Ok(()) } else { Err("no".into()) }).collect());
+        if cfg!(windows) {
+            assert_eq!(kept, [system32.clone(), PathBuf::from(r"C:\Program Files\Git\cmd")]);
+            assert_eq!(dropped, [PathBuf::from(r"relative\bin"), PathBuf::from(r"C:\Python312")]);
+        }
+        assert_eq!(kept[0], system32);
     }
 
     #[cfg(windows)]
@@ -147,5 +442,49 @@ mod tests {
         // Windows' own folder, which only administrators and TrustedInstaller change.
         let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap();
         admin_only(&system.join("System32").join("drivers").join("etc")).unwrap();
+        let both = admin_only_folders(&[system.join("System32"), dir.clone()]);
+        assert!(both[0].is_ok(), "{:?}", both[0]);
+        assert!(both[1].is_err());
+    }
+
+    /// A program's own folder where others may only add files is still refused: Windows loads
+    /// a program's DLLs from its folder. Two levels up, only removing or renaming counts.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_whose_folder_takes_new_files_is_refused() {
+        use std::os::windows::process::CommandExt;
+        let me = {
+            let out = Command::new("whoami").arg("/user").arg("/fo").arg("csv").arg("/nh").creation_flags(0x0800_0000).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            text.trim().rsplit(',').next().unwrap().trim_matches('"').to_string()
+        };
+        assert!(me.starts_with("S-1-5-"), "{me}");
+        const USERS: &str = "S-1-5-32-545";
+        let icacls = |dir: &Path, grants: &[&str]| {
+            let mut cmd = Command::new("icacls");
+            cmd.arg(dir).arg("/inheritance:r").arg("/grant:r").arg(format!("*{me}:(OI)(CI)F"));
+            for g in grants {
+                cmd.arg("/grant:r").arg(g);
+            }
+            let out = cmd.creation_flags(0x0800_0000).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        };
+        let root = std::env::temp_dir().join(format!("castle-dll-{}", crate::random_hex(4)));
+        // Users (S-1-5-32-545) may add files to the program's own folder, nothing else.
+        let near = root.join("near");
+        std::fs::create_dir_all(&near).unwrap();
+        icacls(&near, &["*S-1-5-32-545:(WD)"]);
+        std::fs::write(near.join("tool.exe"), "").unwrap();
+        let why = check(&[near.join("tool.exe")], false, Some(USERS)).pop().unwrap().unwrap_err();
+        assert!(why.contains("near can be changed by S-1-5-32-545"), "{why}");
+        // The same right two folders up: fine.
+        let far = root.join("far");
+        std::fs::create_dir_all(far.join("bin")).unwrap();
+        icacls(&far, &["*S-1-5-32-545:(WD)"]);
+        icacls(&far.join("bin"), &[]);
+        std::fs::write(far.join("bin").join("tool.exe"), "").unwrap();
+        let said = check(&[far.join("bin").join("tool.exe")], false, Some(USERS)).pop().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        said.unwrap();
     }
 }

@@ -52,17 +52,21 @@ export function clientOf(root, address) {
  * - The member page's calls (its files): only for the castle's own pages. An app behind the
  *   door is somebody else's pages: it never reaches the person's files this way.
  * - An app's own paths: for the castle's pages, and for that app's own pages. A page of
- *   another app, or of another site (a picture, a form), gets nothing signed; opening an
- *   app's page from a link (a navigation) does, as the cookie alone did before.
+ *   another app, or of another site (a picture, a form), gets nothing signed. Opening an
+ *   app's page (a navigation, GET or HEAD) is signed when it was opened from castle.dogs.red
+ *   itself (`fromHere`: the request's referrer is this origin), or when it is the app's front
+ *   page (/apps/<app> or /apps/<app>/): another site's link can open an app, never one of its
+ *   inner pages (/apps/money24/export?all=1) as the person.
  */
-export function signs(path, method, { signed = false, client = null, navigate = false } = {}) {
+export function signs(path, method, { signed = false, client = null, navigate = false, fromHere = false } = {}) {
   if (signed) return false;
   const app = appOf(path);
   if (!app && !MEMBER_PAGE.includes(path)) return false;
   if (client?.castle) return true;
   if (!app) return false;
   if (client?.app === app) return true;
-  return navigate && (method === 'GET' || method === 'HEAD');
+  if (!navigate || (method !== 'GET' && method !== 'HEAD')) return false;
+  return fromHere || /^\/apps\/[^/?#]+\/?$/.test(path);
 }
 
 if (typeof ServiceWorkerGlobalScope !== 'undefined' && self instanceof ServiceWorkerGlobalScope) {
@@ -83,7 +87,13 @@ if (typeof ServiceWorkerGlobalScope !== 'undefined' && self instanceof ServiceWo
       (async () => {
         const page = event.clientId ? await self.clients.get(event.clientId) : null;
         const client = page ? clientOf(root, page.url) : null;
-        if (!signs(path, request.method, { signed, client, navigate })) return fetch(request);
+        let fromHere = false;
+        try {
+          fromHere = !!request.referrer && new URL(request.referrer).origin === self.location.origin;
+        } catch {
+          fromHere = false;
+        }
+        if (!signs(path, request.method, { signed, client, navigate, fromHere })) return fetch(request);
         const body = request.method === 'GET' || request.method === 'HEAD' ? undefined : await request.arrayBuffer();
         // eslint-disable-next-line no-undef -- device-key.js is put in front of this file when the site is built
         return doorFetch(base, request.url, { method: request.method, headers: request.headers, credentials: 'same-origin', redirect: request.redirect, body });

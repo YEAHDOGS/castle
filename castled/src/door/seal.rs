@@ -570,12 +570,14 @@ impl Seal {
 }
 
 /// The session to drop for a new one when the box holds all it keeps: the oldest of those never
-/// used (a flood of hellos makes only these), and only when there are none, the least recently
-/// used. A real session in use is never pushed out by hellos alone.
+/// used (a flood of hellos makes only these); then the least recently used of those no device
+/// is bound to (anyone can make and use those); only when there are none, the least recently
+/// used of all. A session a device proved itself on is never pushed out by strangers alone.
 fn evictee(map: &HashMap<[u8; SID_LEN], Session>) -> Option<[u8; SID_LEN]> {
     map.iter()
         .filter(|(_, s)| s.top == 0)
         .min_by_key(|(_, s)| s.made)
+        .or_else(|| map.iter().filter(|(_, s)| s.device.is_none()).min_by_key(|(_, s)| s.used))
         .or_else(|| map.iter().min_by_key(|(_, s)| s.used))
         .map(|(k, _)| *k)
 }

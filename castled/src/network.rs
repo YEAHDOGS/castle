@@ -115,7 +115,7 @@ fn now_ms() -> u64 {
 }
 
 fn quiet(program: &str) -> Command {
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::service_paths::command(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

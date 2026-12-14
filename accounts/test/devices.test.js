@@ -142,9 +142,14 @@ test('the worker signs an app page\'s calls, and nothing a stranger\'s page coul
   assert.equal(clientOf('/home', 'https://castle.dogs.red/home/apps/'), null);
   // Already signed (the Castle app's own calls): left alone.
   assert.equal(signs('/api/v1/list', 'GET', { signed: true, client: castlePage }), false);
-  // Opening an app's page from anywhere, as a link does.
-  assert.equal(signs('/apps/money24/desk', 'GET', { navigate: true }), true);
-  assert.equal(signs('/apps/money24/desk', 'HEAD', { navigate: true }), true);
+  // Opening an app's page from castle.dogs.red itself; from anywhere else, only its front page.
+  assert.equal(signs('/apps/money24/desk', 'GET', { navigate: true, fromHere: true }), true);
+  assert.equal(signs('/apps/money24/desk', 'HEAD', { navigate: true, fromHere: true }), true);
+  assert.equal(signs('/apps/money24/desk', 'GET', { navigate: true }), false, 'another site\'s link to an inner page');
+  assert.equal(signs('/apps/money24/export', 'GET', { navigate: true, fromHere: false }), false);
+  assert.equal(signs('/apps/money24', 'GET', { navigate: true }), true, 'the front page');
+  assert.equal(signs('/apps/money24/', 'GET', { navigate: true }), true, 'the front page');
+  assert.equal(signs('/apps/money24/', 'POST', { navigate: true, fromHere: true }), false);
   // A stranger's picture, script or form: nothing signed.
   assert.equal(signs('/apps/money24/app.js', 'GET'), false);
   assert.equal(signs('/apps/money24/export.csv', 'GET', { client: null }), false);

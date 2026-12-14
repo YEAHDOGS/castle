@@ -20,7 +20,7 @@ use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::Mutex,
     time::Duration,
 };
@@ -273,7 +273,7 @@ impl Ai {
         if let Some(joined) = &older {
             let _ = writeln!(log, "---- older copies whose data DOGS AI moves into its shared folder: {}", joined.to_string_lossy());
         }
-        let mut cmd = Command::new(node);
+        let mut cmd = crate::service_paths::command(node);
         cmd.arg(dir.join("server").join("bin").join("dogs.mjs"))
             .arg("serve")
             .current_dir(&dir)

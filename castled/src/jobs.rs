@@ -230,7 +230,7 @@ impl Job {
             return;
         }
         let tmp = out.with_extension("converting");
-        let mut command = std::process::Command::new(ffmpeg);
+        let mut command = crate::service_paths::command(ffmpeg);
         command.args(convert_args(source, &tmp, height)).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
         let ended = match command.spawn() {
             Err(_) => (FAILED, "ffmpeg could not be started".to_string()),
