@@ -83,6 +83,11 @@ test('the signing worker is served for a castle whose pages run here, scoped to 
   // The door's own sign-in calls still go to the box.
   await door('/home/enter', { method: 'POST', body: '{}' });
   assert.equal(env.EDGE.received.length, 1);
+  // A box from before device approval signs a browser in at its own /enter: the entry page
+  // hands the browser there when it finds one (door-entry.js), and only then.
+  await door('/home/enter?t=ticket.sig&legacy=1');
+  assert.equal(env.EDGE.received.length, 2);
+  assert.equal(env.EDGE.received[1].url, 'http://127.0.0.1:8788/home/enter?t=ticket.sig&legacy=1');
 });
 
 test('an app page with the door cookie but no signature goes through /enter again', async () => {

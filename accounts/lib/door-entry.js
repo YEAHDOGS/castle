@@ -7,7 +7,7 @@
 // the address only says who signed in at castle.dogs.red. The castle's box gives a session
 // when this device is one it was told to allow; a new device waits, and is told who allows it.
 
-import { proveDevice, rememberDevice, knownSession, canKeepKey } from './device-key.js';
+import { proveDevice, rememberDevice, knownSession, canKeepKey, DEVICES_HEADER, LEGACY } from './device-key.js';
 
 const panel = document.getElementById('device-entry');
 const again = document.getElementById('device-again');
@@ -37,7 +37,8 @@ async function post(path, data) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   });
-  if (!reply.ok && reply.status !== 202) throw Object.assign(new Error('refused'), { status: reply.status });
+  // A box that approves devices says so on every answer; one not updated yet does not.
+  if (!reply.ok && reply.status !== 202) throw Object.assign(new Error('refused'), { status: reply.status, old: !reply.headers.get(DEVICES_HEADER) });
   return reply.json();
 }
 
@@ -78,7 +79,18 @@ async function open() {
   }
   let result = await keptFromBefore();
   if (result) result.next = fields.next;
-  else result = await proveDevice(base, fields, post);
+  else {
+    try {
+      result = await proveDevice(base, fields, post);
+    } catch (error) {
+      // This castle's box is from before device approval: it signs a browser in with the
+      // ticket alone, at its own /enter. The ticket was not used up by asking.
+      if (!error?.old || (error.status !== 403 && error.status !== 404 && error.status !== 405)) throw error;
+      await rememberDevice(base, { sessionId: LEGACY });
+      const onward = fields.next ? `&next=${encodeURIComponent(fields.next)}` : '';
+      return location.replace(`${base}/enter?t=${encodeURIComponent(ticket)}${onward}&legacy=1`);
+    }
+  }
   if (result.pending) {
     const who = panel.dataset.role === 'owner' ? 'Open Castle on the castle computer, or over Tailscale, and allow it.' : 'Ask the owner to allow it.';
     return stop(`New device · code ${result.code}. ${who}`);

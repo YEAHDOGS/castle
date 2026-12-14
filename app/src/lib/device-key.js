@@ -29,6 +29,14 @@ const DB = 'castle-device-v1';
 const KEYS = 'keys';
 const TIME_HEADER = 'X-Castle-Time';
 const PROOF_HEADER = 'Castle-Proof';
+/** A box that approves devices says so on every answer; one from before does not. */
+export const DEVICES_HEADER = 'X-Castle-Devices';
+/**
+ * Kept in place of a session id for a castle whose box is from before device approval: it
+ * gives a session for the ticket alone and knows no signatures, so calls go as they always
+ * did. The first time that box says it approves devices, this device signs in the new way.
+ */
+export const LEGACY = 'legacy';
 
 let opened;
 function db() {
@@ -102,11 +110,15 @@ export const deviceCode = async (key) => (await sha256(utf8(key.publicKey))).sli
  * `fields`: { mode: 'app' | 'browser' | 'join' | 'migrate', t?, next?, device? }.
  * `post(path, body)` sends JSON to the door's `/api/v1` and answers the parsed JSON.
  * Answers the door's own answer ({ sessionId, session?, ... }), or { pending: true, code }
- * when the device waits to be allowed.
+ * when the device waits to be allowed. From a box that is too old to ask, the answer is its
+ * session with `sessionId: LEGACY`.
  */
 export async function proveDevice(base, fields, post, getKey = deviceKey) {
   const key = await getKey();
-  const { nonce } = await post('/enter', { ...fields, publicKey: key.publicKey });
+  const first = await post('/enter', { ...fields, publicKey: key.publicKey });
+  // A box from before device approval answers an app's ticket with the session itself.
+  if (first && typeof first.session === 'string' && first.session && !first.nonce) return { ...first, sessionId: LEGACY };
+  const nonce = first?.nonce;
   if (typeof nonce !== 'string' || !/^[a-f0-9]{64}$/.test(nonce)) throw new Error('The castle gave no challenge');
   const castle = new URL(base).pathname.replace(/^\/|\/$/g, '');
   const ticket = await sha256(utf8(fields.t || ''));
@@ -231,6 +243,20 @@ export async function doorFetch(base, url, init = {}, fetcher = fetch, deps = {}
   } catch (error) {
     if (error?.name === 'AbortError') throw error;
     return new Response(JSON.stringify({ error: 'signed out: connect to this box again' }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+  }
+  if (id === LEGACY) {
+    const res = await fetcher(url, init);
+    // Still that old box, or it let the call through: nothing more to do.
+    if (res.status !== 401 || !res.headers.get(DEVICES_HEADER)) return res;
+    // The box was updated: it wants this device's own proof now. A member's session keeps
+    // the device (once); anyone else's has ended, and they sign in again.
+    try {
+      await (deps.store || kept).write(await slot(base, secret), undefined);
+      id = await binding(base, secret, fetcher, getKey, deps.store || kept);
+    } catch (error) {
+      if (error?.name === 'AbortError') throw error;
+      return res;
+    }
   }
   const method = init.method || 'GET';
   const send = async () => {

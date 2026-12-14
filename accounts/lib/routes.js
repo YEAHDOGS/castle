@@ -547,7 +547,9 @@ export async function castleDoorProxy({ request, env, params, next }) {
   // an app page's calls: castle.dogs.red's own, for every castle, never a box's.
   if (parts.length === 1 && request.method === 'GET') {
     const url = new URL(request.url);
-    if (parts[0] === 'enter') return entryPage({ castle, origin: url.origin, owner: url.searchParams.get('o') === '1', worker: castle.reach !== 'uplink', migrate: hasDoorCookie(request) });
+    // `legacy=1`: the entry page found a box from before device approval, and hands the
+    // browser to that box's own /enter (a box that approves devices refuses it there).
+    if (parts[0] === 'enter' && !url.searchParams.has('legacy')) return entryPage({ castle, origin: url.origin, owner: url.searchParams.get('o') === '1', worker: castle.reach !== 'uplink', migrate: hasDoorCookie(request) });
     if (parts[0] === 'device-worker.js') return deviceWorker(env, request, castle);
   }
   if (castle.reach === 'uplink' && (request.method === 'GET' || request.method === 'HEAD')) {

@@ -53,6 +53,10 @@ const LOG_FILE: &str = "door-access.sqlite";
 pub(super) const PROOF: &str = "castle-proof";
 /// The box's time in unix seconds, on a call refused for its time alone.
 pub(super) const TIME_HEADER: &str = "x-castle-time";
+/// On every answer of a box that approves devices. A box from before does not send it, and
+/// the apps and castle.dogs.red's entry page then sign in the way that box knows
+/// (app/src/lib/device-key.js `LEGACY`), until it is updated.
+pub(super) const DEVICES_HEADER: &str = "x-castle-devices";
 const SIGN_IN_LABEL: &str = "castle-device-v1";
 const REQUEST_LABEL: &str = "castle-request-v1";
 
@@ -941,6 +945,7 @@ pub(crate) mod tests {
         // A valid ticket and a valid signature from a device nobody allowed: it waits, with nothing.
         let res = client.enter(&st, &key, "app", &ticket(&key, "cloud-owner")).await;
         assert_eq!(res.status(), 202);
+        assert_eq!(res.headers().get(DEVICES_HEADER).unwrap(), "1", "the apps can tell this box from one that knows no devices");
         assert!(body(res).await.get("session").is_none());
         assert!(st.sessions.list(None).is_empty());
         // The Owner, on the castle computer, sees it and allows it.

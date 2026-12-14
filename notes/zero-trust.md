@@ -140,6 +140,15 @@ What the owner does after updating their box:
 2. Any other device: sign in through castle.dogs.red, see "New device · code", then tap
    Allow in the app from step 1.
 
+**Order of the rollout.** castle.dogs.red updates the moment master is pushed; boxes and
+apps later. So the new site and the new apps still work with a box that is not updated: a
+box that approves devices says so on every answer (`X-Castle-Devices`), and without that
+the entry page and the apps sign in the way the old box knows (`device-key.js` `LEGACY`),
+then switch by themselves when it is updated. That box is no safer until it is updated; an
+updated box never takes the old way, whatever it is told. The other way round does not
+work: an app from before cannot come in to an updated box. So: 1. push the site, 2. update
+the apps (phone and desktop), 3. update the box.
+
 **Recovery, no terminal**: lost every allowed device? Open Castle on the castle computer or
 over Tailscale. That way in never needs castle.dogs.red or an allowed device, and from it
 every device can be allowed or revoked.
