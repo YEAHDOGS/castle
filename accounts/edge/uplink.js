@@ -38,7 +38,10 @@ export const CHUNK = 256 * 1024;
 export const MAX_STREAMS = 64;
 export const HEAD_WAIT_MS = 60_000;
 export const MAX_QUEUED = 32 * 1024 * 1024;
-export const DAILY = Object.freeze({ seconds: 2 * 3600, bytes: 10 * 1024 ** 3, requests: 10_000 });
+// frames: every WebSocket message from the box wakes this object (20 messages bill as one request).
+export const DAILY = Object.freeze({ seconds: 2 * 3600, bytes: 10 * 1024 ** 3, requests: 10_000, frames: 200_000 });
+/** Frames naming no live stream, or malformed, that a box may send in one connection before it is cut off. */
+const MAX_STRAY_FRAMES = 64;
 const STORE_EVERY_MS = 10 * 60_000;
 const MAX_HEAD_BYTES = 64 * 1024;
 const NULL_BODY = new Set([101, 204, 205, 304]);
@@ -78,13 +81,13 @@ function json(body, status) {
 const unreachable = () => json({ error: 'This castle could not be reached right now. Check that its box is online.' }, 502);
 const spent = () => json({ error: "This castle has used today's share. It opens again tomorrow.", spent: true }, 429);
 const dayOf = (ms) => Math.floor(ms / 86_400_000);
-const freshUsage = (now) => ({ day: dayOf(now), seconds: 0, bytes: 0, requests: 0 });
+const freshUsage = (now) => ({ day: dayOf(now), seconds: 0, bytes: 0, requests: 0, frames: 0 });
 
 /** The day's usage that was kept, if it is today's and well formed. */
 function usageFrom(saved, now) {
   if (!saved || typeof saved !== 'object' || saved.day !== dayOf(now)) return null;
   const n = (v) => (Number.isFinite(v) && v >= 0 ? v : 0);
-  return { day: saved.day, seconds: n(saved.seconds), bytes: n(saved.bytes), requests: n(saved.requests) };
+  return { day: saved.day, seconds: n(saved.seconds), bytes: n(saved.bytes), requests: n(saved.requests), frames: n(saved.frames) };
 }
 
 export class BoxUplink {
@@ -130,6 +133,8 @@ export class BoxUplink {
     // reconnect never starts the day over.
     this.usage();
     await this.loadUsage();
+    // A box past today's share waits for tomorrow: reconnecting must not wake this object.
+    if (this.overShare()) return spent();
     // The newest connection wins: a box that restarted must not wait for its old socket to time out.
     for (const old of this.ctx.getWebSockets('box')) {
       try {
@@ -172,6 +177,8 @@ export class BoxUplink {
 
   /** A stream is over: its waiting bytes are let go, and an idle object stops counting time. */
   drop(st) {
+    if (st.watch) clearInterval(st.watch);
+    st.watch = null;
     this.queued -= st.queued;
     st.queued = 0;
     st.queue.length = 0;
@@ -213,7 +220,7 @@ export class BoxUplink {
       const stored = usageFrom(await this.ctx.storage?.get?.('usage'), this.now());
       if (!stored) return;
       const u = this.usage();
-      for (const key of ['seconds', 'bytes', 'requests']) u[key] = Math.max(u[key], stored[key]);
+      for (const key of ['seconds', 'bytes', 'requests', 'frames']) u[key] = Math.max(u[key], stored[key]);
     } catch {
       /* the count goes on from memory */
     }
@@ -241,7 +248,7 @@ export class BoxUplink {
   overShare() {
     const u = this.usage();
     const busy = this.busySince === null ? 0 : (this.now() - this.busySince) / 1000;
-    return u.seconds + busy >= DAILY.seconds || u.bytes >= DAILY.bytes || u.requests >= DAILY.requests;
+    return u.seconds + busy >= DAILY.seconds || u.bytes >= DAILY.bytes || u.requests >= DAILY.requests || u.frames >= DAILY.frames;
   }
 
   /** Waits for `st.wake` or `ms`: true if the time ran out first. */
@@ -325,6 +332,16 @@ export class BoxUplink {
       this.reset(st, 'no body');
       return new Response(null, { status, headers: out });
     }
+    // The reader may stop reading while its connection stays open: that would keep this
+    // object awake past the day's share. Cut a stream whose waiting bytes nobody takes.
+    st.pulledAt = this.now();
+    st.watch = setInterval(() => {
+      if (st.done) return this.drop(st);
+      if (this.overShare()) return this.reset(st, "today's share is used");
+      if (st.queue.length && this.now() - st.pulledAt >= this.waitMs) this.reset(st, 'nobody is reading');
+    }, Math.max(50, Math.min(this.waitMs, 15_000)));
+    // Node (tests) would otherwise wait on it; Workers' timers have no unref.
+    st.watch?.unref?.();
     const body = new ReadableStream(
       {
         pull: (controller) => this.pull(st, controller),
@@ -336,6 +353,7 @@ export class BoxUplink {
   }
 
   async pull(st, controller) {
+    st.pulledAt = this.now();
     while (!st.queue.length && !st.ended && !st.done) {
       // A box that goes quiet mid-answer is let go, not waited on forever.
       if (await this.waitOn(st, this.waitMs)) this.reset(st, 'stalled');
@@ -398,14 +416,26 @@ export class BoxUplink {
   // ---- WebSocket Hibernation handlers ----
 
   webSocketMessage(ws, message) {
+    // Every message woke this object: it counts against the day, whatever it says.
+    this.usage().frames += 1;
+    if (this.overShare() && this.streams.size === 0) {
+      this.keepUsage(true);
+      try {
+        ws.close(1008, "today's share is used");
+      } catch {
+        /* already closed */
+      }
+      return;
+    }
     if (typeof message === 'string') {
       if (message === 'ping') this.send(ws, 'pong');
       return;
     }
     const got = parseFrame(message);
-    if (!got) return;
+    if (!got) return this.stray(ws);
     const st = this.streams.get(got.stream);
     if (!st || st.ws !== ws) {
+      if (this.stray(ws)) return;
       // A stream this object no longer knows (cancelled, or from before a restart): tell the box.
       if (got.type !== T.RESET && got.type !== T.CREDIT) this.send(ws, frame(T.RESET, got.stream, 'unknown stream'));
       return;
@@ -454,6 +484,19 @@ export class BoxUplink {
       default:
         return;
     }
+  }
+
+  /** A frame for nothing: a box that keeps sending them is cut off. True if it was. */
+  stray(ws) {
+    this.strays = (this.strays || 0) + 1;
+    if (this.strays <= MAX_STRAY_FRAMES) return false;
+    this.strays = 0;
+    try {
+      ws.close(1008, 'too many stray frames');
+    } catch {
+      /* already closed */
+    }
+    return true;
   }
 
   webSocketClose(ws) {

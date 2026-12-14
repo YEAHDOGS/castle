@@ -343,7 +343,7 @@ test("BoxUplink keeps each castle to its day's share, carried on the box's socke
   uplink.now = () => clock;
   const res = await uplink.fetch(new Request(`${SITE}/x-castle/api/v1/a`));
   await res.arrayBuffer();
-  assert.deepEqual(attached, { day: 1000, seconds: 30, bytes: 10, requests: 1 });
+  assert.deepEqual(attached, { day: 1000, seconds: 30, bytes: 10, requests: 1, frames: 3 });
 
   // A new object (after hibernation) takes the count from the socket.
   const again = new BoxUplink(uplink.ctx, {});
@@ -360,6 +360,31 @@ test("BoxUplink keeps each castle to its day's share, carried on the box's socke
   assert.equal(next.status, 200);
   await next.arrayBuffer();
   assert.equal(attached.requests, 1);
+});
+
+test('BoxUplink cuts off a box that floods stray frames, and an answer nobody reads', async () => {
+  // Stray frames: credit for streams that do not exist.
+  let closed = null;
+  const { uplink, socket } = fakeUplink(() => {});
+  socket.close = (code, why) => { closed = [code, why]; };
+  for (let i = 0; i < 200 && !closed; i++) uplink.webSocketMessage(socket, frame(T.CREDIT, 999, new Uint8Array(4)));
+  assert.equal(closed?.[0], 1008);
+  assert.ok(uplink.usage().frames > 0, 'every frame counts against the day');
+
+  // A reader that stops reading while bytes wait: the stream is reset, not kept open.
+  const { uplink: up } = fakeUplink((data, so) => {
+    const f = parseFrame(data);
+    if (f?.type !== T.END) return;
+    so.reply(frame(T.HEAD, f.stream, json({ s: 200, h: [] })));
+    so.reply(frame(T.BODY, f.stream, new Uint8Array(10)));
+    so.reply(frame(T.BODY, f.stream, new Uint8Array(10)));
+  });
+  up.waitMs = 60;
+  const res = await up.fetch(new Request(`${SITE}/x-castle/api/v1/a`));
+  const reader = res.body.getReader();
+  await reader.read(); // the first chunk; the second waits and nobody reads it
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(up.streams.size, 0, 'the unread stream was let go');
 });
 
 test('frames round-trip', () => {
