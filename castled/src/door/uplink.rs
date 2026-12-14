@@ -234,10 +234,12 @@ pub async fn run(st: Shared, mut stopping: tokio::sync::watch::Receiver<bool>) {
                     said_down = true;
                 }
                 if why.starts_with(SPENT) {
+                    // Until the next UTC day, an hour at most at a time: a box clock a little off,
+                    // or a share reset early, costs at most an hour, for about 24 calls a day.
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                    let until_tomorrow = Duration::from_secs(86_400 - now % 86_400 + 60);
+                    let wait = Duration::from_secs((86_400 - now % 86_400 + 120).min(3_600));
                     tokio::select! {
-                        _ = tokio::time::sleep(until_tomorrow) => {}
+                        _ = tokio::time::sleep(wait) => {}
                         _ = stopped(&mut stopping) => return,
                     }
                     backoff = BACKOFF_MIN;
@@ -277,12 +279,15 @@ async fn connect(cloud: &reqwest::Client, door: &Door) -> Result<reqwest::Upgrad
         .await
         .map_err(|_| "castle.dogs.red took too long".to_string())?
         .map_err(|_| "castle.dogs.red could not be reached".to_string())?;
-    if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err(format!("{SPENT}: castle.dogs.red opens again tomorrow (UTC)"));
-    }
     if res.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
         let status = res.status();
-        let said = res.json::<serde_json::Value>().await.ok().and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
+        let body = res.json::<serde_json::Value>().await.ok();
+        // Only the castle's own "today's share is used" (spent: true) means wait; any other 429
+        // (slow down, Cloudflare's own) takes the usual backoff.
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS && body.as_ref().and_then(|v| v.get("spent")).and_then(|v| v.as_bool()) == Some(true) {
+            return Err(format!("{SPENT}: castle.dogs.red opens again tomorrow (UTC)"));
+        }
+        let said = body.and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
         return Err(said.map(|e| format!("castle.dogs.red said: {e}")).unwrap_or_else(|| format!("castle.dogs.red said {status}")));
     }
     res.upgrade().await.map_err(|_| "castle.dogs.red did not open the uplink".to_string())

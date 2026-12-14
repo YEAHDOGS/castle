@@ -370,7 +370,6 @@ test('BoxUplink cuts off a box that floods stray frames, and an answer nobody re
   for (let i = 0; i < 200 && !closed; i++) uplink.webSocketMessage(socket, frame(T.CREDIT, 999, new Uint8Array(4)));
   assert.equal(closed?.[0], 1008);
   assert.ok(uplink.usage().frames > 0, 'every frame counts against the day');
-  assert.ok(uplink.usage().seconds >= 64 * 10, 'each stray is charged as awake time');
 
   // An honest box's late END after a bodiless answer (204) is not a stray.
   let lateClosed = false;
@@ -396,7 +395,6 @@ test('BoxUplink cuts off a box that floods stray frames, and an answer nobody re
   for (let i = 0; i < 100; i++) woke.webSocketMessage(hs, frame(T.END, 50));
   assert.equal(lateClosed, false);
   assert.equal(woke.usage().strays, 0);
-  assert.ok(woke.usage().seconds >= 100 * 10);
   assert.ok(woke.next > 100, 'stream ids go on from where they were');
 
   // A reader that stops reading while bytes wait: the stream is reset, not kept open.
@@ -413,6 +411,27 @@ test('BoxUplink cuts off a box that floods stray frames, and an answer nobody re
   await reader.read(); // the first chunk; the second waits and nobody reads it
   await new Promise((r) => setTimeout(r, 300));
   assert.equal(up.streams.size, 0, 'the unread stream was let go');
+});
+
+test('BoxUplink charges idle frames as awake time: frames every few seconds hit the day\'s share', async () => {
+  let clock = 2_000 * 86_400_000;
+  let closed = null;
+  const { uplink, socket } = fakeUplink((data, so) => {
+    const f = parseFrame(data);
+    if (f?.type !== T.END) return;
+    so.reply(frame(T.HEAD, f.stream, json({ s: 204, h: [] })));
+  });
+  uplink.now = () => clock;
+  socket.close = (code) => { closed = code; };
+  const res = await uplink.fetch(new Request(`${SITE}/x-castle/api/v1/a`));
+  assert.equal(res.status, 204);
+  // Credit for that just-finished stream (in `recent`), every 9 s, all day.
+  for (let i = 0; i < 2_000 && closed === null; i++) {
+    clock += 9_000;
+    uplink.webSocketMessage(socket, frame(T.CREDIT, 1, new Uint8Array(4)));
+  }
+  assert.equal(closed, 1008, 'cut off once the day\'s awake time is used');
+  assert.ok(uplink.usage().seconds >= DAILY.seconds);
 });
 
 test('frames round-trip', () => {

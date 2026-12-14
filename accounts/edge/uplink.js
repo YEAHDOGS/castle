@@ -42,7 +42,7 @@ export const MAX_QUEUED = 32 * 1024 * 1024;
 export const DAILY = Object.freeze({ seconds: 2 * 3600, bytes: 10 * 1024 ** 3, requests: 10_000, frames: 200_000 });
 /** Frames naming no live stream, or malformed, that a box may send in one connection before it is cut off. */
 const MAX_STRAY_FRAMES = 64;
-/** Each stray frame woke an idle object for about its hibernation grace: charged as awake time. */
+/** About the hibernation grace: the most one idle frame is charged as awake time. */
 const STRAY_WAKE_SECONDS = 10;
 /** Streams just let go whose late frames (an END after a 204, chunks after a cancel) are expected. */
 const RECENT_DROPS = 256;
@@ -139,14 +139,10 @@ export class BoxUplink {
     // reconnect never starts the day over.
     this.usage();
     await this.loadUsage();
-    // A connection is a call: a box that keeps reconnecting spends its day.
+    // A box past today's share waits for tomorrow (castled sleeps on `spent`).
+    if (this.overShare()) return spent();
+    // An accepted connection is a call: a box that keeps reconnecting spends its day.
     this.usage().requests += 1;
-    // A box past today's share waits for tomorrow: reconnecting must not wake this object.
-    // The count is kept first, so hibernating cannot forget the knock.
-    if (this.overShare()) {
-      this.keepUsage(true);
-      return spent();
-    }
     // The newest connection wins: a box that restarted must not wait for its old socket to time out.
     for (const old of this.ctx.getWebSockets('box')) {
       try {
@@ -436,8 +432,18 @@ export class BoxUplink {
   // ---- WebSocket Hibernation handlers ----
 
   webSocketMessage(ws, message) {
-    // Every message woke this object: it counts against the day, whatever it says.
-    this.usage().frames += 1;
+    // Every message counts against the day, whatever it says. With no stream live nothing else
+    // counts this object's time, so the time since the last frame (up to the hibernation grace,
+    // when it had gone to sleep) is charged: frames every few seconds keep it awake, and pay.
+    const u = this.usage();
+    u.frames += 1;
+    const now = this.now();
+    if (this.streams.size === 0) {
+      const since = this.lastFrameAt === undefined ? STRAY_WAKE_SECONDS : (now - this.lastFrameAt) / 1000;
+      u.seconds += Math.max(0, Math.min(STRAY_WAKE_SECONDS, since));
+      this.keepUsage(false);
+    }
+    this.lastFrameAt = now;
     if (this.overShare() && this.streams.size === 0) {
       this.keepUsage(true);
       try {
@@ -449,7 +455,6 @@ export class BoxUplink {
     }
     if (typeof message === 'string') {
       if (message === 'ping') return void this.send(ws, 'pong');
-      if (message === 'pong') return;
       return void this.stray(ws);
     }
     const got = parseFrame(message);
@@ -459,14 +464,9 @@ export class BoxUplink {
       // Late frames of a stream just let go are expected, and cost nothing more.
       if (this.recent.includes(got.stream)) return;
       // An id this object did hand out, but no longer remembers letting go (it slept since):
-      // most likely late, so it does not count toward cutting the box off, but the wake is
-      // charged, so frames like these can never keep the object up for free.
-      if (got.stream > 0 && got.stream < this.next) {
-        const u = this.usage();
-        u.seconds += STRAY_WAKE_SECONDS;
-        this.keepUsage(false);
-        return;
-      }
+      // most likely late, so it does not count toward cutting the box off (its wake is charged
+      // above, like every frame while idle).
+      if (got.stream > 0 && got.stream < this.next) return;
       if (this.stray(ws)) return;
       // A stream this object no longer knows (cancelled, or from before a restart): tell the box.
       if (got.type !== T.RESET && got.type !== T.CREDIT) this.send(ws, frame(T.RESET, got.stream, 'unknown stream'));
@@ -523,7 +523,6 @@ export class BoxUplink {
     // Kept on the socket, so hibernating does not forget them.
     const u = this.usage();
     u.strays += 1;
-    u.seconds += STRAY_WAKE_SECONDS;
     this.keepUsage(false);
     if (u.strays <= MAX_STRAY_FRAMES) return false;
     try {
