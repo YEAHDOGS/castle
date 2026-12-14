@@ -4,6 +4,7 @@
      numbers as the monitor (components/monitor), with room for all of them. With `disksOnly`
      (the Transfers section) it shows only the disks and who is using them. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { HardDrive, TriangleAlert } from '@lucide/svelte';
   import Notice from '../Notice.svelte';
   import { fmtSize } from '../../lib/format.js';
@@ -23,17 +24,12 @@
     act = null;
     writers = null;
     problem = '';
-    let stopped = false;
-    const timers = [];
-    const loop = (ms, step) => {
-      const run = async () => {
-        if (stopped) return;
-        if (!document.hidden) await step();
-        if (!stopped) timers.push(setTimeout(run, ms));
-      };
-      run();
+    const stops = [];
+    const loop = (name, ms, step) => {
+      step();
+      stops.push(every(name, step, ms));
     };
-    loop(ACTIVITY_MS, async () => {
+    loop('specs.activity', ACTIVITY_MS, async () => {
       try {
         act = await from.hostActivity();
         problem = '';
@@ -41,17 +37,14 @@
         problem = err?.message || 'The box could not be read.';
       }
     });
-    loop(WRITERS_MS, async () => {
+    loop('specs.writers', WRITERS_MS, async () => {
       try {
         writers = await from.hostActivityWriters();
       } catch (err) {
         writers = { available: false, reason: err?.message || 'The box could not say.', writers: [] };
       }
     });
-    return () => {
-      stopped = true;
-      timers.forEach(clearTimeout);
-    };
+    return () => stops.forEach((stop) => stop());
   });
 
   const load = $derived(act?.load ? act.load.map((n) => n.toFixed(2)).join('  ') : '—');

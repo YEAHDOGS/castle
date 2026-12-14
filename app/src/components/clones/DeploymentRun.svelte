@@ -9,6 +9,7 @@
      id: the run. catalog: the box's action catalog (may still be loading). nameOf: a
      deployment's name by id. onback: up to the deployment. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { ChevronLeft, Play, FastForward, Check, SkipForward, RotateCcw, Square, TriangleAlert, LoaderCircle, Hand, Cpu, CircleCheck } from '@lucide/svelte';
   import { store } from '../../lib/store.svelte.js';
@@ -57,13 +58,9 @@
       run = null;
       read(from);
     });
-    let timer;
-    const tick = async () => {
+    return every('stable.deployment', async () => {
       if (!busy && which === id) await read(from);
-      timer = setTimeout(tick, working ? FAST_MS : SLOW_MS);
-    };
-    timer = setTimeout(tick, FAST_MS);
-    return () => clearTimeout(timer);
+    }, () => (working ? FAST_MS : SLOW_MS));
   });
 
   // A new step: clear what was typed for the last one.

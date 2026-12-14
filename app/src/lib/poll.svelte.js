@@ -110,6 +110,13 @@ export const CATALOG = {
   'home.check-in': { label: 'Home: whether the box answers (members)', ms: 15_000, when: 'while Home is open' },
   'specs.vitals': { label: "Specs: the box's meters", ms: 2000, when: 'while Specs is open' },
   'outage.link': { label: 'Outage page: which link is broken', ms: 60_000, when: 'while the box is out of reach' },
+  'monitor.activity': { label: "Monitor window: the box's activity", ms: 2000, when: 'while the monitor window is open' },
+  'monitor.writers': { label: 'Monitor window: what writes to disk', ms: 10_000, when: 'while the monitor window is open' },
+  'specs.activity': { label: "Specs: the box's activity", ms: 2000, when: 'while Specs > Activity is open' },
+  'specs.writers': { label: 'Specs: what writes to disk', ms: 5000, when: 'while Specs > Activity is open' },
+  'transfers.jobs': { label: 'Transfers: copies and conversions', ms: 2000, when: 'while Transfers is open' },
+  'transfers.history': { label: 'Transfers: history', ms: 2500, when: 'while the history is open' },
+  'stable.deployment': { label: 'Automation Stable: a deployment run', ms: 1000, when: 'while a deployment run is open' },
   'connect.boxes': { label: 'Connect: whether saved boxes answer', ms: 15_000, when: 'while the connect panel is open' },
   'door.requests': { label: 'Door: join requests (backup; they arrive on the push stream)', ms: 10 * 60_000, when: 'always, for an admin' },
   'stable.waiting': { label: 'Automation Stable: runs waiting for you (backup; they arrive on the push stream)', ms: 5 * 60_000, when: 'always, for an admin' },
@@ -170,7 +177,7 @@ export function pace(ms, { cloud = throughCloud(), idle = Date.now() - lastTouch
 }
 
 /**
- * Runs `fn` about every `ms`, paced as above. `name` is its id in CATALOG. `hidden`: how often
+ * Runs `fn` about every `ms` (a number, or a function giving it now), paced as above. `name` is its id in CATALOG. `hidden`: how often
  * it may still run while the window is hidden (0, the default: never), for the few things that
  * must. Returns the function that stops it.
  */
@@ -182,7 +189,7 @@ export function every(name, fn, ms, { hidden = 0 } = {}) {
   // the box once more).
   untrack(() => {
     const entry = polls.known[name] || { running: 0, last: 0 };
-    polls.known[name] = { ...entry, ms, running: entry.running + 1 };
+    polls.known[name] = { ...entry, ms: typeof ms === 'function' ? ms() : ms, running: entry.running + 1 };
   });
   const run = async () => {
     if (running || !untrack(() => polls.isOn(name))) return;
@@ -203,7 +210,7 @@ export function every(name, fn, ms, { hidden = 0 } = {}) {
   waking.add(wake);
   const id = setInterval(() => {
     const since = Date.now() - last;
-    const own = untrack(() => polls.msOf(name, ms));
+    const own = untrack(() => polls.msOf(name, typeof ms === 'function' ? ms() : ms));
     if (isHidden()) {
       if (hidden && since >= pace(Math.max(own, hidden))) run();
       return;

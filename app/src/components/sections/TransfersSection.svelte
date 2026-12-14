@@ -6,6 +6,7 @@
      now: which disks are reading and writing and which programs are doing it, the same live
      numbers as Box > Activity (only an admin may read those). -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { History, ArrowUpDown, Smartphone, Server, HardDrive, Upload, Download, Copy, Clapperboard, LoaderCircle, Check, X, CircleSlash, Inbox } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
@@ -55,25 +56,16 @@
 
   $effect(() => {
     if (!canAskJobs || (view !== 'all' && view !== 'box')) return;
-    let stopped = false;
-    let timer;
     const run = async () => {
-      if (stopped) return;
-      if (!document.hidden) {
-        try {
-          await store.loadJobs();
-          jobsProblem = '';
-        } catch (err) {
-          jobsProblem = err?.message || 'The box did not answer.';
-        }
+      try {
+        await store.loadJobs();
+        jobsProblem = '';
+      } catch (err) {
+        jobsProblem = err?.message || 'The box did not answer.';
       }
-      if (!stopped) timer = setTimeout(run, JOBS_MS);
     };
     run();
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-    };
+    return every('transfers.jobs', run, JOBS_MS);
   });
 
   const STATE_ICON = { waiting: LoaderCircle, running: LoaderCircle, handed: Check, done: Check, failed: X, stopped: CircleSlash };

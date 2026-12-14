@@ -7,6 +7,7 @@
      owner sees everyone's, except people who keep theirs to themselves (the switch here, for
      everyone but the owner). Asked again every few seconds while it is shown. -->
 <script>
+  import { every } from '../lib/poll.svelte.js';
   import { Upload, Download, Globe, ChevronDown, ChevronRight, ShieldCheck, LoaderCircle, Lock } from '@lucide/svelte';
   import { shell } from '../lib/shell.svelte.js';
   import { store } from '../lib/store.svelte.js';
@@ -71,18 +72,8 @@
     void person;
     kept = [];
     view = null;
-    let stopped = false;
-    let timer;
-    const run = async () => {
-      if (stopped) return;
-      if (!document.hidden) await load();
-      if (!stopped) timer = setTimeout(run, EVERY_MS);
-    };
-    run();
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-    };
+    load();
+    return every('transfers.history', load, EVERY_MS);
   });
 
   function toggle(key) {

@@ -12,7 +12,10 @@
 //!   (it exits cleanly) stays stopped.
 //! - One copy at a time: the first copy listens on 127.0.0.1:`DOOR_PORT`; a second copy
 //!   that finds it asks it to show its window and closes, so a hidden Castle and a new
-//!   double click do not end up as two tray icons.
+//!   double click do not end up as two tray icons. The port is claimed before anything else
+//!   starts (claim_door), and a copy that finds it taken keeps asking for a while, so two
+//!   copies started together (sign-in and a double click) still end up as one: two copies
+//!   were two Homes asking the box everything twice (2026-12-14).
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -193,15 +196,60 @@ impl Restarts {
 /// Whether a copy of Castle already runs here: it was found at the door and asked to show
 /// its window, so this copy should close. Something else on the port (not Castle) is not
 /// mistaken for it.
+#[cfg(test)]
 pub fn another_copy_shown(port: u16) -> bool {
   ask_to_show(SocketAddr::from(([127, 0, 0, 1], port)))
 }
 
+/// How long a starting copy keeps asking at a taken door: the copy holding it may be starting
+/// too, and answers only once its window is set up.
+const CLAIM_FOR: Duration = Duration::from_secs(12);
+const CLAIM_RETRY: Duration = Duration::from_millis(250);
+
+/// What claim_door found.
+pub enum Claim {
+  /// The door is this copy's: serve it (serve_door) once the window can be shown.
+  Mine(TcpListener),
+  /// Another copy of Castle answered and shows its window: this copy closes.
+  Shown,
+  /// Something that is not Castle holds the port: Castle carries on without a door.
+  Elsewhere,
+}
+
+/// Claims the door first thing, before the window or the box start. A taken door is asked
+/// again until CLAIM_FOR has passed, since the copy holding it answers only once it is set up.
+pub fn claim_door(port: u16) -> Claim {
+  claim_door_within(port, CLAIM_FOR)
+}
+
+fn claim_door_within(port: u16, within: Duration) -> Claim {
+  let addr = SocketAddr::from(([127, 0, 0, 1], port));
+  let until = Instant::now() + within;
+  loop {
+    if let Ok(listener) = TcpListener::bind(addr) {
+      return Claim::Mine(listener);
+    }
+    if ask_to_show(addr) {
+      return Claim::Shown;
+    }
+    if Instant::now() >= until {
+      return Claim::Elsewhere;
+    }
+    std::thread::sleep(CLAIM_RETRY);
+  }
+}
+
 /// Opens the door for later copies: each one that knocks makes this copy run `show`. None
 /// when the port is taken (by something that is not Castle): Castle carries on without it.
+#[cfg(test)]
 pub fn open_door(port: u16, show: impl Fn() + Send + 'static) -> Option<std::thread::JoinHandle<()>> {
   let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).ok()?;
-  Some(std::thread::spawn(move || {
+  Some(serve_door(listener, show))
+}
+
+/// Answers every copy that knocks at a claimed door, making this copy run `show`.
+pub fn serve_door(listener: TcpListener, show: impl Fn() + Send + 'static) -> std::thread::JoinHandle<()> {
+  std::thread::spawn(move || {
     for stream in listener.incoming().flatten() {
       let _ = stream.set_read_timeout(Some(DOOR_TIMEOUT));
       let mut line = String::new();
@@ -211,7 +259,7 @@ pub fn open_door(port: u16, show: impl Fn() + Send + 'static) -> Option<std::thr
         show();
       }
     }
-  }))
+  })
 }
 
 fn ask_to_show(addr: SocketAddr) -> bool {
@@ -283,6 +331,26 @@ mod tests {
     assert!(first.is_some(), "the first copy opens the door");
     assert!(another_copy_shown(port), "the second copy is told to close");
     assert_eq!(shown.load(Ordering::SeqCst), 1);
+  }
+
+  #[test]
+  fn a_copy_started_together_with_another_waits_for_it_and_closes() {
+    let port = 48000 + (std::process::id() % 1000) as u16;
+    let Claim::Mine(listener) = claim_door(port) else { panic!("the first copy claims the door") };
+    // The first copy is still setting up its window: it serves the door a second later.
+    std::thread::spawn(move || {
+      std::thread::sleep(Duration::from_secs(1));
+      let _ = serve_door(listener, || {});
+    });
+    assert!(matches!(claim_door(port), Claim::Shown), "the second copy waits for the first and closes");
+  }
+
+  #[test]
+  fn a_door_held_by_something_else_is_given_up_on() {
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = other.local_addr().unwrap().port();
+    assert!(matches!(claim_door_within(port, Duration::from_secs(1)), Claim::Elsewhere));
+    drop(other);
   }
 
   #[test]

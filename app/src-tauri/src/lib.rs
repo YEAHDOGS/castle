@@ -891,11 +891,14 @@ fn tray(app: &tauri::App) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-  // A copy already running (perhaps hidden in the tray) shows its window instead.
+  // One copy at a time: the door is claimed before anything starts. A copy already running
+  // (perhaps hidden in the tray, or starting at this moment) shows its window instead.
   #[cfg(desktop)]
-  if server::another_copy_shown(server::DOOR_PORT) {
-    return;
-  }
+  let door = match server::claim_door(server::DOOR_PORT) {
+    server::Claim::Shown => return,
+    server::Claim::Mine(listener) => Some(listener),
+    server::Claim::Elsewhere => None,
+  };
   let background = std::env::args().any(|arg| arg == server::BACKGROUND_ARG);
   tauri::Builder::default()
     .manage(Daemon::default())
@@ -918,7 +921,9 @@ pub fn run() {
         refresh_sign_in_entry();
         tray(app)?;
         let handle = app.handle().clone();
-        let _ = server::open_door(server::DOOR_PORT, move || show_window(&handle));
+        if let Some(listener) = door {
+          server::serve_door(listener, move || show_window(&handle));
+        }
         // The window starts hidden (tauri.windows.conf.json, tauri.linux.conf.json) so that a
         // start at sign-in shows nothing but the tray icon.
         if background {

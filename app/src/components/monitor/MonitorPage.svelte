@@ -6,6 +6,7 @@
      Built for about 320 px square, usable from 240 to 480: sizes follow the window width.
      The background drags the window; in the desktop app the corners resize it. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { onMount } from 'svelte';
   import { Monitor, TerminalSquare, X, TriangleAlert, ArrowDown, ArrowUp, LogIn } from '@lucide/svelte';
   import { HttpAdapter, readBox, secretOf } from '../../lib/box.js';
@@ -99,20 +100,10 @@
     }
   }
 
-  /** Runs `step` now and then every `ms`, one at a time, resting while the window is hidden. */
-  function every(ms, step) {
-    let timer = null;
-    let stopped = false;
-    const run = async () => {
-      if (stopped) return;
-      if (!document.hidden) await step();
-      if (!stopped) timer = setTimeout(run, ms);
-    };
-    run();
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-    };
+  /** Runs `step` now and then about every `ms` (lib/poll.svelte.js: resting while hidden, slower through castle.dogs.red and when nobody uses the device). */
+  function repeat(name, ms, step) {
+    step();
+    return every(name, step, ms);
   }
 
   onMount(() => {
@@ -128,8 +119,8 @@
     // Signing in or out in the app (another window of the same app) shows here at once.
     const onStorage = () => readActivity();
     window.addEventListener('storage', onStorage);
-    const stopActivity = every(ACTIVITY_MS, readActivity);
-    const stopWriters = every(WRITERS_MS, async () => {
+    const stopActivity = repeat('monitor.activity', ACTIVITY_MS, readActivity);
+    const stopWriters = repeat('monitor.writers', WRITERS_MS, async () => {
       if (!writers && status !== 'ok') await new Promise((r) => setTimeout(r, ACTIVITY_MS));
       await readWriters();
     });
