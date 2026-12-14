@@ -67,6 +67,27 @@ test('edge proxy strips spoofed headers, forwards path unchanged, and sets valid
   const [secs] = edgeHeader.split('.');
   const expected = await signEdgeHeader(fromHex(BOX_KEY), Number(secs), 'POST', '/home/api/v1/files?dir=%2FShared');
   assert.equal(edgeHeader, expected);
+
+  // Country 'XX' is Cloudflare's "unknown": no place is sent.
+  assert.equal(hit.headers['x-castle-place'], undefined);
+});
+
+test('edge proxy tells the box where the visitor is, and drops a place the visitor sent', async () => {
+  const db = makeD1();
+  const env = makeEnv(db);
+  await addCastle(db, 'home', 'Home');
+  await castleDoorProxy({
+    request: req('https://castle.dogs.red/home/api/v1/enter', {
+      method: 'POST',
+      headers: { 'CF-Connecting-IP': '198.51.100.42', 'CF-IPCity': 'São Paulo', 'CF-IPCountry': 'BR', 'X-Castle-Place': 'Nowhere' },
+      body: '{}',
+    }),
+    env,
+    params: { name: 'home', path: ['api', 'v1', 'enter'] },
+    next: nextFn,
+  });
+  const hit = env.EDGE.received[0];
+  assert.equal(decodeURIComponent(hit.headers['x-castle-place']), 'São Paulo, BR');
 });
 
 test('edge proxy rejects uploads larger than 100 MB with a clean 413 JSON or HTML error', async () => {

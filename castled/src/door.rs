@@ -158,9 +158,58 @@ pub fn clean_castle_name(raw: &str) -> Result<String, String> {
     Ok(name)
 }
 
-/// Visitor IP extracted only after `X-Castle-Edge` verification succeeded.
+/// Visitor IP extracted only after `X-Castle-Edge` verification succeeded, and where
+/// Cloudflare places it ("Dallas, US", from the edge's `X-Castle-Place`; empty if unknown).
 #[derive(Clone, Debug)]
-pub(crate) struct EdgeVisitor(pub String);
+pub(crate) struct EdgeVisitor(pub String, pub String);
+
+/// The edge's `X-Castle-Place`, percent-decoded: one short printable line, or empty.
+fn edge_place(headers: &HeaderMap) -> String {
+    let raw = headers.get("x-castle-place").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let text = String::from_utf8_lossy(&out);
+    text.chars().filter(|c| !c.is_control()).take(60).collect::<String>().trim().to_string()
+}
+
+/// Known sign-in addresses kept, oldest dropped first.
+const MAX_NETWORKS: usize = 500;
+
+/// A door device in two or three words for a phone notification: "Android app",
+/// "Windows app", "iPhone Safari".
+fn short_device(device: &str) -> String {
+    let device = device.trim_end_matches(" (public door)");
+    match device.strip_prefix("Castle app, ") {
+        Some(browser) => format!("{} app", browser.split(' ').next().unwrap_or("Castle")),
+        None => device.chars().take(24).collect(),
+    }
+}
+
+/// "47.223.253.156 Dallas, US", or the IP alone when Cloudflare did not say where.
+fn at_place(from: &str, place: &str) -> String {
+    if place.is_empty() { from.to_string() } else { format!("{from} {place}") }
+}
+
+/// A door sign-in for the Global log and the phone's notification, IP first, in about ten
+/// words: "47.223.253.156 Dallas, US · NEW IP · owner, Android app".
+fn signin_line(from: &str, place: &str, new: bool, who: &str, device: &str) -> String {
+    let at = at_place(from, place);
+    let new = if new { " · NEW IP" } else { "" };
+    format!("{at}{new} · {who}, {}", short_device(device))
+}
 
 /// What a box with a public door was started with.
 pub struct Config {
@@ -352,6 +401,9 @@ struct Kept {
     invites: BTreeMap<String, Preset>,
     #[serde(default)]
     approved: Vec<apps::Approved>,
+    /// Addresses a door sign-in came from before, so a new one is called out.
+    #[serde(default)]
+    networks: Vec<String>,
 }
 
 pub struct Door {
@@ -480,6 +532,19 @@ impl Door {
             None => kept.members.remove(cloud_person),
         };
         self.save(&kept)
+    }
+
+    /// Whether no door sign-in came from `ip` before; remembers it either way.
+    fn first_signin_from(&self, ip: &str) -> bool {
+        let Ok(mut kept) = self.kept.lock() else { return false };
+        if ip.is_empty() || kept.networks.iter().any(|known| known == ip) {
+            return false;
+        }
+        kept.networks.push(ip.to_string());
+        let over = kept.networks.len().saturating_sub(MAX_NETWORKS);
+        kept.networks.drain(..over);
+        let _ = self.save(&kept);
+        true
     }
 
     /// The join requests not yet told about, marking them told.
@@ -1324,7 +1389,8 @@ async fn guard(State(st): State<Shared>, mut req: Request, next: Next) -> Respon
     }
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0);
     let from = visitor(peer, req.headers(), true);
-    req.extensions_mut().insert(EdgeVisitor(from.clone()));
+    let place = edge_place(req.headers());
+    req.extensions_mut().insert(EdgeVisitor(from.clone(), place));
     let path = req.uri().path().to_string();
     let enter_browser = format!("/{}/enter", door.config.name);
     let enter_api = format!("/{}/api/v1/enter", door.config.name);
@@ -1500,20 +1566,21 @@ fn browser_device(headers: &HeaderMap) -> String {
 /// page or the app `next` names.
 async fn enter(State(st): State<Shared>, headers: HeaderMap, Extension(visitor): Extension<EdgeVisitor>, Query(q): Query<EnterQuery>) -> Response {
     let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
-    let from = visitor.0;
+    let EdgeVisitor(from, place) = visitor;
     let checked = door.check_ticket(&q.t, TicketKind::Browser);
-    let (cloud, local) = match checked {
-        Ok((cloud, _, local)) => (cloud, local),
+    let local = match checked {
+        Ok((_, _, local)) => local,
         Err(why) => {
-            st.global.note("door.refused", &format!("a ticket was refused ({why:?}) from {from}"));
+            st.global.note("door.refused", &format!("{} · bad ticket ({why:?})", at_place(&from, &place)));
             return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], expired_page(&door)).into_response();
         }
     };
     let device = browser_device(&headers);
-    let Ok(started) = st.sessions.start_door(&device, &local) else {
+    let Ok(started) = st.sessions.start_door(&device, &local, &at_place(&from, &place)) else {
         return refuse(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
     };
-    st.global.note("door.signin", &format!("{local} came in through the public door on {device} from {from} ({})", &cloud[..cloud.len().min(6)]));
+    let new = door.first_signin_from(&from);
+    st.global.note("door.signin", &signin_line(&from, &place, new, &local, &device));
     let max_age = crate::sessions::DOOR_LONGEST.as_secs();
     let path = format!("/{}/", door.config.name);
     let cookie = format!("{COOKIE}={}; Path={path}; Max-Age={max_age}; HttpOnly; Secure; SameSite=Lax", started.secret);
@@ -1538,19 +1605,20 @@ struct AppEnterBody {
 /// starts a door session and answers it, once: `{ session, person: { id, name }, castle, grants }`.
 async fn enter_app(State(st): State<Shared>, headers: HeaderMap, Extension(visitor): Extension<EdgeVisitor>, Json(b): Json<AppEnterBody>) -> Response {
     let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
-    let from = visitor.0;
+    let EdgeVisitor(from, place) = visitor;
     let local = match door.check_ticket(&b.t, TicketKind::App) {
         Ok((_, _, local)) => local,
         Err(why) => {
-            st.global.note("door.refused", &format!("an app ticket was refused ({why:?}) from {from}"));
+            st.global.note("door.refused", &format!("{} · bad app ticket ({why:?})", at_place(&from, &place)));
             return refuse(StatusCode::FORBIDDEN, "that sign-in has expired: sign in to Castle again");
         }
     };
     let device = if b.device.trim().is_empty() { format!("Castle app, {}", browser_device(&headers)) } else { b.device.clone() };
-    let Ok(started) = st.sessions.start_door(&device, &local) else {
+    let Ok(started) = st.sessions.start_door(&device, &local, &at_place(&from, &place)) else {
         return refuse(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
     };
-    st.global.note("door.signin", &format!("{local} came in through the public door in the Castle app on {} from {from}", started.view.device));
+    let new = door.first_signin_from(&from);
+    st.global.note("door.signin", &signin_line(&from, &place, new, &local, &started.view.device));
     let name = st.people.get(&local).map(|p| p.name).unwrap_or_default();
     Json(serde_json::json!({
         "session": started.secret,
@@ -2039,6 +2107,22 @@ mod tests {
         assert_eq!(visitor(Some("192.0.2.4:4000".parse().unwrap()), &headers, true), "192.0.2.4");
         assert_eq!(visitor(None, &headers, true), "203.0.113.9");
         assert_eq!(visitor(None, &headers, false), "");
+    }
+
+    #[test]
+    fn a_door_sign_in_reads_ip_first_in_about_ten_words() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-castle-place", "S%C3%A3o%20Paulo%2C%20BR".parse().unwrap());
+        assert_eq!(edge_place(&headers), "São Paulo, BR");
+        headers.insert("x-castle-place", "Bad%0A%2".parse().unwrap());
+        assert_eq!(edge_place(&headers), "Bad%2");
+        assert_eq!(edge_place(&HeaderMap::new()), "");
+        assert_eq!(
+            signin_line("47.223.253.156", "Dallas, US", true, "owner", "Castle app, Android Chrome (public door)"),
+            "47.223.253.156 Dallas, US · NEW IP · owner, Android app"
+        );
+        assert_eq!(signin_line("203.0.113.9", "", false, "sam", "iPhone Safari (public door)"), "203.0.113.9 · sam, iPhone Safari");
+        assert!(signin_line("2607:fb91:2ef2:d1a0:9498:48ff:feb3:91fd", "Fort Worth, US", true, "owner", "Castle app, Windows Edge (public door)").split_whitespace().count() <= 11);
     }
 
     #[test]

@@ -69,6 +69,9 @@ struct Stored {
     /// Started through the public door: valid on the door's router alone (door.rs).
     #[serde(default)]
     door: bool,
+    /// Where it signed in from: "47.223.253.156 Dallas, US" (door sessions; empty before).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    from: String,
 }
 
 /// What the door named its sessions before they carried the mark. Read once, when the file
@@ -90,6 +93,8 @@ pub struct SessionView {
     pub current: bool,
     /// Started through the public door: it opens the door's router only.
     pub door: bool,
+    /// The IP and place it signed in from, when known.
+    pub from: String,
 }
 
 /// A new session: the secret goes to the device once, here, and is not kept.
@@ -160,6 +165,7 @@ fn view(s: &Stored, current: Option<&str>) -> SessionView {
         ends: ends_at(s),
         current: current == Some(s.id.as_str()),
         door: s.door,
+        from: s.from.clone(),
     }
 }
 
@@ -184,23 +190,24 @@ impl Sessions {
     /// Signs a device in as `person`: with the box token (the owner) or a person's own
     /// password (see main.rs).
     pub fn start(&self, device: &str, person: &str, space_key: Option<&crate::space::Key>) -> Result<Started, String> {
-        self.begin(device, person, space_key, false)
+        self.begin(device, person, space_key, false, "")
     }
 
     /// Starts a door session (door.rs): valid on the public door's router only, never on the
     /// private one. It never carries a space key: a private space opens only on a device
     /// signed in with the person's password, at home.
-    pub fn start_door(&self, device: &str, person: &str) -> Result<Started, String> {
+    /// `from`: the IP and place it came from, kept for Security's device list.
+    pub fn start_door(&self, device: &str, person: &str, from: &str) -> Result<Started, String> {
         let name: String = clean_device(device).chars().take(MAX_DEVICE_CHARS - DOOR_DEVICE_SUFFIX.len()).collect();
         let device = format!("{}{DOOR_DEVICE_SUFFIX}", name.trim_end());
-        self.begin(&device, person, None, true)
+        self.begin(&device, person, None, true, from)
     }
 
-    fn begin(&self, device: &str, person: &str, space_key: Option<&crate::space::Key>, door: bool) -> Result<Started, String> {
+    fn begin(&self, device: &str, person: &str, space_key: Option<&crate::space::Key>, door: bool, from: &str) -> Result<Started, String> {
         let now = now_ms();
         let secret = random_hex(SECRET_BYTES);
         let space = space_key.map(|key| crate::space::seal(&crate::space::key_from_session(&secret), key).iter().map(|b| format!("{b:02x}")).collect()).unwrap_or_default();
-        let stored = Stored { id: random_hex(8), hash: sha256_hex(&secret), person: person.to_string(), space, device: clean_device(device), created: now, last_seen: now, door };
+        let stored = Stored { id: random_hex(8), hash: sha256_hex(&secret), person: person.to_string(), space, device: clean_device(device), created: now, last_seen: now, door, from: from.chars().filter(|c| !c.is_control()).take(100).collect() };
         let shown = view(&stored, Some(&stored.id));
         let mut inner = self.lock()?;
         inner.by_hash.retain(|_, s| alive(s, now));
@@ -433,7 +440,7 @@ mod tests {
     #[test]
     fn an_idle_or_old_session_has_ended() {
         let now = now_ms();
-        let fresh = Stored { id: "a".into(), hash: "h".into(), person: "owner".into(), space: String::new(), device: "d".into(), created: now, last_seen: now, door: false };
+        let fresh = Stored { id: "a".into(), hash: "h".into(), person: "owner".into(), space: String::new(), device: "d".into(), created: now, last_seen: now, door: false, from: String::new() };
         assert!(alive(&fresh, now));
         let idle = Stored { last_seen: now - ms(IDLE) - 1, created: now - ms(IDLE) - 1, ..fresh.clone() };
         assert!(!alive(&idle, now));
@@ -463,7 +470,7 @@ mod tests {
     fn a_door_session_is_marked_and_stays_marked() {
         let file = scratch();
         let sessions = Sessions::open(file.clone());
-        let door = sessions.start_door("iPhone Safari", "sam").unwrap();
+        let door = sessions.start_door("iPhone Safari", "sam", "").unwrap();
         let home = sessions.start("Laptop", "sam", None).unwrap();
         assert!(door.view.door && !home.view.door);
         assert_eq!(door.view.device, "iPhone Safari (public door)");
@@ -475,13 +482,13 @@ mod tests {
         let (id, _, _) = reopened.check(&home.secret).unwrap();
         assert!(!reopened.get(&id).unwrap().door);
         let now = now_ms();
-        let old = Stored { id: "old".into(), hash: sha256_hex(&"1".repeat(64)), person: "sam".into(), space: String::new(), device: "Android Chrome (public door)".into(), created: now, last_seen: now, door: false };
+        let old = Stored { id: "old".into(), hash: sha256_hex(&"1".repeat(64)), person: "sam".into(), space: String::new(), device: "Android Chrome (public door)".into(), created: now, last_seen: now, door: false, from: String::new() };
         std::fs::write(&file, serde_json::to_vec(&vec![old]).unwrap()).unwrap();
         let reopened = Sessions::open(file.clone());
         assert!(reopened.check(&"1".repeat(64)).is_some() && reopened.get("old").unwrap().door);
         // Taking back the door ends the door sessions only.
         let sessions = Sessions::open(file.clone());
-        let door = sessions.start_door("Phone", "sam").unwrap();
+        let door = sessions.start_door("Phone", "sam", "").unwrap();
         let home = sessions.start("Laptop", "sam", None).unwrap();
         let gone = sessions.end_person_door("sam").unwrap();
         assert!(gone.contains(&door.view.id) && !gone.contains(&home.view.id));
@@ -492,7 +499,7 @@ mod tests {
     #[test]
     fn door_sessions_have_tight_lifetimes_and_sensitive_age_limit() {
         let now = now_ms();
-        let door = Stored { id: "d".into(), hash: "h".into(), person: "sam".into(), space: String::new(), device: "Phone (public door)".into(), created: now, last_seen: now, door: true };
+        let door = Stored { id: "d".into(), hash: "h".into(), person: "sam".into(), space: String::new(), device: "Phone (public door)".into(), created: now, last_seen: now, door: true, from: String::new() };
         assert!(alive(&door, now));
         let idle = Stored { last_seen: now - ms(DOOR_IDLE) - 1, created: now - ms(DOOR_IDLE) - 1, ..door.clone() };
         assert!(!alive(&idle, now), "door session expires after 2h idle");
@@ -504,7 +511,7 @@ mod tests {
 
         let file = scratch();
         let sessions = Sessions::open(file.clone());
-        let s = sessions.start_door("Phone", "sam").unwrap();
+        let s = sessions.start_door("Phone", "sam", "").unwrap();
         assert!(sessions.fresh_for_sensitive(&s.view.id));
         sessions.backdate_created(&s.view.id, Duration::from_secs(12 * 60 * 60 + 1));
         assert!(sessions.alive_id(&s.view.id), "still alive under 24h");

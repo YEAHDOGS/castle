@@ -432,6 +432,8 @@ class ${SERVICE} : Service() {
           // Someone got in (SSH, the box's lock screen, desktop or console, sudo, su, polkit), or was
           // refused: each one rings, never folded into the Global log's every-15-seconds ring.
           action.startsWith("signin.") && action != "signin.session" -> signIn(action, detail)
+          // A sign-in through the public door, or a refused one: rings like the box's own, IP first.
+          action == "door.signin" || action == "door.refused" -> signIn(action, detail)
           else -> if (notifyOn("notify.global", true)) globalLog(action, detail)
         }
       }
@@ -552,7 +554,13 @@ class ${SERVICE} : Service() {
     }
     if (!on) return
     signinCount = (signinCount + 1) % 50
-    post(SIGNINS, SIGNIN_ID + signinCount, globalTitle(action), detail, if (refused) android.R.drawable.stat_sys_warning else android.R.drawable.ic_lock_idle_lock)
+    val title = when {
+      action == "door.signin" && detail.contains("NEW IP") -> "NEW IP: door sign-in"
+      action == "door.signin" -> "Door sign-in"
+      action == "door.refused" -> "Door sign-in refused"
+      else -> globalTitle(action)
+    }
+    post(SIGNINS, SIGNIN_ID + signinCount, title, detail.replace(" · NEW IP", ""), if (refused) android.R.drawable.stat_sys_warning else android.R.drawable.ic_lock_idle_lock)
   }
 
   /** One notification that keeps the newest few entries; it rings at most every GLOBAL_RING_MS. */

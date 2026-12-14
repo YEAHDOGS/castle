@@ -390,6 +390,7 @@
                       <div class="min-w-0 flex-1">
                         <p class="truncate text-[14px] font-semibold text-white">{device.device}{#if device.current}<span class="micro ml-2 text-live">THIS DEVICE</span>{/if}</p>
                         <p class="truncate text-[11px] text-text-faint">Signed in {when(device.created)} · last used {when(device.lastSeen)}</p>
+                        {#if device.from}<p class="truncate text-[11px] text-text-dim">From {device.from}</p>{/if}
                       </div>
                       {#if !device.current}
                         <button

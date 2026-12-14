@@ -7896,7 +7896,7 @@ break"))] {
         let mut g = grants::Grants::door_default();
         g.apps.push("app:money24".into());
         st.grants.set("sam", g).unwrap();
-        let sess = st.sessions.start_door("iPhone Safari", "sam").unwrap();
+        let sess = st.sessions.start_door("iPhone Safari", "sam", "").unwrap();
 
         // 1. Before device approval, sensitive app shows waiting page (403).
         let wait = door::router(st.clone())

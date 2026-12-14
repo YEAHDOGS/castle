@@ -18,7 +18,8 @@
 //    - Forwards path unchanged (prefix included) to `env.DOOR` (Workers VPC -> 127.0.0.1:8788).
 //    - Streams request and response bodies, passes through WebSocket upgrades.
 //    - Strips all client-sent X-Castle-*, X-Forwarded-*, Forwarded, CF-* headers.
-//    - Sets X-Forwarded-For (from CF-Connecting-IP), X-Forwarded-Host, X-Forwarded-Proto,
+//    - Sets X-Forwarded-For (from CF-Connecting-IP), X-Castle-Place (Cloudflare's "City, CC",
+//      percent-encoded), X-Forwarded-Host, X-Forwarded-Proto,
 //      and X-Castle-Edge: <unix_secs>.<b64url HMAC-SHA256(secret, "castle-edge\n" + secs +
 //      "\n" + METHOD + "\n" + path_and_query)>.
 //    - Rejects uploads with Content-Length > 100 MB with a clean 413 response.
@@ -719,6 +720,21 @@ function isStrippedHeader(lowerName) {
   );
 }
 
+/**
+ * Where Cloudflare places the visitor, "City, CC" (or just "CC"), percent-encoded so a city
+ * like São Paulo stays a valid header. The box shows it beside the IP in sign-in alerts.
+ */
+function visitorPlace(request) {
+  // request.cf when Cloudflare hands it over; its own location headers otherwise (the Pages
+  // front passes the request on, and these are set by Cloudflare, like CF-Connecting-IP).
+  const cf = request.cf || {};
+  const pick = (value, header) => (typeof value === 'string' && value.trim()) || (request.headers.get(header) || '').trim();
+  const city = pick(cf.city, 'CF-IPCity');
+  const country = pick(cf.country, 'CF-IPCountry').replace(/^XX$/, '').replace(/^T1$/, 'Tor');
+  const place = [city, country].filter(Boolean).join(', ').slice(0, 80);
+  return place ? encodeURIComponent(place) : '';
+}
+
 function payloadTooLarge(request) {
   const accept = request.headers.get('Accept') || '';
   const url = new URL(request.url);
@@ -760,6 +776,8 @@ async function handleDoorProxy(request, env) {
     if (!isStrippedHeader(name.toLowerCase())) outbound.append(name, value);
   }
   if (clientIp) outbound.set('X-Forwarded-For', clientIp);
+  const place = visitorPlace(request);
+  if (place) outbound.set('X-Castle-Place', place);
   outbound.set('X-Forwarded-Host', canonicalHost(env));
   outbound.set('X-Forwarded-Proto', 'https');
 
