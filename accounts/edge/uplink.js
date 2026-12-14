@@ -142,7 +142,11 @@ export class BoxUplink {
     // A connection is a call: a box that keeps reconnecting spends its day.
     this.usage().requests += 1;
     // A box past today's share waits for tomorrow: reconnecting must not wake this object.
-    if (this.overShare()) return spent();
+    // The count is kept first, so hibernating cannot forget the knock.
+    if (this.overShare()) {
+      this.keepUsage(true);
+      return spent();
+    }
     // The newest connection wins: a box that restarted must not wait for its old socket to time out.
     for (const old of this.ctx.getWebSockets('box')) {
       try {
@@ -217,6 +221,8 @@ export class BoxUplink {
       } catch {
         /* nothing kept */
       }
+      // Stream ids are never reused: where they had got to rides on the socket too.
+      if (Number.isInteger(saved?.next) && saved.next > this.next) this.next = saved.next;
       this.usageNow = usageFrom(saved, now) || freshUsage(now);
     }
     if (this.usageNow.day !== dayOf(now)) {
@@ -244,7 +250,7 @@ export class BoxUplink {
     const u = this.usageNow;
     if (!u) return;
     try {
-      this.socket()?.serializeAttachment?.(u);
+      this.socket()?.serializeAttachment?.({ ...u, next: this.next });
     } catch {
       /* the socket went */
     }
@@ -452,6 +458,15 @@ export class BoxUplink {
     if (!st || st.ws !== ws) {
       // Late frames of a stream just let go are expected, and cost nothing more.
       if (this.recent.includes(got.stream)) return;
+      // An id this object did hand out, but no longer remembers letting go (it slept since):
+      // most likely late, so it does not count toward cutting the box off, but the wake is
+      // charged, so frames like these can never keep the object up for free.
+      if (got.stream > 0 && got.stream < this.next) {
+        const u = this.usage();
+        u.seconds += STRAY_WAKE_SECONDS;
+        this.keepUsage(false);
+        return;
+      }
       if (this.stray(ws)) return;
       // A stream this object no longer knows (cancelled, or from before a restart): tell the box.
       if (got.type !== T.RESET && got.type !== T.CREDIT) this.send(ws, frame(T.RESET, got.stream, 'unknown stream'));

@@ -343,7 +343,7 @@ test("BoxUplink keeps each castle to its day's share, carried on the box's socke
   uplink.now = () => clock;
   const res = await uplink.fetch(new Request(`${SITE}/x-castle/api/v1/a`));
   await res.arrayBuffer();
-  assert.deepEqual(attached, { day: 1000, seconds: 30, bytes: 10, requests: 1, frames: 3, strays: 0 });
+  assert.deepEqual(attached, { day: 1000, seconds: 30, bytes: 10, requests: 1, frames: 3, strays: 0, next: 2 });
 
   // A new object (after hibernation) takes the count from the socket.
   const again = new BoxUplink(uplink.ctx, {});
@@ -385,6 +385,19 @@ test('BoxUplink cuts off a box that floods stray frames, and an answer nobody re
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(lateClosed, false);
   assert.equal(honest.usage().strays, 0);
+
+  // After a sleep the object forgets which streams it let go: a late END for an id it did hand
+  // out is charged as a wake, never counted toward cutting the box off; ids are not reused.
+  let saved = null;
+  hs.serializeAttachment = (v) => { saved = structuredClone(v); };
+  hs.deserializeAttachment = () => saved;
+  honest.keepUsage(true);
+  const woke = new BoxUplink(honest.ctx, {});
+  for (let i = 0; i < 100; i++) woke.webSocketMessage(hs, frame(T.END, 50));
+  assert.equal(lateClosed, false);
+  assert.equal(woke.usage().strays, 0);
+  assert.ok(woke.usage().seconds >= 100 * 10);
+  assert.ok(woke.next > 100, 'stream ids go on from where they were');
 
   // A reader that stops reading while bytes wait: the stream is reset, not kept open.
   const { uplink: up } = fakeUplink((data, so) => {
