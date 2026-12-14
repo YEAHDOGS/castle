@@ -8,6 +8,7 @@
   import { BTN } from '../../lib/clones-ui.js';
   import Sparkline from './Sparkline.svelte';
   import { openLink } from '../../lib/outside.js';
+  import { zip, csvLine } from '../../lib/zip.js';
 
   let { source, automation } = $props();
 
@@ -97,7 +98,50 @@
   const keptFor = (row) => latest?.pages?.find((p) => Object.values(row).some((v) => typeof v === 'string' && v === p.name));
   /** A site's own address can need the session the run had (a court's case page sends anyone
       else to its home page), so the page the run kept comes first, and the site's opens outside. */
-  let linkNote = $state('');
+  /** One list as a ZIP on this device: its CSV, and every page the run kept for a row in
+      cases/. The CSV's "document" column names that row's file, so it opens from the unzipped
+      folder in any browser; the site's own links stay in their columns. */
+  let exporting = $state('');
+  const slug = (text) => String(text).replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'results';
+  async function exportZip(d) {
+    exporting = d.name;
+    pageProblem = '';
+    try {
+      const files = [];
+      const used = new Set();
+      const lines = [csvLine(['document', ...d.columns])];
+      for (const row of d.rows) {
+        const kept = keptFor(row);
+        let doc = '';
+        if (kept) {
+          const base = `cases/${slug(kept.name)}`;
+          doc = `${base}.html`;
+          for (let i = 2; used.has(doc); i++) doc = `${base}-${i}.html`;
+          used.add(doc);
+          files.push({ name: doc, data: await source.cloneResultPage(`${latest.id}/${kept.n}`) });
+        }
+        lines.push(csvLine([doc, ...d.columns.map((c) => row[c])]));
+      }
+      // A byte-order mark, so Excel reads the names as UTF-8.
+      files.unshift({ name: `${slug(d.name)}.csv`, data: `\ufeff${lines.join('\r\n')}\r\n` });
+      const url = URL.createObjectURL(new Blob([zip(files)], { type: 'application/zip' }));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${slug(automation?.name || 'results')}-${slug(d.name)}-${new Date(d.at || Date.now()).toISOString().slice(0, 10)}.zip`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    } catch (err) {
+      pageProblem = err?.message || 'The export could not be made';
+    } finally {
+      exporting = '';
+    }
+  }
+
+  /** Where the script starts (its `website` line): opened first, a site's own links work in that browser. */
+  const siteStart = $derived.by(() => {
+    const at = /^\s*website\s+(\S+)/m.exec(automation?.script || '')?.[1] || '';
+    return !at ? '' : /^https:\/\//.test(at) ? at : /^[a-z]+:/i.test(at) ? '' : `https://${at}`;
+  });
 </script>
 
 <section class="min-w-0 border border-hairline bg-black/30 p-3 sm:p-4" aria-label="Results">
@@ -198,6 +242,20 @@
           <Table class="h-3.5 w-3.5" /> {d.name.toUpperCase()} · {d.total} ROW{d.total === 1 ? '' : 'S'} · {when(d.at)}
         </button>
         {#if open}
+          {#if source.cloneResultPage && d.rows.length}
+            <button type="button" class="{BTN} mb-2" disabled={exporting === d.name} onclick={() => exportZip(d)}>
+              {#if exporting === d.name}<LoaderCircle class="h-3.5 w-3.5 animate-spin" />{:else}<Download class="h-3.5 w-3.5" />{/if} EXPORT ZIP (CSV + PAGES)
+            </button>
+            {#if pageProblem}<p class="mb-2 text-[12px] text-chiral">{pageProblem}</p>{/if}
+          {/if}
+          {#if siteStart && d.rows.some((row) => Object.values(row).some(isLink))}
+            <!-- A court's case links open only in a browser that has started a search there (its
+                 human check and its list of courts live in that browser's session). -->
+            <p class="micro mb-2 text-text-faint">
+              THE LINKS OPEN IN A BROWSER THAT HAS STARTED A SEARCH ON THE SITE (PICK ITS RECORDS, PASS ITS CHECK), THEN STAY OPEN THERE A WHILE:
+              <button type="button" class="text-bridge underline" onclick={() => openLink(siteStart)}>OPEN THE SITE FIRST ↗</button>
+            </p>
+          {/if}
           <div class="mt-2 max-h-80 overflow-auto border border-hairline">
             <table class="w-full text-left text-[12px]">
               <thead class="micro sticky top-0 bg-panel-solid text-text-faint">
@@ -211,12 +269,8 @@
                         {#if isLink(row[c])}
                           {@const kept = keptFor(row)}
                           <span class="flex items-center gap-3 whitespace-nowrap">
-                            {#if kept && source.cloneResultPage}
-                              <!-- The run's own copy: a court's case page shows only inside the session that searched for it. -->
-                              <button type="button" class="text-white underline" onclick={() => openPage(latest, kept, row[c])} title="The page as the run saw it">open {kept.name}</button>
-                            {:else}
-                              <button type="button" class="text-bridge underline" title={row[c]} onclick={() => { linkNote = 'Opened in your browser. A site that wants its own check (a court portal) may show its home page there instead.'; openLink(row[c]); }}>site ↗</button>
-                            {/if}
+                            <button type="button" class="text-bridge underline" title={row[c]} onclick={() => openLink(row[c])}>open ↗</button>
+                            {#if kept && source.cloneResultPage}<button type="button" class="text-text-faint underline" onclick={() => openPage(latest, kept, row[c])} title="The page as the run saw it">as the run saw it</button>{/if}
                           </span>
                         {:else}{cell(row[c])}{/if}
                       </td>
@@ -226,7 +280,6 @@
               </tbody>
             </table>
           </div>
-          {#if linkNote}<p class="micro mt-2 text-text-faint">{linkNote.toUpperCase()}</p>{/if}
           {#if d.rows.length > ROWS_SHOWN}
             <button type="button" class="{BTN} mt-2" onclick={() => (showAll = !showAll)}>{showAll ? 'FEWER ROWS' : `ALL ${d.rows.length} ROWS`}</button>
           {/if}

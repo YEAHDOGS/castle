@@ -52,8 +52,8 @@ save page as "cases filed {last business day}"
 screenshot "the cases filed {last business day}"
 fail if cases is empty "The search found no cases filed {last business day}: see the screenshot."
 
+# Only the divorce cases go to the results: the whole day's list is kept as its page above.
 count cases as cases found
-post cases to castle as "cases filed"
 
 keep cases where type has "divorce"
 count cases as divorces found

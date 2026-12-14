@@ -2583,7 +2583,7 @@ mod tests {
         let compiled = script::compile(&c.script).unwrap();
         assert!(compiled.web && compiled.fields.is_empty());
         assert!(compiled.python.contains("run.open_each(v[\"cases\"], \"link\", \"case number\")"));
-        assert_eq!(compiled.datasets, ["cases filed", "divorce cases"]);
+        assert_eq!(compiled.datasets, ["divorce cases"]);
     }
 
     #[test]
