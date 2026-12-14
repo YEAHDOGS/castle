@@ -9,6 +9,7 @@
   import { onMount } from 'svelte';
   import { fade } from 'svelte/transition';
   import { LoaderCircle, Check, X, HardDrive, ChevronLeft, ExternalLink, CircleAlert } from '@lucide/svelte';
+  import { deviceKey } from '../lib/device-key.js';
   import { localBox } from '../lib/box.js';
   import { createCloud, CLOUD_URL } from '../lib/cloud.js';
   import { tokens } from '../lib/account-store.js';
@@ -178,7 +179,7 @@
       working = 'Saving your choices';
       await api.put('/setup', { setup: finalSetup, restart: false });
       working = 'Linking to your account';
-      const started = await api.post('/door/pair');
+      const started = await api.post('/door/pair', { publicKey: (await deviceKey()).publicKey });
       if (!started?.code) throw new Error('castle.dogs.red gave no code. Try again.');
       const done = await createCloud().pair(token, { code: started.code, name: slug.name, title: title.trim() || slug.name });
       made = done.castle || slug.name;

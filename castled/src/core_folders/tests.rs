@@ -7,11 +7,14 @@ struct Browser {
     app: Router,
     key: Vec<u8>,
     cookie: String,
+    client: door::devices::tests::Client,
+    session: String,
 }
 
 impl Browser {
     async fn call(&self, method: &str, path: &str, body: &str) -> (StatusCode, String) {
         let req = edge_req(&self.key, method, &format!("/home/api/v1/{path}"))
+            .header("castle-proof", self.client.proof(&self.session,method,&format!("/home/api/v1/{path}"),body))
             .header(header::COOKIE, &self.cookie)
             .header(header::ORIGIN, "https://castle.dogs.red")
             .header("x-castle-door", "1")
@@ -55,8 +58,9 @@ fn setup() -> (PathBuf, Shared, Browser) {
     st.people.add("Sam", "sam-password-1", people::MEMBER).unwrap();
     st.door.as_ref().unwrap().remember("cloud-sam", Some("sam")).unwrap();
     st.grants.set("sam", grants::Grants::home_default()).unwrap();
-    let session = st.sessions.start_door("browser", "sam", "").unwrap();
-    let browser = Browser { app: door::router(st.clone()), key, cookie: format!("__Secure-castle={}", session.secret) };
+    let client = door::devices::tests::Client::new();
+    let session = st.sessions.start_door("browser", "sam", "", &client.trust(&st,"sam")).unwrap();
+    let browser = Browser { client, session: session.view.id, app: door::router(st.clone()), key, cookie: format!("__Secure-castle={}", session.secret) };
     (root, st, browser)
 }
 

@@ -451,6 +451,7 @@ pub async fn proxy(State(st): State<Shared>, req: Request) -> Response {
     let Some(app) = door.apps.get(&id).filter(|_| valid_id(&id)) else { return refuse(StatusCode::NOT_FOUND, "not found") };
     let from = req.extensions().get::<EdgeVisitor>().map(|v| v.0.clone()).unwrap_or_default();
     let get = wants_page(req.method());
+    let req = match super::devices::authenticated(&st, &door, req).await { Ok(r) => r, Err(res) => return res };
     let Some((caller, who, by_cookie)) = door_caller(&st, req.headers()) else {
         let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
         return if get { signed_out(&door, &pq, &format!("Sign in to Castle to open {}.", app.title)) } else { refuse(StatusCode::UNAUTHORIZED, crate::SIGNED_OUT) };

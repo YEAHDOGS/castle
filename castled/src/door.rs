@@ -7,31 +7,11 @@
 //! `X-Castle-Edge` HMAC signed with the box's door secret; without it the router refuses with
 //! 401 before trusting `X-Forwarded-For` or routing anything.
 //!
-//! It is a router of its own, built here, not a filter on the full one: every path lives under
-//! `/<castle>/` (anything outside is 404). It offers a member page, the few storage calls that
-//! page and the app make (list, stat, download, upload of any size in pieces of up to 100 MB each (parts.rs), and new folder), the apps
-//! the box's admin put behind it (`door/apps.rs`), and nothing else. The box terminal and
-//! screen, updates, people admin, the computer's drives, the box token and every other section
-//! do not exist on it. Nobody has an admin's powers here, the Owner included.
-//!
-//! Signing in happens at `castle.dogs.red` (`accounts/` in this repo). `castle.dogs.red` hands
-//! over a ticket: person, castle, nonce, a 60-second expiry, signed HMAC-SHA256 with this box's
-//! secret (the file named by `CASTLE_DOOR_KEY`, one hex secret per line, newest first, so the
-//! secret can rotate). Two kinds, each taken at one address only:
-//! - a browser ticket (no `a`) at `GET /<castle>/enter?t=<ticket>[&next=/<castle>/apps/...]`,
-//!   which starts a door session as a `__Secure-castle` cookie (`Path=/<castle>/`, HttpOnly,
-//!   Secure, SameSite=Lax);
-//! - an app ticket (`a: "app"`) at `POST /<castle>/api/v1/enter` with `{ t }`, which answers the
-//!   session itself, for the app to send as `Authorization: Bearer`. Only the app origins may
-//!   call the door from another page (CORS, never with cookies).
-//!
-//! The box checks the signature, refuses a used nonce (kept until `exp`), an old ticket or one
-//! of the wrong kind, and lets in only a person it approved itself (`door.json`). The session
-//! it starts is a door session (`sessions.rs`: idle 2 h, absolute 24 h): valid on this router
-//! alone. The private router refuses it, and this router refuses every session started at home.
-//! A door session has no admin powers and no Master whoever it is, and is bound by the person's
-//! grants (`grants.rs`), where "write" means add only. A sensitive app needs, on top, a session
-//! younger than 12 hours and an admin's approval of the device (`door/apps.rs`).
+//! The public router exposes the same Castle roles and grants as the private
+//! router, except for local-only setup. A relay ticket only identifies the
+//! requested account. The box also checks a signed challenge, a locally
+//! approved registration and a fresh proof on each protected request.
+//! See door/devices.rs and notes/zero-trust.md.
 //!
 //! The same secret signs the box's own calls to `castle.dogs.red`: join requests and owner
 //! links (each new one goes to the Global log, so the Owner's app shows it at once), approving
@@ -52,7 +32,7 @@ use std::{
 use axum::{
     Extension, Json, Router,
     body::Body,
-    extract::{ConnectInfo, DefaultBodyLimit, Query, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -65,6 +45,7 @@ use subtle::ConstantTimeEq;
 use crate::{ApiError, ApiResult, Caller, Shared, grants, people};
 
 pub mod apps;
+pub mod devices;
 pub mod page;
 pub mod pair;
 pub mod uplink;
@@ -420,6 +401,8 @@ struct Kept {
     #[serde(default)]
     members: BTreeMap<String, String>,
     #[serde(default)]
+    devices: Vec<devices::Device>,
+    #[serde(default)]
     seen: Vec<String>,
     #[serde(default)]
     invites: BTreeMap<String, Preset>,
@@ -433,6 +416,7 @@ struct Kept {
 pub struct Door {
     pub config: Config,
     file: PathBuf,
+    pub(crate) devices: devices::Access,
     kept: Mutex<Kept>,
     /// Ticket nonces already used, with when they stop mattering.
     nonces: Mutex<HashMap<String, u64>>,
@@ -473,6 +457,7 @@ impl Door {
         let apps = apps::Registry::new(config.apps.clone());
         Self {
             config,
+            devices: devices::Access::open(meta),
             file,
             kept: Mutex::new(kept),
             nonces: Mutex::new(HashMap::new()),
@@ -488,9 +473,13 @@ impl Door {
     }
 
     fn save(&self, kept: &Kept) -> Result<(), String> {
+        Self::save_to(&self.file, kept)
+    }
+
+    fn save_to(file: &Path, kept: &Kept) -> Result<(), String> {
         let raw = serde_json::to_vec_pretty(kept).map_err(|_| "the door's list could not be written".to_string())?;
-        let tmp = self.file.with_extension("json.tmp");
-        std::fs::write(&tmp, raw).and_then(|_| std::fs::rename(&tmp, &self.file)).map_err(|_| "the door's list could not be written".to_string())
+        let tmp = file.with_extension("json.tmp");
+        std::fs::write(&tmp, raw).and_then(|_| std::fs::rename(&tmp, file)).map_err(|_| "the door's list could not be written".to_string())
     }
 
     /// The person on this box that a castle.dogs.red person is, if this box let them in.
@@ -559,7 +548,13 @@ impl Door {
         let mut kept = self.kept.lock().map_err(|_| "the door's list is busy".to_string())?;
         match local {
             Some(id) => kept.members.insert(cloud_person.to_string(), id.to_string()),
-            None => kept.members.remove(cloud_person),
+            None => {
+                let removed = kept.members.remove(cloud_person);
+                if let Some(id) = &removed {
+                    kept.devices.retain(|d| &d.person != id);
+                }
+                removed
+            },
         };
         self.save(&kept)
     }
@@ -572,6 +567,7 @@ impl Door {
         let gone: Vec<String> = kept.members.iter().filter(|(_, id)| id.as_str() == local).map(|(cloud, _)| cloud.clone()).collect();
         if !gone.is_empty() {
             kept.members.retain(|_, id| id.as_str() != local);
+            kept.devices.retain(|d| d.person != local);
             let _ = self.save(&kept);
         }
         gone
@@ -803,6 +799,8 @@ pub async fn status(State(st): State<Shared>, Extension(who): Extension<crate::W
             item["grants"] = serde_json::json!(local.as_deref().map(|l| grants_of(&st, l)));
             item["presetGrants"] = serde_json::json!(preset_grants);
             item["local"] = serde_json::json!(local);
+            // Ignore identity material from the relay. Only a proof seen here counts.
+            item["joiningDevice"] = serde_json::json!(item.get("person").and_then(|v| v.as_str()).and_then(|p| door.devices.joiner(p)));
             item["label"] = serde_json::json!(label);
             item["note"] = serde_json::json!(note);
             for (field, empty) in [("invite", serde_json::Value::Null), ("role", serde_json::json!("member")), ("providers", serde_json::json!([]))] {
@@ -1141,6 +1139,11 @@ pub struct DecideBody {
     /// The castle.dogs.red person id from the request.
     person: String,
     approve: bool,
+    /// Pending device shown on the prompt. A missing id never approves a key.
+    #[serde(default)]
+    device: Option<String>,
+    #[serde(default)]
+    owner: bool,
     /// Optional grants override at approval; if omitted, applies the invite's preset or door default.
     #[serde(default)]
     grants: Option<grants::Grants>,
@@ -1167,6 +1170,13 @@ pub async fn decide(State(st): State<Shared>, Extension(who): Extension<crate::W
     let name = request.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
     let owner_link = request.get("role").and_then(|r| r.as_str()) == Some("owner");
     let mut local = door.member(&b.person);
+    if b.approve && (owner_link != b.owner || (owner_link && who.person != people::OWNER)) {
+        return Err(ApiError::bad("Check the requested role again"));
+    }
+    let joining = if local.is_none() && b.approve {
+        let id = b.device.as_deref().ok_or_else(|| ApiError::bad("Open the invite on the new device first"))?;
+        Some(door.devices.take(id, &format!("join:{}", b.person))?)
+    } else { None };
     if b.approve && owner_link {
         if let Some(g) = override_grants {
             let old = st.grants.of(&who.person, true);
@@ -1201,6 +1211,9 @@ pub async fn decide(State(st): State<Shared>, Extension(who): Extension<crate::W
                 door.prune_approved(&st);
             }
         }
+    }
+    if let (Some(d), Some(id)) = (joining, &local) {
+        door.trust(d, id)?;
     }
     door.cloud(Method::POST, "/api/door/box/decide", Some(serde_json::json!({ "person": b.person, "approve": b.approve }))).await.map_err(cloud_error)?;
     let shown = local.clone().unwrap_or_else(|| "someone".into());
@@ -1498,7 +1511,7 @@ async fn guard(State(st): State<Shared>, mut req: Request, next: Next) -> Respon
     // A browser's CORS check before an app's call (OPTIONS, no sign-in on it by the rules of
     // the web) is an ordinary call, even before /enter: only the sign-in itself counts as one.
     let preflight = req.method() == Method::OPTIONS && req.headers().contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
-    let enter = !preflight && (path == enter_browser || path == enter_api);
+    let enter = !preflight && (path == enter_browser || path == enter_api || path == format!("/{}/api/v1/prove", door.config.name));
     let signed_in = !enter && door_secret(req.headers()).is_some_and(|(secret, _)| st.sessions.is_live_door(&secret));
     let ticketed = path.starts_with(&format!("/{}/api/v1/media/", door.config.name)) || path.starts_with(&format!("/{}/api/v1/download/", door.config.name));
     let (bucket, limit) = if enter {
@@ -1576,6 +1589,8 @@ fn door_secret(headers: &HeaderMap) -> Option<(String, bool)> {
 /// box token), and the person behind it, with no admin powers and bound by their grants.
 pub(crate) fn door_caller(st: &crate::AppState, headers: &HeaderMap) -> Option<(Caller, crate::Who, bool)> {
     let (secret, by_cookie) = door_secret(headers)?;
+    let view = st.sessions.inspect_door(&secret)?;
+    st.door.as_ref()?.session_key(st, &view)?;
     let (session, _, key) = st.sessions.check(&secret)?;
     // Only a session the door itself started: a home session never opens the door's router.
     if !st.sessions.get(&session).is_some_and(|s| s.door) {
@@ -1615,11 +1630,10 @@ fn app_origin(origin: &str) -> bool {
 async fn member(State(st): State<Shared>, req: Request, next: Next) -> Response {
     let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
     let path = req.uri().path().to_string();
+    let req = match devices::authenticated(&st, &door, req).await { Ok(r) => r, Err(res) => return res };
     let Some((caller, who, by_cookie)) = door_caller(&st, req.headers()) else { return refuse(StatusCode::UNAUTHORIZED, crate::SIGNED_OUT) };
     if by_cookie && req.method() != Method::GET && req.method() != Method::HEAD {
-        if req.headers().get(CSRF_HEADER).is_none() {
-            return refuse(StatusCode::FORBIDDEN, "refused");
-        }
+        // The signature already covers this exact method, path and body.
         if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|o| o.to_str().ok()) {
             if origin != door.config.origin.as_str() {
                 return refuse(StatusCode::FORBIDDEN, "refused");
@@ -1629,14 +1643,6 @@ async fn member(State(st): State<Shared>, req: Request, next: Next) -> Response 
     crate::run_checked(st, caller, who, path, "door", req, next).await
 }
 
-
-#[derive(Deserialize)]
-struct EnterQuery {
-    #[serde(default)]
-    t: String,
-    #[serde(default)]
-    next: String,
-}
 
 /// Where `/<castle>/enter` may send the browser on: `/<castle>/` or a path under
 /// `/<castle>/apps/`, with one leading slash, no `//`, no backslash, no `..` segment and no
@@ -1657,76 +1663,6 @@ fn safe_next(castle: &str, next: &str) -> String {
 /// A browser's name, cut short, for a door session's device.
 fn browser_device(headers: &HeaderMap) -> String {
     headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).map(device_name).unwrap_or_else(|| "A browser".into())
-}
-
-/// `/<castle>/enter?t=<ticket>[&next=/<castle>/apps/...]`: the hand-off from castle.dogs.red.
-/// A good browser ticket starts a door session for this browser and redirects to the member
-/// page or the app `next` names.
-async fn enter(State(st): State<Shared>, headers: HeaderMap, Extension(visitor): Extension<EdgeVisitor>, Query(q): Query<EnterQuery>) -> Response {
-    let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
-    let EdgeVisitor(from, place) = visitor;
-    // Let in by the door, and still a person on this box.
-    let checked = door.check_ticket(&q.t, TicketKind::Browser).and_then(|(c, n, local)| if st.people.get(&local).is_some() { Ok((c, n, local)) } else { Err(Refused::NotMember) });
-    let local = match checked {
-        Ok((_, _, local)) => local,
-        Err(why) => {
-            st.global.note("door.refused", &format!("{} · bad ticket ({why:?})", at_place(&from, &place)));
-            return (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], expired_page(&door)).into_response();
-        }
-    };
-    let device = browser_device(&headers);
-    let Ok(started) = st.sessions.start_door(&device, &local, &at_place(&from, &place)) else {
-        return refuse(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
-    };
-    let new = door.first_signin_from(&from);
-    st.global.note("door.signin", &signin_line(&from, &place, new, &local, &device));
-    let max_age = crate::sessions::DOOR_LONGEST.as_secs();
-    let path = format!("/{}/", door.config.name);
-    let cookie = format!("{COOKIE}={}; Path={path}; Max-Age={max_age}; HttpOnly; Secure; SameSite=Lax", started.secret);
-    let next = safe_next(&door.config.name, &q.next);
-    let mut res = Response::builder().status(StatusCode::SEE_OTHER).header(header::LOCATION, next).body(Body::empty()).unwrap_or_default();
-    if let Ok(value) = HeaderValue::from_str(&cookie) {
-        res.headers_mut().insert(header::SET_COOKIE, value);
-    }
-    res
-}
-
-#[derive(Deserialize)]
-struct AppEnterBody {
-    #[serde(default)]
-    t: String,
-    /// The app's own name for this device, if it gives one.
-    #[serde(default)]
-    device: String,
-}
-
-/// `POST /<castle>/api/v1/enter` with `{ t }`: the Castle app's hand-off. A good app ticket
-/// starts a door session and answers it, once: `{ session, person: { id, name }, castle, grants }`.
-async fn enter_app(State(st): State<Shared>, headers: HeaderMap, Extension(visitor): Extension<EdgeVisitor>, Json(b): Json<AppEnterBody>) -> Response {
-    let Some(door) = st.door.clone() else { return refuse(StatusCode::NOT_FOUND, "not found") };
-    let EdgeVisitor(from, place) = visitor;
-    let checked = door.check_ticket(&b.t, TicketKind::App).and_then(|(c, n, local)| if st.people.get(&local).is_some() { Ok((c, n, local)) } else { Err(Refused::NotMember) });
-    let local = match checked {
-        Ok((_, _, local)) => local,
-        Err(why) => {
-            st.global.note("door.refused", &format!("{} · bad app ticket ({why:?})", at_place(&from, &place)));
-            return refuse(StatusCode::FORBIDDEN, "that sign-in has expired: sign in to Castle again");
-        }
-    };
-    let device = if b.device.trim().is_empty() { format!("Castle app, {}", browser_device(&headers)) } else { b.device.clone() };
-    let Ok(started) = st.sessions.start_door(&device, &local, &at_place(&from, &place)) else {
-        return refuse(StatusCode::INTERNAL_SERVER_ERROR, "storage error");
-    };
-    let new = door.first_signin_from(&from);
-    st.global.note("door.signin", &signin_line(&from, &place, new, &local, &started.view.device));
-    let name = st.people.get(&local).map(|p| p.name).unwrap_or_default();
-    Json(serde_json::json!({
-        "session": started.secret,
-        "person": { "id": local, "name": name },
-        "castle": door.config.name,
-        "grants": grants_of(&st, &local),
-    }))
-    .into_response()
 }
 
 /// A short name for the browser, from its user agent: "iPhone Safari", "Android Chrome".
@@ -1837,11 +1773,6 @@ async fn web_root_file(st: State<Shared>, p: axum::extract::Path<String>) -> Res
     web_static(st, p, false).await
 }
 
-fn expired_page(door: &Door) -> String {
-    let again = format!("{}/{}", door.config.cloud, door.config.name);
-    render_index(door).replace("<!--door-message-->", &format!("<section class=\"gone\"><h1>That link has expired</h1><p>Links into Castle last a minute. <a href=\"{again}\">Open Castle again</a>.</p></section>"))
-}
-
 /// Ends a door session and what hangs on it, and tells the browser to drop its cookie.
 fn end_door_session(st: &crate::AppState, castle: &str, session: Option<&str>) -> Response {
     if let Some(session) = session.filter(|s| !s.is_empty()) {
@@ -1939,7 +1870,7 @@ pub fn router(st: Shared) -> Router {
     let cors = tower_http::cors::CorsLayer::new()
         .allow_origin(tower_http::cors::AllowOrigin::predicate(|origin, _| origin.to_str().is_ok_and(app_origin)))
         .allow_methods([Method::GET, Method::POST, Method::PUT])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE, axum::http::HeaderName::from_static(devices::PROOF)])
         .expose_headers([header::CONTENT_RANGE, header::ACCEPT_RANGES, header::CONTENT_LENGTH]);
     // Media and download links carry their own short-lived permission (theater.rs, main.rs),
     // as on the private router.
@@ -1947,7 +1878,8 @@ pub fn router(st: Shared) -> Router {
     // tell an app whether this box answers (accounts/lib/api.js `reach`).
     let api = Router::new()
         .route("/hello", get(crate::hello))
-        .route("/enter", post(enter_app))
+        .route("/enter", post(devices::challenge))
+        .route("/prove", post(devices::prove))
         .route("/download/{ticket}", get(crate::download_get))
         .merge(
             Router::new()
@@ -1967,7 +1899,8 @@ pub fn router(st: Shared) -> Router {
             .route(&format!("/{name}/door.js"), get(|| async { asset("text/javascript; charset=utf-8", PAGE_JS) }))
             .route(&format!("/{name}/door.css"), get(|| async { asset("text/css; charset=utf-8", PAGE_CSS) }))
             .route(&format!("/{name}/door-wait.js"), get(|| async { asset("text/javascript; charset=utf-8", WAIT_JS) }))
-            .route(&format!("/{name}/enter"), get(enter))
+            // Pages serves the browser entry script. Never mint a session on GET.
+            .route(&format!("/{name}/enter"), get(|| async { refuse(StatusCode::FORBIDDEN, "Device proof required") }))
             .route(&format!("/{name}/me"), get(me))
             .route(&format!("/{name}/signout"), post(sign_out))
             .route(&format!("/{name}/apps/{{app}}"), any(apps::bare))
@@ -1980,6 +1913,7 @@ pub fn router(st: Shared) -> Router {
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(access)
         .layer(middleware::from_fn_with_state(st.clone(), guard))
+        .layer(middleware::from_fn_with_state(st.clone(), devices::audit))
         .with_state(st)
 }
 

@@ -13,6 +13,8 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 fs4 = "1.1.1"
 futures-util = "0.3.34"
 getrandom = "0.4.4"
+# Device signatures from WebCrypto (door/devices.rs).
+ring = "0.17.14"
 mail-parser = "1.0.4"
 mime_guess = "2.0.5"
 quick-xml = "0.42.0"

@@ -15,6 +15,7 @@
 // it was made with (signed out in another tab, or the stored session wiped), and tells the
 // app, which then drops everything it was showing (store.svelte.js, lostSession).
 
+import { doorFetch, deviceKey } from './device-key.js';
 import { StorageAdapter, LocalStorageAdapter } from './adapter.js';
 import { isDemoRoute, demoNodes, demoComputer } from './demo.js';
 import { HOST_ROOT, isHostId, hostPath, hostId } from './computer.js';
@@ -277,7 +278,8 @@ async function endSession(box) {
   const timer = setTimeout(() => stop.abort(), SIGN_OUT_MS);
   try {
     const headers = { Authorization: `Bearer ${box.session}` };
-    let res = await fetch(box.url + API_BASE + SESSION_END, { method: 'POST', headers, signal: stop.signal, cache: 'no-store' });
+    const send = box.door ? doorFetch.bind(null, box.url) : fetch;
+    let res = await send(box.url + API_BASE + SESSION_END, { method: 'POST', headers, signal: stop.signal, cache: 'no-store' });
     // A castle's public door may know sign-out only by its own name (castled/src/door.rs).
     if (box.door && (res.status === 404 || res.status === 405)) {
       res = await fetch(`${box.url}/signout`, { method: 'POST', headers: { ...headers, 'x-castle-door': '1' }, signal: stop.signal, cache: 'no-store' });
@@ -476,6 +478,10 @@ export class HttpAdapter extends StorageAdapter {
     if (this.guarded) onLost?.(this.door ? DOOR_SIGNED_OUT : SIGNED_OUT);
   }
 
+  send(url, init) {
+    return this.door ? doorFetch(this.url, url, init) : fetch(url, init);
+  }
+
   /** One request to the box. Throws an Error whose message is fit to show in a toast. */
   async call(path, { within = 0, ...init } = {}) {
     if (!this.cookie && (!this.token || !this.stillHeld())) {
@@ -501,7 +507,7 @@ export class HttpAdapter extends StorageAdapter {
       const headers = this.cookie
         ? { ...init.headers, 'X-Castle-Door': '1' }
         : { ...init.headers, Authorization: `Bearer ${this.token}` };
-      res = await fetch(this.url + API_BASE + path, {
+      res = await this.send(this.url + API_BASE + path, {
         cache: 'no-store',
         ...(this.cookie ? { credentials: 'same-origin' } : {}),
         ...init,
@@ -1419,7 +1425,7 @@ export class HttpAdapter extends StorageAdapter {
    * aborts or the line drops (then it resolves; the caller decides whether to follow again).
    */
   async followDownloads(onData, signal) {
-    const res = await fetch(this.url + API_BASE + '/downloads/stream', { headers: { Authorization: `Bearer ${this.token}`, Accept: 'text/event-stream' }, signal, cache: 'no-store' });
+    const res = await this.send(this.url + API_BASE + '/downloads/stream', { headers: { ...(this.cookie ? {} : { Authorization: `Bearer ${this.token}` }), Accept: 'text/event-stream' }, signal, cache: 'no-store' });
     // A self-hosted castle reached through castle.dogs.red holds no line open: ask now and then instead.
     if (liveOff(res)) return 'off';
     if (!res.ok || !res.body) throw new Error(res.status === 403 ? 'Only an admin can see downloads' : 'The box did not answer');
@@ -1513,7 +1519,7 @@ export class HttpAdapter extends StorageAdapter {
    * notice and progress until `signal` aborts or the line drops (then it resolves).
    */
   async followTorrents(on, signal) {
-    const res = await fetch(this.url + API_BASE + '/torrents/notices', { headers: { Authorization: `Bearer ${this.token}`, Accept: 'text/event-stream' }, signal, cache: 'no-store' });
+    const res = await this.send(this.url + API_BASE + '/torrents/notices', { headers: { ...(this.cookie ? {} : { Authorization: `Bearer ${this.token}` }), Accept: 'text/event-stream' }, signal, cache: 'no-store' });
     if (res.status === 401 || res.status === 403) return 'refused';
     if (liveOff(res)) return 'off';
     if (!res.ok || !res.body) throw new Error('The box did not answer');
@@ -1636,6 +1642,19 @@ export class HttpAdapter extends StorageAdapter {
    * invite, label, role, grants }], invites }. `role: 'owner'` is the Owner linking their own
    * Castle account, confirmed like any request.
    */
+  async doorDevices() {
+    return (await this.call('/door/devices')).json();
+  }
+
+  async decideDoorDevice({ id, person }, action) {
+    return (await this.post('/door/devices', { id, person, action })).json();
+  }
+
+  async enrollDevice() {
+    if (this.door) return;
+    return this.post('/door/devices/enroll', { publicKey: (await deviceKey()).publicKey });
+  }
+
   async doorStatus() {
     return (await this.call('/door')).json();
   }
@@ -1714,8 +1733,8 @@ export class HttpAdapter extends StorageAdapter {
   }
 
   /** Approve or deny a join request (or end an approved member's way in). Optionally applies edited grants on approval. */
-  async doorDecide(person, approve, grants = null) {
-    return (await this.post('/door/decide', { person, approve, ...(approve && grants ? { grants } : {}) })).json();
+  async doorDecide(person, approve, grants = null, device, owner) {
+    return (await this.post('/door/decide', { person, approve, device, owner, ...(approve && grants ? { grants } : {}) })).json();
   }
 
   // ---- Shared spaces and share links (castled/src/spaces.rs) ----
@@ -1778,7 +1797,7 @@ export class HttpAdapter extends StorageAdapter {
     if (this.cookie) {
       let heard = false;
       try {
-        const res = await fetch(`${this.url}${API_BASE}/signout`, {
+        const res = await this.send(`${this.url}${API_BASE}/signout`, {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'X-Castle-Door': '1' },

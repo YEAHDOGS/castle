@@ -34,14 +34,15 @@ function world(script = {}) {
     if (url === 'https://castle.dogs.red/api/door/me') return json(200, { person: { id: 'p1', name: 'Ada' }, castles: script.castles || [{ name: 'home', title: 'Home', status: 'approved', role: 'member' }] });
     if (url === 'https://castle.dogs.red/api/door/enter') return json(200, { door: DOOR, ticket: 'ticket.sig' });
     if (url === 'https://castle.dogs.red/api/door/signout') return json(200, { ok: true });
-    if (url === `${DOOR}/api/v1/enter`) return json(200, { session: 'door-session', person: { id: 'ada', name: 'Ada' }, castle: 'home', grants: { storage: { shared: 'write', home: 'none', folders: [] }, apps: ['storage'] } });
+    if (url === `${DOOR}/api/v1/enter`) return json(200, { nonce: 'a'.repeat(64) });
+    if (url === `${DOOR}/api/v1/prove`) return json(200, { sessionId: 'id', session: 'door-session', person: { id: 'ada', name: 'Ada' }, castle: 'home', grants: { storage: { shared: 'write', home: 'none', folders: [] }, apps: ['storage'] } });
     return json(404, { error: 'not found' });
   };
   const entered = [];
   const states = [];
   const signIn = new SignIn({
     cloud: createCloud({ fetch: fetcher }),
-    enterDoor: (door, ticket, options) => enterDoor(door, ticket, { ...options, fetch: fetcher }),
+    enterDoor: (door, ticket, options) => enterDoor(door, ticket, { ...options, fetch: fetcher, getKey: async () => ({ publicKey: "key", sign: async () => "proof" }), remember: async () => {} }),
     open: (url) => {
       opened.push(url);
       return script.browser !== false;
@@ -79,7 +80,8 @@ test('a provider button: codes, the browser, polling, the token, straight into t
   // One castle, open to them: a ticket, then the door, then the app has its session.
   assert.deepEqual(w.calls('/api/door/enter')[0].body, { castle: 'home' });
   const atDoor = w.calls(`${DOOR}/api/v1/enter`)[0];
-  assert.deepEqual(atDoor.body, { t: 'ticket.sig' });
+  assert.deepEqual(atDoor.body, { t: 'ticket.sig', mode: 'app', device: 'Castle app on Windows', publicKey: 'key' });
+  assert.deepEqual(w.calls('/api/v1/prove')[0].body, { nonce: 'a'.repeat(64), signature: 'proof' });
   assert.equal(atDoor.auth, '', 'the app token never goes to the box');
   assert.equal(w.entered.length, 1);
   assert.deepEqual(
