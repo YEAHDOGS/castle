@@ -6410,6 +6410,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/door/decide", post(door::decide))
         .route("/door/page", get(door::page_get).put(door::page_put).layer(DefaultBodyLimit::max(door::page::MAX_REQUEST)))
         .route("/door/link", post(door::link))
+        .route("/door/pair", get(door::pair::status).post(door::pair::begin))
         .route("/door/apps", get(door::apps_status))
         .route("/door/apps/decide", post(door::apps_decide))
         .route("/people/{id}/grants", get(grants_get).put(grants_put))
@@ -6607,6 +6608,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         std::process::exit(code);
     }
+    // `castled pair [--state DIR]`: makes this box a castle at castle.dogs.red, for a box with
+    // no screen (door/pair.rs; the installer runs it). Prints a link, waits until it is approved.
+    if std::env::args().nth(1).as_deref() == Some("pair") {
+        std::process::exit(door::pair::run_cli(std::env::args().skip(2)).await);
+    }
     // Whether this box keeps private spaces under the kernel's file encryption (fscrypt.rs).
     // A setting that is not one, or a box set up for it whose memory could still be dumped,
     // stops here rather than run less protected than it was told to.
@@ -6640,7 +6646,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let addr: SocketAddr = cfg.bind.parse().map_err(|_| format!("bad --bind address: {}", cfg.bind))?;
     // The public door is optional: a setting that is wrong leaves it shut and the box running.
-    let door_config = match door::Config::from_env(state_dir.as_deref()) {
+    // Where the door's secret and a pairing are kept: the state folder, or on a desktop with
+    // none, the vault's own private folder (door/pair.rs).
+    let key_dir = state_dir.clone().unwrap_or_else(|| root.join(META_DIR));
+    door::pair::set_key_dir(key_dir.clone());
+    let door_config = match door::Config::from_env_in(state_dir.as_deref(), Some(&key_dir)) {
         Ok(config) => config,
         Err(why) => {
             eprintln!("[castled] public door shut: {why}");
@@ -7022,6 +7032,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // join requests (door.rs).
     tokio::spawn(door::serve(state.clone(), heard.clone()));
     tokio::spawn(door::watch_requests(state.clone()));
+    // A box paired at castle.dogs.red/pair is reached down its own uplink (door/uplink.rs).
+    tokio::spawn(door::uplink::run(state.clone(), heard.clone()));
+    door::pair::adopt_owner(&state);
     // On a Linux box the Stable's containers cannot reach the box's 127.0.0.1; this one route
     // listens on Docker's bridge for them (CASTLE_REPORT_BIND), and nothing else does.
     if let Ok(bind) = std::env::var("CASTLE_REPORT_BIND") {
@@ -7039,6 +7052,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ = grace => eprintln!("[castled] connections were still open; stopping anyway"),
     }
     let _ = tokio::task::spawn_blocking(move || stop_everything(&stopping)).await;
+    // A pairing that just finished opens the door on the next start: systemd and the desktop
+    // app start a box that exits with this again.
+    if door::pair::restart_wanted() {
+        std::process::exit(door::pair::RESTART_CODE);
+    }
     Ok(())
 }
 
@@ -7650,6 +7668,9 @@ break"))] {
             cloud: cloud.into(),
             keys: vec![key.clone()],
             apps: apps_file,
+            uplink: false,
+            owner: None,
+            title: None,
         };
         let door = Arc::new(door::Door::open(cfg, &meta));
         let mut st = Arc::try_unwrap(base).ok().expect("unique test box");

@@ -66,11 +66,13 @@ use crate::{ApiError, ApiResult, Caller, Shared, grants, people};
 
 pub mod apps;
 pub mod page;
+pub mod pair;
+pub mod uplink;
 
 /// Where the door listens unless CASTLE_DOOR_BIND says otherwise. cloudflared forwards to it.
 pub const DEFAULT_BIND: &str = "127.0.0.1:8788";
 pub const DEFAULT_CLOUD: &str = "https://castle.dogs.red";
-const KEY_FILE: &str = "door.key";
+pub(crate) const KEY_FILE: &str = "door.key";
 const MEMBERS_FILE: &str = "door.json";
 const COOKIE: &str = "__Secure-castle";
 /// Sent by the member page on every call that changes something. A page on another site
@@ -109,6 +111,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const CLOUD_TIMEOUT: Duration = Duration::from_secs(15);
 /// How often the box asks castle.dogs.red for new join requests.
 pub const LOOK_EVERY: Duration = Duration::from_secs(20);
+/// How often a box with its uplink open looks for join requests without being nudged.
+pub const UPLINKED_LOOK_EVERY: Duration = Duration::from_secs(5 * 60);
 const MAX_SEEN: usize = 2000;
 const GUEST: &str = "Guest";
 const MAX_GUESTS: usize = 50;
@@ -225,6 +229,13 @@ pub struct Config {
     pub keys: Vec<Vec<u8>>,
     /// The apps registry (door/apps.rs): CASTLE_APPS, or `apps.json` in the state folder.
     pub apps: Option<PathBuf>,
+    /// castle.dogs.red reaches this box down the box's own WebSocket (door/uplink.rs), not
+    /// through cloudflared: every box paired at castle.dogs.red/pair.
+    pub uplink: bool,
+    /// The castle.dogs.red account that made this castle (door-pair.json): the box's Owner.
+    pub owner: Option<String>,
+    /// The castle's shown name, from CASTLE_DOOR_TITLE or the pairing.
+    pub title: Option<String>,
 }
 
 /// Extracts `https://<host>[:port]` from an `https://` URL.
@@ -241,8 +252,18 @@ impl Config {
     /// The door's settings from the environment: CASTLE_DOOR_NAME turns it on;
     /// CASTLE_DOOR_URL defaults to `https://castle.dogs.red/<castle>`; the secret is
     /// CASTLE_DOOR_KEY, or `door.key` in the state folder. Ok(None): no door.
-    pub fn from_env(state_dir: Option<&Path>) -> Result<Option<Self>, String> {
-        let Ok(raw_name) = std::env::var("CASTLE_DOOR_NAME") else { return Ok(None) };
+    ///
+    /// A box paired at castle.dogs.red/pair (door/pair.rs) needs none of that: `door-pair.json`
+    /// beside its secret (in `key_dir`) names the castle, and the uplink carries the door.
+    pub fn from_env_in(state_dir: Option<&Path>, key_dir: Option<&Path>) -> Result<Option<Self>, String> {
+        let paired = match std::env::var("CASTLE_DOOR_NAME") {
+            Ok(_) => None,
+            Err(_) => match key_dir.and_then(pair::read) {
+                Some(paired) => Some(paired),
+                None => return Ok(None),
+            },
+        };
+        let raw_name = paired.as_ref().map(|p| p.castle.clone()).or_else(|| std::env::var("CASTLE_DOOR_NAME").ok()).unwrap_or_default();
         let name = clean_castle_name(&raw_name)?;
         let cloud = std::env::var("CASTLE_DOOR_CLOUD").unwrap_or_else(|_| DEFAULT_CLOUD.into()).trim_end_matches('/').to_string();
         let url = match std::env::var("CASTLE_DOOR_URL") {
@@ -266,8 +287,8 @@ impl Config {
             return Err("the door listens on this computer only (127.0.0.1); cloudflared publishes it".into());
         }
         let key_file = match std::env::var("CASTLE_DOOR_KEY") {
-            Ok(path) => PathBuf::from(path),
-            Err(_) => state_dir.ok_or("the door needs CASTLE_DOOR_KEY or CASTLE_STATE_DIR for its secret")?.join(KEY_FILE),
+            Ok(path) if paired.is_none() => PathBuf::from(path),
+            _ => key_dir.ok_or("the door needs CASTLE_DOOR_KEY or CASTLE_STATE_DIR for its secret")?.join(KEY_FILE),
         };
         let text = std::fs::read_to_string(&key_file).map_err(|e| format!("the door's secret could not be read from {}: {e}", key_file.display()))?;
         let keys = parse_keys(&text);
@@ -275,7 +296,10 @@ impl Config {
             return Err(format!("{} holds no secret of 64 hex characters", key_file.display()));
         }
         let apps = std::env::var("CASTLE_APPS").map(PathBuf::from).ok().or_else(|| state_dir.map(|d| d.join(apps::FILE)));
-        Ok(Some(Self { name, url, origin, bind, cloud, keys, apps }))
+        let uplink = paired.is_some() || std::env::var("CASTLE_DOOR_UPLINK").is_ok_and(|v| v == "1");
+        let owner = paired.as_ref().map(|p| p.owner.clone()).filter(|o| !o.is_empty());
+        let title = std::env::var("CASTLE_DOOR_TITLE").ok().or_else(|| paired.as_ref().map(|p| p.title.clone())).map(|t| clean_label(&t)).filter(|t| !t.is_empty());
+        Ok(Some(Self { name, url, origin, bind, cloud, keys, apps, uplink, owner, title }))
     }
 
     /// The public Host name browsers send to the door (`castle.dogs.red`).
@@ -285,7 +309,7 @@ impl Config {
 }
 
 /// One secret per line, hex, at least 256 bits; anything else on a line is ignored.
-fn parse_keys(text: &str) -> Vec<Vec<u8>> {
+pub(crate) fn parse_keys(text: &str) -> Vec<Vec<u8>> {
     text.lines().filter_map(|line| from_hex(line.trim())).filter(|key| key.len() >= MIN_KEY_BYTES).collect()
 }
 
@@ -296,7 +320,7 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
     (0..text.len()).step_by(2).map(|i| u8::from_str_radix(text.get(i..i + 2)?, 16).ok()).collect()
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -328,7 +352,7 @@ fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-fn random_hex(bytes: usize) -> String {
+pub(crate) fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     getrandom::fill(&mut buf).expect("the operating system provides randomness");
     hex(&buf)
@@ -423,6 +447,10 @@ pub struct Door {
     upstream: reqwest::Client,
     /// Whether castle.dogs.red has the box's door address and shown name since it started.
     told_castle: AtomicBool,
+    /// castle.dogs.red said down the uplink that someone asked to join: look now.
+    pub nudge: tokio::sync::Notify,
+    /// The uplink is open, so nudges come: join requests are looked for far less often.
+    pub uplinked: AtomicBool,
 }
 
 /// Why a ticket was refused, for the Global log. The visitor only hears that it did not work.
@@ -454,6 +482,8 @@ impl Door {
             asks: Mutex::new(apps::Asks::default()),
             upstream: apps::client(),
             told_castle: AtomicBool::new(false),
+            nudge: tokio::sync::Notify::new(),
+            uplinked: AtomicBool::new(false),
         }
     }
 
@@ -645,18 +675,23 @@ impl Door {
     }
 
     /// A call to castle.dogs.red, signed with the newest secret (accounts/lib/box.js, boxCaller).
-    async fn cloud(&self, method: Method, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
-        let raw = body.map(|b| b.to_string()).unwrap_or_default();
+    /// The headers that sign one of the box's own calls to castle.dogs.red: X-Castle-Name,
+    /// X-Castle-Time and X-Castle-Sig over `"castle-box\n" + castle + time + method + path +
+    /// sha256(body)`.
+    pub(crate) fn box_signature(&self, method: &str, path: &str, body: &[u8]) -> [(&'static str, String); 3] {
         let time = now_secs().to_string();
-        let body_hash = hex(&sha2::Sha256::digest(raw.as_bytes()));
+        let body_hash = hex(&sha2::Sha256::digest(body));
         let signed = format!("{BOX_LABEL}{}\n{time}\n{method}\n{path}\n{body_hash}", self.config.name);
         let sig = hex(&crate::bucket::hmac(&self.config.keys[0], signed.as_bytes()));
-        let mut req = self
-            .http
-            .request(method.clone(), format!("{}{path}", self.config.cloud))
-            .header("X-Castle-Name", &self.config.name)
-            .header("X-Castle-Time", time)
-            .header("X-Castle-Sig", sig);
+        [("X-Castle-Name", self.config.name.clone()), ("X-Castle-Time", time), ("X-Castle-Sig", sig)]
+    }
+
+    async fn cloud(&self, method: Method, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+        let raw = body.map(|b| b.to_string()).unwrap_or_default();
+        let mut req = self.http.request(method.clone(), format!("{}{path}", self.config.cloud));
+        for (name, value) in self.box_signature(method.as_str(), path, raw.as_bytes()) {
+            req = req.header(name, value);
+        }
         if method != Method::GET {
             req = req.header(header::CONTENT_TYPE, "application/json").body(raw);
         }
@@ -684,7 +719,7 @@ fn door_of(st: &Shared) -> ApiResult<Arc<Door>> {
 
 /// Every Owner call checks this itself too, on top of grants.rs mapping it to admins: none of
 /// them is ever a member's. An admin may make them from castle.dogs.red too (2026-12-09).
-fn owner_only(who: &crate::Who) -> ApiResult<()> {
+pub(crate) fn owner_only(who: &crate::Who) -> ApiResult<()> {
     if who.admin { Ok(()) } else { Err(ApiError(StatusCode::FORBIDDEN, crate::ADMINS_ONLY.into())) }
 }
 
@@ -1247,8 +1282,7 @@ async fn tell_castle(door: &Door) {
     if door.told_castle.load(Ordering::Relaxed) {
         return;
     }
-    let title = std::env::var("CASTLE_DOOR_TITLE").ok().map(|t| clean_label(&t)).filter(|t| !t.is_empty());
-    let body = serde_json::json!({ "door": door.config.url, "title": title });
+    let body = serde_json::json!({ "door": door.config.url, "title": door.config.title });
     if door.cloud(Method::POST, "/api/door/box/castle", Some(body)).await.is_ok() {
         door.told_castle.store(true, Ordering::Relaxed);
     }
@@ -1256,12 +1290,23 @@ async fn tell_castle(door: &Door) {
 
 /// Asks castle.dogs.red for join requests every LOOK_EVERY; each new one goes to the Global log
 /// (and so to every admin's app watching the box, which offers Approve and Deny).
+///
+/// With the uplink open, castle.dogs.red says "nudge" the moment someone asks, so the box only
+/// looks every UPLINKED_LOOK_EVERY besides: each look is a call against the free plan's daily
+/// Workers limit.
 pub async fn watch_requests(st: Shared) {
     let Some(door) = st.door.clone() else { return };
-    let mut every = tokio::time::interval(LOOK_EVERY);
     let mut said_down = false;
+    let mut first = true;
     loop {
-        every.tick().await;
+        if !first {
+            let wait = if door.uplinked.load(Ordering::Relaxed) { UPLINKED_LOOK_EVERY } else { LOOK_EVERY };
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = door.nudge.notified() => {}
+            }
+        }
+        first = false;
         tell_castle(&door).await;
         let listed = match door.cloud(Method::GET, "/api/door/box/requests", None).await {
             Ok(listed) => {
@@ -1947,6 +1992,9 @@ mod tests {
             cloud: DEFAULT_CLOUD.into(),
             keys: vec![vec![7u8; 32]],
             apps: None,
+            uplink: false,
+            owner: None,
+            title: None,
         };
         let door = Door::open(config, &dir);
         for (cloud, local) in members {
