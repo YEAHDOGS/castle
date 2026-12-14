@@ -9,6 +9,7 @@
      (its own box, here), on the connected box (its screens come here, with controls), both
      side by side when both can, or neither, and then the section says how to get one. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { Boxes, Bot, Monitor, Play, Square, Power, Plus, Trash2, Pencil, Search, Timer, LayoutGrid, ScrollText, Container, Smartphone, Zap, FileCode, CalendarClock, BookOpen, ListChecks, Laptop, Server, Plug, WifiOff } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
@@ -353,10 +354,9 @@
 
   // Re-read states and logs on the interval chosen in Settings > Automation Stable.
   $effect(() => {
-    const timer = setInterval(() => {
-      if (!busy) refresh();
+    return every('stable.machines', () => {
+      if (!busy) return refresh();
     }, prefs.get('clones.pollSeconds') * SECOND_MS);
-    return () => clearInterval(timer);
   });
 </script>
 

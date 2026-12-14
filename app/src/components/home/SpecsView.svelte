@@ -26,6 +26,7 @@
 </script>
 
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { fmtSize } from '../../lib/format.js';
   import Notice from '../Notice.svelte';
@@ -94,8 +95,7 @@
         .finally(() => (reading = false));
     };
     readVitals();
-    const timer = setInterval(readVitals, VITALS_MS);
-    return () => clearInterval(timer);
+    return every('specs.vitals', readVitals, VITALS_MS);
   });
 
   function uptime(seconds) {

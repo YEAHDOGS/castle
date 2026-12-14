@@ -12,6 +12,7 @@
      page, a film its details) and A on Play plays it, B goes back a step, LB and RB change
      library. On a show's page LB and RB change season; in a card they move through the titles. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { Clapperboard, Search, Play, X, RefreshCw, FolderPlus, Library, Tag, Shield, Languages, ExternalLink, ChevronLeft, ChevronRight, ChevronUp, ChevronDown, Folder, Trash2, LoaderCircle, PenLine, History, Info, Download, MicVocal, FolderOpen } from '@lucide/svelte';
   import { untrack } from 'svelte';
   import { scale, fade, fly } from 'svelte/transition';
@@ -273,20 +274,20 @@
   $effect(() => {
     if (!overview?.scanning) return;
     const from = source;
-    const timer = setInterval(async () => {
+    const stop = every('theater.scan', async () => {
       try {
         const next = await from.theater();
         if (!next.scanning) {
-          clearInterval(timer);
+          stop();
           await load(from);
         } else {
           overview = next;
         }
       } catch {
-        clearInterval(timer);
+        stop();
       }
     }, SCAN_POLL_MS);
-    return () => clearInterval(timer);
+    return stop;
   });
 
   function pickRail(id) {

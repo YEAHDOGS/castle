@@ -5,6 +5,7 @@
 // sensitive one, which an admin at home approves the same way.
 
 import { store } from './store.svelte.js';
+import { every } from './poll.svelte.js';
 import { cleanGrants, sameGrants } from './grants.js';
 import {
   INVITE_EXPIRY_PRESETS,
@@ -23,7 +24,9 @@ export { INVITE_EXPIRY_PRESETS, INVITE_LABEL_MAX, INVITE_NOTE_MAX, INVITE_USES_M
 export const INVITE_EXPIRY = INVITE_EXPIRY_PRESETS;
 /** Common use-cap shortcuts for a new invite (1 to 50). */
 export const INVITE_USES = [1, 5, 10, 25, 50];
-const LOOK_EVERY_MS = 60_000;
+// Join requests arrive on the box's push stream (alerts.svelte.js calls load); this is only the
+// fallback for a window that missed one.
+const LOOK_EVERY_MS = 10 * 60_000;
 
 /** One waiting device for one app, as a key. */
 export const deviceKey = (d) => `device:${d.session}:${d.app}`;
@@ -43,7 +46,7 @@ class Door {
   apps = $state(null);
   /** Invite URLs created during this session (`id -> url`), so the Owner can copy or scan again while open. */
   madeLinks = $state({});
-  #timer = null;
+  #stop = null;
 
   get on() {
     return !!this.status?.on;
@@ -97,15 +100,15 @@ class Door {
 
   /** Looks now and then every minute while an admin is signed in; stops otherwise. */
   follow(admin) {
-    clearInterval(this.#timer);
-    this.#timer = null;
+    this.#stop?.();
+    this.#stop = null;
     if (!admin || !this.able) {
       this.status = null;
       this.apps = null;
       return;
     }
     this.load();
-    this.#timer = setInterval(() => this.load(), LOOK_EVERY_MS);
+    this.#stop = every('door.requests', () => this.load(), LOOK_EVERY_MS);
   }
 
   async decide(request, approve, grants = null) {

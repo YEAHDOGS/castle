@@ -6,6 +6,7 @@
      settings. On a box reached over the network, the dogs server needs its key: the header
      shows it, for DOGS AI's Settings. The demo cannot run models and shows sample ones. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { BrainCircuit, Power, ExternalLink, KeyRound, Check, LoaderCircle, RotateCw } from '@lucide/svelte';
   import { untrack } from 'svelte';
   import { store } from '../../lib/store.svelte.js';
@@ -44,8 +45,7 @@
       load(from);
     });
     if (!from) return;
-    const timer = setInterval(() => load(from), POLL_MS);
-    return () => clearInterval(timer);
+    return every('ai.status', () => load(from), POLL_MS);
   });
 
   async function start() {

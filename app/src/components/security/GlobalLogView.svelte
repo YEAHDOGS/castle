@@ -6,6 +6,7 @@
      word, and each file they wrote), through Castle or behind its back. Newest first,
      with the time the box was off shown between its last record and its next start. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
   import { RefreshCw, Link2, Power, PlugZap, Wifi, WifiOff, LogIn, Package, Castle as CastleIcon, BellRing, BellOff, FilePen, SquareTerminal, ChevronDown, ChevronRight, LoaderCircle } from '@lucide/svelte';
@@ -180,8 +181,7 @@
     const from = source;
     const which = group;
     untrack(() => load(from, which));
-    const timer = setInterval(() => load(from, which), REFRESH_MS);
-    return () => clearInterval(timer);
+    return every('security.global', () => load(from, which), REFRESH_MS);
   });
 </script>
 

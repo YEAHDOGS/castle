@@ -7,6 +7,7 @@
      activity, its screen, a terminal and every report; components/home/SpecsView.svelte).
      It was the Box section, and old links to Box (?section=box&view=...) open it here. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
   import { Tv, CalendarDays, House, Server } from '@lucide/svelte';
@@ -297,8 +298,7 @@
     if (!shell.isAdmin) {
       if (store.isDemo) return;
       untrack(checkIn);
-      const timer = setInterval(checkIn, STATUS_MS);
-      return () => clearInterval(timer);
+      return every('home.check-in', checkIn, STATUS_MS);
     }
     untrack(() => {
       vitals = null;
@@ -310,16 +310,16 @@
       readStatuses();
       keepLog(from);
     });
-    const fast = setInterval(() => readVitals(from), VITALS_MS);
-    const slow = setInterval(() => {
+    const fast = every('home.vitals', () => readVitals(from), VITALS_MS);
+    const slow = every('home.tiles', () => {
       if (!vitals) return; // down: the outage page needs no tiles, and the kept log must stay
       readStatuses();
       keepLog(from);
     }, STATUS_MS);
     const stopClock = runClock();
     return () => {
-      clearInterval(fast);
-      clearInterval(slow);
+      fast();
+      slow();
       stopClock();
     };
   });

@@ -5,6 +5,7 @@
      computer or by searching the Steam store. A game can be purged; until then it stays,
      ready for the next PC that installs it. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { Download, Power, Network, Copy, Check, Search, Trash2, X, Pin, PinOff, RefreshCw, LoaderCircle, ExternalLink, Monitor, CircleCheck, CircleAlert } from '@lucide/svelte';
   import { untrack } from 'svelte';
   import { fade, fly } from 'svelte/transition';
@@ -63,8 +64,7 @@
       art.clear();
       load(from);
     });
-    const timer = setInterval(() => load(from), POLL_MS);
-    return () => clearInterval(timer);
+    return every('arcade.steam', () => load(from), POLL_MS);
   });
 
   async function act(what, work, done) {

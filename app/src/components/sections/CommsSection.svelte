@@ -13,6 +13,7 @@
      With a controller: the D-pad walks the list, A opens a conversation, B goes back, LB
      and RB change channel. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import {
     MessagesSquare, MessageSquareText, Phone, PhoneIncoming, PhoneOutgoing, PhoneMissed, PhoneOff, Voicemail, Mail, Hash, MessageCircle,
     Upload, Search, ChevronLeft, Trash2, LoaderCircle, Paperclip, UserPlus, BookUser, X, FileDown, CircleAlert, History, Mic, Lock,
@@ -173,14 +174,14 @@
     if (!overview?.importing) return;
     const from = source;
     const who = person;
-    const timer = setInterval(async () => {
+    const stop = every('comms.import', async () => {
       try {
         const next = await from.comms(who);
         if (from !== source || who !== person) return;
         const finished = !next.importing;
         overview = next;
         if (finished) {
-          clearInterval(timer);
+          stop();
           announce(next);
           loadContacts(people, who); // a contacts file inside went to Contacts
           if (openId) openConversation(openId, { quiet: true });
@@ -189,7 +190,7 @@
         /* the next check will say */
       }
     }, POLL_MS);
-    return () => clearInterval(timer);
+    return stop;
   });
 
   function announce(next) {

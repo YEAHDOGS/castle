@@ -6,6 +6,7 @@
      here changes a phone. Screen opens PhoneScreen, which does: it shows the phone's screen
      and sends taps and typing to it. source: where Automation Stable reads from. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { Smartphone, BatteryCharging, Battery, Thermometer, Sun, Moon, Hand, Wifi, Bluetooth, Cable, TriangleAlert, MonitorSmartphone, ListChecks } from '@lucide/svelte';
   import Notice from '../Notice.svelte';
   import PhoneScreen from './PhoneScreen.svelte';
@@ -50,8 +51,7 @@
     const from = source;
     docked = null;
     read(from);
-    const timer = setInterval(() => read(from), REFRESH_MS);
-    return () => clearInterval(timer);
+    return every('stable.phones', () => read(from), REFRESH_MS);
   });
 
   // Dark mode: lowest brightness and never sleeping while plugged in (castled/src/docked/dark.rs).

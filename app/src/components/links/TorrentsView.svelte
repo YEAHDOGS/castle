@@ -14,6 +14,7 @@
      download unlimited, anonymous mode, 10,000 connections, stop at ratio 0.10) and the
      tracker block list. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { Magnet, FileUp, Play, Square, Trash2, X, ShieldCheck, ShieldOff, Monitor, SlidersHorizontal, ArrowDown, ArrowUp, LoaderCircle, CircleAlert, ChevronDown, Bell, TrendingUp, List, RotateCcw } from '@lucide/svelte';
   import { store } from '../../lib/store.svelte.js';
@@ -104,8 +105,7 @@
     const from = source;
     if (!from?.torrents) return;
     untrack(() => refresh(from));
-    const timer = setInterval(() => refresh(from), 2000);
-    return () => clearInterval(timer);
+    return every('links.torrents', () => refresh(from), 2000);
   });
 
   async function addMagnets() {

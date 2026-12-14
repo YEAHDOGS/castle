@@ -4,7 +4,10 @@
 // it looks at the Stable now and then, and the moment the app comes back to the front (a tap
 // on that notification), so StableCall.svelte can offer to open the bot's screen at once.
 
-const LOOK_MS = 20_000;
+// The box says so on its push stream (alerts.svelte.js calls look); this is only the fallback.
+import { every } from './poll.svelte.js';
+
+const LOOK_MS = 5 * 60_000;
 const WAITING = 'waiting for you';
 /** A ring this recent opens the run by itself when the app comes to the front (the tap on it). */
 const CALL_FRESH_MS = 10 * 60_000;
@@ -17,16 +20,17 @@ class StableWaiting {
   /** Runs answered or put aside (LATER): not offered again while that wait lasts. */
   #later = new Set();
   #source = null;
-  #timer = 0;
+  #stop = null;
   #looking = false;
 
   /** Watches the box this window is signed in to, for an admin; stops for anyone else. */
   follow(source, admin) {
     this.#source = admin && typeof source?.clones === 'function' ? source : null;
-    clearInterval(this.#timer);
+    this.#stop?.();
+    this.#stop = null;
     this.waiting = [];
     if (!this.#source) return;
-    this.#timer = setInterval(() => this.look(), LOOK_MS);
+    this.#stop = every('stable.waiting', () => this.look(), LOOK_MS);
     if (typeof document !== 'undefined' && !this.#listening) {
       this.#listening = true;
       document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && this.look());

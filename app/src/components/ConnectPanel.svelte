@@ -7,6 +7,7 @@
 
      Shown on Home with no box, and in the box dialog (ConnectModal). -->
 <script>
+  import { every } from '../lib/poll.svelte.js';
   import { onMount } from 'svelte';
   import { Server, Plus, Radar, X, LoaderCircle, RefreshCw } from '@lucide/svelte';
   import { store } from '../lib/store.svelte.js';
@@ -80,9 +81,9 @@
   onMount(() => {
     check();
     lookOnTailnet();
-    const timer = setInterval(check, CHECK_EVERY_MS);
+    const stopChecking = every('connect.boxes', check, CHECK_EVERY_MS);
     return () => {
-      clearInterval(timer);
+      stopChecking();
       scanStop?.abort();
     };
   });

@@ -3,6 +3,7 @@
      occupied or empty, what happened lately, and adding a node, which shows its own key
      once. Presence is not identity: it says something is there, not who. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
   import { Radar, Plus, KeyRound, Trash2, Copy, Check, PenLine, DoorOpen, DoorClosed, CircleHelp, Wifi, WifiOff, EyeOff, X } from '@lucide/svelte';
@@ -74,11 +75,7 @@
       overview = null;
       load(from);
     });
-    const timer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      load(from);
-    }, POLL_MS);
-    return () => clearInterval(timer);
+    return every('security.presence', () => load(from), POLL_MS);
   });
 
   async function addNode() {

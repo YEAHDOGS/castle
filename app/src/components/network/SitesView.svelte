@@ -4,6 +4,7 @@
      the box is (the tailnet) and no further. Lists each site, where it answers, and who
      asked it for what lately. Going public through a Cloudflare Tunnel comes later. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { PanelsTopLeft, Plus, Power, Pencil, Trash2, List, ExternalLink, X } from '@lucide/svelte';
   import { store } from '../../lib/store.svelte.js';
@@ -43,8 +44,7 @@
   $effect(() => {
     source;
     untrack(load);
-    const timer = setInterval(load, REFRESH_MS);
-    return () => clearInterval(timer);
+    return every('network.sites', load, REFRESH_MS);
   });
 
   function portOf(value) {

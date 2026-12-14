@@ -4,6 +4,7 @@
      changes per day, filters, every event opened in full, exports and a check of each
      machine's chain. In the desktop app, this computer can be made to report here. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { fly, fade } from 'svelte/transition';
   import { Search, Download, Link2, RefreshCw, X, ChevronDown, Plus, KeyRound, Trash2, Monitor, Server, TriangleAlert, Eye, Copy } from '@lucide/svelte';
@@ -259,8 +260,7 @@
   $effect(() => {
     const from = source;
     untrack(() => loadOverview(from));
-    const timer = setInterval(() => loadOverview(from), REFRESH_MS);
-    return () => clearInterval(timer);
+    return every('security.machines', () => loadOverview(from), REFRESH_MS);
   });
 
   $effect(() => {
@@ -271,8 +271,7 @@
       open = null;
       loadEvents(from);
     });
-    const timer = setInterval(() => events.length <= PAGE && !open && loadEvents(from), REFRESH_MS);
-    return () => clearInterval(timer);
+    return every('security.machine-events', () => events.length <= PAGE && !open && loadEvents(from), REFRESH_MS);
   });
 
   $effect(() => {

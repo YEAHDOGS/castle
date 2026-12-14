@@ -3,6 +3,7 @@
      full, exports, a check of the log's chain, and the box's own sign-ins from its journal
      (SSH, sudo, su, the console). Secrets never reach the log, so none can be shown here. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { fly, fade } from 'svelte/transition';
   import { Search, Download, Link2, RefreshCw, LogIn, ShieldX, X, ChevronDown } from '@lucide/svelte';
@@ -174,16 +175,14 @@
       open = null;
       loadEntries(from);
     });
-    const timer = setInterval(() => entries.length <= PAGE && !open && loadEntries(from), REFRESH_MS);
-    return () => clearInterval(timer);
+    return every('security.access', () => entries.length <= PAGE && !open && loadEntries(from), REFRESH_MS);
   });
 
   $effect(() => {
     const from = source;
     void rangeOf;
     untrack(() => loadSummary(from));
-    const timer = setInterval(() => loadSummary(from), REFRESH_MS);
-    return () => clearInterval(timer);
+    return every('security.access-summary', () => loadSummary(from), REFRESH_MS);
   });
 
   $effect(() => {

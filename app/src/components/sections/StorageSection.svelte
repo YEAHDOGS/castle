@@ -2,6 +2,7 @@
      On a phone the rail is one row under the bar: the view in use, which opens the list of
      all of them, with the box, layout and sort controls beside it. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { onMount } from 'svelte';
   import { HardDrive, Users, History, Star, Trash2, Monitor, Usb, Disc3, MemoryStick, Cloud, ChevronDown, Folder, FolderLock } from '@lucide/svelte';
   import { attachShortcuts } from '../../lib/keys.js';
@@ -101,8 +102,7 @@
   onMount(attachShortcuts);
 
   onMount(() => {
-    const timer = setInterval(() => store.loadComputer(), DRIVE_POLL_MS);
-    return () => clearInterval(timer);
+    return every('storage.drives', () => store.loadComputer(), DRIVE_POLL_MS);
   });
 
   $effect(() => {

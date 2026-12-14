@@ -11,6 +11,7 @@
 import { store } from './store.svelte.js';
 import { heardEntry, heardLog } from './outage.js';
 import { door } from './door.svelte.js';
+import { stableWaiting } from './stable-waiting.svelte.js';
 import { prefs } from './prefs.svelte.js';
 import { SETTINGS } from './settings.js';
 
@@ -215,6 +216,7 @@ class Alerts {
       } else if (data?.action === 'stable.waiting') {
         // An automation waits for a person (a site's security check): open its screen to answer it.
         store.toast(data.detail, 15000);
+        stableWaiting.look();
       }
     }
   }

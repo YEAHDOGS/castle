@@ -13,6 +13,7 @@
   import { SHOWCASE, refused } from '../../lib/showcase.js';
   import { SETTING_GROUPS, SETTINGS, defaultsFor } from '../../lib/settings.js';
   import SectionFrame from '../SectionFrame.svelte';
+  import LiveUpdatesView from '../settings/LiveUpdatesView.svelte';
   import AddonsView from '../settings/AddonsView.svelte';
   import InvitesPanel from '../settings/InvitesPanel.svelte';
   import PagePanel from '../settings/PagePanel.svelte';
@@ -32,12 +33,14 @@
   const RESTART_TRIES = 40; // a minute for the box to come back
 
   // A member sees only their own account and this device's look; the box's settings are an admin's.
-  const MEMBER_GROUPS = ['people', 'look'];
+  const MEMBER_GROUPS = ['people', 'live', 'look'];
   // Notifications are the Owner's: what rings on their phone about the whole box.
   const groups = $derived(
     (shell.isAdmin ? SETTING_GROUPS : SETTING_GROUPS.filter((g) => MEMBER_GROUPS.includes(g.id))).filter((g) => g.id !== 'notify' || shell.me?.id === 'owner'),
   );
-  let group = $state(shell.isAdmin ? SETTING_GROUPS[0].id : 'people');
+  // A link can open a part of Settings: /?section=settings&group=live.
+  const linkedGroup = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('group');
+  let group = $state(groups.some((g) => g.id === linkedGroup) ? linkedGroup : shell.isAdmin ? SETTING_GROUPS[0].id : 'people');
   // Opened to a part of Settings from elsewhere (Downloads' "Add-ons" link, say).
   $effect(() => {
     const focus = shell.focus;
@@ -538,6 +541,8 @@
       <!-- a member's Settings: their account (above) and this device's look; nothing of the box's -->
     {:else if group === 'addons'}
       <AddonsView />
+    {:else if group === 'live'}
+      <LiveUpdatesView />
     {:else if group === 'connections'}
       <section class="glass mb-4 p-5">
         <h2 class="text-[15px] font-bold text-white">Where the box answers</h2>

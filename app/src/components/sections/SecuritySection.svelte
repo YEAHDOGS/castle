@@ -5,6 +5,7 @@
      power cuts, network, updates and sign-ins), and Presence: radar nodes that say which rooms have someone in
      them, with no camera. Protections that are not built are listed as such. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
   import { ask } from '../../lib/ask.svelte.js';
@@ -225,8 +226,7 @@
       load(from);
       from.securityAudits().then((list) => (audits = list)).catch(() => (audits = { available: false, reason: 'The audit list could not be read.', audits: [] }));
     });
-    const timer = setInterval(() => load(from), REFRESH_MS);
-    return () => clearInterval(timer);
+    return every('security.checks', () => load(from), REFRESH_MS);
   });
 </script>
 

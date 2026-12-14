@@ -4,6 +4,7 @@
      then forgotten; choose where to come out; connect or disconnect. Only downloads that ask
      for Mullvad use it, and Castle works the same with no Mullvad at all. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { ShieldCheck, ShieldOff, LoaderCircle, KeyRound, LogOut, Power, MapPin, Atom } from '@lucide/svelte';
   import { store } from '../../lib/store.svelte.js';
@@ -84,8 +85,7 @@
     const from = source;
     if (!from?.mullvad) return;
     untrack(() => refresh(from));
-    const timer = setInterval(() => refresh(from), 5000);
-    return () => clearInterval(timer);
+    return every('links.mullvad', () => refresh(from), 5000);
   });
   $effect(() => {
     if (status?.setUp && !places.length) untrack(loadPlaces);

@@ -6,7 +6,7 @@
 // live:  true when changing it does something today. Settings without it are saved now
 //        and wait for the feature that will read them; the screen says so on each one.
 
-import { Cable, Server, Users, HardDrive, Gamepad2, Clapperboard, Boxes, BrainCircuit, Globe, Palette, RefreshCw, Puzzle, Bell } from '@lucide/svelte';
+import { Cable, Server, Users, HardDrive, Gamepad2, Clapperboard, Boxes, BrainCircuit, Globe, Palette, RefreshCw, Puzzle, Bell, Radio } from '@lucide/svelte';
 
 export const SETTING_GROUPS = [
   { id: 'addons', label: 'Add-ons', icon: Puzzle, blurb: 'The outside software Castle uses: install it, sign in to it, see that it works.' },
@@ -20,6 +20,7 @@ export const SETTING_GROUPS = [
   { id: 'ai', label: 'AI', icon: BrainCircuit, blurb: 'Where models run and how long they stay loaded.' },
   { id: 'network', label: 'Network', icon: Globe, blurb: 'DNS, ad blocking and how the connection is measured.' },
   { id: 'notify', label: 'Notifications', icon: Bell, blurb: 'What rings on your phone. The Owner\'s alone; email and text come later.' },
+  { id: 'live', label: 'Live updates', icon: Radio, blurb: 'What this device asks the box again and again, and how often. Turn any of it off.' },
   { id: 'look', label: 'Look and feel', icon: Palette, blurb: 'How Castle behaves on this device.' },
   { id: 'updates', label: 'Updates and backup', icon: RefreshCw, blurb: 'Keeping the box current and its data safe.' },
 ];

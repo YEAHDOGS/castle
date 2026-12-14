@@ -118,14 +118,31 @@ export async function checkOnce({ load, show, storage, now = Date.now() }) {
   return due.length;
 }
 
-/** Looks now and once a minute until the returned function is called. A failed look is skipped. */
-export function watchReminders({ load, show, storage, every = EVERY_MS }) {
+/** How long the calendar read from the box is reused before it is read again. */
+export const RELOAD_MS = 15 * 60 * 1000;
+
+/**
+ * Looks now and once a minute until the returned function is called. A failed look is skipped.
+ * The minute's look is made on this device: the calendar itself is read from the box at most
+ * every `reload` (2026-12-14: reading it every minute through castle.dogs.red, all day and with
+ * the window hidden, helped use up the free Cloudflare quota).
+ */
+export function watchReminders({ load, show, storage, every = EVERY_MS, reload = RELOAD_MS, now = Date.now }) {
   let busy = false;
+  let kept = null;
+  let keptAt = 0;
+  const cached = async () => {
+    if (!kept || now() - keptAt >= reload) {
+      kept = await load();
+      keptAt = now();
+    }
+    return kept;
+  };
   const look = async () => {
     if (busy) return;
     busy = true;
     try {
-      await checkOnce({ load, show, storage });
+      await checkOnce({ load: cached, show, storage });
     } catch {
       // No box, signed out, or the calendar is not on this box yet: try again next minute.
     } finally {

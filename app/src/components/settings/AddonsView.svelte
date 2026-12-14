@@ -4,6 +4,7 @@
      which installs only the add-ons it lists, from the system's package manager; the lines
      it prints show here as it works, and the global log keeps who asked and how it went. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { Puzzle, Check, CircleAlert, LoaderCircle, Download, ExternalLink, LogIn, Monitor } from '@lucide/svelte';
   import { store } from '../../lib/store.svelte.js';
@@ -49,8 +50,7 @@
 
   $effect(() => {
     untrack(load);
-    const timer = setInterval(load, REFRESH_MS);
-    return () => clearInterval(timer);
+    return every('settings.addons', load, REFRESH_MS);
   });
 </script>
 

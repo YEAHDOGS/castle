@@ -12,6 +12,7 @@
 
      source: where Automation Stable reads from. phone: the docked phone, as the list read it. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { Play, Square, Save, Plus, Trash2, ChevronUp, ChevronDown, ListChecks } from '@lucide/svelte';
   import { INPUT, BTN, BTN_STOP, LABEL } from '../../lib/clones-ui.js';
   import { STEPS, stepFor, forSave, same, problem as listProblem, logLine, runLabel, MAX_TASKS } from '../../lib/phone-tasks.js';
@@ -60,8 +61,7 @@
     saved = null;
     run = { running: null, log: [] };
     read(from, which, true);
-    const timer = setInterval(() => read(from, which, false), REFRESH_MS);
-    return () => clearInterval(timer);
+    return every('stable.phone-tasks', () => read(from, which, false), REFRESH_MS);
   });
 
   // The newest log line stays in sight.

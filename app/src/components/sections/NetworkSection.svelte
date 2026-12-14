@@ -2,6 +2,7 @@
      test, who the provider is, and what answers DNS. A box that is not the router sees
      only its own traffic; per-device traffic and ad blocking arrive when Castle is. -->
 <script>
+  import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { Activity, Gauge, Globe, ShieldBan, MonitorSmartphone, ArrowDown, ArrowUp, Play, Search, Tv, Laptop, Smartphone, Cable, PanelsTopLeft } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
@@ -170,7 +171,7 @@
   // Poll on the interval chosen in Settings > Network, and start over when the source changes.
   $effect(() => {
     const from = source;
-    const every = prefs.get('network.livePollSeconds') * SECOND_MS;
+    const pollMs = prefs.get('network.livePollSeconds') * SECOND_MS;
     untrack(() => {
       previous = null;
       rates = [];
@@ -179,8 +180,7 @@
       if (from?.isDemo) results = [];
       poll(from);
     });
-    const timer = setInterval(() => poll(from), every);
-    return () => clearInterval(timer);
+    return every('network.traffic', () => poll(from), pollMs);
   });
 </script>
 
