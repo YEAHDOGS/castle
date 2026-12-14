@@ -17,12 +17,16 @@
   import { store } from '../lib/store.svelte.js';
   import ConnectPanel from './ConnectPanel.svelte';
   import TailscaleSignIn from './TailscaleSignIn.svelte';
+  import NewCastle from './NewCastle.svelte';
+  import UseThisCastle from './UseThisCastle.svelte';
 
   const COPIED_MS = 1600;
   const BUSY_WORDS = { starting: 'Opening your browser…', loading: 'Finding your castles…', entered: 'Opening your castle…' };
 
   const s = $derived(account.state);
   let copied = $state(false);
+  /** '' | 'pick' (the three ways, beside a list of castles) | 'here' (the setup wizard). */
+  let making = $state('');
 
   const linkFor = (provider) => `${ACCOUNT_URL}${provider ? `?provider=${provider}` : ''}`;
   const handle = $derived(s.person?.handle ? String(s.person.handle) : '');
@@ -119,6 +123,15 @@
           <button class="micro expo t-hover h-10 border border-hairline text-text-dim hover:text-white" onclick={() => account.cancel()}>CANCEL</button>
         </div>
       </section>
+    {:else if s.phase === 'picking' && making === 'here'}
+      <UseThisCastle
+        onclose={() => (making = '')}
+        ondone={(name) => {
+          making = '';
+          if (name) account.enter(name);
+          else account.again();
+        }}
+      />
     {:else if s.phase === 'picking'}
       <section aria-label="Your castles">
         <div class="mb-2 flex items-end justify-between gap-3">
@@ -144,8 +157,12 @@
               </li>
             {/each}
           </ul>
-        {:else if !s.error}
-          <p class="glass p-4 text-[13px] leading-relaxed text-text-dim">{SIGNIN_WORDS.none}</p>
+        {/if}
+        {#if !s.castles.length || making === 'pick'}
+          <div class="mt-3"><NewCastle onusehere={() => (making = 'here')} /></div>
+          {#if !s.castles.length}<p class="mt-3 text-center text-[12px] text-text-faint">{SIGNIN_WORDS.none}</p>{/if}
+        {:else}
+          <button class="micro expo t-hover mt-2 flex w-full items-center justify-center gap-1.5 border border-dashed border-hairline py-2.5 text-text-dim hover:border-chiral/60 hover:text-white" onclick={() => (making = 'pick')}>+ NEW CASTLE</button>
         {/if}
         {#if handle}<p class="mt-3 text-center text-[12px] text-text-faint">@{handle}</p>{/if}
         <div class="mt-3 grid grid-cols-2 gap-2">
@@ -161,7 +178,7 @@
       </p>
     {/if}
 
-    {#if s.phase === 'welcome' || s.phase === 'picking'}
+    {#if s.phase === 'welcome' || (s.phase === 'picking' && making !== 'here')}
       <p class="mt-8 text-center text-[13px] text-text-faint">
         or <a class="text-bridge hover:underline" href={DEMO_URL} onclick={launchDemo}>launch demo</a>
       </p>

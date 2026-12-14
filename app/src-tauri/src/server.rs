@@ -48,6 +48,9 @@ pub struct Settings {
   /// Closing the window hides it; the box keeps running until Quit.
   #[serde(default)]
   pub keep_running: bool,
+  /// This computer is a castle: it does not sleep while Castle runs (host_here.rs).
+  #[serde(default)]
+  pub keep_awake: bool,
 }
 
 pub fn load_settings(config_dir: &Path) -> Settings {
@@ -295,7 +298,7 @@ mod tests {
     let dir = std::env::temp_dir().join(format!("castle-settings-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(load_settings(&dir), Settings::default());
-    save_settings(&dir, Settings { keep_running: true }).unwrap();
+    save_settings(&dir, Settings { keep_running: true, keep_awake: false }).unwrap();
     assert!(load_settings(&dir).keep_running);
     std::fs::write(dir.join(SETTINGS_FILE), b"not json").unwrap();
     assert!(!load_settings(&dir).keep_running, "a broken file means the plain behaviour");

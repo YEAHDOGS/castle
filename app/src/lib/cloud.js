@@ -179,6 +179,8 @@ export function createCloud({ base = CLOUD_URL, fetch: fetcher = (...a) => globa
     me: (token) => ask(fetcher, at('/me'), { token }),
     /** A one-minute ticket for one castle's door: { door, ticket }, and the app token's replacement (`token`) when castle.dogs.red rotates it. */
     enter: (token, castle) => ask(fetcher, at('/enter'), { method: 'POST', token, body: { castle } }),
+    /** Approves a box's pairing code (`castled pair`, or Use this as a Castle) as a new castle this person owns: { castle, title }. */
+    pair: (token, { code, name, title }) => ask(fetcher, at('/pair'), { method: 'POST', token, body: { code, name, title } }),
     /** Ends this token at castle.dogs.red. */
     signOut: (token) => ask(fetcher, at('/signout'), { method: 'POST', token, body: {} }),
   };

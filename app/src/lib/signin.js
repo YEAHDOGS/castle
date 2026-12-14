@@ -31,7 +31,7 @@ export const SIGNIN_WORDS = {
   expired: 'That sign-in ran out of time. Try again.',
   denied: 'The sign-in was cancelled in the browser.',
   noBrowser: 'The browser did not open. Open this address on any device to finish signing in:',
-  none: 'You are not in a castle yet. Ask a castle’s owner for an invite link.',
+  none: 'Joining someone’s? Ask them for an invite link.',
 };
 
 const STATUS_WORDS = { pending: 'Waiting for the owner to approve', denied: 'The owner said no' };
