@@ -36,6 +36,9 @@ const SILENT_FOR: Duration = Duration::from_secs(75);
 const BACKOFF_MIN: Duration = Duration::from_secs(2);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// castle.dogs.red answers 429 when this castle has used today's share: knocking again before
+/// the next UTC day only spends more of it.
+const SPENT: &str = "today's share is used";
 const HOP: [&str; 9] = ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "trailer", "host", "content-length"];
 
 pub mod t {
@@ -230,6 +233,16 @@ pub async fn run(st: Shared, mut stopping: tokio::sync::watch::Receiver<bool>) {
                     eprintln!("[castled] uplink to castle.dogs.red: {why}");
                     said_down = true;
                 }
+                if why.starts_with(SPENT) {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                    let until_tomorrow = Duration::from_secs(86_400 - now % 86_400 + 60);
+                    tokio::select! {
+                        _ = tokio::time::sleep(until_tomorrow) => {}
+                        _ = stopped(&mut stopping) => return,
+                    }
+                    backoff = BACKOFF_MIN;
+                    continue;
+                }
             }
         }
         if began.elapsed() > BACKOFF_MAX {
@@ -264,6 +277,9 @@ async fn connect(cloud: &reqwest::Client, door: &Door) -> Result<reqwest::Upgrad
         .await
         .map_err(|_| "castle.dogs.red took too long".to_string())?
         .map_err(|_| "castle.dogs.red could not be reached".to_string())?;
+    if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(format!("{SPENT}: castle.dogs.red opens again tomorrow (UTC)"));
+    }
     if res.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
         let status = res.status();
         let said = res.json::<serde_json::Value>().await.ok().and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));

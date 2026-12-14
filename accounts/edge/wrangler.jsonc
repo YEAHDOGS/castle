@@ -17,7 +17,7 @@
     {
       "binding": "DB",
       "database_name": "castle-accounts",
-      "database_id": "REPLACE_WITH_CASTLE_ACCOUNTS_ID"
+      "database_id": "5fc7e201-8f6d-4955-9356-f7b413eeae96"
     }
   ],
   "durable_objects": {

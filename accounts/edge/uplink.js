@@ -42,6 +42,10 @@ export const MAX_QUEUED = 32 * 1024 * 1024;
 export const DAILY = Object.freeze({ seconds: 2 * 3600, bytes: 10 * 1024 ** 3, requests: 10_000, frames: 200_000 });
 /** Frames naming no live stream, or malformed, that a box may send in one connection before it is cut off. */
 const MAX_STRAY_FRAMES = 64;
+/** Each stray frame woke an idle object for about its hibernation grace: charged as awake time. */
+const STRAY_WAKE_SECONDS = 10;
+/** Streams just let go whose late frames (an END after a 204, chunks after a cancel) are expected. */
+const RECENT_DROPS = 256;
 const STORE_EVERY_MS = 10 * 60_000;
 const MAX_HEAD_BYTES = 64 * 1024;
 const NULL_BODY = new Set([101, 204, 205, 304]);
@@ -81,13 +85,13 @@ function json(body, status) {
 const unreachable = () => json({ error: 'This castle could not be reached right now. Check that its box is online.' }, 502);
 const spent = () => json({ error: "This castle has used today's share. It opens again tomorrow.", spent: true }, 429);
 const dayOf = (ms) => Math.floor(ms / 86_400_000);
-const freshUsage = (now) => ({ day: dayOf(now), seconds: 0, bytes: 0, requests: 0, frames: 0 });
+const freshUsage = (now) => ({ day: dayOf(now), seconds: 0, bytes: 0, requests: 0, frames: 0, strays: 0 });
 
 /** The day's usage that was kept, if it is today's and well formed. */
 function usageFrom(saved, now) {
   if (!saved || typeof saved !== 'object' || saved.day !== dayOf(now)) return null;
   const n = (v) => (Number.isFinite(v) && v >= 0 ? v : 0);
-  return { day: saved.day, seconds: n(saved.seconds), bytes: n(saved.bytes), requests: n(saved.requests), frames: n(saved.frames) };
+  return { day: saved.day, seconds: n(saved.seconds), bytes: n(saved.bytes), requests: n(saved.requests), frames: n(saved.frames), strays: n(saved.strays) };
 }
 
 export class BoxUplink {
@@ -96,6 +100,8 @@ export class BoxUplink {
     this.env = env;
     /** @type {Map<number, object>} streams in flight, by id */
     this.streams = new Map();
+    /** ids of streams just let go, oldest first (RECENT_DROPS) */
+    this.recent = [];
     this.next = 1;
     /** bytes from the box waiting for readers, all streams together */
     this.queued = 0;
@@ -133,6 +139,8 @@ export class BoxUplink {
     // reconnect never starts the day over.
     this.usage();
     await this.loadUsage();
+    // A connection is a call: a box that keeps reconnecting spends its day.
+    this.usage().requests += 1;
     // A box past today's share waits for tomorrow: reconnecting must not wake this object.
     if (this.overShare()) return spent();
     // The newest connection wins: a box that restarted must not wait for its old socket to time out.
@@ -144,6 +152,8 @@ export class BoxUplink {
       }
     }
     this.failAll('the box reconnected');
+    this.usage().strays = 0;
+    this.recent.length = 0;
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server, ['box']);
@@ -179,6 +189,10 @@ export class BoxUplink {
   drop(st) {
     if (st.watch) clearInterval(st.watch);
     st.watch = null;
+    if (this.streams.has(st.id)) {
+      this.recent.push(st.id);
+      if (this.recent.length > RECENT_DROPS) this.recent.shift();
+    }
     this.queued -= st.queued;
     st.queued = 0;
     st.queue.length = 0;
@@ -428,13 +442,16 @@ export class BoxUplink {
       return;
     }
     if (typeof message === 'string') {
-      if (message === 'ping') this.send(ws, 'pong');
-      return;
+      if (message === 'ping') return void this.send(ws, 'pong');
+      if (message === 'pong') return;
+      return void this.stray(ws);
     }
     const got = parseFrame(message);
     if (!got) return this.stray(ws);
     const st = this.streams.get(got.stream);
     if (!st || st.ws !== ws) {
+      // Late frames of a stream just let go are expected, and cost nothing more.
+      if (this.recent.includes(got.stream)) return;
       if (this.stray(ws)) return;
       // A stream this object no longer knows (cancelled, or from before a restart): tell the box.
       if (got.type !== T.RESET && got.type !== T.CREDIT) this.send(ws, frame(T.RESET, got.stream, 'unknown stream'));
@@ -488,9 +505,12 @@ export class BoxUplink {
 
   /** A frame for nothing: a box that keeps sending them is cut off. True if it was. */
   stray(ws) {
-    this.strays = (this.strays || 0) + 1;
-    if (this.strays <= MAX_STRAY_FRAMES) return false;
-    this.strays = 0;
+    // Kept on the socket, so hibernating does not forget them.
+    const u = this.usage();
+    u.strays += 1;
+    u.seconds += STRAY_WAKE_SECONDS;
+    this.keepUsage(false);
+    if (u.strays <= MAX_STRAY_FRAMES) return false;
     try {
       ws.close(1008, 'too many stray frames');
     } catch {

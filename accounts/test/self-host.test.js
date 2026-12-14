@@ -343,7 +343,7 @@ test("BoxUplink keeps each castle to its day's share, carried on the box's socke
   uplink.now = () => clock;
   const res = await uplink.fetch(new Request(`${SITE}/x-castle/api/v1/a`));
   await res.arrayBuffer();
-  assert.deepEqual(attached, { day: 1000, seconds: 30, bytes: 10, requests: 1, frames: 3 });
+  assert.deepEqual(attached, { day: 1000, seconds: 30, bytes: 10, requests: 1, frames: 3, strays: 0 });
 
   // A new object (after hibernation) takes the count from the socket.
   const again = new BoxUplink(uplink.ctx, {});
@@ -370,6 +370,21 @@ test('BoxUplink cuts off a box that floods stray frames, and an answer nobody re
   for (let i = 0; i < 200 && !closed; i++) uplink.webSocketMessage(socket, frame(T.CREDIT, 999, new Uint8Array(4)));
   assert.equal(closed?.[0], 1008);
   assert.ok(uplink.usage().frames > 0, 'every frame counts against the day');
+  assert.ok(uplink.usage().seconds >= 64 * 10, 'each stray is charged as awake time');
+
+  // An honest box's late END after a bodiless answer (204) is not a stray.
+  let lateClosed = false;
+  const { uplink: honest, socket: hs } = fakeUplink((data, so) => {
+    const f = parseFrame(data);
+    if (f?.type !== T.END) return;
+    so.reply(frame(T.HEAD, f.stream, json({ s: 204, h: [] })));
+    so.reply(frame(T.END, f.stream));
+  });
+  hs.close = () => { lateClosed = true; };
+  for (let i = 0; i < 100; i++) assert.equal((await honest.fetch(new Request(`${SITE}/x-castle/api/v1/n${i}`))).status, 204);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(lateClosed, false);
+  assert.equal(honest.usage().strays, 0);
 
   // A reader that stops reading while bytes wait: the stream is reset, not kept open.
   const { uplink: up } = fakeUplink((data, so) => {
