@@ -672,7 +672,7 @@ fn statement(n: usize, text: &str, toks: &[Tok], scope: &mut Scope, out: &mut Ou
                     l.read = true;
                     l.derived.clear();
                 }
-                out.step(n, text, &[format!("v[{0}] = run.web.read_list(LISTS[{0}][\"selector\"], LISTS[{0}][\"fields\"])", py(&list)), format!("run.say(str(len(v[{0}])) + \" {1} found\")", py(&list), list.replace('"', ""))]);
+                out.step(n, text, &[format!("v[{0}] = run.web.read_list(LISTS[{0}][\"selector\"], LISTS[{0}][\"fields\"])", py(&list)), format!("print(\"[castle] \" + str(len(v[{0}])) + \" {1} read\", flush=True)", py(&list), list.replace('"', ""))]);
             } else {
                 let (name, used) = take_name(rest, scope.elements.keys()).ok_or("read a list, or read <element> as <name>")?;
                 let value = as_name(scope, &rest[used..])?;

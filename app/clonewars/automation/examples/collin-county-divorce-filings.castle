@@ -48,20 +48,17 @@ type "{last business day}" into filed on or before
 click search button
 wait for cases
 read cases
-save page as "cases filed {last business day}"
-screenshot "the cases filed {last business day}"
-fail if cases is empty "The search found no cases filed {last business day}: see the screenshot."
+fail if cases is empty "The court's search found nothing for {last business day}."
 
-# Only the divorce cases go to the results: the whole day's list is kept as its page above.
-count cases as cases found
+# The court lists at most 200 cases for a search: a day with more is cut off there.
+python:
+    if len(v["cases"]) >= 200:
+        run.say("The court showed 200 cases, the most it shows: divorces past those 200 are not in this run.")
 
+# Only divorce cases: nothing else is posted, kept or said.
 keep cases where type has "divorce"
 count cases as divorces found
 post cases to castle as "divorce cases"
 open each cases link and save
 
-python:
-    if v["cases found"] >= 200:
-        run.say("The search showed 200 cases, the most it shows: the day had more, and those past 200 are not in this run.")
-
-say "{cases found} cases filed {last business day}, {divorces found} of them divorces. Every divorce case page is kept with the results."
+say "{divorces found} divorce cases filed {last business day}. Tap one to open its court page."

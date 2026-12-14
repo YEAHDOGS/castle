@@ -7,7 +7,6 @@
   import { TrendingDown, TrendingUp, CircleAlert, CircleCheck, LoaderCircle, Image, ScrollText, Table, FileText, Download } from '@lucide/svelte';
   import { BTN } from '../../lib/clones-ui.js';
   import Sparkline from './Sparkline.svelte';
-  import { openLink } from '../../lib/outside.js';
   import { zip, csvLine } from '../../lib/zip.js';
 
   let { source, automation } = $props();
@@ -70,13 +69,12 @@
   }
   const size = (n) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 
-  /** Opens a kept page: its picture (when the run took one under the same name) and its HTML,
-      with the site's own address for when it is wanted (it may need the run's session). */
-  async function openPage(run, p, link = '') {
+  /** Opens a kept page: its picture (when the run took one under the same name) and its HTML. */
+  async function openPage(run, p) {
     pageProblem = '';
     const shot = run.shots?.find((s) => s.label === p.name);
     try {
-      page = { name: p.name, link, picture: shot ? shots[`${run.id}/${shot.n}`] || '' : '', html: await source.cloneResultPage(`${run.id}/${p.n}`) };
+      page = { name: p.name, picture: shot ? shots[`${run.id}/${shot.n}`] || '' : '', html: await source.cloneResultPage(`${run.id}/${p.n}`) };
       pageView = page.picture ? 'picture' : 'page';
     } catch (err) {
       pageProblem = err?.message || 'That page could not be read';
@@ -96,11 +94,10 @@
   const isLink = (v) => typeof v === 'string' && /^https?:\/\//.test(v);
   /** The page the newest run kept for this row (named after one of its values: a case number), if any. */
   const keptFor = (row) => latest?.pages?.find((p) => Object.values(row).some((v) => typeof v === 'string' && v === p.name));
-  /** A site's own address can need the session the run had (a court's case page sends anyone
-      else to its home page), so the page the run kept comes first, and the site's opens outside. */
   /** One list as a ZIP on this device: its CSV, and every page the run kept for a row in
       cases/. The CSV's "document" column names that row's file, so it opens from the unzipped
-      folder in any browser; the site's own links stay in their columns. */
+      folder in any browser. The site's own links are left out: outside the run they lead to an
+      error page. */
   let exporting = $state('');
   const slug = (text) => String(text).replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'results';
   async function exportZip(d) {
@@ -109,7 +106,8 @@
     try {
       const files = [];
       const used = new Set();
-      const lines = [csvLine(['document', ...d.columns])];
+      const columns = d.columns.filter((c) => !d.rows.some((row) => isLink(row[c])));
+      const lines = [csvLine(['document', ...columns])];
       for (const row of d.rows) {
         const kept = keptFor(row);
         let doc = '';
@@ -120,7 +118,7 @@
           used.add(doc);
           files.push({ name: doc, data: await source.cloneResultPage(`${latest.id}/${kept.n}`) });
         }
-        lines.push(csvLine([doc, ...d.columns.map((c) => row[c])]));
+        lines.push(csvLine([doc, ...columns.map((c) => row[c])]));
       }
       // A byte-order mark, so Excel reads the names as UTF-8.
       files.unshift({ name: `${slug(d.name)}.csv`, data: `\ufeff${lines.join('\r\n')}\r\n` });
@@ -137,11 +135,6 @@
     }
   }
 
-  /** Where the script starts (its `website` line): opened first, a site's own links work in that browser. */
-  const siteStart = $derived.by(() => {
-    const at = /^\s*website\s+(\S+)/m.exec(automation?.script || '')?.[1] || '';
-    return !at ? '' : /^https:\/\//.test(at) ? at : /^[a-z]+:/i.test(at) ? '' : `https://${at}`;
-  });
 </script>
 
 <section class="min-w-0 border border-hairline bg-black/30 p-3 sm:p-4" aria-label="Results">
@@ -248,14 +241,6 @@
             </button>
             {#if pageProblem}<p class="mb-2 text-[12px] text-chiral">{pageProblem}</p>{/if}
           {/if}
-          {#if siteStart && d.rows.some((row) => Object.values(row).some(isLink))}
-            <!-- A court's case links open only in a browser that has started a search there (its
-                 human check and its list of courts live in that browser's session). -->
-            <p class="micro mb-2 text-text-faint">
-              THE LINKS OPEN IN A BROWSER THAT HAS STARTED A SEARCH ON THE SITE (PICK ITS RECORDS, PASS ITS CHECK), THEN STAY OPEN THERE A WHILE:
-              <button type="button" class="text-bridge underline" onclick={() => openLink(siteStart)}>OPEN THE SITE FIRST ↗</button>
-            </p>
-          {/if}
           <div class="mt-2 max-h-80 overflow-auto border border-hairline">
             <table class="w-full text-left text-[12px]">
               <thead class="micro sticky top-0 bg-panel-solid text-text-faint">
@@ -268,10 +253,14 @@
                       <td class="max-w-[24rem] truncate p-2 {typeof row[c] === 'number' ? 'text-right font-mono text-white' : ''}" title={cell(row[c])}>
                         {#if isLink(row[c])}
                           {@const kept = keptFor(row)}
-                          <span class="flex items-center gap-3 whitespace-nowrap">
-                            <button type="button" class="text-bridge underline" title={row[c]} onclick={() => openLink(row[c])}>open ↗</button>
-                            {#if kept && source.cloneResultPage}<button type="button" class="text-text-faint underline" onclick={() => openPage(latest, kept, row[c])} title="The page as the run saw it">as the run saw it</button>{/if}
-                          </span>
+                          <!-- The page the run opened from this link, as the site showed it then. A court's own
+                               case link only shows the case inside the search that found it, so a
+                               row never sends anyone there. -->
+                          {#if kept && source.cloneResultPage}
+                            <button type="button" class="text-bridge underline" onclick={() => openPage(latest, kept)}>open {kept.name}</button>
+                          {:else}
+                            <span class="text-text-faint" title="The run did not keep this row's page">not kept</span>
+                          {/if}
                         {:else}{cell(row[c])}{/if}
                       </td>
                     {/each}
@@ -329,12 +318,7 @@
       <!-- Another site's HTML: sandboxed, so none of its scripts run and it reaches nothing of Castle. -->
       <iframe title={page.name} sandbox="" srcdoc={page.html} class="min-h-0 w-full flex-1 border border-hairline bg-white"></iframe>
     {/if}
-    {#if page.link}
-      <p class="micro mt-2 text-text-faint">
-        KEPT BY THE RUN. THE SITE'S OWN ADDRESS ONLY WORKS INSIDE A SEARCH ON THAT SITE:
-        <button type="button" class="text-bridge underline" onclick={() => openLink(page.link)}>OPEN IT THERE ↗</button>
-      </p>
-    {/if}
+
   </div>
 {/if}
 
