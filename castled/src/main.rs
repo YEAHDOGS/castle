@@ -791,13 +791,13 @@ fn relocate(st: &AppState, who: &Who, from: &str, to: &str) -> ApiResult<Node> {
     if from.is_empty() {
         return Err(ApiError::bad("invalid path"));
     }
+    let src = resolve_for(st, who, from)?;
     if to == from {
         return stat_node(st, from);
     }
     if to.starts_with(&format!("{from}/")) {
         return Err(ApiError::bad("a folder cannot be moved into itself"));
     }
-    let src = resolve_for(st, who, from)?;
     let dst = resolve_for(st, who, to)?;
     // A person's own folder, People and Shared themselves stay where they are.
     if [PEOPLE_DIR, SHARED_DIR, SPACES_DIR].contains(&from) || parent_of(from) == PEOPLE_DIR || parent_of(from) == SPACES_DIR {
@@ -1464,6 +1464,10 @@ async fn download_link(State(st): State<Shared>, Extension(caller): Extension<Ca
     let (items, single_file) = tokio::task::spawn_blocking(move || -> ApiResult<(Vec<download::Item>, bool)> {
         let mut items = Vec::new();
         for id in &b.ids {
+            // A ZIP walks a directory without filtering each person's private space.
+            if id == PEOPLE_DIR || id == SPACES_DIR {
+                return Err(ApiError(StatusCode::FORBIDDEN, NOT_YOURS.into()));
+            }
             let path = resolve_for(&st2, &who, id)?;
             if !path.exists() || id.is_empty() {
                 return Err(ApiError::not_found());
@@ -4748,7 +4752,7 @@ fn rules_open(who: &Who, id: &str) -> bool {
         (SHARED_DIR, _) => true,
         (SPACES_DIR, None) => true,
         (SPACES_DIR, Some(space)) => who.spaces.iter().any(|s| s.eq_ignore_ascii_case(space)),
-        _ => who.master,
+        _ => who.admin && who.master,
     }
 }
 
@@ -5803,7 +5807,7 @@ fn needs_met(who: &mut Who, need: Option<grants::Need>) -> ApiResult<()> {
     let granted_app = |who: &Who, app: &str| who.admin || who.grants.as_ref().is_some_and(|g| g.has_app(app));
     let ok = match need {
         Some(Need::Master) => {
-            if !who.master {
+            if !who.admin || !who.master {
                 return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
             }
             granted_app(who, grants::STORAGE)
@@ -7257,9 +7261,9 @@ mod tests {
         assert!(!may_open(&owner_off, "Projects/plan.txt") && !may_see(&owner_off, "Projects"));
         assert!(may_open(&owner_off, "People/owner/x") && may_open(&owner_off, "Shared/x") && !may_open(&owner_off, "People/mom"));
         assert!(!may_see(&owner_off, "People/mom") && may_see(&owner_off, "People/owner") && !may_see(&mom, "People/owner"));
-        // A member the Owner allowed, with Master on: administrative storage, never another's space.
-        let mom_on = Who { master: true, ..mom.clone() };
-        assert!(may_open(&mom_on, "Projects/plan.txt") && may_see(&mom_on, "Projects") && !may_open(&mom_on, "People/owner/x") && !may_open(&mom_on, "Spaces/other/x"));
+        // Only admins can be delegated Master.
+        let admin_on = Who { admin: true, master: true, grants: None, ..mom.clone() };
+        assert!(may_open(&admin_on, "Projects/plan.txt") && may_see(&admin_on, "Projects") && !may_open(&admin_on, "People/owner/x") && !may_open(&admin_on, "Spaces/other/x"));
         // Every call into the drives, the bucket and the vault's place needs Master.
         for call in ["/host/drives", "/host/list", "/host/file", "/host/upload", "/host/delete", "/bucket", "/bucket/list", "/bucket/upload", "/bucket/write", "/storage/places", "/storage/place", "/storage/layout"] {
             assert!(is_master_call(call), "{call}");

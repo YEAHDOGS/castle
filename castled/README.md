@@ -136,9 +136,9 @@ else is the box's **administrative storage** and stays closed until Master is on
 
 Master needs two things, both checked on the box on every request (`src/master.rs`):
 
-1. **The person may.** The Owner always may, and that cannot be taken away. Anyone else may
-   only while the Owner's grant stands. A role gives nothing: a new admin starts without it,
-   like a new member. Only the Owner grants and takes back; a grant cannot be passed on and
+1. **The person may.** The Owner always may, and that cannot be taken away. Another admin may
+   only while the Owner's grant stands. Members cannot have Master, including through
+   a grant saved by an older version. Only the Owner grants and takes back; a grant cannot be passed on and
    nobody gives it to themselves.
 2. **This device turned it on**, with the person's own password. It lasts 12 hours at most,
    is kept in memory only (a restart of the box turns it off everywhere), and ends when the
