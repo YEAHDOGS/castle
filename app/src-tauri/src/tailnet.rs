@@ -3,8 +3,8 @@
 //! Tailscale answers names itself at 100.100.100.100 (MagicDNS) on every device that runs it,
 //! phone or computer. Asked "castle" it gives the box's tailnet address, and asked who that
 //! address is it gives the box's full name (castle.<tailnet>.ts.net), which the box's HTTPS
-//! certificate is for. This asks it directly, over UDP, instead of the system's resolver: on
-//! Android the system did not hand bare names to Tailscale, which is why the box was not found.
+//! certificate is for. The full name comes from asking it directly, over UDP; the address from it
+//! too, or (Android, whose Tailscale resolver ignores bare names) from the system's lookup.
 //!
 //! Boxes are named "castle" when they are set up; Tailscale names a second one "castle-1", and
 //! so on. The page then asks each address's /api/v1/hello whether it is Castle (lib/tailnet.js).
@@ -38,7 +38,7 @@ pub async fn tailnet_find() -> Vec<Found> {
 fn find() -> Vec<Found> {
   let mut found: Vec<Found> = Vec::new();
   for (n, name) in NAMES.iter().enumerate() {
-    let Some(ip) = ask(name, TYPE_A, n as u16 * 2 + 1).and_then(|a| a.into_iter().find_map(Answer::ip)) else {
+    let Some(ip) = address_of(name, n as u16 * 2 + 1) else {
       // Tailscale numbers names in order: past the first one missing there are no more.
       if n > 0 { break } else { continue }
     };
@@ -53,6 +53,20 @@ fn find() -> Vec<Found> {
     found.push(Found { url: format!("https://{full}"), name: name.to_string() });
   }
   found
+}
+
+/// The tailnet address of a bare name. Tailscale's resolver answers bare names on Windows but
+/// not on Android (seen 2026-12-14: an empty answer), where the system's own lookup, which adds
+/// the tailnet's search domain, does.
+fn address_of(name: &str, id: u16) -> Option<Ipv4Addr> {
+  if let Some(ip) = ask(name, TYPE_A, id).and_then(|a| a.into_iter().find_map(Answer::ip)) {
+    return Some(ip);
+  }
+  use std::net::{IpAddr, ToSocketAddrs};
+  (name, 443).to_socket_addrs().ok()?.find_map(|a| match a.ip() {
+    IpAddr::V4(v4) if in_tailnet(v4) => Some(v4),
+    _ => None,
+  })
 }
 
 /// 100.64.0.0/10: the addresses Tailscale gives out.
