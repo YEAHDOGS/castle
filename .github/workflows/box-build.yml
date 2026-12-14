@@ -1,7 +1,9 @@
 name: Box build
 
-# Builds what a box installs: castled for Linux x86-64, the web app as web.tgz, and SHA256SUMS
-# over both. Every master push that touches castled or the app publishes them as a public
+# Builds what a box installs: castled for Linux x86-64, the web app as web.tgz, SHA256SUMS
+# over both, and SHA256SUMS.sig, signed with the CASTLE_RELEASE_KEY secret (scripts/sign-release.sh;
+# notes/self-host.md, "Signed releases"): a castle checks it with the castled it already runs
+# before it installs anything. Every master push that touches castled or the app publishes them as a public
 # pre-release, box-<run number> (never marked latest: that stays the newest Android build).
 # Self-hosted boxes install and update only from full releases (scripts/install-castle.sh, its
 # castle-self-update): a box-N reaches them once the owner promotes it (untick "Set as a
@@ -32,7 +34,10 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     steps:
+      # The whole history: the release notes list what changed since the last box-N.
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v6
         with:
@@ -71,7 +76,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          CASTLE_RELEASE_KEY: ${{ secrets.CASTLE_RELEASE_KEY }}
         run: |
+          FILES="out/castled out/web.tgz out/SHA256SUMS"
+          # 0 signed, 1 no key yet (published unsigned: no castle installs it), else a wrong key: stop.
+          signed=0; bash scripts/sign-release.sh out/SHA256SUMS castled/src/release-key.pub || signed=$?
+          if [ "$signed" = 0 ]; then FILES="$FILES out/SHA256SUMS.sig"; elif [ "$signed" != 1 ]; then exit 1; fi
           TAG="box-${{ github.run_number }}"
           HEAD=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq '.object.sha')
           if [ "$HEAD" != "$GITHUB_SHA" ] && ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
@@ -80,7 +90,16 @@ jobs:
           fi
           gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1 || \
             gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" out/castled out/web.tgz out/SHA256SUMS \
+          PREV=$(git tag -l 'box-*' --sort=-v:refname | grep -vx "$TAG" | head -n 1 || true)
+          RANGE=$GITHUB_SHA; [ -n "$PREV" ] && RANGE="$PREV..$GITHUB_SHA"
+          {
+            echo "castled (Linux x86-64) and the web app, built from $GITHUB_SHA. A pre-release until the owner promotes it; then castles install it by themselves overnight, only signed (SHA256SUMS.sig)."
+            echo
+            echo "What changed:"
+            git log --no-merges --format='- %s' -n 30 "$RANGE"
+          } > notes.md
+          # shellcheck disable=SC2086
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" $FILES \
             --verify-tag --latest=false --prerelease \
             --title "Castle box build ${{ github.run_number }}" \
-            --notes "castled (Linux x86-64) and the web app, built from $GITHUB_SHA. A pre-release until the owner promotes it; then self-hosted castles install it by themselves overnight."
+            --notes-file notes.md

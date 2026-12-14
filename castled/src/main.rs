@@ -69,6 +69,7 @@ mod places;
 mod presence;
 mod relay;
 mod results;
+mod release;
 mod rules;
 mod saves;
 mod script;
@@ -88,6 +89,7 @@ mod totp;
 mod wallet;
 mod watch;
 mod wiki;
+mod winservice;
 mod writers;
 
 use std::{
@@ -6714,6 +6716,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/door/link", post(door::link))
         .route("/door/pair", get(door::pair::status).post(door::pair::begin))
         .route("/setup", get(setup::get).put(setup::put))
+        .route("/updates", get(release::status))
         .route("/door/apps", get(door::apps_status))
         .route("/door/apps/decide", post(door::apps_decide))
         .route("/people/{id}/grants", get(grants_get).put(grants_put))
@@ -6918,6 +6921,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         std::process::exit(code);
+    }
+    // `castled verify-release SHA256SUMS SHA256SUMS.sig`: whether a release is signed by the
+    // Castle releases key built in here (release.rs). The Linux nightly updater asks this.
+    if std::env::args().nth(1).as_deref() == Some("verify-release") {
+        std::process::exit(release::verify_cli(std::env::args().skip(2)));
+    }
+    // `castled service install|remove|run`: castled as a Windows service (winservice.rs). Its own
+    // thread: the service's supervisor blocks, and its updater uses the blocking HTTP client.
+    if std::env::args().nth(1).as_deref() == Some("service") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(std::thread::spawn(move || winservice::cli(args)).join().unwrap_or(1));
     }
     // `castled pair [--state DIR]`: makes this box a castle at castle.dogs.red, for a box with
     // no screen (door/pair.rs; the installer runs it). Prints a link, waits until it is approved.
@@ -7348,6 +7362,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(door::watch_requests(state.clone()));
     // A box paired at castle.dogs.red/pair is reached down its own uplink (door/uplink.rs).
     tokio::spawn(door::uplink::run(state.clone(), heard.clone()));
+    // Whether a newer promoted, signed build is out, for Settings (release.rs). Never installs.
+    tokio::spawn(release::watch());
     door::pair::adopt_owner(&state);
     // On a Linux box the Stable's containers cannot reach the box's 127.0.0.1; this one route
     // listens on Docker's bridge for them (CASTLE_REPORT_BIND), and nothing else does.

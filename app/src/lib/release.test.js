@@ -39,3 +39,21 @@ test('the newest build of the right kind wins from a list of releases', () => {
   assert.equal(newestUpdate(list, 41, 'android').published, 42);
   assert.equal(newestUpdate(null, 0, 'windows'), null);
 });
+
+test('a computer that hosts a castle takes only promoted builds with a signed SHA256SUMS', () => {
+  const at = (n, name) => `https://github.com/YEAHDOGS/castle/releases/download/windows-${n}/${name}`;
+  const signed = (n, prerelease) => {
+    const r = windows(n);
+    r.prerelease = prerelease;
+    r.assets.push(...['SHA256SUMS', 'SHA256SUMS.sig'].map(name => ({ name, state: 'uploaded', size: 100, browser_download_url: at(n, name) })));
+    return r;
+  };
+  const list = [signed(12, true), signed(11, false), windows(13), { ...windows(14), prerelease: true }];
+  assert.equal(newestUpdate(list, 4, 'windows').published, 14, 'a computer that only uses Castle takes every build');
+  const hosted = newestUpdate(list, 4, 'windows', { hosting: true });
+  assert.equal(hosted.published, 11, 'pre-releases and unsigned builds are skipped');
+  assert.equal(hosted.sums, at(11, 'SHA256SUMS'));
+  assert.equal(hosted.sig, at(11, 'SHA256SUMS.sig'));
+  assert.equal(releasedUpdate({ ...release, prerelease: true }, 41), null, 'Android takes only full releases');
+  assert.equal(releasedUpdate({ ...windows(15), prerelease: undefined }, 4, 'windows'), null, 'no answer is not a pre-release');
+});

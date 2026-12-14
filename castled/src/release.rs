@@ -1,0 +1,338 @@
+//! Signed releases (notes/self-host.md, "Updates" and "Signed releases").
+//!
+//! A hosting machine installs a server build only when (1) the owner promoted it (a full GitHub
+//! release, not a pre-release) and (2) its SHA256SUMS carries a valid Ed25519 signature from the
+//! Castle releases key, checked here, on the machine, before anything is put in place. The
+//! public key is `release-key.pub`, built into castled (and the desktop app); the private key
+//! lives only in GitHub Actions (`CASTLE_RELEASE_KEY`). So castle.dogs.red, which only relays,
+//! can never hand a castle a build of its own: it has no way to sign one.
+//!
+//! - `castled verify-release SHA256SUMS SHA256SUMS.sig`: the Linux nightly updater
+//!   (scripts/install-castle.sh) asks the castled it already trusts. 0 = signed, 1 = not, 2 = this
+//!   build has no key.
+//! - `GET /api/v1/updates`: what the box knows (built-in `check` every 6 hours): its own build,
+//!   the newest promoted one, whether it is signed, its notes ("what changed"), and whether
+//!   updates install by themselves (Castle setup's "Updates").
+//! - The Windows service (winservice.rs) installs from the same `newest_promoted` + `verify`.
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use axum::{Extension, Json, extract::State};
+use ring::signature::{ED25519, UnparsedPublicKey};
+
+use crate::{ApiResult, Shared};
+
+const KEY_FILE: &str = include_str!("release-key.pub");
+/// Who signs: shown on the box next to a ready update.
+pub const SIGNER: &str = "Castle releases";
+pub const REPO: &str = "YEAHDOGS/castle";
+pub const SUMS: &str = "SHA256SUMS";
+pub const SIG: &str = "SHA256SUMS.sig";
+const RELEASES_API: &str = "https://api.github.com/repos/YEAHDOGS/castle/releases?per_page=50";
+const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+const FIRST_CHECK: Duration = Duration::from_secs(120);
+const NOTES_MAX: usize = 4000;
+
+/// The kind of server build this is: `box-N` on Linux, `windows-N` on Windows.
+pub const KIND: &str = if cfg!(windows) { "windows" } else { "box" };
+
+/// The N of the box-N or windows-N this castled was built as (the GitHub run number), or 0 for
+/// a build made by hand.
+pub fn built() -> u64 {
+    option_env!("GITHUB_RUN_NUMBER").and_then(|n| n.trim().parse().ok()).unwrap_or(0)
+}
+
+/// The release key built into this castled, if the owner has made one.
+pub fn release_key() -> Option<[u8; 32]> {
+    parse_key(KEY_FILE)
+}
+
+/// 64 hex characters on a line of their own; lines starting with # are notes.
+pub fn parse_key(text: &str) -> Option<[u8; 32]> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'))?;
+    hex(line)?.try_into().ok()
+}
+
+pub fn hex(text: &str) -> Option<Vec<u8>> {
+    let t = text.trim();
+    if t.len() % 2 != 0 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..t.len()).step_by(2).map(|i| u8::from_str_radix(&t[i..i + 2], 16).ok()).collect()
+}
+
+/// A detached signature as `openssl pkeyutl -sign -rawin` writes it (64 bytes), or as 128 hex
+/// characters.
+pub fn signature_bytes(raw: &[u8]) -> Option<[u8; 64]> {
+    if raw.len() == 64 {
+        return raw.try_into().ok();
+    }
+    hex(std::str::from_utf8(raw).ok()?)?.try_into().ok()
+}
+
+pub fn verify_with(key: &[u8; 32], message: &[u8], signature: &[u8]) -> bool {
+    let Some(sig) = signature_bytes(signature) else { return false };
+    UnparsedPublicKey::new(&ED25519, key).verify(message, &sig).is_ok()
+}
+
+/// Whether `message` (a SHA256SUMS) is signed by the Castle releases key built in here.
+pub fn verify(message: &[u8], signature: &[u8]) -> Result<(), String> {
+    let key = release_key().ok_or("this build has no release key, so it installs no updates")?;
+    if verify_with(&key, message, signature) { Ok(()) } else { Err(format!("not signed by {SIGNER}")) }
+}
+
+/// The SHA-256 a SHA256SUMS gives `file` (`<hash>  <file>` or `<hash> *<file>`).
+pub fn sums_entry(sums: &str, file: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let (hash, name) = line.trim().split_once(char::is_whitespace)?;
+        let name = name.trim_start().trim_start_matches('*');
+        (name == file && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hash.to_ascii_lowercase())
+    })
+}
+
+/// A promoted release of one kind, and where its files are.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Promoted {
+    pub tag: String,
+    pub n: u64,
+    pub notes: String,
+    pub page: String,
+    /// (name, url, size) of SHA256SUMS, SHA256SUMS.sig and every file asked for.
+    #[serde(skip)]
+    pub files: Vec<(String, String, u64)>,
+}
+
+impl Promoted {
+    pub fn url(&self, name: &str) -> Option<&str> {
+        self.files.iter().find(|(n, _, _)| n == name).map(|(_, u, _)| u.as_str())
+    }
+}
+
+/// The newest release of `kind` (`box`, `windows`) the owner promoted (not a draft, not a
+/// pre-release), newer than `after`, not in `skip`, that has SHA256SUMS, its signature and every
+/// file in `needs`, each at this repo's own download address.
+pub fn newest_promoted(releases: &serde_json::Value, kind: &str, after: u64, skip: &[u64], needs: &[&str]) -> Option<Promoted> {
+    let prefix = format!("{kind}-");
+    let mut best: Option<Promoted> = None;
+    for r in releases.as_array()? {
+        if r.get("draft").and_then(|v| v.as_bool()) != Some(false) || r.get("prerelease").and_then(|v| v.as_bool()) != Some(false) {
+            continue;
+        }
+        let Some(tag) = r.get("tag_name").and_then(|v| v.as_str()) else { continue };
+        let Some(n) = tag.strip_prefix(&prefix).filter(|n| !n.is_empty() && n.len() <= 9 && n.bytes().all(|b| b.is_ascii_digit())).and_then(|n| n.parse::<u64>().ok()) else { continue };
+        if n <= after || skip.contains(&n) || best.as_ref().is_some_and(|b| b.n >= n) {
+            continue;
+        }
+        let assets = r.get("assets").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+        let mut files = Vec::new();
+        for name in [SUMS, SIG].iter().chain(needs.iter()) {
+            let want = format!("https://github.com/{REPO}/releases/download/{tag}/{name}");
+            let found = assets.iter().find(|a| {
+                a.get("name").and_then(|v| v.as_str()) == Some(name)
+                    && a.get("browser_download_url").and_then(|v| v.as_str()) == Some(want.as_str())
+                    && a.get("state").and_then(|v| v.as_str()).unwrap_or("uploaded") == "uploaded"
+            });
+            let Some(asset) = found else { break };
+            files.push((name.to_string(), want, asset.get("size").and_then(|v| v.as_u64()).unwrap_or(0)));
+        }
+        if files.len() != 2 + needs.len() {
+            continue;
+        }
+        let notes: String = r.get("body").and_then(|v| v.as_str()).unwrap_or("").chars().take(NOTES_MAX).collect();
+        best = Some(Promoted { tag: tag.to_string(), n, notes, page: format!("https://github.com/{REPO}/releases/tag/{tag}"), files });
+    }
+    best
+}
+
+/// `castled verify-release <SHA256SUMS> <SHA256SUMS.sig>`.
+pub fn verify_cli(mut args: impl Iterator<Item = String>) -> i32 {
+    let (Some(sums), Some(sig)) = (args.next(), args.next()) else {
+        eprintln!("usage: castled verify-release SHA256SUMS SHA256SUMS.sig");
+        return 1;
+    };
+    let (Ok(message), Ok(signature)) = (std::fs::read(&sums), std::fs::read(&sig)) else {
+        eprintln!("castled verify-release: cannot read {sums} or {sig}");
+        return 1;
+    };
+    if release_key().is_none() {
+        eprintln!("castled verify-release: this build has no release key");
+        return 2;
+    }
+    match verify(&message, &signature) {
+        Ok(()) => {
+            println!("signed by {SIGNER}");
+            0
+        }
+        Err(why) => {
+            eprintln!("castled verify-release: {why}");
+            1
+        }
+    }
+}
+
+/// What `/updates` says; kept by `check`.
+#[derive(Default, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Known {
+    /// Seconds since 1970 of the last look, 0 before the first.
+    checked: u64,
+    ready: Option<Ready>,
+    problem: Option<String>,
+}
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Ready {
+    tag: String,
+    signer: &'static str,
+    notes: String,
+    page: String,
+}
+
+static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+
+/// How this box puts a new build in place.
+fn installs() -> &'static str {
+    if std::env::var_os(crate::winservice::CHILD_ENV).is_some() {
+        "service"
+    } else if cfg!(target_os = "linux") && std::path::Path::new("/usr/local/sbin/castle-self-update").exists() {
+        "nightly"
+    } else {
+        "hand"
+    }
+}
+
+/// `GET /api/v1/updates` (admins).
+pub async fn status(State(st): State<Shared>, Extension(who): Extension<crate::Who>) -> ApiResult<Json<serde_json::Value>> {
+    crate::door::owner_only(&who)?;
+    let known = KNOWN.lock().ok().and_then(|k| k.clone()).unwrap_or_default();
+    let n = built();
+    Ok(Json(serde_json::json!({
+        "kind": KIND,
+        "current": (n > 0).then(|| format!("{KIND}-{n}")),
+        "key": release_key().is_some(),
+        "auto": st.setup.updates,
+        "installs": installs(),
+        "checked": known.checked,
+        "ready": known.ready,
+        "problem": known.problem,
+    })))
+}
+
+/// Looks for a newer promoted, signed build now and then, for `/updates`. Installing is the
+/// Windows service's or the Linux updater's job, never this one's.
+pub async fn watch() {
+    tokio::time::sleep(FIRST_CHECK).await;
+    let client = reqwest::Client::builder().user_agent("castle-box").timeout(Duration::from_secs(60)).build().unwrap_or_default();
+    loop {
+        let known = look(&client).await;
+        if let Ok(mut k) = KNOWN.lock() {
+            *k = Some(known);
+        }
+        tokio::time::sleep(CHECK_EVERY).await;
+    }
+}
+
+async fn look(client: &reqwest::Client) -> Known {
+    let checked = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let fail = |why: String| Known { checked, ready: None, problem: Some(why) };
+    let releases: serde_json::Value = match client.get(RELEASES_API).header("Accept", "application/vnd.github+json").send().await {
+        Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
+        _ => return fail("GitHub could not be reached".into()),
+    };
+    let needs: &[&str] = if cfg!(windows) { &[crate::winservice::RELEASE_FILE] } else { &["castled", "web.tgz"] };
+    let Some(found) = newest_promoted(&releases, KIND, built(), &[], needs) else { return Known { checked, ready: None, problem: None } };
+    let get = |name: &str| {
+        let url = found.url(name).unwrap_or_default().to_string();
+        async move { client.get(url).send().await.ok().filter(|r| r.status().is_success())?.bytes().await.ok() }
+    };
+    let (Some(sums), Some(sig)) = (get(SUMS).await, get(SIG).await) else { return fail(format!("{} could not be fetched", found.tag)) };
+    if let Err(why) = verify(&sums, &sig) {
+        return fail(format!("{}: {why}. It will not be installed.", found.tag));
+    }
+    Known { checked, ready: Some(Ready { tag: found.tag, signer: SIGNER, notes: found.notes, page: found.page }), problem: None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    fn pair() -> Ed25519KeyPair {
+        Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap()
+    }
+
+    #[test]
+    fn only_the_release_key_signs_a_release() {
+        let keys = pair();
+        let public: [u8; 32] = keys.public_key().as_ref().try_into().unwrap();
+        let sums = b"ab  castled\n";
+        let sig = keys.sign(sums);
+        assert!(verify_with(&public, sums, sig.as_ref()), "raw 64-byte signature");
+        let hexed: String = sig.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        assert!(verify_with(&public, sums, format!("{hexed}\n").as_bytes()), "hex signature");
+        assert!(!verify_with(&public, b"ab  castled-evil\n", sig.as_ref()), "another file list");
+        let other = Ed25519KeyPair::from_seed_unchecked(&[8u8; 32]).unwrap();
+        assert!(!verify_with(&public, sums, other.sign(sums).as_ref()), "another key");
+        assert!(!verify_with(&public, sums, b"short"));
+    }
+
+    /// What scripts/sign-release.sh made with openssl (a throwaway key, 2026-12-14): the CI's
+    /// signatures are the ones ring checks.
+    #[test]
+    fn an_openssl_signature_from_the_release_script_verifies() {
+        let key = parse_key("0a0939884e17b0ce8543b701452fe612f511d15505aa03effbe03ac729b993ac").unwrap();
+        let sig = hex("364ae165c154625f046d03754ea68c247fd5aac5d1178a09484e822e9cd9a0dfa7cad62cd944cb01f3e01331fdac57d8c643e5fcb83629a90b0efedc5f173b07").unwrap();
+        assert!(verify_with(&key, b"aa  castled\n", &sig));
+        assert!(!verify_with(&key, b"aa  castled\r\n", &sig));
+    }
+
+    #[test]
+    fn the_key_file_is_hex_with_notes() {
+        let hexkey = "11".repeat(32);
+        assert_eq!(parse_key(&format!("# note\n\n{hexkey}\n")), Some([0x11; 32]));
+        assert_eq!(parse_key("# only notes\n"), None);
+        assert_eq!(parse_key("zz"), None);
+        // The file in the repo is notes until the owner makes the key.
+        let _ = release_key();
+    }
+
+    #[test]
+    fn sums_lines_are_read() {
+        let a = "a".repeat(64);
+        let sums = format!("{a}  castled\n{}  web.tgz\n{} *castled-windows.exe\n", "b".repeat(64), "C".repeat(64));
+        assert_eq!(sums_entry(&sums, "castled").as_deref(), Some(a.as_str()));
+        assert_eq!(sums_entry(&sums, "castled-windows.exe"), Some("c".repeat(64)));
+        assert_eq!(sums_entry(&sums, "castle"), None);
+    }
+
+    fn release(tag: &str, prerelease: bool, files: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "tag_name": tag, "draft": false, "prerelease": prerelease, "body": format!("notes for {tag}"),
+            "assets": files.iter().map(|f| serde_json::json!({ "name": f, "size": 10, "state": "uploaded", "browser_download_url": format!("https://github.com/{REPO}/releases/download/{tag}/{f}") })).collect::<Vec<_>>(),
+        })
+    }
+
+    #[test]
+    fn only_promoted_signed_builds_of_the_kind_are_picked() {
+        let all = ["SHA256SUMS", "SHA256SUMS.sig", "castled", "web.tgz"];
+        let list = serde_json::json!([
+            release("box-9", false, &all),
+            release("box-12", true, &all),
+            release("box-11", false, &all),
+            release("box-10", false, &["SHA256SUMS", "castled", "web.tgz"]),
+            release("windows-40", false, &all),
+            release("android-50", false, &all),
+        ]);
+        let found = newest_promoted(&list, "box", 0, &[], &["castled", "web.tgz"]).unwrap();
+        assert_eq!(found.tag, "box-11", "box-12 is not promoted, box-10 has no signature");
+        assert_eq!(found.notes, "notes for box-11");
+        assert!(found.url(SIG).unwrap().ends_with("/box-11/SHA256SUMS.sig"));
+        assert!(newest_promoted(&list, "box", 11, &[], &["castled"]).is_none(), "nothing newer");
+        assert_eq!(newest_promoted(&list, "box", 0, &[11], &["castled"]).unwrap().tag, "box-9", "a refused build is skipped");
+        let mut moved = release("box-13", false, &all);
+        moved["assets"][2]["browser_download_url"] = "https://evil.example/castled".into();
+        assert!(newest_promoted(&serde_json::json!([moved]), "box", 0, &[], &["castled"]).is_none(), "a file elsewhere");
+    }
+}

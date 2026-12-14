@@ -1,7 +1,7 @@
 // node --test src/lib/host-setup.test.js
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { recommendDrive, castleFolderOn, startingSetup, flip, isOn, summary, castleName, boxApi, waitFor, isSystemDrive } from './host-setup.js';
+import { recommendDrive, castleFolderOn, startingSetup, flip, isOn, summary, castleName, boxApi, waitFor, isSystemDrive, healthParts, wayInStep } from './host-setup.js';
 
 const drive = (path, free, extra = {}) => ({ path, free, total: free * 2, kind: 'fixed', removable: false, readOnly: false, ...extra });
 
@@ -66,4 +66,27 @@ test('waiting gives up after its time and goes on through errors', async () => {
   const opts = { every: 10, within: 50, sleep: async (ms) => (t += ms), now: () => t };
   assert.equal(await waitFor(async () => ++asked === 3, opts), true);
   assert.equal(await waitFor(async () => { throw new Error('down'); }, opts), false);
+});
+
+test('the Health line says plainly what works', () => {
+  const good = healthParts({
+    health: { service: 'running', awake: true, wayIn: { on: true, serving: true } },
+    pair: { state: 'paired', uplink: true, online: true },
+    updates: { key: true, auto: true, ready: null },
+  });
+  assert.deepEqual(good.map((p) => p.text), ['Runs 24/7', 'Never sleeps', 'Online', 'Backup way in']);
+  assert.ok(good.every((p) => p.ok));
+  const bad = healthParts({ health: { service: 'missing', awake: false, wayIn: { on: false } }, pair: { state: 'paired', uplink: true, online: false }, updates: { key: false } });
+  assert.deepEqual(bad.map((p) => [p.text, p.fix]), [['Runs only while signed in', 'service'], ['May sleep', 'awake'], ['castle.dogs.red can’t reach it', undefined], ['No backup way in', 'wayin'], ['Updates by hand', undefined]]);
+  assert.deepEqual(healthParts({ updates: { key: true, auto: true, ready: { tag: 'box-12' } } }).map((p) => p.text), ['Update ready: box-12']);
+  assert.deepEqual(healthParts({ health: { service: 'none', awake: null } }), [], 'Linux and macOS: nothing it cannot tell');
+  assert.deepEqual(healthParts(), []);
+});
+
+test('the backup way in goes install, sign in, serve', () => {
+  assert.equal(wayInStep(null), 'install');
+  assert.equal(wayInStep({ installed: true }), 'signin');
+  assert.equal(wayInStep({ installed: true, busy: 'signing-in' }), 'wait');
+  assert.equal(wayInStep({ installed: true, on: true }), 'serve');
+  assert.equal(wayInStep({ installed: true, on: true, serving: true }), 'done');
 });
