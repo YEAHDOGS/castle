@@ -152,6 +152,22 @@ class CastleWatchBridge(private val activity: MainActivity) {
 
 /** The page's way to find Castle boxes on the person's tailnet: window.CastleFind. */
 class CastleFindBridge(private val activity: MainActivity, private val webView: WebView) {
+  /** Opens the Tailscale app (to switch it on or sign in), or its store page when it is not installed. True when the app opened. */
+  @JavascriptInterface
+  fun openTailscale(): Boolean {
+    val launch = activity.packageManager.getLaunchIntentForPackage("com.tailscale.ipn")
+    val intent = launch ?: Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://play.google.com/store/apps/details?id=com.tailscale.ipn"))
+    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    activity.runOnUiThread {
+      try {
+        activity.startActivity(intent)
+      } catch (e: Exception) {
+        // Nothing can open it: the page says how to get Tailscale.
+      }
+    }
+    return launch != null
+  }
+
   @JavascriptInterface
   fun find() {
     Thread {
@@ -895,7 +911,9 @@ if (manifest.includes(`.${SERVICE}"`)) {
   const app = manifest.indexOf('<application');
   const appEnd = manifest.indexOf('</application>');
   if (app < 0 || appEnd < 0) fail(`no <application> in ${manifestFile}`);
-  const permissions = PERMISSIONS.filter((name) => !manifest.includes(`"${name}"`)).map((name) => `<uses-permission android:name="${name}" />\n    `).join('');
+  // Android 11 and later show another app to Castle only when the manifest names it.
+  const queries = manifest.includes('com.tailscale.ipn') ? '' : '<queries><package android:name="com.tailscale.ipn" /></queries>\n    ';
+  const permissions = queries + PERMISSIONS.filter((name) => !manifest.includes(`"${name}"`)).map((name) => `<uses-permission android:name="${name}" />\n    `).join('');
   const parts = [
     `    <service android:name=".${SERVICE}" android:exported="false" android:foregroundServiceType="specialUse">`,
     `      <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="${PURPOSE}" />`,

@@ -4,8 +4,8 @@
      a password field of its own and never sees one. In a plain browser the buttons are links
      to castle.dogs.red, which does all of it.
 
-     Under them, the way in when castle.dogs.red is down: over Tailscale, one tap, nothing
-     typed (ConnectPanel). Nowhere on this screen is there a text box to fill in. -->
+     With them, Continue with Tailscale (TailscaleSignIn): the way in that does not need
+     castle.dogs.red, one tap, nothing typed. Under them, boxes this device has been in. Nowhere on this screen is there a text box to fill in. -->
 <script>
   import { onMount } from 'svelte';
   import { fade } from 'svelte/transition';
@@ -16,6 +16,7 @@
   import { castleNote, SIGNIN_WORDS } from '../lib/signin.js';
   import { store } from '../lib/store.svelte.js';
   import ConnectPanel from './ConnectPanel.svelte';
+  import TailscaleSignIn from './TailscaleSignIn.svelte';
 
   const COPIED_MS = 1600;
   const BUSY_WORDS = { starting: 'Opening your browser…', loading: 'Finding your castles…', entered: 'Opening your castle…' };
@@ -82,6 +83,7 @@
             <a class="provider expo t-hover" href={linkFor(provider.id)}>Continue with {provider.label}</a>
           {/if}
         {/each}
+        <TailscaleSignIn />
       </div>
       <div class="mt-4 text-center">
         {#if account.inApp}
@@ -164,9 +166,8 @@
         or <a class="text-bridge hover:underline" href={DEMO_URL} onclick={launchDemo}>launch demo</a>
       </p>
 
-      <div class="mt-8 border-t border-hairline-faint pt-5">
-        <p class="mb-3 text-center text-[12px] leading-relaxed text-text-faint">castle.dogs.red down? Your box is still one tap away over Tailscale.</p>
-        <ConnectPanel />
+      <div class="mt-8">
+        <ConnectPanel tailnet={false} />
       </div>
     {/if}
   </div>

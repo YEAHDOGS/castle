@@ -19,8 +19,9 @@
   import { findOnTailnet } from '../lib/tailnet.js';
 
   /** down: the connected box has stopped answering (Home says so above the list).
-   *  spare: the box's Tailscale address, learned while it answered (lib/outage.js heardSpare). */
-  let { down = false, spare = '' } = $props();
+   *  spare: the box's Tailscale address, learned while it answered (lib/outage.js heardSpare).
+   *  tailnet: false where Continue with Tailscale is on the page already (Welcome). */
+  let { down = false, spare = '', tailnet = true } = $props();
 
   const CHECK_EVERY_MS = 15000;
   const isTailnet = (url) => /^https:\/\/[^/]+\.ts\.net\/?$/i.test(url || '');
@@ -50,7 +51,7 @@
     const urls = new Set(boxes.map((b) => b.url));
     if (spare) urls.add(spare);
     for (const url of urls) if (!states[url]) states[url] = 'checking';
-    lookOnTailnet();
+    if (tailnet) lookOnTailnet();
     await Promise.all([...urls].map(async (url) => (states[url] = (await probeBox(url)) ? 'up' : 'down')));
   }
 
@@ -143,7 +144,7 @@
     </section>
   {/if}
 
-  {#if onTailnet !== null || spare}
+  {#if tailnet && (onTailnet !== null || spare)}
     <section aria-label="On your Tailscale">
       <div class="mb-2 flex items-center justify-between">
         <p class="micro text-text-faint">ON YOUR TAILSCALE</p>
@@ -178,7 +179,7 @@
         </p>
       {/if}
     </section>
-  {:else if !isDesktopApp() && !boxes.length}
+  {:else if tailnet && !isDesktopApp() && !boxes.length}
     <p class="text-[12px] leading-relaxed text-text-faint">Over Tailscale, without castle.dogs.red, needs the Castle app.</p>
   {/if}
 

@@ -46,3 +46,26 @@ function askThePhone() {
     }
   });
 }
+
+/**
+ * Opens Tailscale so the person can switch it on or sign in: the Tailscale app, or where to get
+ * it. Resolves true when the app itself opened, false when its download or store page did, and
+ * null where nothing can be opened (a plain browser).
+ */
+export async function openTailscale() {
+  const finder = typeof window !== 'undefined' ? window.CastleFind : null;
+  if (finder?.openTailscale) {
+    try {
+      return !!finder.openTailscale();
+    } catch {
+      return null;
+    }
+  }
+  if (!isDesktopApp()) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return await invoke('tailscale_open');
+  } catch {
+    return null;
+  }
+}

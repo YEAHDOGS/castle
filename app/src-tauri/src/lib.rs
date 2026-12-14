@@ -288,6 +288,37 @@ fn open_web_page(url: String) -> Result<(), String> {
   Ok(())
 }
 
+/// Opens Tailscale so the person can switch it on or sign in: its own app where this computer
+/// has it, else its download page. True when the app itself opened. The phone does this in
+/// its own shell (scripts/android-watch.mjs, CastleFind.openTailscale).
+#[tauri::command]
+fn tailscale_open() -> Result<bool, String> {
+  if cfg!(mobile) {
+    return Err("This device opens Tailscale another way.".to_string());
+  }
+  let app = if cfg!(windows) { r"C:\Program Files\Tailscale\tailscale-ipn.exe" } else if cfg!(target_os = "macos") { "/Applications/Tailscale.app" } else { "" };
+  if !app.is_empty() && std::path::Path::new(app).exists() {
+    let mut command = if cfg!(target_os = "macos") {
+      let mut c = Command::new("open");
+      c.arg(app);
+      c
+    } else {
+      Command::new(app)
+    };
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+      use std::os::windows::process::CommandExt;
+      command.creation_flags(CREATE_NO_WINDOW);
+    }
+    if command.spawn().is_ok() {
+      return Ok(true);
+    }
+  }
+  open_in_browser("https://tailscale.com/download");
+  Ok(false)
+}
+
 fn stop_child(child: &mut Option<Child>) {
   if let Some(mut c) = child.take() {
     let _ = c.kill();
@@ -906,7 +937,7 @@ pub fn run() {
     .manage(Tunnel::default())
     .manage(MonitorState::default())
     .manage(ServerState::default())
-    .invoke_handler(tauri::generate_handler![local_box, open_castle_page, open_web_page, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable, tailnet::tailnet_find])
+    .invoke_handler(tauri::generate_handler![local_box, open_castle_page, open_web_page, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable, tailnet::tailnet_find, tailscale_open])
     .on_window_event(|_window, _event| {
       #[cfg(desktop)]
       on_window_event(_window, _event);
