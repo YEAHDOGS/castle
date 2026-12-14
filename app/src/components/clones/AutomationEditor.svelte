@@ -91,7 +91,11 @@
   const scripted = $derived(form.kind === 'script');
   /** A built-in keeps its kind; anything else can switch. Scripts run on Linux only. */
   const canSwitch = $derived(!initial?.builtin);
-  const choicesHere = $derived(scripted ? choices.filter((t) => t.family !== 'android') : choices);
+  // A browser-only container carries a Castle script's browser and nothing else: a project of
+  // its own needs a whole system to install into.
+  const choicesHere = $derived(scripted ? choices.filter((t) => t.family !== 'android') : choices.filter((t) => !t.browser));
+  const fullChoices = $derived(choicesHere.filter((t) => !t.browser));
+  const browserChoices = $derived(choicesHere.filter((t) => t.browser));
 
   /** Moves the automation to the other engine, on the same kind of system where there is one. */
   function setEngine(id) {
@@ -105,7 +109,11 @@
   /** Script or project. A script needs a Linux system, so an Android pick moves to Linux. */
   function pickKind(id) {
     form.kind = id;
-    if (id !== 'script') return;
+    if (id !== 'script') {
+      // A project needs a whole system: off a browser-only container, onto the full one.
+      if (current?.browser) form.target = automatable.find((t) => isContainer(t) && !t.browser && t.family === 'linux')?.id || form.target;
+      return;
+    }
     if (!form.script.trim()) form.script = BLANK_SCRIPT;
     if (android) {
       const linux = automatable.find((t) => t.family === 'linux' && isContainer(t) === (engine === 'container')) || automatable.find((t) => t.family === 'linux');
@@ -155,7 +163,12 @@
       <label class="block">
         <span class={LABEL}>RUNS ON</span>
         <select bind:value={form.target} class={INPUT}>
-          {#each choicesHere as t (t.id)}<option value={t.id} class="bg-black">{t.name}</option>{/each}
+          {#if browserChoices.length}
+            <optgroup label="A whole system" class="bg-black">{#each fullChoices as t (t.id)}<option value={t.id} class="bg-black">{t.name}</option>{/each}</optgroup>
+            <optgroup label="Just a browser (lighter, for web pages)" class="bg-black">{#each browserChoices as t (t.id)}<option value={t.id} class="bg-black">{t.name}</option>{/each}</optgroup>
+          {:else}
+            {#each choicesHere as t (t.id)}<option value={t.id} class="bg-black">{t.name}</option>{/each}
+          {/if}
         </select>
       </label>
       <label class="block sm:col-span-2"><span class={LABEL}>WHAT IT DOES</span><input bind:value={form.description} class={INPUT} /></label>

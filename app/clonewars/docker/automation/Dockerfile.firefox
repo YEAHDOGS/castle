@@ -1,0 +1,43 @@
+# ==============================================================================
+# Castle browser container (Firefox): one browser, nothing else
+# ==============================================================================
+# For a Castle script that reads web pages: no desktop, no sound, no package
+# step at start. Xvfb (the screen the app watches), Openbox (so the browser
+# window fills it), the live viewer for Take control (castle-live), Python with
+# Playwright already in the bot user's environment, and Firefox. A run starts
+# the browser straight away; nothing is installed when it starts.
+#
+# The full Linux containers (Dockerfile.debian and the rest) stay the choice
+# for bots that need a desktop, sound or graphics (a Flash game, a Wine app).
+# Built by container.ps1 like the others, tagged castle/automation-firefox.
+# ==============================================================================
+FROM debian:trixie-slim
+
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 CASTLE_BROWSER=firefox
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        xvfb openbox x11-utils x11-apps netpbm sudo ca-certificates curl procps \
+        libarchive-tools python3 python3-venv fonts-liberation fonts-dejavu-core \
+        x11vnc novnc python3-websockify \
+    && rm -rf /var/lib/apt/lists/*
+
+# Playwright drives only its own build of Firefox (fetched below, from Playwright's
+# downloads). Debian's firefox-esr is installed for the libraries that build needs, and
+# Mesa's drivers: without them a window of a fixed page size draws its pages black.
+RUN apt-get update && apt-get install -y --no-install-recommends firefox-esr libgl1-mesa-dri \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd -m -u 1000 -s /bin/bash castle \
+    && sudo -u castle python3 -m venv /home/castle/.castle/venv \
+    && sudo -u castle /home/castle/.castle/venv/bin/pip install --no-cache-dir --disable-pip-version-check --quiet playwright \
+    && sudo -u castle /home/castle/.castle/venv/bin/python -m playwright install firefox
+
+# Which browser this is, for the castle library (an environment variable does not survive sudo).
+RUN echo firefox > /etc/castle-browser
+
+COPY castle-container-init castle-screen castle-live /usr/local/bin/
+RUN cd /usr/local/bin && sed -i 's/\r$//' castle-container-init castle-screen castle-live \
+    && chmod 755 castle-container-init castle-screen castle-live
+
+LABEL net.wearedogs.castle.kind="automation" net.wearedogs.castle.distro="firefox" net.wearedogs.castle.browser="firefox"
+ENTRYPOINT ["/usr/local/bin/castle-container-init"]

@@ -27,7 +27,8 @@ if [ "$WEB" = yes ] && ! "$VENV/bin/python" -c 'import playwright' 2>/dev/null; 
   echo "[castle] installing Playwright, which drives the browser (once per machine)"
   "$VENV/bin/pip" install --disable-pip-version-check --quiet playwright || failed "Playwright could not be installed: is the machine online?"
 fi
-if [ "$WEB" = yes ] && ! command -v chromium >/dev/null && ! command -v chromium-browser >/dev/null && [ ! -d "$HOME/.cache/ms-playwright" ]; then
+# A browser-only container (/etc/castle-browser) has its browser in the image already.
+if [ "$WEB" = yes ] && [ ! -f /etc/castle-browser ] && ! command -v chromium >/dev/null && ! command -v chromium-browser >/dev/null && [ ! -d "$HOME/.cache/ms-playwright" ]; then
   echo "[castle] no Chromium on this system; getting Playwright's own"
   "$VENV/bin/python" -m playwright install chromium || failed "no browser: Chromium is not installed and Playwright could not fetch one"
 fi

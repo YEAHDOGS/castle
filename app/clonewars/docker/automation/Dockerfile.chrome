@@ -1,0 +1,41 @@
+# ==============================================================================
+# Castle browser container (Google Chrome): one browser, nothing else
+# ==============================================================================
+# For a Castle script that reads web pages: no desktop, no sound, no package
+# step at start. Xvfb (the screen the app watches), Openbox (so the browser
+# window fills it), the live viewer for Take control (castle-live), Python with
+# Playwright already in the bot user's environment, and Google Chrome. A run starts
+# the browser straight away; nothing is installed when it starts.
+#
+# The full Linux containers (Dockerfile.debian and the rest) stay the choice
+# for bots that need a desktop, sound or graphics (a Flash game, a Wine app).
+# Built by container.ps1 like the others, tagged castle/automation-chrome.
+# ==============================================================================
+FROM debian:trixie-slim
+
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 CASTLE_BROWSER=chrome
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        xvfb openbox x11-utils x11-apps netpbm sudo ca-certificates curl procps \
+        libarchive-tools python3 python3-venv fonts-liberation fonts-dejavu-core \
+        x11vnc novnc python3-websockify \
+    && rm -rf /var/lib/apt/lists/*
+
+# Chrome from Google's own package, which also adds Google's repository for its updates.
+RUN curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
+    && apt-get update && apt-get install -y --no-install-recommends /tmp/chrome.deb \
+    && rm -f /tmp/chrome.deb && rm -rf /var/lib/apt/lists/*
+
+RUN useradd -m -u 1000 -s /bin/bash castle \
+    && sudo -u castle python3 -m venv /home/castle/.castle/venv \
+    && sudo -u castle /home/castle/.castle/venv/bin/pip install --no-cache-dir --disable-pip-version-check --quiet playwright
+
+# Which browser this is, for the castle library (an environment variable does not survive sudo).
+RUN echo chrome > /etc/castle-browser
+
+COPY castle-container-init castle-screen castle-live /usr/local/bin/
+RUN cd /usr/local/bin && sed -i 's/\r$//' castle-container-init castle-screen castle-live \
+    && chmod 755 castle-container-init castle-screen castle-live
+
+LABEL net.wearedogs.castle.kind="automation" net.wearedogs.castle.distro="chrome" net.wearedogs.castle.browser="chrome"
+ENTRYPOINT ["/usr/local/bin/castle-container-init"]

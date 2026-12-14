@@ -94,7 +94,7 @@ pub const REFUSED: &str = "this run needs its own secret";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Asks Clonewars for its target list as JSON. Plain data: nothing is downloaded or booted.
-const TARGETS_SCRIPT: &str = ". ./modules/targets.ps1; . ./modules/launch.ps1; ConvertTo-Json -Compress @($IsoMatrix | ForEach-Object { @{ id=$_.Id; name=$_.Name; description=[string]$_.Description; family=[string]$_.OsFamily; runtime=[string]$_.Runtime; cloud=($_.ImageKind -eq 'cloud'); inject=[bool]$_.SupportsCopy; disk=(Get-TargetDiskName $_); iso=[string]$_.IsoName; size=[string]$_.DiskSize } })";
+const TARGETS_SCRIPT: &str = ". ./modules/targets.ps1; . ./modules/launch.ps1; ConvertTo-Json -Compress @($IsoMatrix | ForEach-Object { @{ id=$_.Id; name=$_.Name; description=[string]$_.Description; family=[string]$_.OsFamily; runtime=[string]$_.Runtime; cloud=($_.ImageKind -eq 'cloud'); inject=[bool]$_.SupportsCopy; disk=(Get-TargetDiskName $_); iso=[string]$_.IsoName; size=[string]$_.DiskSize; browser=[string]$_.Browser } })";
 
 pub type ClonesResult<T> = Result<T, String>;
 
@@ -117,6 +117,9 @@ struct Target {
     /// File name of the image it downloads.
     iso: String,
     size: String,
+    /// A browser-only container (chromium, chrome, brave, firefox): the browser, Python and
+    /// Playwright are in its image, so a script run installs nothing. Empty for the rest.
+    browser: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -601,6 +604,21 @@ fn collin() -> AutomationDef {
 }
 
 /// The examples every box has. They can be changed, not removed.
+/// What a Castle script's machine installs before it runs: Python, and a browser when the
+/// script opens a website. A browser-only container has both in its image: nothing.
+fn script_packages(def: &mut AutomationDef, web: bool, browser_only: bool) {
+    if browser_only {
+        return;
+    }
+    if web {
+        def.apt.extend(["python3-venv", "chromium", "fonts-liberation"].map(String::from));
+        def.pacman.extend(["python", "chromium", "ttf-liberation"].map(String::from));
+    } else {
+        def.apt.push("python3-venv".into());
+        def.pacman.push("python".into());
+    }
+}
+
 fn builtins() -> Vec<AutomationDef> {
     vec![penguin(), walmart(), collin()]
 }
@@ -1759,13 +1777,8 @@ impl Clones {
         def.source = project.to_string_lossy().into_owned();
         def.setup = String::new();
         def.tasks = vec![Task { name: "Run the script".into(), command: SCRIPT_TASK.into(), root: false }];
-        if compiled.web {
-            def.apt.extend(["python3-venv", "chromium", "fonts-liberation"].map(String::from));
-            def.pacman.extend(["python", "chromium", "ttf-liberation"].map(String::from));
-        } else {
-            def.apt.push("python3-venv".into());
-            def.pacman.push("python".into());
-        }
+        let browser_only = self.target(&a.target).is_ok_and(|t| !t.browser.is_empty());
+        script_packages(&mut def, compiled.web, browser_only);
         Ok((def, RunRef { id, automation: a.id.clone(), bot: bot.id.clone(), finished: false }))
     }
 
@@ -2469,6 +2482,15 @@ mod tests {
             target("android-avd", "android", "avd"),
         ]));
         clones
+    }
+
+    #[test]
+    fn a_browser_only_container_installs_nothing_before_a_script() {
+        let mut def = collin();
+        script_packages(&mut def, true, true);
+        assert!(def.apt.is_empty() && def.pacman.is_empty());
+        script_packages(&mut def, true, false);
+        assert!(def.apt.contains(&"chromium".to_string()) && def.pacman.contains(&"chromium".to_string()));
     }
 
     #[test]

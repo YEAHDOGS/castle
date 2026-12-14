@@ -410,6 +410,52 @@ $IsoMatrix = @(
         OsFamily        = "linux"
         SupportsCopy    = $true
     },
+    # Browser only: one browser and a screen, for Castle scripts that read web pages. The
+    # full Linux containers above stay the choice for a desktop, sound or graphics.
+    @{
+        Id              = "container-chromium"
+        Name            = "Chromium (browser only)"
+        Description     = "Just Chromium in a container: a screen to watch and take control of, Python and Playwright, nothing else. Starts straight away, nothing installed at start. For scripts that read web pages; pick a full Linux container for a desktop, sound or graphics. Needs Docker."
+        Runtime         = "container"
+        ContainerKind   = "automation"
+        ContainerDistro = "chromium"
+        Browser         = "chromium"
+        OsFamily        = "linux"
+        SupportsCopy    = $true
+    },
+    @{
+        Id              = "container-chrome"
+        Name            = "Google Chrome (browser only)"
+        Description     = "Just Google Chrome (from Google's own package) in a container, ready at start like the Chromium one. For scripts that read web pages. Needs Docker."
+        Runtime         = "container"
+        ContainerKind   = "automation"
+        ContainerDistro = "chrome"
+        Browser         = "chrome"
+        OsFamily        = "linux"
+        SupportsCopy    = $true
+    },
+    @{
+        Id              = "container-brave"
+        Name            = "Brave (browser only)"
+        Description     = "Just Brave (from Brave's own repository) in a container, ready at start like the Chromium one. For scripts that read web pages. Needs Docker."
+        Runtime         = "container"
+        ContainerKind   = "automation"
+        ContainerDistro = "brave"
+        Browser         = "brave"
+        OsFamily        = "linux"
+        SupportsCopy    = $true
+    },
+    @{
+        Id              = "container-firefox"
+        Name            = "Firefox (browser only)"
+        Description     = "Just Firefox in a container (Playwright's own build of it, the only Firefox Playwright drives), ready at start like the Chromium one. For scripts that read web pages. Needs Docker."
+        Runtime         = "container"
+        ContainerKind   = "automation"
+        ContainerDistro = "firefox"
+        Browser         = "firefox"
+        OsFamily        = "linux"
+        SupportsCopy    = $true
+    },
     @{
         Id            = "container-android"
         Name          = "Android 15 container (Google emulator, headless)"

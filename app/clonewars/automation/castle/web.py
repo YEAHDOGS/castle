@@ -68,6 +68,34 @@ def _system_chromium():
     return None
 
 
+# A browser-only container names its browser in /etc/castle-browser (CASTLE_BROWSER to try one
+# by hand). Elsewhere it is empty: the system's Chromium, or Playwright's own.
+BROWSER_EXES = {
+    "chromium": ("chromium", "chromium-browser"),
+    "chrome": ("google-chrome-stable", "google-chrome"),
+    "brave": ("brave-browser", "brave-browser-stable", "brave"),
+}
+
+
+def _named_browser():
+    name = os.environ.get("CASTLE_BROWSER", "")
+    if not name:
+        try:
+            with open("/etc/castle-browser", encoding="utf-8") as f:
+                name = f.read().strip()
+        except OSError:
+            name = ""
+    return name if name in BROWSER_EXES or name == "firefox" else ""
+
+
+def _named_exe(name):
+    for exe in BROWSER_EXES.get(name, ()):
+        path = shutil.which(exe)
+        if path:
+            return path
+    return None
+
+
 def _in_container():
     return os.path.exists("/.dockerenv") or os.environ.get("CASTLE_CONTAINER") == "1"
 
@@ -81,20 +109,33 @@ class Browser:
             # A container has no user namespaces for Chromium's own sandbox; Docker's is the sandbox.
             # --test-type keeps Chromium from laying a warning bar about that over every page.
             args += ["--no-sandbox", "--test-type"]
-        os.makedirs(PROFILE, exist_ok=True)
+        self.profile = PROFILE
+        os.makedirs(self.profile, exist_ok=True)
         options = dict(headless=False, args=args, no_viewport=True, locale="en-US")
         if os.environ.get("CASTLE_HEADLESS") == "1":
             # No window: a desktop-sized page, and a browser that does not call itself headless.
             options.update(headless=True, no_viewport=False, viewport={"width": 1440, "height": 900}, user_agent=HEADLESS_AGENT)
-        exe = _system_chromium()
+        self.browser = _named_browser()
+        if self.browser == "firefox":
+            # Playwright's own Firefox: none of Chromium's switches. Its window keeps the size Firefox
+            # picks: Playwright opens each tab as a new window, and a window resized after it shows
+            # (by a fixed viewport or the window manager) stays black under Xvfb.
+            options.pop("args")
+            self.context = self.pw.firefox.launch_persistent_context(self.profile, **options)
+            self._ready()
+            return
+        exe = _named_exe(self.browser) if self.browser else _system_chromium()
         try:
-            self.context = self.pw.chromium.launch_persistent_context(PROFILE, executable_path=exe, **options)
+            self.context = self.pw.chromium.launch_persistent_context(self.profile, executable_path=exe, **options)
         except Exception as err:  # noqa: BLE001 - fall back to Playwright's own Chromium
             if exe is None:
                 raise
             run.say(f"the system Chromium did not start ({str(err).splitlines()[0][:120]}); getting Playwright's own")
             subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=True)
-            self.context = self.pw.chromium.launch_persistent_context(PROFILE, **options)
+            self.context = self.pw.chromium.launch_persistent_context(self.profile, **options)
+        self._ready()
+
+    def _ready(self):
         self.context.set_default_timeout(WAIT_MS)
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
         # (selector, message, pause): pages the script watches for from the step that named them.

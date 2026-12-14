@@ -7,7 +7,7 @@ to do when a run never gets going.
 - [What the first run installs](#what-the-first-run-installs)
 - [Kept or temporary](#kept-or-temporary)
 - [The browser](#the-browser)
-- [Firefox, Google Chrome, and other browser images](#firefox-google-chrome-and-other-browser-images)
+- [Just a browser: Chromium, Chrome, Brave or Firefox](#just-a-browser-chromium-chrome-brave-or-firefox)
 - [A Dockerfile of your own](#a-dockerfile-of-your-own)
 - [How a run reaches the box](#how-a-run-reaches-the-box)
 - [When a run never gets going](#when-a-run-never-gets-going)
@@ -94,7 +94,7 @@ version can do this). The next run installs everything again, by itself.
 
 ## The browser
 
-Scripts drive **Chromium** through **Playwright**:
+Scripts drive **Chromium** through **Playwright** (or the browser of a browser-only container, below):
 
 - It is a real browser with a window, on the machine's screen, so the bot's screen in Clones
   shows what it is doing and you can take over at any time.
@@ -107,22 +107,33 @@ Scripts drive **Chromium** through **Playwright**:
 - The page is in US English (`en-US`) and the window fills the screen (1440x900 in a
   container, unless the automation's *Screen* says otherwise).
 
-## Firefox, Google Chrome, and other browser images
+## Just a browser: Chromium, Chrome, Brave or Firefox
 
-**Chrome.** Chromium is Chrome's open-source core: the same engine, the same pages, the same
-developer tools you use to find selectors. Sites see a Chrome-family browser. Google's own
-Chrome build is not in Debian's packages, and a script cannot pick it.
+*Runs on* has two groups. **A whole system** is a Linux container (Debian, Ubuntu, Arch,
+Fedora): a desktop session, sound, and a package step at start, which a project automation or a
+game needs. **Just a browser** is one browser and a screen, for Castle scripts that read web
+pages:
 
-**Firefox.** Not today. Playwright cannot drive the Firefox a Linux system ships; it drives
-a Firefox it builds itself, and the language has no line for choosing a browser yet. Debian's
-own Firefox (`firefox-esr`) can still be installed and driven by a project automation, the
-way Penguin AutoSurf does.
+| Runs on | Browser | Where it comes from |
+| --- | --- | --- |
+| `container-chromium` | Chromium | Debian's `chromium` package |
+| `container-chrome` | Google Chrome | Google's own `.deb` (which adds Google's repository) |
+| `container-brave` | Brave | Brave's own apt repository, checked with its signing key |
+| `container-firefox` | Firefox | Playwright's own Firefox build (the only Firefox Playwright drives); Debian's `firefox-esr` brings the libraries it needs; its window is the size Firefox picks, a little smaller than the screen, because a window resized after it shows stays black under Xvfb |
 
-**Ready-made browser containers** (`selenium/standalone-chrome`, `linuxserver/firefox`,
-`browserless/chrome` and the like) are not what Castle runs. A script's container is made from
-Castle's own image, `castle/automation-<system>`, because that image is what gives a bot its
-screen in Clones, **Take control**, the setup that installs packages, and the stop when the
-run is done. A container from another image would have none of them.
+Each image (`docker/automation/Dockerfile.<browser>`, tagged `castle/automation-<browser>`) holds
+Xvfb and Openbox for the screen, the live viewer for **Take control**, Python, Playwright in the
+bot user's environment, and the browser. It names its browser in `/etc/castle-browser`, which
+the castle library reads. A run installs nothing: the browser starts as soon as the container
+does. The images are about the size of a whole-system container once its first run has
+installed Chromium (around 2 GB unpacked, most of it the browser and its libraries).
+
+A project automation cannot pick one: it needs a whole system to install into. Graphics-heavy
+bots (a Flash game, a Wine app) belong on a whole system too, which has sound and a desktop.
+
+Ready-made browser images from elsewhere (`selenium/standalone-chrome`, `linuxserver/firefox`
+and the like) are not what Castle runs: Castle's own images give a bot its screen in the app,
+Take control, and the stop when the run is done.
 
 ## A Dockerfile of your own
 
