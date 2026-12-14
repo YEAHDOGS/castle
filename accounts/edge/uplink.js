@@ -117,8 +117,10 @@ export class BoxUplink {
     }
   }
 
+  /** The newest open box socket: a replaced one may linger, closing, until its far end answers. */
   socket() {
-    return this.ctx.getWebSockets('box')[0] || null;
+    const open = this.ctx.getWebSockets('box').filter((ws) => ws.readyState === undefined || ws.readyState === 1);
+    return open[open.length - 1] || null;
   }
 
   async fetch(request) {
@@ -188,6 +190,8 @@ export class BoxUplink {
   /** A stream is over: its waiting bytes are let go, and an idle object stops counting time. */
   drop(st) {
     if (st.watch) clearInterval(st.watch);
+    // Time while streams were live is counted by busySince: idle time is charged from here.
+    if (this.streams.size === 1 && this.streams.has(st.id)) this.lastFrameAt = this.now();
     st.watch = null;
     if (this.streams.has(st.id)) {
       this.recent.push(st.id);

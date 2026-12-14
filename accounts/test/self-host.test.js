@@ -434,6 +434,15 @@ test('BoxUplink charges idle frames as awake time: frames every few seconds hit 
   assert.ok(uplink.usage().seconds >= DAILY.seconds);
 });
 
+test('BoxUplink talks to the newest open socket, never a replaced one still closing', () => {
+  const old = { readyState: 2, sent: [] };
+  const fresh = { readyState: 1, sent: [] };
+  const uplink = new BoxUplink({ getWebSockets: () => [old, fresh], acceptWebSocket() {} }, {});
+  assert.equal(uplink.socket(), fresh);
+  const none = new BoxUplink({ getWebSockets: () => [old], acceptWebSocket() {} }, {});
+  assert.equal(none.socket(), null);
+});
+
 test('frames round-trip', () => {
   const f = parseFrame(frame(T.BODY, 0xfffffffe, new Uint8Array([1, 2, 3])));
   assert.equal(f.type, T.BODY);
