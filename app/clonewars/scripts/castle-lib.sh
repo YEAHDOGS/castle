@@ -89,6 +89,7 @@ castle_live_cow() {
 castle_mount_label() {
   local dev="/dev/disk/by-label/$1" mnt="$2" i
   mountpoint -q "$mnt" && return 0
+  [ "${CASTLE_CONTAINER:-}" = 1 ] && return 1   # a container has no labelled disks; Docker mounts what it gets
   for i in 1 2 3 4 5 6 7 8 9 10; do [ -e "$dev" ] && break; sleep 2; done
   [ -e "$dev" ] || return 1
   mkdir -p "$mnt" && mount -o ro "$dev" "$mnt"
@@ -117,7 +118,12 @@ castle_pkg_install() {
       fi
       pacman -Sy --needed --noconfirm "$@" ;;
     apt)
-      local i
+      local i p missing=0
+      # Everything already there (a ready-made image): no list refresh, no install.
+      for p in "$@"; do
+        dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing=1
+      done
+      if [ "$missing" = 0 ]; then echo "[i] Already installed: $*"; return 0; fi
       for i in $(seq 1 60); do   # another install (cloud-init, unattended upgrades) may hold the lock
         fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || break
         [ "$i" = 1 ] && echo "[i] Waiting for another package install to finish..."

@@ -70,7 +70,11 @@ if [ ! -f "$SETUP" ]; then
   echo "[castle] setup failed: no $(basename "$SETUP") in the scripts folder"
 else
   echo "[castle] running $(basename "$SETUP")"
-  if bash "$SETUP" --copy; then
+  # In the background with a wait: bash runs the stop trap only between commands, so a
+  # setup in the foreground held every Stop for Docker's whole grace and then a kill.
+  bash "$SETUP" --copy &
+  pids+=("$!")
+  if wait "$!"; then
     echo "[castle] setup finished"
   else
     echo "[castle] setup failed (exit $?)"
