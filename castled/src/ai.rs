@@ -221,6 +221,23 @@ impl Ai {
         self.dogs_on(self.port())
     }
 
+    /// Whether the dogs server is up. As the Windows service, only the one castled started:
+    /// anything on this computer could answer on the port as dogs.
+    fn running(&self, service: bool) -> bool {
+        (!service || self.ours_alive()) && self.answering()
+    }
+
+    /// A dogs server castled did not start that it uses instead: on the port in use, the one
+    /// DOGS AI recorded, or a nearby one. Never as the Windows service: whatever answers GET
+    /// /api as dogs there could be anyone's program, and would be handed the key.
+    fn running_elsewhere(&self, service: bool) -> Option<u16> {
+        if service {
+            return None;
+        }
+        let ports = self.first_port..self.first_port.saturating_add(PORTS_TRIED);
+        std::iter::once(self.port()).chain(recorded_port()).chain(ports).find(|p| self.dogs_on(*p))
+    }
+
     fn ours_alive(&self) -> bool {
         let Ok(mut child) = self.child.lock() else { return false };
         match child.as_mut().map(|c| c.try_wait()) {
@@ -240,7 +257,7 @@ impl Ai {
             String::from_utf8_lossy(&b[start..]).to_string()
         });
         Status {
-            running: self.answering(),
+            running: self.running(crate::service_paths::as_service()),
             ours: self.ours_alive(),
             port: self.port(),
             built: dir.as_ref().is_some_and(|d| d.join("app").join("dist").join("index.html").is_file()),
@@ -252,21 +269,22 @@ impl Ai {
         }
     }
 
-    /// Starts the dogs server, unless one is already running: Castle's, or one the standalone app
-    /// or the CLI started (recorded in the shared data folder, or on a nearby port). `ollama` is
-    /// the Ollama address from Castle's settings, which DOGS AI keeps for every copy.
+    /// Starts the dogs server, unless one is already running: Castle's, or (not as the Windows
+    /// service) one the standalone app or the CLI started (recorded in the shared data folder, or
+    /// on a nearby port). `ollama` is the Ollama address from Castle's settings, which DOGS AI
+    /// keeps for every copy.
     pub fn start(&self, ollama: Option<&str>) -> Result<(), String> {
-        if self.ours_alive() || self.answering() {
+        if self.ours_alive() {
             self.set_ollama(ollama);
             return Ok(());
         }
         // One already running is used as it is; otherwise the first free port.
-        let ports = self.first_port..self.first_port.saturating_add(PORTS_TRIED);
-        if let Some(port) = recorded_port().into_iter().chain(ports.clone()).find(|p| self.dogs_on(*p)) {
+        if let Some(port) = self.running_elsewhere(crate::service_paths::as_service()) {
             *self.port.lock().map_err(|_| "AI is unavailable".to_string())? = port;
             self.set_ollama(ollama);
             return Ok(());
         }
+        let ports = self.first_port..self.first_port.saturating_add(PORTS_TRIED);
         let port = ports.into_iter().find(|p| self.port_free(*p)).ok_or("Every port DOGS AI could use is taken.")?;
         *self.port.lock().map_err(|_| "AI is unavailable".to_string())? = port;
         let dir = find().ok_or("DOGS AI was not found. Castle's copy is the ai folder of the Castle checkout.")?;
@@ -410,6 +428,36 @@ mod tests {
         let ai = Ai::new("127.0.0.1:8787".parse().unwrap(), &dir);
         assert!(!ai.dogs_on(port), "a page that is not dogs");
         assert!(ai.dogs_on(port), "the dogs index");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn as_the_service_only_its_own_server_is_used() {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let body = "{\"name\":\"dogs-ai\",\"endpoints\":[]}";
+                let mut stream = stream;
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("castled-ai-{}", crate::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ai = Ai::new("127.0.0.1:8787".parse().unwrap(), &dir);
+        *ai.port.lock().unwrap() = port;
+        // Another program answering as dogs on the port: used by the desktop app and a Linux box,
+        // never by the service, which neither reports it running nor hands it the key.
+        assert_eq!(ai.running_elsewhere(false), Some(port));
+        assert!(ai.running(false));
+        assert_eq!(ai.running_elsewhere(true), None);
+        assert!(!ai.running(true));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -86,12 +86,12 @@ restart, a power cut or a signed-out computer does not take the castle down
   `CASTLE_OWNER_PROFILE` (Theater's suggested folders), never as `USERPROFILE`, `APPDATA` or
   `LOCALAPPDATA`. The supervisor gives the box a PATH of System32 and only the folders that
   administrators alone can change; Health lists the rest ("Not on the service's PATH"). Every
-  program the box starts (git, docker, pwsh, powershell, adb, ffmpeg/ffprobe, tailscale, node,
+  program the box starts (git, docker, pwsh, powershell, ffmpeg/ffprobe, tailscale, node,
   smartctl, ...) goes through one place, `service_paths::command`: by a whole path only, where
   it installs itself (`%ProgramFiles%\Git\cmd\git.exe`, `Docker\Docker\resources\bin`,
   `PowerShell\7`, `Tailscale`, `smartmontools\bin`, System32) or where `service.json` `tools`
-  names it (`"tools": { "adb": "C:\\Program Files\\Android\\platform-tools\\adb.exe", "ffmpeg":
-  ..., "ffprobe": ... }`), and only when the file, its own folder (new files included: Windows
+  names it (`"tools": { "ffmpeg": "C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe", "ffprobe":
+  ... }`), and only when the file, its own folder (new files included: Windows
   loads a program's DLLs from there) and the folders above can be changed by administrators
   alone. Never by name on the PATH. It starts with none of the box's settings but Windows' own
   and Castle's (env cleared, a short list kept); git with no config and no hooks
@@ -99,11 +99,13 @@ restart, a power cut or a signed-out computer does not take the castle down
   docker with `DOCKER_CONFIG` in `%ProgramFiles%\Castle Box\docker`. A program that fails the
   check is not started (the box's log says why, once). Off the service none of this applies.
 - **Off under the service: Phoenix, the Automation Stable, docked phones, a deployment's adb
-  and fastboot.** Each kept turning up another way for a person to plant a script or program that
-  SYSTEM then runs, so a hosted Windows castle does not run them at all: their calls answer "Not
-  on a hosted Windows castle yet." (`service_paths::off_as_service`), the app shows that line in
-  their place, the service never starts adb, fastboot or an emulator, and the Stable is not
-  started from `--clonewars`. The plan, a later change: run them as the signed-in person, not
+  and fastboot, the Arcade.** Each kept turning up another way for a person to plant a script or
+  program that SYSTEM then runs (the Arcade's emulators come from a games folder, often a USB
+  drive, and in session 0 would show nobody a window anyway), so a hosted Windows castle does
+  not run them at all: their calls answer "Not on a hosted Windows castle yet."
+  (`service_paths::off_as_service`), the app shows that line in their place, the service never
+  starts adb, fastboot or an emulator, and neither the Stable nor the Arcade is started from
+  `--clonewars` or `--arcade`. The plan, a later change: run them as the signed-in person, not
   SYSTEM. The desktop app and a Linux box are unchanged.
 - **Docker under the service** runs only while `%ProgramData%\Docker` (where docker looks for
   plugins; any signed-in person may make folders in ProgramData) is the administrators' alone:

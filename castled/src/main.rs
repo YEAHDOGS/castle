@@ -3284,7 +3284,7 @@ async fn arcade_enable(State(st): State<Shared>) -> ApiResult<Json<serde_json::V
             .filter_map(|dir| program_folder(&dir).ok())
             .find(|dir| arcade::looks_like_arcade(dir))
             .ok_or_else(|| ApiError(StatusCode::CONFLICT, "No games folder was found. Plug in the drive that has Games (with Consoles and Roms inside) and try again.".into()))?;
-        // As the Windows service the emulators would run as SYSTEM: only from an administrators-only folder.
+        // As the Windows service this call is refused before it gets here (service_paths::off_as_service).
         service_paths::runnable(&dir).map_err(|why| ApiError(StatusCode::CONFLICT, why))?;
         *st.arcade.write().map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))? = Some(Arc::new(arcade::Arcade::new(dir, st.loopback)));
         Ok(Json(serde_json::json!({ "on": true })))
@@ -7023,7 +7023,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !arcade::looks_like_arcade(&dir) {
                 return Err(format!("--arcade needs a folder with Consoles/ and Roms/ in it: {}", dir.display()).into());
             }
-            match service_paths::runnable(&dir) {
+            // As the Windows service the Arcade is off (service_paths::off_as_service).
+            match if service_paths::as_service() { Err(service_paths::NOT_HOSTED.to_string()) } else { service_paths::runnable(&dir) } {
                 Ok(()) => Some(arcade::Arcade::new(dir, addr.ip().is_loopback())),
                 Err(why) => {
                     eprintln!("castled: Arcade is off: {why}");

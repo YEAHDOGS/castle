@@ -14,9 +14,9 @@
 //!   and Health names what it left out), and the owner's profile folder reaches the box only as
 //!   CASTLE_OWNER_PROFILE, which no program it starts is handed.
 //!
-//! - what runs scripts or phones (Phoenix, the Automation Stable, docked phones, a
-//!   deployment's adb and fastboot) is off altogether (`off_as_service`, `NOT_HOSTED`): each
-//!   turned up another way for a person to plant something SYSTEM runs. The plan is to run them
+//! - what runs scripts, phones or emulators (Phoenix, the Automation Stable, docked phones, a
+//!   deployment's adb and fastboot, the Arcade) is off altogether (`off_as_service`,
+//!   `NOT_HOSTED`): each turned up another way for a person to plant something SYSTEM runs. The plan is to run them
 //!   as the signed-in person instead (notes/self-host.md);
 //! - docker runs only while %ProgramData%\Docker (where it looks for plugins) is the
 //!   administrators' alone (`docker_folder`).
@@ -24,12 +24,13 @@
 //! Elsewhere (the desktop app, a box on Linux) the box runs as the person, and none of this
 //! applies.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// The owner's profile folder (service.json `profile`), for the box only: never for a program.
 pub const OWNER_PROFILE_ENV: &str = "CASTLE_OWNER_PROFILE";
@@ -46,8 +47,10 @@ pub fn as_service() -> bool {
 /// What the app says where a feature that is off as the service would be.
 pub const NOT_HOSTED: &str = "Not on a hosted Windows castle yet.";
 
-/// The calls that run scripts or phones: Phoenix, the Automation Stable, docked phones.
-const OFF_AS_SERVICE: [&str; 3] = ["/phoenix", "/clones", "/docked"];
+/// The calls that run scripts, phones or emulators: Phoenix, the Automation Stable, docked
+/// phones, the Arcade (its emulators come from a games folder, often a USB drive, and as
+/// SYSTEM in session 0 they would show nobody a window anyway).
+const OFF_AS_SERVICE: [&str; 4] = ["/phoenix", "/clones", "/docked", "/arcade"];
 
 /// Why a call (its path under /api/v1) is refused as the service, if it is.
 pub fn off_as_service(path: &str, service: bool) -> Option<&'static str> {
@@ -83,9 +86,14 @@ pub fn dropped_path() -> Vec<String> {
     std::env::var_os(DROPPED_PATH_ENV).map(|v| std::env::split_paths(&v).map(|p| p.display().to_string()).collect()).unwrap_or_default()
 }
 
-/// Paths that passed the check. Once only administrators can change a folder, nobody else can
-/// make it otherwise, so a pass holds for the life of the service process.
-static CHECKED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+/// Paths that passed the check, and when. Once only administrators can change a folder,
+/// nobody else can make it otherwise, so on a fixed drive a pass holds for the life of the
+/// service process (`None`); anywhere else (a USB drive, a network share) another drive can
+/// take its place, so it holds for `PASS_HOLDS`.
+static CHECKED: Mutex<Option<HashMap<PathBuf, Option<Instant>>>> = Mutex::new(None);
+
+/// How long a pass holds for a path that is not on a fixed drive.
+const PASS_HOLDS: Duration = Duration::from_secs(10 * 60);
 
 /// As the service: Ok only when `path` (a folder and everything in it, or one file and its
 /// own folder) and the folders above it can be changed by administrators, SYSTEM and Windows'
@@ -94,17 +102,49 @@ pub fn runnable(path: &Path) -> Result<(), String> {
     if !as_service() {
         return Ok(());
     }
-    remembered(path, admin_only)
+    remembered(path, admin_only, on_fixed_drive, Instant::now())
 }
 
-/// `check(path)`, asked again only until it passes once.
-fn remembered(path: &Path, check: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
-    if CHECKED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|held| held.contains(path)) {
-        return Ok(());
+/// `check(path)`, asked again until it passes; then not again while the pass holds: for good
+/// when `fixed(path)`, otherwise for `PASS_HOLDS` from `now`.
+fn remembered(path: &Path, check: impl FnOnce(&Path) -> Result<(), String>, fixed: impl FnOnce(&Path) -> bool, now: Instant) -> Result<(), String> {
+    let held = CHECKED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|held| held.get(path).copied());
+    match held {
+        Some(None) => return Ok(()),
+        Some(Some(at)) if now.saturating_duration_since(at) < PASS_HOLDS => return Ok(()),
+        _ => {}
     }
     check(path)?;
-    CHECKED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(path.to_path_buf());
+    let until = (!fixed(path)).then_some(now);
+    CHECKED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(path.to_path_buf(), until);
     Ok(())
+}
+
+/// Whether `path` is on a fixed drive (a drive letter Windows calls DRIVE_FIXED): not a USB
+/// stick, a CD, a network share or a RAM disk.
+#[cfg(windows)]
+fn on_fixed_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    const DRIVE_FIXED: u32 = 3;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    let letter = match path.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(l) | Prefix::VerbatimDisk(l) => l,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let root: Vec<u16> = format!("{}:\\", letter as char).encode_utf16().chain(Some(0)).collect();
+    // SAFETY: `root` is a terminated wide string.
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_FIXED }
+}
+
+#[cfg(not(windows))]
+fn on_fixed_drive(_path: &Path) -> bool {
+    false
 }
 
 // ---------------------------------------------------------------------------------------
@@ -508,11 +548,11 @@ mod tests {
 
     #[test]
     fn scripts_and_phones_are_off_as_the_service() {
-        for path in ["/phoenix", "/phoenix/clean", "/clones", "/clones/enable", "/clones/machine/start", "/docked", "/docked/tasks/start"] {
+        for path in ["/phoenix", "/phoenix/clean", "/clones", "/clones/enable", "/clones/machine/start", "/docked", "/docked/tasks/start", "/arcade", "/arcade/enable", "/arcade/play", "/arcade/saves/restore"] {
             assert_eq!(off_as_service(path, true), Some(NOT_HOSTED), "{path}");
             assert_eq!(off_as_service(path, false), None, "{path}: the desktop app and a Linux box as before");
         }
-        for path in ["/ai", "/ai/start", "/phoenixes", "/clonesx", "/dockedx", "/arcade", "/deployments", "/list"] {
+        for path in ["/ai", "/ai/start", "/phoenixes", "/clonesx", "/dockedx", "/arcadex", "/steam", "/deployments", "/list"] {
             assert_eq!(off_as_service(path, true), None, "{path}");
         }
         for stem in ["adb", "fastboot", "emulator"] {
@@ -548,10 +588,34 @@ mod tests {
     fn a_passed_check_is_not_asked_again() {
         let path = std::env::temp_dir().join(format!("castle-once-{}", crate::random_hex(4)));
         let asked = std::cell::Cell::new(0);
-        assert!(remembered(&path, |_| { asked.set(asked.get() + 1); Err("no".into()) }).is_err());
-        remembered(&path, |_| { asked.set(asked.get() + 1); Ok(()) }).unwrap();
-        remembered(&path, |_| { asked.set(asked.get() + 1); Err("asked again".into()) }).unwrap();
-        assert_eq!(asked.get(), 2, "a refusal is asked again; a pass holds");
+        let t0 = Instant::now();
+        assert!(remembered(&path, |_| { asked.set(asked.get() + 1); Err("no".into()) }, |_| true, t0).is_err());
+        remembered(&path, |_| { asked.set(asked.get() + 1); Ok(()) }, |_| true, t0).unwrap();
+        let day = t0 + Duration::from_secs(24 * 3600);
+        remembered(&path, |_| { asked.set(asked.get() + 1); Err("asked again".into()) }, |_| true, day).unwrap();
+        assert_eq!(asked.get(), 2, "a refusal is asked again; a pass on a fixed drive holds");
+    }
+
+    #[test]
+    fn a_pass_off_a_fixed_drive_holds_ten_minutes() {
+        let path = PathBuf::from(format!(r"E:\castle-usb-{}", crate::random_hex(4)));
+        let asked = std::cell::Cell::new(0);
+        let t0 = Instant::now();
+        remembered(&path, |_| { asked.set(asked.get() + 1); Ok(()) }, |_| false, t0).unwrap();
+        remembered(&path, |_| { asked.set(asked.get() + 1); Err("asked too soon".into()) }, |_| false, t0 + Duration::from_secs(9 * 60)).unwrap();
+        assert_eq!(asked.get(), 1);
+        let later = t0 + PASS_HOLDS;
+        assert!(remembered(&path, |_| { asked.set(asked.get() + 1); Err("the drive changed".into()) }, |_| false, later).is_err());
+        assert_eq!(asked.get(), 2, "asked again once ten minutes are up");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_system_drive_is_fixed_and_a_share_is_not() {
+        let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        assert!(on_fixed_drive(&system), "{}", system.display());
+        assert!(!on_fixed_drive(Path::new(r"\\server\share\games")));
+        assert!(!on_fixed_drive(Path::new("relative")));
     }
 
     #[test]

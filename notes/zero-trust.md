@@ -186,9 +186,11 @@ certificate. So origins don't keep castles apart. What does:
   every one. So an app on the owner's box is trusted as much as the owner's own code; only
   apps the owner wrote or trusts that far go there.
 - **App links from elsewhere.** The device worker signs opening an app's page only when the
-  browser came from castle.dogs.red itself (its referrer), or when it is the app's front page
-  (`/<castle>/apps/<app>/`): another site's link can open an app, never one of its inner pages
-  as the person.
+  browser came from this castle's own page or from that same app's own page (its referrer,
+  `openedFrom`: castle.dogs.red is one origin for every castle, so the origin alone says
+  nothing), or when it is the app's front page (`/<castle>/apps/<app>/`): another site's link,
+  another castle's page or another app's page can open an app, never one of its inner pages as
+  the person.
 - **Origin checks.** A browser's write or WebSocket that carries cookies must have
   `Origin: https://castle.dogs.red`. A sandboxed answer's `Origin: null` never passes. Installed
   apps send no cookies. The same holds for castle.dogs.red's own `/api/door/*`.

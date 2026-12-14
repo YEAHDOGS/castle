@@ -1,6 +1,7 @@
-// A box that runs as the Windows service (a hosted Windows castle) runs no scripts and
-// reaches no phones yet: Phoenix, the Automation Stable and docked phones answer with this
-// line (castled/src/service_paths.rs), and the app shows it in place of their buttons.
+// A box that runs as the Windows service (a hosted Windows castle) runs no scripts or
+// emulators and reaches no phones yet: Phoenix, the Automation Stable, docked phones and the
+// Arcade answer with this line (castled/src/service_paths.rs), and the app shows it in place
+// of their buttons.
 
 export const NOT_HOSTED = 'Not on a hosted Windows castle yet.';
 
