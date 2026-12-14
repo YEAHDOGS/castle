@@ -1,0 +1,166 @@
+// Box-approved devices, on castle.dogs.red's side (notes/zero-trust.md, "Devices"): the page
+// where a browser signs in at a castle's door with its own key, the ticket someone waiting
+// shows their device with, and the worker that signs an app page's calls. castle.dogs.red
+// only carries these: every decision is the box's (castled/src/door/devices.rs).
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+import { castleApp, castleDoorProxy, castleHome } from '../lib/routes.js';
+import { startSession } from '../lib/sessions.js';
+import { signs } from '../lib/device-worker.js';
+import { plainScript, signingWorker } from '../lib/worker-build.js';
+import { addCastle, addPerson, makeD1, makeEnv, nextFn, req, ticketClaims } from './helpers.js';
+
+const SITE = 'https://castle.dogs.red';
+const here = dirname(fileURLToPath(import.meta.url));
+const source = (...path) => readFileSync(join(here, '..', '..', ...path), 'utf8');
+
+async function world({ reach = 'vpc', status = 'approved', role = 'member' } = {}) {
+  const db = makeD1();
+  const asked = [];
+  const ASSETS = {
+    fetch: async (request) => {
+      const path = new URL(request.url).pathname;
+      asked.push(path);
+      return path === '/static/device-worker.js' ? new Response('/* worker */', { headers: { 'Content-Type': 'application/javascript' } }) : new Response('no', { status: 404 });
+    },
+  };
+  const env = makeEnv(db, { ASSETS });
+  await addCastle(db, 'home', 'Home');
+  if (reach === 'uplink') await db.prepare("UPDATE castles SET reach = 'uplink' WHERE name = 'home'").run();
+  const person = await addPerson(db, { id: 'p_ada', name: 'Ada', handle: 'ada' });
+  await db.prepare('INSERT INTO members (castle, person, status, role, asked) VALUES (?, ?, ?, ?, unixepoch())').bind('home', person.id, status, role).run();
+  const cookie = (await startSession(env, person.id)).cookie.split(';')[0];
+  const door = (path, init = {}) => castleDoorProxy({ request: req(`${SITE}${path}`, init), env, params: { name: 'home', segment: path.split('/')[2].split('?')[0], rest: [] }, next: nextFn });
+  return { db, env, person, cookie, door, asked };
+}
+
+test('/<castle>/enter is castle.dogs.red\'s own page: the device signs in there, the box is not asked', async () => {
+  const { env, door } = await world();
+  const res = await door('/home/enter?t=ticket.sig&next=%2Fhome%2Fapps%2Fmoney24%2F&o=1');
+  assert.equal(res.status, 200);
+  assert.equal(env.EDGE.received.length, 0, 'no call to the box for a link alone');
+  const html = await res.text();
+  assert.match(html, /id="device-entry" data-castle="home" data-role="owner" data-worker="1"/);
+  assert.match(html, /<script type="module" nonce="[0-9a-f]+" src="\/static\/door-entry\.js"><\/script>/);
+  assert.doesNotMatch(html, /ticket\.sig/, 'the ticket is read from the address by the script, never written into the page');
+  // Only the two device scripts may run, by their full addresses; the worker may start.
+  const policy = res.headers.get('Content-Security-Policy');
+  assert.match(policy, /script-src 'nonce-[0-9a-f]+' https:\/\/castle\.dogs\.red\/static\/door-entry\.js https:\/\/castle\.dogs\.red\/static\/device-key\.js;/);
+  assert.match(policy, /worker-src 'self'/);
+  assert.match(policy, /connect-src 'self'/);
+  assert.equal(res.headers.get('Cache-Control'), 'no-store');
+  // Without the owner hint the words are a member's. A browser that carries a door cookie
+  // may hold a member's session from before: the script tries to keep it, once.
+  assert.doesNotMatch(html, /data-migrate/);
+  assert.match(await (await door('/home/enter?t=x', { headers: { Cookie: '__Secure-castle=old' } })).text(), /data-role="member" data-worker="1" data-migrate="1"/);
+});
+
+test('a self-hosted castle gets the entry page, and never the worker or apps', async () => {
+  const { env, door, asked } = await world({ reach: 'uplink' });
+  const html = await (await door('/home/enter?t=ticket.sig')).text();
+  assert.match(html, /id="device-entry" data-castle="home" data-role="member" aria-live/);
+  assert.doesNotMatch(html, /data-worker/);
+  const worker = await door('/home/device-worker.js');
+  assert.equal(worker.status, 404);
+  assert.deepEqual(asked, []);
+  assert.equal(env.EDGE.received.length, 0, 'the box is not asked for a script either');
+});
+
+test('the signing worker is served for a castle whose pages run here, scoped to that castle', async () => {
+  const { env, door, asked } = await world();
+  const res = await door('/home/device-worker.js');
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('Content-Type'), 'text/javascript; charset=utf-8');
+  assert.equal(res.headers.get('Service-Worker-Allowed'), '/home/');
+  assert.equal(await res.text(), '/* worker */');
+  assert.deepEqual(asked, ['/static/device-worker.js']);
+  assert.equal(env.EDGE.received.length, 0);
+  // The door's own sign-in calls still go to the box.
+  await door('/home/enter', { method: 'POST', body: '{}' });
+  assert.equal(env.EDGE.received.length, 1);
+  // A box from before device approval signs a browser in at its own /enter: the entry page
+  // hands the browser there when it finds one (door-entry.js), and only then.
+  await door('/home/enter?t=ticket.sig&legacy=1');
+  assert.equal(env.EDGE.received.length, 2);
+  assert.equal(env.EDGE.received[1].url, 'http://127.0.0.1:8788/home/enter?t=ticket.sig&legacy=1');
+});
+
+test('an app page with the door cookie but no signature goes through /enter again', async () => {
+  const { env, cookie } = await world({ role: 'owner' });
+  const app = (headers) => castleApp({ request: req(`${SITE}/home/apps/money24/desk?x=1`, { headers }), env, params: { name: 'home', path: ['money24', 'desk'] }, next: nextFn });
+  // The worker is not in this browser (or was cleared): a fresh ticket, and the way back.
+  const unsigned = await app({ Cookie: `${cookie}; __Secure-castle=door-session` });
+  assert.equal(unsigned.status, 302);
+  const to = new URL(unsigned.headers.get('Location'));
+  assert.equal(to.pathname, '/home/enter');
+  assert.equal(to.searchParams.get('next'), '/home/apps/money24/desk?x=1');
+  assert.equal(to.searchParams.get('o'), '1', 'the owner is told where to allow a new device');
+  assert.equal(env.EDGE.received.length, 0);
+  // Signed by the worker: straight to the box, signature and all.
+  const signed = await app({ Cookie: `${cookie}; __Secure-castle=door-session`, 'Castle-Proof': '1.aa.bb.cc' });
+  assert.equal(signed.status, 200);
+  assert.equal(env.EDGE.received.length, 1);
+  assert.equal(env.EDGE.received[0].headers['castle-proof'], '1.aa.bb.cc');
+});
+
+test('someone waiting to be let in shows their device with a join ticket, and only that', async () => {
+  const { env, cookie, person } = await world({ status: 'pending' });
+  const res = await castleHome({ request: req(`${SITE}/home`, { headers: { Cookie: cookie } }), env, params: { name: 'home' }, next: nextFn });
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  const ticket = /id="device-entry" data-castle="home" data-join="1" data-t="([^"]+)"/.exec(html)?.[1];
+  assert.ok(ticket, html);
+  const claims = ticketClaims(ticket);
+  assert.deepEqual([claims.c, claims.p, claims.a], ['home', person.id, 'join'], 'never a ticket that signs anyone in');
+  assert.match(html, /src="\/static\/door-entry\.js"/);
+  assert.match(res.headers.get('Content-Security-Policy'), /static\/device-key\.js/);
+  // The owner linking their own account shows no device: theirs is allowed from a private way in.
+  const owner = await world({ status: 'pending', role: 'owner' });
+  const page = await (await castleHome({ request: req(`${SITE}/home`, { headers: { Cookie: owner.cookie } }), env: owner.env, params: { name: 'home' }, next: nextFn })).text();
+  assert.doesNotMatch(page, /device-entry/);
+  // An approved member gets a sign-in ticket, with nothing saying join.
+  const approved = await world();
+  const entered = await castleHome({ request: req(`${SITE}/home`, { headers: { Cookie: approved.cookie } }), env: approved.env, params: { name: 'home' }, next: nextFn });
+  assert.equal(entered.status, 302);
+  assert.equal(ticketClaims(new URL(entered.headers.get('Location')).searchParams.get('t')).a, undefined);
+});
+
+test('the worker signs an app page\'s calls, and nothing a stranger\'s page could set off', () => {
+  // Already signed (the Castle app's own calls): left alone.
+  assert.equal(signs('/api/v1/list', 'GET', { signed: true, fromCastle: true }), false);
+  // Opening an app's page from anywhere, as a link does.
+  assert.equal(signs('/apps/money24/desk', 'GET'), true);
+  assert.equal(signs('/apps/money24/app.js', 'HEAD'), true);
+  // Changing something in an app: only for a page of this castle.
+  assert.equal(signs('/apps/money24/order', 'POST'), false);
+  assert.equal(signs('/apps/money24/order', 'POST', { fromCastle: true }), true);
+  assert.equal(signs('/api/v1/apps/money24/approval', 'GET'), true);
+  // The old member page's own calls, for that page only.
+  assert.equal(signs('/api/v1/list', 'GET'), false);
+  assert.equal(signs('/api/v1/list', 'GET', { fromCastle: true }), true);
+  assert.equal(signs('/signout', 'POST', { fromCastle: true }), true);
+  // Nothing else of the box is ever signed for a page that did not sign it itself.
+  for (const path of ['/api/v1/door/devices', '/api/v1/delete', '/api/v1/people', '/api/v1/apps/money24/approval/x', '/', '/enter']) {
+    assert.equal(signs(path, 'POST', { fromCastle: true }), false, path);
+    assert.equal(signs(path, 'GET', { fromCastle: true }), false, path);
+  }
+});
+
+test('the worker a browser loads is one plain script that compiles', () => {
+  const key = source('app', 'src', 'lib', 'device-key.js');
+  const worker = signingWorker(key, source('accounts', 'lib', 'device-worker.js'));
+  assert.doesNotMatch(worker, /^(export|import)[ {]/m);
+  assert.match(worker, /async function doorFetch\(/);
+  assert.match(worker, /function signs\(/);
+  new vm.Script(worker, { filename: 'device-worker.js' }); // throws on a syntax error or a name declared twice
+  assert.equal(plainScript('export const a = 1;\nexport async function b() {}\nconst exported = 2;'), 'const a = 1;\nasync function b() {}\nconst exported = 2;');
+  assert.throws(() => signingWorker("import x from './y.js';", ''));
+  // The entry page's script imports the key module from beside itself in /static/.
+  assert.match(source('accounts', 'lib', 'door-entry.js'), /from '\.\/device-key\.js';/);
+  assert.doesNotMatch(key, /^import /m, 'device-key.js is copied as it is: it imports nothing');
+});

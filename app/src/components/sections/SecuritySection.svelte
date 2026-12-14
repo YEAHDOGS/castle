@@ -2,14 +2,15 @@
      tamper-evident record of everything that changed, who holds the key, read-only audits of
      the box itself, Machines (what was installed and changed on the box and every PC that
      reports to it: when, where, how and why), the Global log (the box's own starts, shutdowns,
-     power cuts, network, updates and sign-ins), and Presence: radar nodes that say which rooms have someone in
+     power cuts, network, updates and sign-ins), Through castle.dogs.red (the devices the box
+     lets in that way, and what came through), and Presence: radar nodes that say which rooms have someone in
      them, with no camera. Protections that are not built are listed as such. -->
 <script>
   import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
   import { ask } from '../../lib/ask.svelte.js';
-  import { ShieldCheck, ScrollText, KeyRound, ScanSearch, Hammer, Check, TriangleAlert, Minus, CircleHelp, RefreshCw, Play, Link2, Radar, MonitorSmartphone, LogOut, History, Footprints, MonitorCog, Globe } from '@lucide/svelte';
+  import { ShieldCheck, ScrollText, KeyRound, ScanSearch, Hammer, Check, TriangleAlert, Minus, CircleHelp, RefreshCw, Play, Link2, Radar, MonitorSmartphone, LogOut, History, Footprints, MonitorCog, Globe, DoorOpen } from '@lucide/svelte';
   import ChainBreaks from '../security/ChainBreaks.svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
@@ -21,6 +22,7 @@
   import AccessLogView from '../security/AccessLogView.svelte';
   import GlobalLogView from '../security/GlobalLogView.svelte';
   import MachinesView from '../security/MachinesView.svelte';
+  import DoorAccessView from '../security/DoorAccessView.svelte';
 
   const ADMIN = 'Admin';
   const VIEWS = [
@@ -30,6 +32,7 @@
     { id: 'changes', label: 'What changed', icon: History },
     { id: 'access', label: 'Access', icon: KeyRound },
     { id: 'log', label: 'Access log', icon: Footprints },
+    { id: 'door', label: 'Through castle.dogs.red', icon: DoorOpen },
     { id: 'machines', label: 'Machines', icon: MonitorCog },
     { id: 'audits', label: 'Audits', icon: ScanSearch },
     { id: 'presence', label: 'Presence', icon: Radar, wip: true },
@@ -530,6 +533,8 @@
           <GlobalLogView {source} />
         {:else if view === 'log'}
           <AccessLogView {source} />
+        {:else if view === 'door'}
+          <DoorAccessView />
         {:else if view === 'machines'}
           <MachinesView {source} />
         {:else if view === 'presence'}

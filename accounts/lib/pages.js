@@ -148,17 +148,24 @@ body.hub .cl-rootBox, body.hub .cl-cardBox { width: 100% !important; max-width: 
  * pictures from img.clerk.com, its bot check (Cloudflare Turnstile, a script and a frame),
  * the styles it writes at run time, and its timer worker (made from a blob).
  */
-export function policy(nonce, clerkHost = '') {
+/** The device's own scripts (scripts/build-site.mjs puts them in /static/). */
+export const DEVICE_SCRIPT = '/static/door-entry.js';
+const DEVICE_KEY_SCRIPT = '/static/device-key.js';
+
+export function policy(nonce, clerkHost = '', deviceOrigin = '') {
   const clerk = clerkHost ? ` https://${clerkHost}` : '';
   const turnstile = clerkHost ? ' https://challenges.cloudflare.com' : '';
+  // The entry script and the one module it imports, by their full addresses: nothing else
+  // on castle.dogs.red, and never a file a box handed out.
+  const device = deviceOrigin ? ` ${deviceOrigin}${DEVICE_SCRIPT} ${deviceOrigin}${DEVICE_KEY_SCRIPT}` : '';
   return [
     "default-src 'none'",
-    `script-src 'nonce-${nonce}'${clerk}${turnstile}`,
+    `script-src 'nonce-${nonce}'${clerk}${turnstile}${device}`,
     `connect-src 'self'${clerk}`,
     `img-src 'self' data:${clerkHost ? ' https://img.clerk.com' : ''}`,
     "style-src 'unsafe-inline'",
     `frame-src${turnstile || " 'none'"}`,
-    ...(clerkHost ? ["worker-src 'self' blob:"] : []),
+    ...(clerkHost ? ["worker-src 'self' blob:"] : deviceOrigin ? ["worker-src 'self'"] : []),
     "form-action 'self'",
     "base-uri 'none'",
     "frame-ancestors 'none'",
@@ -171,7 +178,12 @@ function look({ theme = 'auto', accent = '' } = {}) {
   return { forced, colour };
 }
 
-export function page({ title, body, status = 200, script = '', clerk = null, ui = false, style = {}, castle = false, wide = false }) {
+/**
+ * `device`: the page's origin, on a page where this device signs in at a castle's door (or
+ * shows itself with a join request): it loads door-entry.js, and may start the castle's
+ * signing worker.
+ */
+export function page({ title, body, status = 200, script = '', clerk = null, ui = false, style = {}, castle = false, wide = false, device = '' }) {
   const nonce = crypto.randomUUID().replace(/-/g, '');
   const { forced, colour } = look(style);
   const from = clerk ? `https://${clerk.host}/` : '';
@@ -195,6 +207,7 @@ ${scripts}
 ${castle ? body : `<main><div class="spine">\n<p class="mark"><a href="/"><img src="/logo-castle.svg" alt="" height="26"><span>CASTLE</span></a></p>\n${body}\n</div></main>`}
 <script nonce="${nonce}">addEventListener('pageshow', function (e) { if (e.persisted) location.reload(); });</script>
 ${script ? `<script nonce="${nonce}">${script}</script>` : ''}
+${device ? `<script type="module" nonce="${nonce}" src="${DEVICE_SCRIPT}"></script>` : ''}
 </body>
 </html>`;
   return new Response(html, {
@@ -202,7 +215,7 @@ ${script ? `<script nonce="${nonce}">${script}</script>` : ''}
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
-      'Content-Security-Policy': policy(nonce, clerk ? clerk.host : ''),
+      'Content-Security-Policy': policy(nonce, clerk ? clerk.host : '', device),
       'X-Robots-Tag': 'noindex, nofollow',
       'Referrer-Policy': 'same-origin',
       'X-Content-Type-Options': 'nosniff',
@@ -622,7 +635,31 @@ function inviteDetailsHtml(inviteInfo) {
   return out;
 }
 
-export function castlePage({ castle, page: doc, state, person = null, role = 'member', signIn = null, invite = '', inviteInfo = null, forceSignIn = false }) {
+/**
+ * /<castle>/enter: the device signs in at the castle's own door with its key (door-entry.js).
+ * Nothing here knows whether it will be let in: the box says, and a new device is told who
+ * allows it. `owner` only chooses those words; `worker`: the castle's pages may run here, so
+ * its apps can open (their calls are signed by device-worker.js); `migrate`: the browser
+ * carries a door cookie, which may be a member's session from before devices were approved.
+ */
+export function entryPage({ castle, origin, owner = false, worker = false, migrate = false }) {
+  const name = e(castle.name);
+  return page({
+    title: `Opening ${castle.title || castle.name}`,
+    device: origin,
+    body: `<h1>${e(castle.title || castle.name)}</h1>
+<p id="device-entry" data-castle="${name}" data-role="${owner ? 'owner' : 'member'}"${worker ? ' data-worker="1"' : ''}${migrate ? ' data-migrate="1"' : ''} aria-live="polite">Opening</p>
+<a class="btn primary" id="device-again" href="/${name}" hidden>Try again</a>
+<noscript><p>Turn on JavaScript to open this castle.</p></noscript>`,
+  });
+}
+
+/**
+ * `join`: { ticket, origin } on a join request that waits: the device shows itself to the
+ * castle's box, so the owner sees it (and its code) beside the request and lets that very
+ * device in (castled/src/door/devices.rs).
+ */
+export function castlePage({ castle, page: doc, state, person = null, role = 'member', signIn = null, invite = '', inviteInfo = null, forceSignIn = false, join = null }) {
   const published = doc.published === true;
   const title = (published && doc.title) || castle.title || castle.name;
   const invited = state === 'invite' || state === 'join' || state === 'ended';
@@ -664,6 +701,7 @@ export function castlePage({ castle, page: doc, state, person = null, role = 'me
         ? `<h3><span class="pulse" aria-hidden="true"></span>Waiting for ${e(title)} to confirm</h3><p>Open the Castle app at home and approve this link. This page opens the castle as soon as that is done.</p>`
         : `<h3><span class="pulse" aria-hidden="true"></span>Waiting for approval</h3><p>${e(title)}'s owner has been asked to let you in. Keep this page open: it opens the castle as soon as they say yes.</p>`;
     panel += '<p class="note" id="said" aria-live="polite"></p>';
+    if (join?.ticket && role !== 'owner') panel += `<p class="note" id="device-entry" data-castle="${e(castle.name)}" data-join="1" data-t="${e(join.ticket)}" aria-live="polite"></p>`;
     script = poll(castle.name, title);
   } else if (state === 'denied') {
     panel = `<h3>${e(title)} did not let you in</h3><p>Its owner said no to this request. If that is a mistake, ask them for a new invite.</p>`;
@@ -685,6 +723,7 @@ export function castlePage({ castle, page: doc, state, person = null, role = 'me
     clerk: script && signIn && script === signIn.script ? signIn.clerk : null,
     ui: true,
     script,
+    device: state === 'pending' && join?.ticket && role !== 'owner' ? join.origin : '',
     status: state === 'ended' ? 410 : state === 'none' || state === 'denied' ? 403 : 200,
     body: `<main>${cover}<div class="sheet">
 <p class="mark"><a href="/">CASTLE</a></p>

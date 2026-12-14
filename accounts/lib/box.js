@@ -5,8 +5,11 @@
 //
 // - Tickets: c.dogs.red sends an approved member to the box with a ticket (person, castle,
 //   nonce, 60 s), signed HMAC-SHA256. The box checks it, refuses a used nonce, and checks the
-//   person is one it approved itself. A browser's ticket has no kind and works only at the
-//   door's GET /enter; an app's ticket says a: 'app' and works only at POST /api/v1/enter.
+//   person is one it approved itself. A ticket only says who signed in here: the box gives a
+//   session when the device also proves itself with a key the box was told to allow
+//   (castled/src/door/devices.rs), so nothing made with this secret alone opens a castle.
+//   A browser's ticket has no kind, an app's says a: 'app', and a: 'join' is for someone not
+//   let in yet, to show the box the device they ask from: each works only as its own kind.
 // - Box calls: the box asks for join requests and manages invites with calls signed by the
 //   same secret over its name, the time, the method, the path and the body's SHA-256.
 // The two signatures start with different labels, so one can never pass as the other.
@@ -51,13 +54,15 @@ export async function allBoxKeys(env, castle) {
 
 /**
  * A ticket for an approved member, signed with the castle's newest secret. `app` makes it an
- * app's ticket, which the door refuses in a browser's address bar (and the other way round).
+ * app's ticket, which the door refuses from a browser (and the other way round). `join`
+ * makes one for someone waiting to be let in: it can only show their device to the box.
  */
-export async function mintTicket(env, { castle, person, name, app = false }) {
+export async function mintTicket(env, { castle, person, name, app = false, join = false }) {
   const [key] = await allBoxKeys(env, castle);
   if (!key) return null;
   const claims = { v: 1, c: castle, p: person, n: name, nonce: randomKey(16), exp: now() + TICKET_SECONDS };
-  if (app) claims.a = 'app';
+  if (join) claims.a = 'join';
+  else if (app) claims.a = 'app';
   const payload = b64url(encoder.encode(JSON.stringify(claims)));
   return `${payload}.${b64url(await hmac(key, TICKET_LABEL + payload))}`;
 }

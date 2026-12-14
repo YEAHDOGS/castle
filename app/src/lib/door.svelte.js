@@ -2,7 +2,9 @@
 // for Approve or Deny, and the invite links. The box keeps nothing of this itself but who it
 // let in and what each may open; requests and invites live at castle.dogs.red, and the box asks
 // for them. Also here: the apps on the box (its registry) and the devices waiting to open a
-// sensitive one, which an admin at home approves the same way.
+// sensitive one, which an admin at home approves the same way. And the devices themselves:
+// which may come in through castle.dogs.red at all, and the new ones waiting to be allowed
+// (castled/src/door/devices.rs). The box decides that, never castle.dogs.red.
 
 import { store } from './store.svelte.js';
 import { every } from './poll.svelte.js';
@@ -30,6 +32,8 @@ const LOOK_EVERY_MS = 10 * 60_000;
 
 /** One waiting device for one app, as a key. */
 export const deviceKey = (d) => `device:${d.session}:${d.app}`;
+/** One device waiting to come in through castle.dogs.red, as a key. */
+export const accessKey = (d) => `access:${d.person}:${d.id}`;
 
 class Door {
   /** What GET /door answered, or null before the first answer. */
@@ -44,6 +48,11 @@ class Door {
    * asked }] }. null on a box without apps.
    */
   apps = $state(null);
+  /**
+   * The devices allowed through castle.dogs.red and the ones waiting: { devices, pending,
+   * recent } (box.js doorDevices). null on a box from before them.
+   */
+  access = $state(null);
   /** Invite URLs created during this session (`id -> url`), so the Owner can copy or scan again while open. */
   madeLinks = $state({});
   #stop = null;
@@ -74,6 +83,15 @@ class Door {
     return this.devicesWaiting.filter((d) => !this.dismissed.includes(deviceKey(d)));
   }
 
+  /** New devices waiting to come in through castle.dogs.red, for this person to allow. */
+  get accessWaiting() {
+    return Array.isArray(this.access?.pending) ? this.access.pending.filter((d) => d?.id && d?.person) : [];
+  }
+
+  get accessPrompts() {
+    return this.accessWaiting.filter((d) => !this.dismissed.includes(accessKey(d)));
+  }
+
   appTitle(id) {
     return this.registry.find((a) => a.id === id)?.title || id;
   }
@@ -88,6 +106,7 @@ class Door {
     const adapter = store.adapter;
     // The apps are asked for alongside: a box from before them says 404, which is "none".
     const apps = typeof adapter.doorApps === 'function' ? adapter.doorApps().catch(() => null) : null;
+    const access = typeof adapter.doorDevices === 'function' ? adapter.doorDevices().catch(() => null) : null;
     try {
       this.status = await adapter.doorStatus();
       this.error = '';
@@ -95,7 +114,22 @@ class Door {
       this.error = err?.message || 'The public door could not be reached';
     }
     const answered = await apps;
-    if (adapter === store.adapter) this.apps = answered && typeof answered === 'object' ? answered : null;
+    const devices = await access;
+    if (adapter !== store.adapter) return;
+    this.apps = answered && typeof answered === 'object' ? answered : null;
+    this.access = devices?.on ? devices : null;
+  }
+
+  /** The devices alone, for the view that lists them (anyone may ask for their own). */
+  async loadAccess() {
+    const adapter = store.adapter;
+    if (store.isDemo || typeof adapter?.doorDevices !== 'function' || !store.boxUrl) return;
+    try {
+      const devices = await adapter.doorDevices();
+      if (adapter === store.adapter) this.access = devices?.on ? devices : null;
+    } catch {
+      /* the view says so */
+    }
   }
 
   /** Looks now and then every minute while an admin is signed in; stops otherwise. */
@@ -105,6 +139,8 @@ class Door {
     if (!admin || !this.able) {
       this.status = null;
       this.apps = null;
+      // A member's own devices stay for their Settings (loadAccess); nobody's without a box.
+      if (!this.able) this.access = null;
       return;
     }
     this.load();
@@ -115,7 +151,8 @@ class Door {
     this.busy = request.person;
     try {
       const cleaned = approve && grants ? cleanGrants(grants) : null;
-      const answered = await store.adapter.doorDecide(request.person, approve, cleaned);
+      // A new member comes in with the device they asked from, the one shown with the request.
+      const answered = await store.adapter.doorDecide(request.person, approve, cleaned, approve ? request.joiningDevice?.id : undefined, request.role === 'owner');
       await this.load();
       // If the Owner edited the preset before approving and the box did not apply it in decide, save it right away.
       if (cleaned && request.role !== 'owner') {
@@ -157,6 +194,26 @@ class Door {
 
   dismissDevice(device) {
     this.dismissed = [...this.dismissed, deviceKey(device)];
+  }
+
+  /** 'allow' or 'deny' a device waiting to come in; 'revoke' one that may. */
+  async decideAccess(device, action) {
+    this.busy = accessKey(device);
+    try {
+      await store.adapter.decideDoorDevice(device, action);
+      const what = device.device || 'That device';
+      store.toast(action === 'allow' ? `${what} can come in now` : action === 'deny' ? `${what} stays out` : `${what} revoked`);
+      await this.loadAccess();
+    } catch (err) {
+      store.toast(err?.message || 'That did not work');
+      await this.loadAccess();
+    } finally {
+      this.busy = '';
+    }
+  }
+
+  dismissAccess(device) {
+    this.dismissed = [...this.dismissed, accessKey(device)];
   }
 
   /**

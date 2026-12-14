@@ -552,8 +552,7 @@ impl Seal {
 /// bound to (hex, 65-byte uncompressed P-256), once the app proved it.
 #[derive(Clone, Debug, Default)]
 pub struct Sealed {
-    /// Read by the device-key code (door/devices.rs, notes/zero-trust.md) once it lands.
-    #[allow(dead_code)]
+    /// Read by the device-key code (door/devices.rs `proven_device`, notes/zero-trust.md).
     pub device: Option<String>,
 }
 
@@ -731,15 +730,20 @@ async fn dispatch(st: &Shared, door: &Arc<super::Door>, req: Request) -> Respons
         Ok(streamed) => streamed,
         Err(res) => return res,
     };
-    let router = door.seal.inner.get_or_init(|| super::routes(st.clone())).clone();
+    // Recorded in the access log as a plain door call is (devices::audit).
+    let router = door.seal.inner.get_or_init(|| super::routes(st.clone()).layer(axum::middleware::from_fn_with_state(st.clone(), super::devices::audit))).clone();
     let call = router.oneshot(req);
-    if streamed {
-        return call.await.unwrap_or_else(|e| match e {});
-    }
-    match tokio::time::timeout(super::CALL_TIMEOUT, call).await {
-        Ok(res) => res.unwrap_or_else(|e| match e {}),
-        Err(_) => super::refuse(StatusCode::GATEWAY_TIMEOUT, "the box took too long"),
-    }
+    let mut res = if streamed {
+        call.await.unwrap_or_else(|e| match e {})
+    } else {
+        match tokio::time::timeout(super::CALL_TIMEOUT, call).await {
+            Ok(res) => res.unwrap_or_else(|e| match e {}),
+            Err(_) => super::refuse(StatusCode::GATEWAY_TIMEOUT, "the box took too long"),
+        }
+    };
+    // This box asks devices for their own proof (device-key.js reads it on a 401).
+    res.headers_mut().insert(super::devices::DEVICES_HEADER, HeaderValue::from_static("1"));
+    res
 }
 
 /// The answer inside: `[VERSION]`, the head record `{ s, h }`, the body in records, a last one.

@@ -12,8 +12,15 @@
 //   GET  /api/door/me                            -> { person: { id, name, handle }, castles: [{ name, title, status, role }] }
 //   POST /api/door/enter        { castle }       -> { door, ticket, token? }
 //   POST /api/door/signout                       -> { ok }
-//   POST <door>/api/v1/enter    { t }            -> { session, person, castle, grants }  (sealed: seal.js)
+//   POST <door>/api/v1/enter    { mode: 'app', t, publicKey, device } -> { nonce }
+//   POST <door>/api/v1/prove    { nonce, signature } -> { session, sessionId, person, castle, grants }
+//                                                     | 202 { pending } (the device waits to be allowed)
+//   (both sealed end to end: seal.js)
+//
+// The ticket only says who signed in at castle.dogs.red. The castle's box lets a device in
+// when it was allowed there, and the device proves itself with its own key (lib/device-key.js).
 
+import { proveDevice, rememberDevice } from './device-key.js';
 import { SealError } from './seal.js';
 
 export const CLOUD_URL = 'https://castle.dogs.red';
@@ -218,18 +225,30 @@ export function cleanDoor(raw) {
   return parsed.origin + path;
 }
 
+/** What a device waiting to be allowed is told: who allows it, and the code they compare. */
+export function waitingWords(code, owner) {
+  return owner
+    ? `New device · ${code}. Open Castle on the castle computer, or over Tailscale, and allow it. Then try again.`
+    : `New device · ${code}. Ask the owner to allow it. Then try again.`;
+}
+
 /**
- * Hands a ticket to a castle's door for a session of this device's own.
+ * Hands a ticket to a castle's door for a session of this device's own: the device signs
+ * the door's challenge with its key. A device the castle has not allowed gets no session
+ * (CloudError 'pending', saying what to do). `owner`: the person owns this castle.
  * @returns {Promise<{ url: string, session: string, person: { id: string, name: string } | null, castle: string, grants: object | null }>}
  */
-export async function enterDoor(door, ticket, { fetch: fetcher = (...a) => globalThis.fetch(...a), title = 'That castle' } = {}) {
+export async function enterDoor(door, ticket, { fetch: fetcher = (...a) => globalThis.fetch(...a), title = 'That castle', device = 'Castle app', owner = false, getKey, remember = rememberDevice } = {}) {
   const url = cleanDoor(door);
   let answer;
   try {
-    answer = await ask(fetcher, `${url}/api/v1/enter`, { method: 'POST', body: { t: ticket } });
+    const post = (path, body) => ask(fetcher, url + '/api/v1' + path, { method: 'POST', body });
+    answer = await proveDevice(url, { mode: 'app', t: ticket, device }, post, getKey);
+    if (answer.pending) throw new CloudError(waitingWords(answer.code, owner), 'pending');
+    await remember(url, answer);
   } catch (err) {
     if (err.kind === 'offline') throw new CloudError(`${title}'s box is not answering. It may be off, or not online right now.`, 'offline');
-    if (err.kind === 'busy' || err.sealed) throw err;
+    if (err.kind === 'busy' || err.kind === 'pending' || err.sealed) throw err;
     throw new CloudError(`${title} did not let this device in. Try again, or ask its owner to check your access.`, 'refused', err.status);
   }
   if (!answer.session || typeof answer.session !== 'string') throw new CloudError(`${title} did not let this device in. Try again.`, 'refused');

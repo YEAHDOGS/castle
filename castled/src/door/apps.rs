@@ -454,6 +454,15 @@ pub async fn proxy(State(st): State<Shared>, req: Request) -> Response {
     let Some(app) = door.apps.get(&id).filter(|_| valid_id(&id)) else { return refuse(StatusCode::NOT_FOUND, "not found") };
     let from = req.extensions().get::<EdgeVisitor>().map(|v| v.0.clone()).unwrap_or_default();
     let get = wants_page(req.method());
+    // Signed by the device like any call (devices.rs): a browser's pages are signed for it by
+    // the castle's own worker (accounts/lib/device-worker.js). A page asked for without that
+    // (the worker is not there yet, or the session ended) gets the way back in, not an error.
+    let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
+    let req = match super::devices::authenticated(&st, &door, req).await {
+        Ok(req) => req,
+        Err(refused) if !get || refused.headers().contains_key(super::devices::TIME_HEADER) => return refused,
+        Err(_) => return signed_out(&door, &pq, &format!("Sign in to Castle to open {}.", app.title)),
+    };
     let Some((caller, who, by_cookie)) = door_caller(&st, req.headers()) else {
         let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
         return if get { signed_out(&door, &pq, &format!("Sign in to Castle to open {}.", app.title)) } else { refuse(StatusCode::UNAUTHORIZED, crate::SIGNED_OUT) };

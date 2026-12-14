@@ -360,18 +360,27 @@ export const castleDoorUrl = (env, castleName) => `${siteOf(env)}/${castleName}`
  * `next` is passed through only when it starts with `/<castle>/apps/` (already checked by appTarget).
  * Null when the castle has no door secret yet.
  */
-export async function enterUrl(env, castle, person, next = '') {
+export async function enterUrl(env, castle, person, next = '', role = '') {
   const ticket = await mintTicket(env, { castle: castle.name, person: person.id, name: person.name || '' });
   if (!ticket) return null;
   const prefix = `/${castle.name}/apps/`;
   const onward = typeof next === 'string' && next.startsWith(prefix) ? `&next=${encodeURIComponent(next)}` : '';
-  return `${castleDoorUrl(env, castle.name)}/enter?t=${encodeURIComponent(ticket)}${onward}`;
+  // Only so the page can say who allows a new device: the box decides, whatever this says.
+  const owner = role === 'owner' ? '&o=1' : '';
+  return `${castleDoorUrl(env, castle.name)}/enter?t=${encodeURIComponent(ticket)}${onward}${owner}`;
 }
 
-export async function enterCastle(env, castle, person, next = '') {
-  const url = await enterUrl(env, castle, person, next);
+/**
+ * Sends an approved member's browser to /<castle>/enter, the page where the device signs in
+ * at the castle's own door with its key (pages.js `entryPage`, door-entry.js).
+ */
+export async function enterCastle(env, castle, person, next = '', role = '') {
+  const url = await enterUrl(env, castle, person, next, role);
   return url ? redirect(url) : null;
 }
+
+/** A ticket for someone waiting to be let in, to show the box the device they ask from. */
+export const joinTicket = (env, castle, person) => mintTicket(env, { castle: castle.name, person: person.id, name: person.name || '', join: true });
 
 // ---- The owner's link (castle.dogs.red/claim) ----
 

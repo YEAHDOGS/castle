@@ -76,8 +76,10 @@ class Alerts {
 
   /** Starts watching the box this window is signed in to, if the person is an admin. */
   follow(adapter, admin) {
-    if (!adapter?.isBox || !adapter.session || !admin) return this.stop();
-    const watcher = native();
+    if (!adapter?.isBox || (!adapter.session && !adapter.cookie) || !admin) return this.stop();
+    // Through castle.dogs.red every call is signed by the device's key, which lives in the
+    // app's own page: the phone's watcher cannot sign yet, so the open window watches there.
+    const watcher = adapter.door ? null : native();
     if (watcher) {
       // The phone's watcher runs by itself; it stays off only if the person turned it off.
       try {
@@ -92,7 +94,7 @@ class Alerts {
     if (this.#url === adapter.url && this.#controller) return;
     this.stop();
     this.#url = adapter.url;
-    this.#run(adapter.url, adapter.session);
+    this.#run(adapter);
   }
 
   /** Signing out, or another box: the window stops watching (and so does the phone). */
@@ -111,7 +113,7 @@ class Alerts {
   /** The switch in Security > Global log, on a phone. */
   setPhone(on) {
     const watcher = native();
-    if (!watcher) return;
+    if (!watcher || store.adapter?.door) return;
     try {
       if (on) watcher.start(store.adapter.url, store.adapter.session);
       else watcher.stop(true);
@@ -135,10 +137,10 @@ class Alerts {
   }
 
   get onPhone() {
-    return !!native();
+    return !!native() && !store.adapter?.door;
   }
 
-  async #run(url, session) {
+  async #run(adapter) {
     const controller = new AbortController();
     this.#controller = controller;
     let attempt = 0;
@@ -146,8 +148,8 @@ class Alerts {
     while (!controller.signal.aborted) {
       const opened = Date.now();
       try {
-        if (polling) await this.#ask(url, session, controller);
-        else polling = (await this.#listen(url, session, controller)) === 'poll';
+        if (polling) await this.#ask(adapter, controller);
+        else polling = (await this.#listen(adapter, controller)) === 'poll';
         if (polling) {
           await this.#nextAsk(controller);
           continue;
@@ -175,9 +177,10 @@ class Alerts {
   }
 
   /** Once: what the box said since the last ask. The first ask only learns where the log is. */
-  async #ask(url, session, controller) {
+  async #ask(adapter, controller) {
+    const { url, session } = adapter;
     const after = Math.max(this.#seq, 0);
-    const res = await fetch(`${url}${API_BASE}/alerts?after=${after}`, { headers: { Authorization: `Bearer ${session}` }, signal: controller.signal, cache: 'no-store' });
+    const res = await adapter.send(`${url}${API_BASE}/alerts?after=${after}`, { headers: { ...(adapter.cookie ? {} : { Authorization: `Bearer ${session}` }) }, signal: controller.signal, cache: 'no-store' });
     if (res.status === 401 || res.status === 403) return controller.abort();
     if (!res.ok) throw new Error('no answer');
     const { hello, entries } = await res.json();
@@ -190,14 +193,15 @@ class Alerts {
     if (first) this.#seq = Math.max(this.#seq, 0, ...(hello?.recent || []).map((e) => e?.seq || 0));
   }
 
-  async #listen(url, session, controller) {
-    const res = await fetch(url + API_BASE + '/alerts', { headers: { Authorization: `Bearer ${session}`, Accept: 'text/event-stream' }, signal: controller.signal, cache: 'no-store' });
+  async #listen(adapter, controller) {
+    const { url, session } = adapter;
+    const res = await adapter.send(url + API_BASE + '/alerts', { headers: { ...(adapter.cookie ? {} : { Authorization: `Bearer ${session}` }), Accept: 'text/event-stream' }, signal: controller.signal, cache: 'no-store' });
     if (res.status === 401 || res.status === 403) {
       controller.abort(); // signed out or not an admin: nothing to watch
       return;
     }
     if (liveOff(res)) {
-      await this.#ask(url, session, controller);
+      await this.#ask(adapter, controller);
       return 'poll';
     }
     if (!res.ok || !res.body) throw new Error('no stream');

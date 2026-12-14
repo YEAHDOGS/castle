@@ -304,8 +304,11 @@ pub async fn status(State(st): State<Shared>, Extension(who): Extension<crate::W
 
 /// `POST /api/v1/door/pair`: starts pairing this box (or answers the code already waiting).
 /// When it is approved the box restarts itself with its door open.
-pub async fn begin(State(st): State<Shared>, Extension(who): Extension<crate::Who>) -> ApiResult<Json<serde_json::Value>> {
+pub async fn begin(State(st): State<Shared>, Extension(who): Extension<crate::Who>, Json(device): Json<super::devices::Enroll>) -> ApiResult<Json<serde_json::Value>> {
     super::owner_only(&who)?;
+    if who.person != crate::people::OWNER || !super::devices::valid_key(&device.public_key) {
+        return Err(ApiError::bad("Use the Castle app on this computer"));
+    }
     if st.door.is_some() {
         return Err(ApiError(StatusCode::CONFLICT, "this box is a castle already".into()));
     }
@@ -332,6 +335,9 @@ pub async fn begin(State(st): State<Shared>, Extension(who): Extension<crate::Wh
         }
         match done {
             Ok(Some(paired)) => {
+                if super::devices::pair_here(&st2, device.public_key).is_err() {
+                    st2.global.note("door.device-failed", "Approve the device on this computer");
+                }
                 st2.global.note("door.paired", &format!("this computer is now the castle {} (castle.dogs.red/{}); restarting to open its door", paired.title, paired.castle));
                 // A moment for the app to hear "paired" before the box goes.
                 tokio::time::sleep(Duration::from_secs(2)).await;
