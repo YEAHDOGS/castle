@@ -21,7 +21,7 @@ import { SHOWCASE, readOnly } from './showcase.js';
 import { isDesktopApp, readBox } from './box.js';
 import { AppWindow } from '@lucide/svelte';
 import { isHeld, visibleSections, storagePlaces, cleanGrants, appKey } from './grants.js';
-import { openOutside } from './outside.js';
+import { openLink, openOutside } from './outside.js';
 import { CLOUD_URL } from './cloud.js';
 
 const SECTION_KEY = 'castle-section';
@@ -183,7 +183,7 @@ class Shell {
     // address, where the box lets the Owner's own devices in (castled door/apps.rs, tailnet_proxy).
     if (castle && !this.viaDoor && /^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$/i.test(store.boxUrl || '')) {
       const at = `${store.boxUrl}/${encodeURIComponent(castle)}${path}`;
-      if (!(await openOutside(at))) store.toast(`Open ${at} in a browser`);
+      if (!(await openLink(at))) store.toast(`Open ${at} in a browser`);
       return;
     }
     if (!castle) {
