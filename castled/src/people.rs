@@ -164,7 +164,7 @@ fn now_ms() -> u64 {
 }
 
 fn view(s: &Stored) -> Person {
-    Person { id: s.id.clone(), name: s.name.clone(), role: s.role.clone(), has_password: !s.hash.is_empty(), created: s.created, sealed: s.space.is_some(), first_password: s.first, master: s.id == OWNER || s.master }
+    Person { id: s.id.clone(), name: s.name.clone(), role: s.role.clone(), has_password: !s.hash.is_empty(), created: s.created, sealed: s.space.is_some(), first_password: s.first, master: s.id == OWNER || (s.role == ADMIN && s.master) }
 }
 
 /// "Mom", "Ana María" -> "mom", "ana-maria": a person's id, also their folder's name.
@@ -443,6 +443,9 @@ impl People {
         }
         let mut list = self.lock()?;
         let person = list.iter_mut().find(|p| p.id == id).ok_or("no such person")?;
+        if on && person.role != ADMIN {
+            return Err("members cannot have Master".into());
+        }
         person.master = on;
         let shown = view(person);
         self.save(&list)?;

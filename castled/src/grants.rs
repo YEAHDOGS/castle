@@ -243,9 +243,9 @@ const CALLS: &[(&str, Need)] = &[
     ("/spaces/remove", Storage(Change)),
     ("/share", Storage(Change)),
     ("/share/end", Storage(Change)),
-    // Their home of links (home.rs), which Storage opens.
-    ("/home", Section(STORAGE)),
-    ("/home/pin", Section(STORAGE)),
+    // Home links expose physical paths on the box.
+    ("/home", Admin),
+    ("/home/pin", Admin),
     // Their own uploads and downloads (transfers.rs); checking the whole record is an admin's.
     ("/transfers", Section("transfers")),
     ("/transfers/private", Section("transfers")),

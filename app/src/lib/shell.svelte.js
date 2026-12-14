@@ -240,7 +240,7 @@ class Shell {
     await store.loadMaster();
     this.landOnAllowed();
     const opensElsewhere = store.places ? store.places.length > 0 : !!store.myFolder;
-    if (opensElsewhere && store.view === 'drive' && store.path.length === 1) {
+    if (opensElsewhere && store.view === 'drive' && !store.inFolders && store.path.length === 1) {
       store.path = store.homeTrail();
       try {
         await store.refresh();

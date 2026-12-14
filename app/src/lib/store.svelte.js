@@ -7,6 +7,7 @@ import { torrentNotices } from './torrents.svelte.js';
 import { startingAdapter, fixedDemoAdapter, connectBox, signInPerson, signInByTailnet, takeConnectLink, isDesktopApp, localBox, onTunnel, whenSignedOut, dropSession, upgradeKnownBoxes, doorAdapter } from './box.js';
 import { endAccount, markReenter } from './account-store.js';
 import { ruleInPlace } from './grants.js';
+import { distinguishNames } from './core-folders.js';
 import { SvelteSet } from 'svelte/reactivity';
 import { uid } from './format.js';
 import { ask } from './ask.svelte.js';
@@ -50,7 +51,7 @@ const BUCKET_DISCONNECT = 'Disconnect this bucket? Its files stay where they are
 // taken, token rejected) becomes a toast and a fresh listing instead of a silent dead end.
 const GUARDED_ACTIONS = [
   'newFolder', 'commitRename', 'trashSelection', 'restoreSelection', 'deleteForeverSelection',
-  'toggleStar', 'markSystem', 'moveSelection', 'uploadItems', 'setView', 'openNode', 'goUp', 'goToCrumb', 'setQuery', 'setSearchInside',
+  'toggleStar', 'markSystem', 'moveSelection', 'uploadItems', 'openCategory', 'showFolders', 'setView', 'openNode', 'goUp', 'goToCrumb', 'setQuery', 'setSearchInside',
   'climb', 'openHost', 'revealHost', 'speedTest', 'copySelection', 'starSelection',
 ];
 // The showcase (see showcase.js) refuses these before they start: no rename box opens, no
@@ -117,7 +118,7 @@ class DriveStore {
    */
   master = $state(this.adapter.isBox ? { may: false, on: false, until: null, needsPassword: true } : null);
   masterTimer = null;
-  /** The person's own folder in My Drive ({ id, name }), where Storage opens on a box; null elsewhere (shell.loadPeople). */
+  /** The person's own folder in My Drive ({ id, name }) on a box (shell.loadPeople). */
   myFolder = $state(null);
   boxUrl = $state(this.adapter.isBox ? this.adapter.url : null); // null = not on a box
   isDemo = $state(!!this.adapter.isDemo); // true on /demo: fixed sample files, nothing saved
@@ -185,7 +186,41 @@ class DriveStore {
     return this.view === 'trash';
   }
 
-  /** My Drive's trail down to the person's own folder: where Storage starts. */
+  get inFolders() {
+    return this.view === 'drive' && this.path[0]?.id === 'core:';
+  }
+
+  get atFolders() {
+    return this.inFolders && this.path.length === 1;
+  }
+
+  get coreFiles() {
+    return this.inFolders && !!this.adapter.isBox;
+  }
+
+  showFolders(more = false) {
+    this.cancelLoad();
+    this.view = 'drive';
+    this.path = more ? this.homeTrail() : [{ id: 'core:', name: 'Storage' }];
+    this.items = [];
+    this.query = '';
+    this.newMenuOpen = false;
+    this.clearSelection();
+    return this.refresh();
+  }
+
+  async openCategory(name) {
+    let id = 'core:' + name;
+    if (!this.adapter.isBox) {
+      const roots = await this.adapter.listChildren('root');
+      const folder = roots.find((n) => n.kind === 'folder' && (n.name === name || (name === 'Pictures' && n.name === 'Photos')));
+      if (folder) id = folder.id;
+      else if (!SHOWCASE) id = (await this.adapter.createFolder(name, 'root')).id;
+    }
+    if (this.atFolders) await this.openNode({ id, name, kind: 'folder' });
+  }
+
+  /** My Drive's trail down to the person's own folder. */
   homeTrail() {
     // Held to a list of places: the first of them is the top, and there is nothing above it.
     if (this.places) return [this.places[0] ? { id: this.places[0].id, name: this.places[0].name } : { id: 'root', name: 'My Drive' }];
@@ -216,7 +251,7 @@ class DriveStore {
   /** The "../" tile: at the top of My Drive (up into the computer) and in any computer folder. */
   get canClimb() {
     if (this.query) return false;
-    if (this.view === 'drive') return this.path.length === 1 && !!this.computer;
+    if (this.view === 'drive') return !this.inFolders && this.path.length === 1 && !!this.computer;
     if (this.view === 'bucket') return this.path.length > 1;
     return this.view === 'computer' && this.cwd.id !== HOST_ROOT;
   }
@@ -656,7 +691,7 @@ class DriveStore {
     if (on === was) return;
     try {
       // In My Drive the folder that was open may be one Master showed: back to the top.
-      if (!on && this.view === 'drive' && this.path.length > 1) this.path = this.homeTrail();
+      if (!on && this.view === 'drive' && !this.inFolders && this.path.length > 1) this.path = this.homeTrail();
       await this.refresh();
     } catch (err) {
       this.toast(err?.message || GENERIC_ERROR);
@@ -794,8 +829,9 @@ class DriveStore {
 
   /** The open folder's type. A view that is not one folder (Recent, a search) leaves it to the box. */
   async readRule() {
+    if (this.atFolders) return { ...OPEN_RULE, add: false, change: false };
     if (this.view === 'computer' && isSystemGroup(this.cwd.id)) return SYSTEM_RULE;
-    if (!this.browsing || this.query.trim() || typeof this.adapter.folderRule !== 'function') return this.heldTo(OPEN_RULE);
+    if (!this.browsing || (!this.inFolders && this.query.trim()) || typeof this.adapter.folderRule !== 'function') return this.heldTo(OPEN_RULE);
     try {
       return this.heldTo(await this.adapter.folderRule(this.cwd.id));
     } catch {
@@ -815,7 +851,7 @@ class DriveStore {
 
   /** New things may be put in the open folder. */
   get canAdd() {
-    return this.rule.add;
+    return !this.atFolders && !(this.inFolders && this.loading) && this.rule.add;
   }
 
   /**
@@ -828,8 +864,9 @@ class DriveStore {
 
   /** A picked folder that has a type of its own, so it cannot be renamed, moved or removed. */
   get pickedKept() {
-    if (!this.selected.size) return null;
-    return this.items.find((n) => this.selected.has(n.id) && n.kind === 'folder' && n.rule && n.rule !== 'open') || null;
+    const focused = this.coreFiles && !this.selected.size && this.focusId;
+    if (!focused && !this.selected.size) return null;
+    return this.items.find((n) => (this.selected.has(n.id) || n.id === focused) && (this.coreFiles || n.kind === 'folder') && n.rule && n.rule !== 'open') || null;
   }
 
   /** Why a change was not started, in the folder's own words. */
@@ -839,6 +876,13 @@ class DriveStore {
   }
 
   async readView() {
+    if (this.atFolders) return [];
+    if (this.inFolders) {
+      const items = await this.adapter.listChildren(this.cwd.id);
+      if (this.coreFiles && this.path.length === 2) distinguishNames(items);
+      const q = this.query.trim().toLowerCase();
+      return q ? items.filter((item) => item.name.toLowerCase().includes(q)) : items;
+    }
     let items;
     if (this.view === 'computer') {
       items = await this.listComputer();
@@ -927,6 +971,7 @@ class DriveStore {
 
   /** The search box can look inside files here (My Drive's views, or a computer folder). */
   get canSearchInside() {
+    if (this.inFolders) return false;
     if (this.view === 'computer') return !this.atComputerTop && typeof this.adapter.hostSearchText === 'function';
     return this.view !== 'bucket' && this.view !== 'trash' && typeof this.adapter.searchText === 'function';
   }
@@ -1331,7 +1376,7 @@ class DriveStore {
     const ids = this.targets();
     if (!ids.length) return;
     if (this.browsing && !this.canChange) return this.toast(this.whyNot());
-    if (isBucketId(ids[0])) return this.deleteForeverSelection(); // a bucket has no trash
+    if (this.coreFiles || isBucketId(ids[0])) return this.deleteForeverSelection(); // a bucket has no trash
     for (const id of ids) await this.adapter.trash(id);
     this.clearSelection();
     this.menu = null;
@@ -1357,7 +1402,7 @@ class DriveStore {
     const one = inBucket ? BUCKET_DELETE_ONE : 'Delete this for good? This cannot be undone.';
     const question = ids.length > 1 ? `Delete ${ids.length} items for good? This cannot be undone.` : one;
     // What is in a bucket may be live on a website, so that delete is always asked about.
-    if ((inBucket || devicePrefs.get('storage.confirmDelete')) && !(await ask(question, { yes: 'Delete forever', danger: true }))) return;
+    if ((this.coreFiles || inBucket || devicePrefs.get('storage.confirmDelete')) && !(await ask(question, { yes: 'Delete forever', danger: true }))) return;
     for (const id of ids) await this.adapter.deleteForever(id);
     this.clearSelection();
     this.menu = null;

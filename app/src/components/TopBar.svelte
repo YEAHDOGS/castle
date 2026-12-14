@@ -84,7 +84,9 @@
   <div class="relative">
     <button
       bind:this={newButton}
-      class="expo t-hover hud-corners flex h-10 items-center gap-2 bg-chiral px-3 font-semibold text-black transition-all hover:brightness-110 active:scale-[0.97] md:px-4"
+      aria-label="New"
+      disabled={store.inFolders && !store.canAdd}
+      class="expo t-hover hud-corners flex h-10 items-center gap-2 bg-chiral px-3 font-semibold text-black transition-all disabled:opacity-40 hover:brightness-110 active:scale-[0.97] md:px-4"
       onclick={() => (store.newMenuOpen = !store.newMenuOpen)}
       aria-haspopup="menu"
       aria-expanded={store.newMenuOpen}

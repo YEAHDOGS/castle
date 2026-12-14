@@ -1,10 +1,10 @@
-<!-- StorageSection: the drive. Views in the rail, search and New in the bar, files below.
+<!-- Storage opens on four categories. More holds the traditional drive browser.
      On a phone the rail is one row under the bar: the view in use, which opens the list of
      all of them, with the box, layout and sort controls beside it. -->
 <script>
   import { every } from '../../lib/poll.svelte.js';
   import { onMount } from 'svelte';
-  import { HardDrive, Users, History, Star, Trash2, Monitor, Usb, Disc3, MemoryStick, Cloud, ChevronDown, Folder, FolderLock } from '@lucide/svelte';
+  import { Files, Gamepad2, Music, Images, ArrowUpRight, LayoutGrid, HardDrive, Users, History, Star, Trash2, Monitor, Usb, Disc3, MemoryStick, Cloud, ChevronDown, Folder, FolderLock } from '@lucide/svelte';
   import { attachShortcuts } from '../../lib/keys.js';
   import { store } from '../../lib/store.svelte.js';
   import { fmtSize } from '../../lib/format.js';
@@ -22,6 +22,19 @@
   import { shell } from '../../lib/shell.svelte.js';
   import { backStep } from '../../lib/back.js';
   import { hostId } from '../../lib/computer.js';
+
+  import { categories } from '../../lib/core-folders.js';
+  import Avatar from '../Avatar.svelte';
+
+  const artwork = {
+    Documents: { icon: Files, color: '#63c8ff' },
+    Games: { icon: Gamepad2, color: '#ac94ff' },
+    Music: { icon: Music, color: 'var(--color-chiral)' },
+    Pictures: { icon: Images, color: '#5ee0ae' },
+  };
+  const folders = { id: 'folders', label: 'Storage', icon: LayoutGrid, action: true };
+  let ready = $state(false);
+  const tiles = $derived(!ready || store.atFolders);
 
   const VIEWS = [
     { id: 'drive', label: 'My Drive', short: 'Drive', icon: HardDrive },
@@ -76,7 +89,8 @@
 
   function pick(id) {
     viewsOpen = false;
-    if (id.startsWith(PLACE_ITEM)) store.openPlace(id.slice(PLACE_ITEM.length));
+    if (id === 'folders') store.showFolders();
+    else if (id.startsWith(PLACE_ITEM)) store.openPlace(id.slice(PLACE_ITEM.length));
     else if (id.startsWith(DRIVE_ITEM)) store.openHost(id.slice(DRIVE_ITEM.length));
     else store.setView(id);
   }
@@ -86,9 +100,15 @@
   const current = $derived(views.find((v) => v.id === active) || views[0]);
   $effect(() =>
     backStep(() => {
-      if (!viewsOpen) return false;
-      viewsOpen = false;
-      return true;
+      if (viewsOpen) {
+        viewsOpen = false;
+        return true;
+      }
+      if (!store.inFolders && !store.query && store.view === 'drive' && store.path.length <= store.homeTrail().length) {
+        store.showFolders();
+        return true;
+      }
+      return false;
     }),
   );
 
@@ -99,13 +119,21 @@
   const usedPercent = $derived(meterStats.quota ? Math.min(FULL, (meterStats.used / meterStats.quota) * FULL) : 0);
 
   // Drive shortcuts (Delete, type-ahead, arrows) belong to this section only.
-  onMount(attachShortcuts);
-
   onMount(() => {
+    store.showFolders();
+    ready = true;
+  });
+  $effect(() => {
+    if (!tiles) return attachShortcuts();
+  });
+
+  $effect(() => {
+    if (!ready || store.inFolders) return;
     return every('storage.drives', () => store.loadComputer(), DRIVE_POLL_MS);
   });
 
   $effect(() => {
+    if (!ready || store.inFolders) return;
     store.items; // refresh the meter whenever the drive changes
     if (inBucket) store.adapter.bucketUsage().then((u) => (bucketUsage = u)).catch(() => {});
     else store.adapter.stats().then((s) => (stats = s)).catch(() => {}); // unreachable box: keep the last reading
@@ -128,13 +156,46 @@
   </div>
 {/snippet}
 
+{#if tiles}
+  <main class="flex h-app flex-col overflow-y-auto bg-void px-5 pb-20 text-white md:px-12 md:pb-10">
+    <div class="mx-auto my-auto w-full max-w-[980px] pt-12">
+      <header class="mb-6 flex items-center gap-3">
+        <button onclick={() => (shell.userMenuOpen = true)} aria-label={shell.user.name}><Avatar person={shell.user} /></button>
+        <h1 class="text-2xl font-semibold tracking-tight md:text-3xl">Storage</h1>
+      </header>
+      <nav aria-label="Folders" class="grid grid-cols-2 gap-3 sm:gap-5 lg:grid-cols-4">
+        {#each categories as name, i (name)}
+          {@const Icon = artwork[name].icon}
+          <button class="tile hud-corners group" style:--ink={artwork[name].color} data-autofocus={i === 0 ? '' : undefined}
+            onclick={() => store.openCategory(name)}>
+            <span class="folder-art" aria-hidden="true">
+              <svg class="w-full" viewBox="0 0 112 88" fill="currentColor">
+                <path opacity=".52" d="M2 12Q2 4 10 4H40L54 15H101Q109 15 109 23V74Q109 82 101 82H10Q2 82 2 74Z"/>
+                <path fill="white" opacity=".6" d="M11 22H101V42H11Z"/>
+                <path d="M2 28H110V74Q110 83 101 83H11Q2 83 2 74Z"/>
+              </svg>
+              <Icon class="absolute left-1/2 top-[63%] h-[41%] w-[41%] -translate-x-1/2 -translate-y-1/2 text-black/80" strokeWidth={1.7} />
+            </span>
+            <span class="text-base font-semibold tracking-tight md:text-lg">{name}</span>
+          </button>
+        {/each}
+      </nav>
+      <button class="mt-4 flex min-h-11 items-center gap-1.5 text-sm text-text-dim hover:text-chiral" onclick={() => store.showFolders(true)}>
+        More <ArrowUpRight class="h-4 w-4" />
+      </button>
+    </div>
+  </main>
+{:else}
 <div class="flex h-app overflow-hidden bg-void text-white">
+  {#if !store.inFolders}
   <div class="hidden h-full shrink-0 md:block">
-    <Sidebar items={views} {active} onselect={pick} footer={meter} />
+    <Sidebar items={[folders, ...views]} {active} onselect={pick} footer={meter} />
   </div>
 
+  {/if}
   <div class="flex min-w-0 flex-1 flex-col">
     <TopBar />
+    {#if !store.inFolders}
     <!-- phone: the view in use, which opens the list of views; then box, layout and sort -->
     <div class="flex shrink-0 items-center gap-2 border-b border-hairline-faint px-3 py-2 md:hidden" data-tour="tabs">
       <button
@@ -154,7 +215,7 @@
     </div>
     {#if viewsOpen}
       <nav id="drive-views" class="max-h-[60vh] shrink-0 overflow-y-auto border-b border-hairline bg-black/60 md:hidden" aria-label="Drive views">
-        {#each views as item (item.id)}
+        {#each [folders, ...views] as item (item.id)}
           {@const Icon = item.icon}
           <button
             class="expo t-hover flex w-full items-center gap-3 py-3.5 pr-4 text-left transition-colors {item.indent ? 'pl-10' : 'pl-4'} {active === item.id ? 'text-chiral' : 'text-text-dim'}"
@@ -168,6 +229,7 @@
       </nav>
     {/if}
     {#if held && shell.appTiles.length}<div class="shrink-0 border-b border-hairline-faint px-4 py-3 md:px-6"><AppTiles /></div>{/if}
+    {/if}
     <Breadcrumbs />
     {#if held && !store.places.length}
       <!-- given nothing in Storage (yet): say so, rather than show a folder that would refuse -->
@@ -191,3 +253,29 @@
 
 <SelectionBar />
 <FolderPicker />
+{/if}
+
+<style>
+  .tile {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: clamp(1rem, 3vh, 1.75rem);
+    min-height: clamp(9rem, 26vh, 16rem);
+    padding: 1.25rem .25rem;
+    border: 1px solid color-mix(in srgb, var(--ink) 25%, transparent);
+    background: linear-gradient(150deg, color-mix(in srgb, var(--ink) 12%, transparent), transparent 90%), #101115;
+  }
+  .folder-art {
+    position: relative;
+    width: clamp(4.25rem, 11vw, 6.5rem);
+    color: var(--ink);
+    transition: transform 180ms cubic-bezier(.16, 1, .3, 1);
+  }
+  .tile:is(:focus-visible, :hover) { border-color: var(--color-chiral); }
+  @media (prefers-reduced-motion: no-preference) {
+    .tile:is(:focus-visible, :hover) .folder-art { transform: translateY(-4px); }
+    .tile:active .folder-art { transform: scale(.96); }
+  }
+</style>

@@ -37,6 +37,7 @@ mod docked;
 mod door;
 mod download;
 mod downloads;
+mod core_folders;
 mod drives;
 mod fscrypt;
 mod global;
@@ -356,19 +357,45 @@ fn split_id(id: &str) -> ApiResult<Vec<&str>> {
     }
 }
 
+// A Windows junction is a reparse point too, but is_symlink alone misses it.
+fn storage_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    meta.file_type().is_symlink()
+}
+
 /// Turns a vault id into a real path, refusing any symlink along the way so a link planted
 /// in the vault cannot point a request at the rest of the disk.
 fn resolve(root: &Path, id: &str) -> ApiResult<PathBuf> {
     let mut path = root.to_path_buf();
     for part in split_id(id)? {
         path.push(part);
-        if let Ok(meta) = std::fs::symlink_metadata(&path) {
-            if meta.file_type().is_symlink() {
-                return Err(ApiError::bad("invalid path"));
-            }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if storage_link(&meta) => return Err(ApiError::bad("invalid path")),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
         }
     }
     Ok(path)
+}
+
+/// Links can change while an upload is in flight or a player holds a download ticket.
+/// Walk from a configured root again before using the previously authorised location.
+fn recheck_storage(st: &AppState, path: &Path) -> ApiResult<()> {
+    let root = st.places.as_ref().map(|p| &p.places).filter(|p| path.starts_with(p)).unwrap_or(&st.root);
+    let relative = path.strip_prefix(root).map_err(|_| ApiError::not_found())?;
+    let parts: Option<Vec<_>> = relative.iter().map(|s| s.to_str()).collect();
+    resolve(root, &parts.ok_or_else(ApiError::not_found)?.join("/"))?;
+    Ok(())
+}
+
+fn member_ticket(st: &AppState, session: &str) -> bool {
+    !session.is_empty() && !st.sessions.get(session).and_then(|s| st.people.get(&s.person)).is_some_and(|p| p.is_admin())
 }
 
 fn join_id(parent: &str, name: &str) -> String {
@@ -456,8 +483,13 @@ fn node_from(st: &AppState, id: &str, meta: &std::fs::Metadata) -> Node {
     // A vault path has no links in it (`resolve` refuses them), so where it is written is
     // where it is.
     let folder = st.root.join(if is_dir { id } else { parent_of(id) });
+    describe_node(id, meta, st.rules.kind_of(&folder))
+}
+
+fn describe_node(id: &str, meta: &std::fs::Metadata, rule: rules::Kind) -> Node {
+    let is_dir = meta.is_dir();
     Node {
-        rule: st.rules.kind_of(&folder).name(),
+        rule: rule.name(),
         id: id.to_string(),
         name: name_of(id).to_string(),
         kind: if is_dir { "folder" } else { "file" },
@@ -496,7 +528,7 @@ fn list_dir(st: &AppState, who: &Who, id: &str) -> ApiResult<Vec<Node>> {
             continue;
         }
         let meta = entry.metadata()?;
-        if meta.file_type().is_symlink() {
+        if storage_link(&meta) {
             continue;
         }
         let child = join_id(id, &name);
@@ -695,6 +727,10 @@ async fn hello() -> Json<serde_json::Value> {
 }
 
 async fn list(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PathQuery>) -> ApiResult<Json<Vec<Node>>> {
+    if q.path.starts_with(core_folders::PREFIX) {
+        return tokio::task::spawn_blocking(move || core_folders::list(&st, &who, &q.path).map(Json))
+            .await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
+    }
     let mut nodes = list_dir(&st, &who, &q.path)?;
     mark_stars(&st, &who, &mut nodes);
     Ok(Json(nodes))
@@ -758,6 +794,9 @@ async fn tree(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiRe
 }
 
 async fn stat(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PathQuery>) -> ApiResult<Json<Node>> {
+    if q.path.starts_with(core_folders::PREFIX) {
+        return core_folders::item(&st, &who, &q.path)?.node(&st).map(Json);
+    }
     if q.path.is_empty() || !may_see(&who, &q.path) {
         return Err(ApiError::bad("invalid path"));
     }
@@ -767,6 +806,9 @@ async fn stat(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q)
 async fn mkdir(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<MkdirBody>) -> ApiResult<Json<Node>> {
     if !valid_name(&b.name) {
         return Err(ApiError::bad("invalid name"));
+    }
+    if b.parent.starts_with(core_folders::PREFIX) {
+        return core_folders::mkdir(&st, &who, &b.parent, &b.name).map(Json);
     }
     // A folder made at the top or in People would be administrative storage or someone's
     // own space.
@@ -791,13 +833,13 @@ fn relocate(st: &AppState, who: &Who, from: &str, to: &str) -> ApiResult<Node> {
     if from.is_empty() {
         return Err(ApiError::bad("invalid path"));
     }
+    let src = resolve_for(st, who, from)?;
     if to == from {
         return stat_node(st, from);
     }
     if to.starts_with(&format!("{from}/")) {
         return Err(ApiError::bad("a folder cannot be moved into itself"));
     }
-    let src = resolve_for(st, who, from)?;
     let dst = resolve_for(st, who, to)?;
     // A person's own folder, People and Shared themselves stay where they are.
     if [PEOPLE_DIR, SHARED_DIR, SPACES_DIR].contains(&from) || parent_of(from) == PEOPLE_DIR || parent_of(from) == SPACES_DIR {
@@ -825,10 +867,16 @@ async fn rename(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b
     if !valid_name(&b.name) {
         return Err(ApiError::bad("invalid name"));
     }
+    if b.id.starts_with(core_folders::PREFIX) {
+        return core_folders::relocate(&st, &who, &b.id, parent_of(&b.id), &b.name).map(Json);
+    }
     Ok(Json(starred_node(&st, &who, relocate(&st, &who, &b.id, &join_id(parent_of(&b.id), &b.name))?)))
 }
 
 async fn move_item(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<MoveBody>) -> ApiResult<Json<Node>> {
+    if b.id.starts_with(core_folders::PREFIX) {
+        return core_folders::relocate(&st, &who, &b.id, &b.target, name_of(&b.id)).map(Json);
+    }
     if !resolve_for(&st, &who, &b.target)?.is_dir() {
         return Err(ApiError::not_found());
     }
@@ -905,7 +953,11 @@ async fn delete(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b
     if b.id.is_empty() || [PEOPLE_DIR, SHARED_DIR, SPACES_DIR].contains(&b.id.as_str()) || parent_of(&b.id) == PEOPLE_DIR || parent_of(&b.id) == SPACES_DIR {
         return Err(ApiError::bad("that folder stays where it is"));
     }
-    let path = resolve_for(&st, &who, &b.id)?;
+    let path = if b.id.starts_with(core_folders::PREFIX) {
+        core_folders::item(&st, &who, &b.id)?.path
+    } else {
+        resolve_for(&st, &who, &b.id)?
+    };
     st.rules.may_change(&path)?;
     if std::fs::symlink_metadata(&path)?.is_dir() {
         std::fs::remove_dir_all(&path)?;
@@ -992,6 +1044,7 @@ async fn upload(
 /// An upload to the vault that passed every check before its first byte: where it goes, the
 /// key that seals it in a private space, and its line in the transfer history.
 struct VaultUpload {
+    core: Option<core_folders::Location>,
     dir: PathBuf,
     key: Option<space::Key>,
     ticket: transfers::Ticket,
@@ -1006,25 +1059,39 @@ fn vault_upload_ready(st: &AppState, caller: &Caller, who: &Who, q: &UploadQuery
     if (q.parent.is_empty() || q.parent == PEOPLE_DIR) && !who.master {
         return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
     }
-    let dir = resolve_for(st, who, &q.parent)?;
+    let core = q.parent.starts_with(core_folders::PREFIX).then(|| core_folders::locate(st, who, &q.parent)).transpose()?;
+    let dir = if let Some(location) = &core {
+        location.destination(st)?;
+        location.path.clone()
+    } else {
+        resolve_for(st, who, &q.parent)?
+    };
     if !dir.is_dir() {
         return Err(ApiError::not_found());
     }
     st.rules.may_add(&dir)?;
-    let key = space_key_for(who, &join_id(&q.parent, &q.name))?;
+    let key = match &core {
+        Some(location) => location.key,
+        None => space_key_for(who, &join_id(&q.parent, &q.name))?,
+    };
     let ticket = st.transfers.begin(transfers::Kind::Upload, upload_start(st, caller, who, q, join_id(&q.parent, &q.name), disk_text(&dir.join(&q.name))));
-    Ok(VaultUpload { dir, key, ticket })
+    Ok(VaultUpload { core, dir, key, ticket })
 }
 
 /// Reads the body of a checked upload to the vault and adds it; answers what was added.
 async fn vault_upload_land(st: Shared, ready: VaultUpload, q: UploadQuery, body: Body) -> ApiResult<Node> {
-    let VaultUpload { dir, key, ticket } = ready;
+    let VaultUpload { core, dir, key, ticket } = ready;
     let body = counted_body(body, ticket.counter());
     let kept = upload_into_vault(&st, body, &dir, key, &q).await;
     match kept {
         Ok(kept) => {
             let place = join_id(&q.parent, &kept);
             ticket.landed(&kept, &place, &disk_text(&dir.join(&kept)));
+            if let Some(mut location) = core {
+                location.path.push(&kept);
+                location.id = join_id(&location.id, &kept);
+                return location.node(&st);
+            }
             stat_node(&st, &place)
         }
         Err(e) => {
@@ -1106,6 +1173,10 @@ async fn upload_into_vault(st: &AppState, body: Body, dir: &Path, key: Option<sp
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, msg));
     }
+    if let Err(error) = recheck_storage(st, dir).and_then(|_| st.rules.may_add(dir)) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(error);
+    }
     let dir = dir.to_path_buf();
 
     let name = free_name(&dir, &q.name);
@@ -1146,12 +1217,12 @@ async fn file(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q)
     if q.path.is_empty() {
         return Err(ApiError::bad("invalid path"));
     }
-    let path = resolve_for(&st, &who, &q.path)?;
+    let (path, key) = core_folders::readable(&st, &who, &q.path)?;
     if !std::fs::symlink_metadata(&path)?.is_file() {
         return Err(ApiError::not_found());
     }
     let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
-    match space_key_for(&who, &q.path)?.filter(|_| space::is_sealed_file(&path)) {
+    match key.filter(|_| space::is_sealed_file(&path)) {
         Some(key) => Ok(stream::sealed(&path, key, headers.get(header::RANGE), &mime, stream::Offer::Download).await?),
         None => Ok(stream::file(&path, headers.get(header::RANGE), &mime, stream::Offer::Download).await?),
     }
@@ -1164,6 +1235,9 @@ fn rule_answer(kind: rules::Kind) -> Json<serde_json::Value> {
 
 /// The type of a folder in the vault.
 async fn folder_rule(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<PathQuery>) -> ApiResult<Json<serde_json::Value>> {
+    if q.path.starts_with(core_folders::PREFIX) {
+        return core_folders::rule(&st, &who, &q.path);
+    }
     Ok(rule_answer(st.rules.kind_of(&resolve_for(&st, &who, &q.path)?)))
 }
 
@@ -1464,11 +1538,15 @@ async fn download_link(State(st): State<Shared>, Extension(caller): Extension<Ca
     let (items, single_file) = tokio::task::spawn_blocking(move || -> ApiResult<(Vec<download::Item>, bool)> {
         let mut items = Vec::new();
         for id in &b.ids {
-            let path = resolve_for(&st2, &who, id)?;
+            // A ZIP walks a directory without filtering each person's private space.
+            if id == PEOPLE_DIR || id == SPACES_DIR {
+                return Err(ApiError(StatusCode::FORBIDDEN, NOT_YOURS.into()));
+            }
+            let (path, key) = core_folders::readable(&st2, &who, id)?;
             if !path.exists() || id.is_empty() {
                 return Err(ApiError::not_found());
             }
-            items.push(download::Item { path, host: false, key: space_key_for(&who, &join_id(id, "x"))? });
+            items.push(download::Item { path, host: false, key });
         }
         if !b.host.is_empty() {
             let host = st2.host.as_ref().ok_or_else(|| ApiError(StatusCode::FORBIDDEN, HOST_OFF.into()))?;
@@ -1522,6 +1600,12 @@ async fn download_get(State(st): State<Shared>, UrlPath(ticket): UrlPath<String>
     if !owner.is_empty() && !st.sessions.alive_id(&owner) {
         return Err(ApiError::not_found());
     }
+    let member = member_ticket(&st, &owner);
+    if member {
+        for item in &items {
+            recheck_storage(&st, &item.path)?;
+        }
+    }
     // The transfer history: who saves what, from where on the box. A part of a file (a
     // resumed download) is one more transfer of the same file.
     let session = st.sessions.get(&owner);
@@ -1565,7 +1649,13 @@ async fn download_get(State(st): State<Shared>, UrlPath(ticket): UrlPath<String>
     } else {
         let st2 = st.clone();
         let (files, size) = tokio::task::spawn_blocking(move || {
-            let allowed = |item: &download::Item| !item.host || st2.host.as_ref().is_some_and(|h| h.readable_file(&item.path).is_ok());
+            let allowed = |item: &download::Item| {
+                if item.host {
+                    st2.host.as_ref().is_some_and(|h| h.readable_file(&item.path).is_ok())
+                } else {
+                    !member || st2.rules.kind_of(&item.path) != rules::Kind::System
+                }
+            };
             let files = download::files_of(&items, META_DIR, &allowed);
             let size = download::zip_size(&files);
             (files, size)
@@ -2190,11 +2280,11 @@ async fn thumb_file(State(st): State<Shared>, Extension(who): Extension<Who>, Qu
     if q.path.is_empty() {
         return Err(ApiError::bad("invalid path"));
     }
-    let path = resolve_for(&st, &who, &q.path)?;
+    let (path, key) = core_folders::readable(&st, &who, &q.path)?;
     if !std::fs::symlink_metadata(&path)?.is_file() {
         return Err(ApiError::not_found());
     }
-    if let Some(key) = space_key_for(&who, &q.path)?.filter(|_| space::is_sealed_file(&path)) {
+    if let Some(key) = key.filter(|_| space::is_sealed_file(&path)) {
         return sealed_picture(path, key).await;
     }
     small_picture(st, path).await
@@ -2244,11 +2334,11 @@ async fn play_file(State(st): State<Shared>, Extension(caller): Extension<Caller
     if q.path.is_empty() {
         return Err(ApiError::bad("invalid path"));
     }
-    let path = resolve_for(&st, &who, &q.path)?;
+    let (path, key) = core_folders::readable(&st, &who, &q.path)?;
     if !std::fs::symlink_metadata(&path)?.is_file() {
         return Err(ApiError::not_found());
     }
-    if let Some(key) = space_key_for(&who, &q.path)?.filter(|_| space::is_sealed_file(&path)) {
+    if let Some(key) = key.filter(|_| space::is_sealed_file(&path)) {
         return theater_call(st, move |st| st.theater.play_sealed(path, caller.session(), key)).await.map(Json);
     }
     theater_call(st, move |st| st.theater.play_file(path, caller.session())).await.map(Json)
@@ -2297,6 +2387,9 @@ async fn media(State(st): State<Shared>, UrlPath(ticket): UrlPath<String>, heade
         return Err(ApiError::not_found());
     }
     let path = st.theater.ticket_file(&ticket).ok_or_else(ApiError::not_found)?;
+    if st.theater.ticket_owner(&ticket).is_some_and(|id| member_ticket(&st, &id)) {
+        recheck_storage(&st, &path)?;
+    }
     let mime = theater::media_type(&path.to_string_lossy());
     match st.theater.ticket_key(&ticket).filter(|_| space::is_sealed_file(&path)) {
         Some(key) => Ok(stream::sealed(&path, key, headers.get(header::RANGE), &mime, stream::Offer::Inline).await?),
@@ -4748,7 +4841,7 @@ fn rules_open(who: &Who, id: &str) -> bool {
         (SHARED_DIR, _) => true,
         (SPACES_DIR, None) => true,
         (SPACES_DIR, Some(space)) => who.spaces.iter().any(|s| s.eq_ignore_ascii_case(space)),
-        _ => who.master,
+        _ => who.admin && who.master,
     }
 }
 
@@ -5803,7 +5896,7 @@ fn needs_met(who: &mut Who, need: Option<grants::Need>) -> ApiResult<()> {
     let granted_app = |who: &Who, app: &str| who.admin || who.grants.as_ref().is_some_and(|g| g.has_app(app));
     let ok = match need {
         Some(Need::Master) => {
-            if !who.master {
+            if !who.admin || !who.master {
                 return Err(ApiError(StatusCode::FORBIDDEN, MASTER_OFF.into()));
             }
             granted_app(who, grants::STORAGE)
@@ -7257,9 +7350,9 @@ mod tests {
         assert!(!may_open(&owner_off, "Projects/plan.txt") && !may_see(&owner_off, "Projects"));
         assert!(may_open(&owner_off, "People/owner/x") && may_open(&owner_off, "Shared/x") && !may_open(&owner_off, "People/mom"));
         assert!(!may_see(&owner_off, "People/mom") && may_see(&owner_off, "People/owner") && !may_see(&mom, "People/owner"));
-        // A member the Owner allowed, with Master on: administrative storage, never another's space.
-        let mom_on = Who { master: true, ..mom.clone() };
-        assert!(may_open(&mom_on, "Projects/plan.txt") && may_see(&mom_on, "Projects") && !may_open(&mom_on, "People/owner/x") && !may_open(&mom_on, "Spaces/other/x"));
+        // Only admins can be delegated Master.
+        let admin_on = Who { admin: true, master: true, grants: None, ..mom.clone() };
+        assert!(may_open(&admin_on, "Projects/plan.txt") && may_see(&admin_on, "Projects") && !may_open(&admin_on, "People/owner/x") && !may_open(&admin_on, "Spaces/other/x"));
         // Every call into the drives, the bucket and the vault's place needs Master.
         for call in ["/host/drives", "/host/list", "/host/file", "/host/upload", "/host/delete", "/bucket", "/bucket/list", "/bucket/upload", "/bucket/write", "/storage/places", "/storage/place", "/storage/layout"] {
             assert!(is_master_call(call), "{call}");
@@ -7638,7 +7731,7 @@ break"))] {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    fn test_box_with_door(root: &Path, cloud: &str, apps_file: Option<PathBuf>) -> (Shared, Vec<u8>) {
+    pub(super) fn test_box_with_door(root: &Path, cloud: &str, apps_file: Option<PathBuf>) -> (Shared, Vec<u8>) {
         let key = vec![9u8; 32];
         let base = crate::wallet::tests::test_box(root);
         let meta = root.join(META_DIR);
@@ -7657,7 +7750,7 @@ break"))] {
         (Arc::new(st), key)
     }
 
-    fn edge_req(key: &[u8], method: &str, uri: &str) -> axum::http::request::Builder {
+    pub(super) fn edge_req(key: &[u8], method: &str, uri: &str) -> axum::http::request::Builder {
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let sig = door::sign_edge(key, secs, method, uri);
         Request::builder()

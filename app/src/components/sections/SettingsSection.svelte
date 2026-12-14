@@ -385,7 +385,7 @@
                 <p class="truncate text-[14px] font-semibold text-white">{person.name}{#if person.id === shell.me?.id}<span class="micro ml-2 text-live">YOU</span>{/if}</p>
                 <p class="micro text-text-faint">{person.role.toUpperCase()} · PEOPLE/{person.id.toUpperCase()}{person.sealed ? ' · ENCRYPTED' : ''}{person.firstPassword ? ' · HAS NOT CHOSEN A PASSWORD YET' : ''}{person.hasPassword ? '' : ' · SIGNS IN WITH THE BOX TOKEN'}{masterKnown && person.master ? ' · MAY USE MASTER' : ''}</p>
               </div>
-              {#if masterKnown && isOwner && person.id !== 'owner'}
+              {#if masterKnown && isOwner && person.role === 'admin' && person.id !== 'owner'}
                 <button
                   class="micro expo t-hover h-8 shrink-0 border px-3 disabled:opacity-40 {person.master ? 'border-chiral/60 text-chiral hover:bg-chiral hover:text-black' : 'border-hairline text-text-dim hover:border-chiral/60 hover:text-chiral'}"
                   disabled={granting === person.id}

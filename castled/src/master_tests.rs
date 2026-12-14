@@ -283,7 +283,7 @@ async fn only_the_owner_grants_master_and_taking_it_back_closes_it_at_once() {
     let owner = sign_in(&st, "owner", OWNER_PASSWORD).await;
     let dad = sign_in(&st, "dad", DAD_PASSWORD).await;
     let mom = sign_in(&st, "mom", MOM_PASSWORD).await;
-    let moms_phone = sign_in(&st, "mom", MOM_PASSWORD).await;
+    let dads_phone = sign_in(&st, "dad", DAD_PASSWORD).await;
 
     // Nobody has it but the Owner, whatever their role: an admin's right password turns nothing on.
     for (who, password) in [(&dad, DAD_PASSWORD), (&mom, MOM_PASSWORD)] {
@@ -299,61 +299,63 @@ async fn only_the_owner_grants_master_and_taking_it_back_closes_it_at_once() {
     }
     assert!(st.people.list().iter().all(|p| p.master == (p.id == people::OWNER)));
 
-    // The Owner allows Mom, a member. Dad, an admin, is still without it.
-    let granted = post(&st, "/people/master", &owner, json!({ "id": "mom", "on": true })).await;
+    // A member cannot be granted administrative storage, even explicitly.
+    assert_eq!(post(&st, "/people/master", &owner, json!({ "id": "mom", "on": true })).await.status, StatusCode::CONFLICT);
+    assert_eq!(master_on(&st, &mom, MOM_PASSWORD).await.status, StatusCode::FORBIDDEN);
+    for path in ["/security", "/settings", "/sessions", "/theater", "/host/console", "/home"] {
+        let a = get(&st, path, &mom).await;
+        assert_eq!((a.status, a.error()), (StatusCode::FORBIDDEN, crate::ADMINS_ONLY), "{path}");
+    }
+    // Only the other admin may be granted Master.
+    let granted = post(&st, "/people/master", &owner, json!({ "id": "dad", "on": true })).await;
     assert_eq!((granted.status, granted.body["master"].as_bool()), (StatusCode::OK, Some(true)), "{}", granted.text);
     assert_eq!(post(&st, "/people/master", &owner, json!({ "id": "nobody", "on": true })).await.status, StatusCode::CONFLICT);
-    // Being allowed is not having it on: she turns it on herself, with her own password.
-    assert!(get(&st, "/list?path=Projects", &mom).await.master_off());
-    assert_eq!(get(&st, "/session", &mom).await.body["master"]["may"].as_bool(), Some(true));
-    assert_eq!(master_on(&st, &mom, OWNER_PASSWORD).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(master_on(&st, &mom, MOM_PASSWORD).await.status, StatusCode::OK);
-    assert_eq!(get(&st, "/file?path=Projects%2Fplan.txt", &mom).await.text, "the secret harbour plan");
-    assert_eq!(get(&st, "/host/drives", &mom).await.status, StatusCode::OK);
-    assert!(get(&st, "/list?path=Projects", &moms_phone).await.master_off(), "her other device did not turn it on");
-    assert_eq!(master_on(&st, &dad, DAD_PASSWORD).await.status, StatusCode::FORBIDDEN);
+    // Being allowed is not having it on: the admin turns it on personally, with their own password.
+    assert!(get(&st, "/list?path=Projects", &dad).await.master_off());
+    assert_eq!(get(&st, "/session", &dad).await.body["master"]["may"].as_bool(), Some(true));
+    assert_eq!(master_on(&st, &dad, OWNER_PASSWORD).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(master_on(&st, &dad, DAD_PASSWORD).await.status, StatusCode::OK);
+    assert_eq!(get(&st, "/file?path=Projects%2Fplan.txt", &dad).await.text, "the secret harbour plan");
+    assert_eq!(get(&st, "/host/drives", &dad).await.status, StatusCode::OK);
+    assert!(get(&st, "/list?path=Projects", &dads_phone).await.master_off(), "their other device did not turn it on");
+    assert_eq!(master_on(&st, &mom, MOM_PASSWORD).await.status, StatusCode::FORBIDDEN);
 
-    // With it on she still cannot pass it on, open the Owner's space, or do what admins do.
-    assert_eq!(post(&st, "/people/master", &mom, json!({ "id": "dad", "on": true })).await.status, StatusCode::FORBIDDEN);
-    assert_eq!(post(&st, "/people/master", &mom, json!({ "id": "mom", "on": true })).await.status, StatusCode::FORBIDDEN);
-    assert_eq!(get(&st, "/file?path=People%2Fowner%2Fown.txt", &mom).await.status, StatusCode::FORBIDDEN);
-    for admins in ["/security", "/settings", "/sessions", "/theater", "/host/console"] {
-        let a = get(&st, admins, &mom).await;
-        assert_eq!((a.status, a.error()), (StatusCode::FORBIDDEN, crate::ADMINS_ONLY), "{admins}");
-    }
-    assert_eq!(post(&st, "/people/add", &mom, json!({ "name": "Kid", "password": "first-password-9" })).await.status, StatusCode::FORBIDDEN);
-    // Who else may have Master is the Owner's to see; she sees only her own.
-    let seen = get(&st, "/people", &mom).await;
+    // With it on the admin still cannot pass it on or open the Owner's space.
+    assert_eq!(post(&st, "/people/master", &dad, json!({ "id": "mom", "on": true })).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(post(&st, "/people/master", &dad, json!({ "id": "dad", "on": true })).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(get(&st, "/file?path=People%2Fowner%2Fown.txt", &dad).await.status, StatusCode::FORBIDDEN);
+    // Who else may have Master is the Owner's to see; the admin sees only their own.
+    let seen = get(&st, "/people", &dad).await;
     let flags = |a: &Answer| -> Vec<(String, bool)> { a.body["people"].as_array().unwrap().iter().map(|p| (p["id"].as_str().unwrap().to_string(), p["master"].as_bool().unwrap())).collect() };
-    assert_eq!(flags(&seen), [("owner".to_string(), false), ("mom".to_string(), true), ("dad".to_string(), false)]);
-    assert_eq!(flags(&get(&st, "/people", &owner).await), [("owner".to_string(), true), ("mom".to_string(), true), ("dad".to_string(), false)]);
+    assert_eq!(flags(&seen), [("owner".to_string(), false), ("mom".to_string(), false), ("dad".to_string(), true)]);
+    assert_eq!(flags(&get(&st, "/people", &owner).await), [("owner".to_string(), true), ("mom".to_string(), false), ("dad".to_string(), true)]);
 
-    // Things she opened with it: a download link and a share link into administrative storage.
-    let link = post(&st, "/download", &mom, json!({ "ids": ["Projects/plan.txt"] })).await;
+    // Things the admin opened with it: a download link and a share link into administrative storage.
+    let link = post(&st, "/download", &dad, json!({ "ids": ["Projects/plan.txt"] })).await;
     let url = link.body["url"].as_str().unwrap().trim_start_matches("/api/v1").to_string();
-    let share = post(&st, "/share", &mom, json!({ "id": "Projects/plan.txt" })).await;
+    let share = post(&st, "/share", &dad, json!({ "id": "Projects/plan.txt" })).await;
     assert_eq!(share.status, StatusCode::OK, "{}", share.text);
     let shared = share.body["url"].as_str().unwrap().trim_start_matches("/api/v1").to_string();
     assert_eq!(get(&st, &url, "").await.status, StatusCode::OK);
     assert_eq!(get(&st, &shared, "").await.text, "the secret harbour plan");
 
-    // The Owner takes it back: her very next call is refused, on every path, and what she
-    // opened with it is closed. Her own things are untouched.
-    let revoked = post(&st, "/people/master", &owner, json!({ "id": "mom", "on": false })).await;
+    // The Owner takes it back: their very next call is refused, on every path, and what they
+    // opened with it is closed. Their own things are untouched.
+    let revoked = post(&st, "/people/master", &owner, json!({ "id": "dad", "on": false })).await;
     assert_eq!((revoked.status, revoked.body["master"].as_bool()), (StatusCode::OK, Some(false)), "{}", revoked.text);
-    assert!(get(&st, "/list?path=Projects", &mom).await.master_off());
-    assert!(get(&st, "/file?path=Projects%2Fplan.txt", &mom).await.master_off());
-    assert!(get(&st, "/host/drives", &mom).await.master_off());
+    assert!(get(&st, "/list?path=Projects", &dad).await.master_off());
+    assert!(get(&st, "/file?path=Projects%2Fplan.txt", &dad).await.master_off());
+    assert!(get(&st, "/host/drives", &dad).await.master_off());
     assert_eq!(get(&st, &url, "").await.status, StatusCode::NOT_FOUND);
     assert_eq!(get(&st, &shared, "").await.status, StatusCode::NOT_FOUND);
-    let now = get(&st, "/session", &mom).await;
+    let now = get(&st, "/session", &dad).await;
     assert_eq!((now.body["master"]["may"].as_bool(), now.body["master"]["on"].as_bool()), (Some(false), Some(false)));
-    assert_eq!(master_on(&st, &mom, MOM_PASSWORD).await.status, StatusCode::FORBIDDEN);
-    assert_eq!(get(&st, "/list?path=People%2Fmom", &mom).await.status, StatusCode::OK);
+    assert_eq!(master_on(&st, &dad, DAD_PASSWORD).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(get(&st, "/list?path=People%2Fdad", &dad).await.status, StatusCode::OK);
     // Allowed again later, it does not come back on by itself.
-    assert_eq!(post(&st, "/people/master", &owner, json!({ "id": "mom", "on": true })).await.status, StatusCode::OK);
-    assert!(get(&st, "/list?path=Projects", &mom).await.master_off());
-    assert_eq!(get(&st, "/session", &mom).await.body["master"]["on"].as_bool(), Some(false));
+    assert_eq!(post(&st, "/people/master", &owner, json!({ "id": "dad", "on": true })).await.status, StatusCode::OK);
+    assert!(get(&st, "/list?path=Projects", &dad).await.master_off());
+    assert_eq!(get(&st, "/session", &dad).await.body["master"]["on"].as_bool(), Some(false));
 
     // The Owner's own cannot be taken away, by the Owner, the box token or the people file.
     for who in [&owner, &"t".repeat(64)] {

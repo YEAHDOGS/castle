@@ -17,7 +17,7 @@
   const count = $derived(store.selected.size);
   const picked = $derived(store.items.filter((i) => store.selected.has(i.id)));
   const inBucket = $derived(picked.some((i) => isBucketId(i.id)));
-  const canCopy = $derived(typeof store.adapter.copy === 'function' && !inBucket);
+  const canCopy = $derived(typeof store.adapter.copy === 'function' && !inBucket && !store.coreFiles);
   // A box gives download links: folders and zips. A bucket's files come one at a time.
   const canZip = $derived(typeof store.adapter.downloadLink === 'function' && !inBucket);
   // In a view that is not one folder (Recent, a search) the box decides, item by item.
@@ -32,11 +32,13 @@
     { id: 'star', label: allStarred ? 'UNSTAR' : 'STAR', icon: Star, allowed: !inBucket, on: !inBucket && count > 0, fn: () => store.starSelection() },
     { id: 'download', label: 'DOWNLOAD', icon: Download, allowed: true, on: picked.some((i) => i.kind === 'file') || (canZip && count > 0), fn: () => store.downloadSelection() },
     { id: 'zip', label: 'ZIP', icon: FileArchive, allowed: canZip, on: canZip && count > 0, fn: () => store.downloadSelection({ zip: true }) },
-    { id: 'bin', label: 'BIN', icon: Trash2, allowed: canChange, on: canChange && count > 0, danger: true, fn: () => store.trashSelection() },
+    { id: 'bin', label: store.coreFiles ? 'DELETE' : 'BIN', icon: Trash2, allowed: canChange, on: canChange && count > 0, danger: true, fn: () => store.trashSelection() },
   ]);
   // What this folder allows comes first; what it does not waits at the end. (By the folder,
   // not by how many are picked: picking a second file does not move RENAME away.)
-  const shown = $derived([...actions.filter((a) => a.allowed), ...actions.filter((a) => !a.allowed)]);
+  const shown = $derived(store.coreFiles
+    ? actions.filter((a) => a.allowed && a.id !== 'star')
+    : [...actions.filter((a) => a.allowed), ...actions.filter((a) => !a.allowed)]);
 
   // A row that scrolls sideways, about four at a time on a phone: its edges fade where there
   // is more, and a mouse wheel turns it.
@@ -117,7 +119,9 @@
             </button>
           {/each}
         </div>
-        {#if store.browsing && !store.canChange}
+        {#if store.coreFiles && !store.canChange}
+          <p class="micro px-2 pb-1.5 text-center text-text-faint">READ ONLY</p>
+        {:else if store.browsing && !store.canChange}
           <p class="micro px-2 pb-1.5 pt-0.5 text-center text-text-faint">{store.rule.change && store.pickedKept ? `${store.pickedKept.name.toUpperCase()} STAYS WHERE IT IS: ${store.pickedKept.rule === 'system' ? 'SYSTEM FILES' : store.pickedKept.rule === 'add' ? 'ADD ONLY' : 'SEALED'}` : store.rule.rule === 'add' ? 'THIS FOLDER ONLY TAKES NEW FILES' : store.rule.rule === 'system' ? 'SYSTEM FILES: VIEW ONLY' : 'THIS FOLDER IS SEALED: VIEW, COPY OUT, STAR AND DOWNLOAD ONLY'}</p>
         {/if}
       </div>
