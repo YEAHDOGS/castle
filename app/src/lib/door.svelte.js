@@ -139,7 +139,8 @@ class Door {
     if (!admin || !this.able) {
       this.status = null;
       this.apps = null;
-      this.access = null;
+      // A member's own devices stay for their Settings (loadAccess); nobody's without a box.
+      if (!this.able) this.access = null;
       return;
     }
     this.load();
