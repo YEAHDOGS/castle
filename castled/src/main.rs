@@ -721,13 +721,17 @@ struct UploadQuery {
     batch_name: String,
 }
 
-async fn hello() -> Json<serde_json::Value> {
+async fn hello(State(st): State<Shared>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "name": "castle",
         "version": env!("CARGO_PKG_VERSION"),
         "auth": "token",
         // The token is traded for a session of the device's own (POST /session/start).
         "sessions": true,
+        // The sealed channel's identity key and its code (door/seal.rs). An app pins it only
+        // when it heard this straight from the box (this computer, the home network, the
+        // tailnet), never through castle.dogs.red.
+        "seal": st.door.as_ref().map(|d| d.seal.about(&d.config.name)).unwrap_or(serde_json::Value::Null),
     }))
 }
 

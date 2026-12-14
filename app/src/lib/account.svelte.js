@@ -1,11 +1,11 @@
 // The Welcome screen's state: lib/signin.js (the steps) wired to the real castle.dogs.red, the
 // person's browser, this device's storage and the app's store.
 
-import { createCloud, enterDoor, ACCOUNT_URL, personPage } from './cloud.js';
+import { createCloud, enterDoor, cleanDoor, ACCOUNT_URL, personPage } from './cloud.js';
 import { SignIn } from './signin.js';
 import { tokens, takeReenter } from './account-store.js';
 import { openOutside } from './outside.js';
-import { isDesktopApp, deviceName } from './box.js';
+import { isDesktopApp, deviceName, boxFetch } from './box.js';
 import { store } from './store.svelte.js';
 
 // Going straight into the only castle happens by itself once. If the app is back on the
@@ -43,7 +43,8 @@ class Account {
 
   #signIn = new SignIn({
     cloud: createCloud(),
-    enterDoor,
+    // The ticket, and the session it is traded for, travel inside the sealed channel (seal.js).
+    enterDoor: (door, ticket, options) => enterDoor(door, ticket, { ...options, fetch: (url, init) => boxFetch({ url: cleanDoor(door), door: true }, url, init) }),
     open: openOutside,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     now: () => Date.now(),

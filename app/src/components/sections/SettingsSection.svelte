@@ -21,6 +21,7 @@
   import PagePanel from '../settings/PagePanel.svelte';
   import AppsPanel from '../settings/AppsPanel.svelte';
   import GrantsEditor from '../settings/GrantsEditor.svelte';
+  import SealPanel from '../settings/SealPanel.svelte';
   import { door } from '../../lib/door.svelte.js';
   import { alerts } from '../../lib/alerts.svelte.js';
   import MasterSwitch from '../MasterSwitch.svelte';
@@ -529,6 +530,7 @@
         </form>
       </section>
       {/if}
+      <SealPanel />
       {#if shell.me?.hasPassword}
         <section class="glass mb-4 p-5" aria-label="Connect an AI">
           <h2 class="text-[15px] font-bold text-white">Connect an AI</h2>
