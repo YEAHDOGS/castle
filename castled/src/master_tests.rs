@@ -317,10 +317,13 @@ async fn only_the_owner_grants_master_and_taking_it_back_closes_it_at_once() {
     assert_eq!(post(&st, "/people/master", &mom, json!({ "id": "dad", "on": true })).await.status, StatusCode::FORBIDDEN);
     assert_eq!(post(&st, "/people/master", &mom, json!({ "id": "mom", "on": true })).await.status, StatusCode::FORBIDDEN);
     assert_eq!(get(&st, "/file?path=People%2Fowner%2Fown.txt", &mom).await.status, StatusCode::FORBIDDEN);
-    for admins in ["/security", "/settings", "/sessions", "/theater", "/host/console"] {
+    for admins in ["/security", "/settings", "/sessions", "/theater/scan", "/host/console"] {
         let a = get(&st, admins, &mom).await;
         assert_eq!((a.status, a.error()), (StatusCode::FORBIDDEN, crate::ADMINS_ONLY), "{admins}");
     }
+    // Theater is the Owner's to give, section by section: Master does not bring it.
+    let theater = get(&st, "/theater", &mom).await;
+    assert_eq!((theater.status, theater.error()), (StatusCode::FORBIDDEN, crate::NOT_GRANTED));
     assert_eq!(post(&st, "/people/add", &mom, json!({ "name": "Kid", "password": "first-password-9" })).await.status, StatusCode::FORBIDDEN);
     // Who else may have Master is the Owner's to see; she sees only her own.
     let seen = get(&st, "/people", &mom).await;

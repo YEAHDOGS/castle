@@ -17,6 +17,9 @@ export const LANDING = 'https://castle.dogs.red/';
 export const PRIVACY = 'https://castle.dogs.red/privacy.html';
 export const NOT_ON = 'Sign-in is not switched on yet.';
 const STATUS_POLL_MS = 5000;
+/** Looks at the fast pace (two minutes of them), then at the middle pace (to ten minutes). */
+const STATUS_POLL_FAST_LOOKS = 24;
+const STATUS_POLL_MID_LOOKS = 56;
 const CLERK_JS = 'npm/@clerk/clerk-js@6/dist/clerk.browser.js';
 const CLERK_UI = 'npm/@clerk/ui@1/dist/ui.browser.js';
 export const PROVIDER_NAMES = { google: 'Google', apple: 'Apple', facebook: 'Facebook' };
@@ -267,6 +270,9 @@ function signInScript(cfg) {
   // (their address already filled in and checked), someone with an account the sign-in form.
   var ticket = new URLSearchParams(location.search);
   var newcomer = ticket.has('__clerk_ticket') && ticket.get('__clerk_status') === 'sign_up';
+  // "New here? ...": not for someone who came by that very email.
+  var hint = document.getElementById('new-here');
+  if (hint && ticket.has('__clerk_ticket')) hint.hidden = true;
   function mount() {
     say('');
     if (newcomer) return Clerk.mountSignUp(box, { routing: 'hash', forceRedirectUrl: cfg.done, fallbackRedirectUrl: cfg.done, signInForceRedirectUrl: cfg.done, signInFallbackRedirectUrl: cfg.done, signInUrl: cfg.here, appearance: look });
@@ -565,16 +571,27 @@ export const homePage = hubPage;
 
 // ---- A castle's own page ----
 
+// One look at a time. Every 5 seconds for the first two minutes, then every 15, then once a
+// minute: a page left open overnight must not use up the site's free calls. A hidden page
+// does not look at all; it looks the moment it is shown again.
 const poll = (castle, title) => `(function () {
-  var said = document.getElementById('said');
+  var said = document.getElementById('said'), looks = 0, timer = 0;
+  function next(slow) {
+    looks += 1;
+    var wait = looks < ${STATUS_POLL_FAST_LOOKS} ? ${STATUS_POLL_MS} : looks < ${STATUS_POLL_MID_LOOKS} ? ${STATUS_POLL_MS * 3} : ${STATUS_POLL_MS * 12};
+    clearTimeout(timer);
+    timer = setTimeout(look, slow ? wait * 2 : wait);
+  }
   function look() {
+    clearTimeout(timer);
+    if (document.hidden) return;
     fetch(${scriptValue(`/api/door/status?castle=${encodeURIComponent(castle)}`)}, { credentials: 'same-origin', cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (s) {
       if (s.status === 'approved') { said.textContent = 'Approved. Opening ' + ${scriptValue(title)} + '\\u2026'; location.reload(); return; }
       if (s.status !== 'pending') { location.reload(); return; }
-      setTimeout(look, ${STATUS_POLL_MS});
-    }).catch(function () { setTimeout(look, ${STATUS_POLL_MS * 2}); });
+      next(false);
+    }).catch(function () { next(true); });
   }
-  setTimeout(look, ${STATUS_POLL_MS});
+  timer = setTimeout(look, ${STATUS_POLL_MS});
   document.addEventListener('visibilitychange', function () { if (!document.hidden) look(); });
 })();`;
 
@@ -609,20 +626,28 @@ export function castlePage({ castle, page: doc, state, person = null, role = 'me
   let script = '';
   if (state === 'signin' || state === 'invite') {
     if (signIn && (state === 'invite' || forceSignIn || !published || doc.showSignIn !== false)) {
-      panel = `${details}${signIn.html}`;
+      // Accounts are made by invitation: the email carries the link that makes one.
+      const newHere = state === 'invite' && signIn.clerk ? '<p class="note" id="new-here">New here? Open the link in your invitation email.</p>' : '';
+      panel = `${details}${signIn.html}${newHere}`;
       script = signIn.script;
     }
   } else if (state === 'join') {
     panel = `${details}<h3>Join as ${who}</h3><p>${e(title)}'s owner is asked to let you in. You get in as soon as they say yes.</p>
 <form method="post" action="/api/door/join" class="actions"><input type="hidden" name="castle" value="${e(castle.name)}"><input type="hidden" name="k" value="${e(invite)}"><button class="btn primary" type="submit">Ask to join</button></form>`;
   } else if (state === 'ended') {
-    panel = '<h3>This invite has ended</h3><p>It expired, was used up or was taken back. Ask for a new one.</p>';
+    if (signIn) {
+      // Signed out: whoever this invite let in comes back by the same link (the one in their
+      // email is the one they keep), so it signs them in rather than turning them away.
+      panel = `<h3>This invite was used</h3><p>Already joined? Sign in.</p>${signIn.html}`;
+      script = signIn.script;
+    } else {
+      panel = '<h3>This invite has ended</h3><p>It expired, was used up or was taken back. Ask for a new one.</p>';
+    }
   } else if (state === 'pending') {
     panel =
       role === 'owner'
         ? `<h3><span class="pulse" aria-hidden="true"></span>Waiting for ${e(title)} to confirm</h3><p>Open the Castle app at home and approve this link. This page opens the castle as soon as that is done.</p>`
-        : `<h3><span class="pulse" aria-hidden="true"></span>Waiting for approval</h3><p>${e(title)}'s owner has been asked to let you in. Keep this page open: it opens the castle as soon as they say yes.</p>
-<div class="actions"><a class="btn" href="${APP_DOWNLOAD}" rel="noopener">Download the Castle app</a></div>`;
+        : `<h3><span class="pulse" aria-hidden="true"></span>Waiting for approval</h3><p>${e(title)}'s owner has been asked to let you in. Keep this page open: it opens the castle as soon as they say yes.</p>`;
     panel += '<p class="note" id="said" aria-live="polite"></p>';
     script = poll(castle.name, title);
   } else if (state === 'denied') {

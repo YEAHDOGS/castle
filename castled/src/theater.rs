@@ -512,6 +512,34 @@ impl Theater {
         Overview { libraries, scanning: self.scanning.load(Ordering::Relaxed), ffmpeg: self.ffmpeg.is_some(), suggestions }
     }
 
+    /// Theater as someone of `role` sees it (cards.rs): only their libraries, with no word of
+    /// where on the box they are, and no suggestions of the box's folders.
+    pub fn overview_for(&self, role: &str) -> Overview {
+        let mut overview = self.overview();
+        overview.libraries.retain(|library| cards::can_see_library(role, library));
+        overview.libraries.iter_mut().for_each(|library| library.path.clear());
+        overview.suggestions.clear();
+        overview
+    }
+
+    /// The items someone of `role` may see, without where their files are on the box.
+    pub fn items_for(&self, library: Option<&str>, role: &str) -> Vec<Item> {
+        let libraries = self.index.lock().map(|i| i.libraries.clone()).unwrap_or_default();
+        let by_id: HashMap<&str, &Library> = libraries.iter().map(|l| (l.id.as_str(), l)).collect();
+        let mut items: Vec<Item> = self.items(library).into_iter().filter(|item| cards::can_see_item(role, item, &by_id)).collect();
+        items.iter_mut().for_each(|item| item.path.clear());
+        items
+    }
+
+    /// Whether someone of `role` may open the item `id`: it is in a library they see, and is
+    /// not kept from their kind of person.
+    pub fn shown_to(&self, id: &str, role: &str) -> bool {
+        let Ok(item) = self.item(id) else { return false };
+        let libraries = self.index.lock().map(|i| i.libraries.clone()).unwrap_or_default();
+        let by_id: HashMap<&str, &Library> = libraries.iter().map(|l| (l.id.as_str(), l)).collect();
+        cards::can_see_item(role, &item, &by_id)
+    }
+
     // ---- libraries ----
 
     pub fn add_library(&self, path: &Path, kind: &str, name: &str, audience: &str) -> TheaterResult<Library> {

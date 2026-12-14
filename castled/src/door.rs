@@ -1167,16 +1167,35 @@ pub async fn decide(State(st): State<Shared>, Extension(who): Extension<crate::W
     Ok(Json(serde_json::json!({ "ok": true, "person": local })))
 }
 
-/// Makes a member for someone let in through the door: their name if it is free and plain,
-/// else Guest, Guest 2, ... Their password is random and never shown: they sign in by ticket.
-fn add_member(st: &crate::AppState, name: &str) -> Result<String, String> {
+/// Whether a folder holds anything but empty folders (the Documents, Music, ... Castle makes).
+fn holds_something(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries.flatten().any(|entry| match entry.file_type() {
+        Ok(kind) if kind.is_dir() => std::fs::read_dir(entry.path()).map(|mut inside| inside.next().is_some()).unwrap_or(true),
+        _ => true,
+    })
+}
+
+/// Makes a member for someone let in through the door: their name if it is free (kept to the
+/// letters a name here may have), else Guest, Guest 2, ... They have no password on the box:
+/// they sign in by ticket, and nothing asks them to choose one (people.rs, `add_door`).
+///
+/// A name whose folder in People already holds something is passed over: that folder was
+/// someone's who is no longer on the box, and a newcomer who calls themselves the same must
+/// not be handed it.
+pub(crate) fn add_member(st: &crate::AppState, name: &str) -> Result<String, String> {
+    let name = people::People::plain(name);
     let first_word = name.split_whitespace().next().unwrap_or("").to_string();
-    let mut tries: Vec<String> = [name.to_string(), first_word].into_iter().filter(|n| !n.trim().is_empty()).collect();
+    let mut tries: Vec<String> = [name.clone(), first_word].into_iter().filter(|n| !n.trim().is_empty()).collect();
     tries.push(GUEST.to_string());
     tries.extend((2..=MAX_GUESTS).map(|n| format!("{GUEST} {n}")));
-    let password = random_hex(32);
-    let person = tries.iter().find_map(|n| st.people.add(n, &password, people::MEMBER).ok()).ok_or("no free name was left for the new member")?;
-    std::fs::create_dir_all(st.root.join(crate::PEOPLE_DIR).join(&person.id)).map_err(|_| "their folder could not be made".to_string())?;
+    let people_dir = st.root.join(crate::PEOPLE_DIR);
+    let left_behind = |n: &String| holds_something(&people_dir.join(people::slug(n)));
+    let person = tries.iter().filter(|n| !left_behind(n)).find_map(|n| st.people.add_door(n).ok()).ok_or("no free name was left for the new member")?;
+    let own = people_dir.join(&person.id);
+    std::fs::create_dir_all(&own).map_err(|_| "their folder could not be made".to_string())?;
+    // Documents, Music, Pictures, ... are there when they first open Storage.
+    crate::home::ensure_categories(&own);
     crate::homes::ensure(&person.id, &crate::people_drives(st));
     if let Some(layout) = &st.layout {
         for (path, why) in layout.provision_person(&person.id).problems {
