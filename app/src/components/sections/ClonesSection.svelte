@@ -30,6 +30,7 @@
   import AutomationEditor from '../clones/AutomationEditor.svelte';
   import ResultsPanel from '../clones/ResultsPanel.svelte';
   import { stableWaiting } from '../../lib/stable-waiting.svelte.js';
+  import { NOT_HOSTED } from '../../lib/hosted.js';
   /** The guide carries the language's pages and a Markdown reader: loaded when it is opened. */
   const loadGuide = () => import('../clones/ScriptGuide.svelte');
 
@@ -203,6 +204,8 @@
   const place = $derived(mode === 'here' ? 'this computer' : 'this box');
   // This computer's own box answers to its token: whoever sits here is its owner.
   const allowed = $derived(!onConnected || shell.user.role === ADMIN);
+  /** The box runs as the Windows service: machines and phones are off there (lib/hosted.js). */
+  const offHere = $derived(!!source && problem === NOT_HOSTED);
   const running = $derived(new Set(lab.machines.filter((m) => m.state === 'running' || m.state === 'launching').map((m) => m.target)));
   const shown = $derived.by(() => {
     const q = query.trim().toLowerCase();
@@ -409,6 +412,8 @@
     <Notice icon={Boxes} title="ADMINS ONLY">
       Automation Stable starts virtual machines on the box, so only an admin can use this section. Switch person from the Castle mark, top left.
     </Notice>
+  {:else if offHere && view !== 'deployments'}
+    <p class="text-[13px] text-text-dim">{NOT_HOSTED}</p>
   {:else if ways.guide && !(source && (view === 'docked' || view === 'deployments'))}
     <Notice icon={ways.offline ? WifiOff : Boxes} title="NOTHING HERE CAN RUN MACHINES YET">
       {#each ways.modes as m (m.id)}

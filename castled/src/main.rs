@@ -6215,6 +6215,10 @@ pub(crate) async fn run_checked(st: Shared, caller: Caller, mut who: Who, path: 
     if let Some(why) = st.setup.refuses(&path) {
         return ApiError(StatusCode::FORBIDDEN, why.into()).into_response();
     }
+    // As the Windows service: nothing that runs scripts or reaches phones (service_paths.rs).
+    if let Some(why) = service_paths::off_as_service(&path, service_paths::as_service()) {
+        return ApiError(StatusCode::CONFLICT, why.into()).into_response();
+    }
     let need = if via == "door" { grants::door_need_of(&path).or_else(|| grants::need_of(&path)) } else { grants::need_of(&path) };
     if let Err(refused) = needs_met(&mut who, need) {
         return refused.into_response();
@@ -7002,8 +7006,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !clones::looks_like_clonewars(&dir) {
                 return Err(format!("--clonewars is not a clonewars folder: {}", dir.display()).into());
             }
-            // As the Windows service its scripts run as SYSTEM: only from an administrators-only folder.
-            match service_paths::runnable(&dir) {
+            // As the Windows service the Stable is off (service_paths::off_as_service).
+            match if service_paths::as_service() { Err(service_paths::NOT_HOSTED.to_string()) } else { service_paths::runnable(&dir) } {
                 Ok(()) => Some(clones::Clones::new(dir, root.join(META_DIR).join("clones"), addr.ip().is_loopback())),
                 Err(why) => {
                     eprintln!("castled: Clones is off: {why}");

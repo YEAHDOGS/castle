@@ -988,6 +988,10 @@ fn read_capped(mut from: impl Read) -> Vec<u8> {
 
 /// Runs a program with these arguments (never through a shell on the box), with a time limit.
 pub fn run_tool(program: &OsStr, args: &[String], timeout: Duration) -> Result<Ran, String> {
+    // As the Windows service, nothing reaches phones (service_paths.rs).
+    if crate::service_paths::as_service() {
+        return Err(crate::service_paths::NOT_HOSTED.into());
+    }
     let name = Path::new(program).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let mut cmd = crate::service_paths::command(program);
     #[cfg(windows)]

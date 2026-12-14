@@ -14,15 +14,22 @@
 //!   and Health names what it left out), and the owner's profile folder reaches the box only as
 //!   CASTLE_OWNER_PROFILE, which no program it starts is handed.
 //!
+//! - what runs scripts or phones (Phoenix, the Automation Stable, docked phones, a
+//!   deployment's adb and fastboot) is off altogether (`off_as_service`, `NOT_HOSTED`): each
+//!   turned up another way for a person to plant something SYSTEM runs. The plan is to run them
+//!   as the signed-in person instead (notes/self-host.md);
+//! - docker runs only while %ProgramData%\Docker (where it looks for plugins) is the
+//!   administrators' alone (`docker_folder`).
+//!
 //! Elsewhere (the desktop app, a box on Linux) the box runs as the person, and none of this
 //! applies.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
 
 /// The owner's profile folder (service.json `profile`), for the box only: never for a program.
 pub const OWNER_PROFILE_ENV: &str = "CASTLE_OWNER_PROFILE";
@@ -35,6 +42,21 @@ pub const TOOL_ENV_PREFIX: &str = "CASTLE_TOOL_";
 pub fn as_service() -> bool {
     cfg!(windows) && std::env::var_os(crate::winservice::CHILD_ENV).is_some()
 }
+
+/// What the app says where a feature that is off as the service would be.
+pub const NOT_HOSTED: &str = "Not on a hosted Windows castle yet.";
+
+/// The calls that run scripts or phones: Phoenix, the Automation Stable, docked phones.
+const OFF_AS_SERVICE: [&str; 3] = ["/phoenix", "/clones", "/docked"];
+
+/// Why a call (its path under /api/v1) is refused as the service, if it is.
+pub fn off_as_service(path: &str, service: bool) -> Option<&'static str> {
+    let under = |family: &str| path == family || path.strip_prefix(family).is_some_and(|rest| rest.starts_with('/'));
+    (service && OFF_AS_SERVICE.iter().any(|family| under(family))).then_some(NOT_HOSTED)
+}
+
+/// Programs the service never starts, whatever folder they are in: they reach phones.
+const NEVER_AS_SERVICE: [&str; 3] = ["adb", "fastboot", "emulator"];
 
 /// The folders to look in: `named` (from the environment, which the service sets from
 /// service.json) first, then `around` (found by looking around) unless this is the service.
@@ -61,8 +83,9 @@ pub fn dropped_path() -> Vec<String> {
     std::env::var_os(DROPPED_PATH_ENV).map(|v| std::env::split_paths(&v).map(|p| p.display().to_string()).collect()).unwrap_or_default()
 }
 
-const CHECKED_FOR: Duration = Duration::from_secs(600);
-static CHECKED: Mutex<Option<HashMap<PathBuf, Instant>>> = Mutex::new(None);
+/// Paths that passed the check. Once only administrators can change a folder, nobody else can
+/// make it otherwise, so a pass holds for the life of the service process.
+static CHECKED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
 
 /// As the service: Ok only when `path` (a folder and everything in it, or one file and its
 /// own folder) and the folders above it can be changed by administrators, SYSTEM and Windows'
@@ -71,14 +94,88 @@ pub fn runnable(path: &Path) -> Result<(), String> {
     if !as_service() {
         return Ok(());
     }
-    {
-        let held = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
-        if held.as_ref().and_then(|m| m.get(path)).is_some_and(|at| at.elapsed() < CHECKED_FOR) {
-            return Ok(());
-        }
+    remembered(path, admin_only)
+}
+
+/// `check(path)`, asked again only until it passes once.
+fn remembered(path: &Path, check: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    if CHECKED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|held| held.contains(path)) {
+        return Ok(());
     }
-    admin_only(path)?;
-    CHECKED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(path.to_path_buf(), Instant::now());
+    check(path)?;
+    CHECKED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(path.to_path_buf());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------
+// Docker's own folder
+// ---------------------------------------------------------------------------------------
+
+/// %ProgramData%\Docker: the docker program looks in it for plugins (cli-plugins), and any
+/// signed-in person may make a new folder in ProgramData.
+fn docker_dir() -> PathBuf {
+    std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData")).join("Docker")
+}
+
+/// Before the service runs docker: `dir` is made now, with only SYSTEM and administrators
+/// allowed and nothing taken from the folder above (`lock`), or it is there already; either
+/// way `check` must find that only administrators can change it.
+fn docker_folder_ready(dir: &Path, lock: impl FnOnce(&Path) -> Result<(), String>, check: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    match std::fs::create_dir(dir) {
+        Ok(()) => lock(dir)?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("Castle could not make {}: {e}", dir.display())),
+    }
+    check(dir).map_err(|why| format!("{} is not the administrators' alone, so the Castle service does not run docker. {why}", dir.display()))
+}
+
+/// Gives a folder a new list of who may do what: SYSTEM and administrators, everything, for it
+/// and all it will hold; nobody else, and nothing inherited from the folder above. The whole
+/// list is replaced, so a right someone else was given before is gone too.
+#[cfg(windows)]
+fn lock_admin_only(dir: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$acl = New-Object System.Security.AccessControl.DirectorySecurity
+$acl.SetAccessRuleProtection($true, $false)
+foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+  $who = New-Object System.Security.Principal.SecurityIdentifier $sid
+  $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($who, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+}
+(Get-Item -LiteralPath $env:CASTLE_LOCK_PATH -Force).SetAccessControl($acl)
+Write-Output 'ok'
+"#;
+    let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let ps = system.join("System32").join("WindowsPowerShell").join("v1.0").join("powershell.exe");
+    let out = Command::new(ps)
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", SCRIPT])
+        .env("CASTLE_LOCK_PATH", dir)
+        .env_remove("PSModulePath")
+        .stdin(std::process::Stdio::null())
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("Castle could not lock {}: {e}", dir.display()))?;
+    if !String::from_utf8_lossy(&out.stdout).lines().any(|l| l.trim() == "ok") {
+        return Err(format!("Castle could not lock {}: {}", dir.display(), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn lock_admin_only(_dir: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// As the service: whether docker may run (`docker_folder_ready` for %ProgramData%\Docker,
+/// once for the life of the process when it passes).
+fn docker_folder() -> Result<(), String> {
+    static READY: OnceLock<()> = OnceLock::new();
+    if READY.get().is_some() {
+        return Ok(());
+    }
+    docker_folder_ready(&docker_dir(), lock_admin_only, admin_only)?;
+    let _ = READY.set(());
     Ok(())
 }
 
@@ -177,18 +274,29 @@ pub fn tool_env(from: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<(Os
 
 static REFUSED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
+/// Why the service may not start a program called `stem` at all (whatever folder it is in).
+fn refused_as_service(stem: &str) -> Result<(), String> {
+    if NEVER_AS_SERVICE.contains(&stem) {
+        return Err(format!("The Castle service does not run {stem}: {NOT_HOSTED}"));
+    }
+    if stem == "docker" {
+        return docker_folder();
+    }
+    Ok(())
+}
+
 /// A program to start, by name or whole path. Not the service: `Command::new(name)`, as ever.
 /// As the service: the program `tool` finds, with only `tool_env`; git with no config and no
-/// hooks, docker with the service's own config folder. A program the service may not run
-/// becomes one that is not there, so it fails to start as a missing one does (said once in the
-/// box's log).
+/// hooks, docker with the service's own config folder (and only while `docker_folder` holds);
+/// never adb, fastboot or an emulator. A program the service may not run becomes one that is
+/// not there, so it fails to start as a missing one does (said once in the box's log).
 pub fn command(name: impl AsRef<OsStr>) -> Command {
     let name = name.as_ref();
     if !as_service() {
         return Command::new(name);
     }
     let stem = stem(name);
-    let program = tool(name).unwrap_or_else(|why| {
+    let program = refused_as_service(&stem).and_then(|()| tool(name)).unwrap_or_else(|why| {
         let first = REFUSED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(stem.clone());
         if first {
             eprintln!("castled: {why}");
@@ -255,6 +363,7 @@ pub fn admin_only(path: &Path) -> Result<(), String> {
 
 /// For PATH folders: each folder itself and the folders above it, not what is inside (a PATH
 /// folder such as System32 holds thousands of files; making a new one in it is what counts).
+#[cfg(windows)]
 pub fn admin_only_folders(paths: &[PathBuf]) -> Vec<Result<(), String>> {
     check(paths, true, None)
 }
@@ -398,6 +507,54 @@ mod tests {
     }
 
     #[test]
+    fn scripts_and_phones_are_off_as_the_service() {
+        for path in ["/phoenix", "/phoenix/clean", "/clones", "/clones/enable", "/clones/machine/start", "/docked", "/docked/tasks/start"] {
+            assert_eq!(off_as_service(path, true), Some(NOT_HOSTED), "{path}");
+            assert_eq!(off_as_service(path, false), None, "{path}: the desktop app and a Linux box as before");
+        }
+        for path in ["/ai", "/ai/start", "/phoenixes", "/clonesx", "/dockedx", "/arcade", "/deployments", "/list"] {
+            assert_eq!(off_as_service(path, true), None, "{path}");
+        }
+        for stem in ["adb", "fastboot", "emulator"] {
+            let why = refused_as_service(stem).unwrap_err();
+            assert!(why.contains(NOT_HOSTED), "{why}");
+        }
+        assert!(refused_as_service("git").is_ok() && refused_as_service("ffmpeg").is_ok());
+    }
+
+    #[test]
+    fn docker_waits_for_its_folder_to_be_the_administrators_alone() {
+        use std::cell::Cell;
+        let dir = std::env::temp_dir().join(format!("castle-docker-{}", crate::random_hex(4)));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Not there: made now and locked, then checked.
+        let (locked, checked) = (Cell::new(false), Cell::new(false));
+        docker_folder_ready(&dir, |_| Ok(locked.set(true)), |_| Ok(checked.set(true))).unwrap();
+        assert!(dir.is_dir() && locked.get() && checked.get());
+        // There already (someone may have made it first): never locked, only checked.
+        let (locked, checked) = (Cell::new(false), Cell::new(false));
+        docker_folder_ready(&dir, |_| Ok(locked.set(true)), |_| Ok(checked.set(true))).unwrap();
+        assert!(!locked.get() && checked.get());
+        let why = docker_folder_ready(&dir, |_| Ok(()), |_| Err("it can be changed by S-1-5-32-545".into())).unwrap_err();
+        assert!(why.contains("does not run docker") && why.contains("S-1-5-32-545"), "{why}");
+        // A lock that fails is a refusal, and so is a folder that cannot be made.
+        let fresh = dir.join("inner");
+        assert!(docker_folder_ready(&fresh, |_| Err("no".into()), |_| Ok(())).is_err());
+        assert!(docker_folder_ready(&dir.join("a").join("b"), |_| Ok(()), |_| Ok(())).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_passed_check_is_not_asked_again() {
+        let path = std::env::temp_dir().join(format!("castle-once-{}", crate::random_hex(4)));
+        let asked = std::cell::Cell::new(0);
+        assert!(remembered(&path, |_| { asked.set(asked.get() + 1); Err("no".into()) }).is_err());
+        remembered(&path, |_| { asked.set(asked.get() + 1); Ok(()) }).unwrap();
+        remembered(&path, |_| { asked.set(asked.get() + 1); Err("asked again".into()) }).unwrap();
+        assert_eq!(asked.get(), 2, "a refusal is asked again; a pass holds");
+    }
+
+    #[test]
     fn programs_get_none_of_the_owners_settings() {
         let env: Vec<(OsString, OsString)> = [
             ("Path", r"C:\Windows\system32"),
@@ -445,6 +602,27 @@ mod tests {
         let both = admin_only_folders(&[system.join("System32"), dir.clone()]);
         assert!(both[0].is_ok(), "{:?}", both[0]);
         assert!(both[1].is_err());
+    }
+
+    /// The lock leaves nobody but SYSTEM and administrators: Users' write right, given first,
+    /// is gone, and nothing is inherited from the folder above.
+    #[cfg(windows)]
+    #[test]
+    fn the_docker_folder_lock_leaves_only_administrators() {
+        use std::os::windows::process::CommandExt;
+        const USERS: &str = "S-1-5-32-545";
+        let dir = std::env::temp_dir().join(format!("castle-lock-{}", crate::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = Command::new("icacls").arg(&dir).arg("/grant").arg(format!("*{USERS}:(OI)(CI)M")).creation_flags(0x0800_0000).output().unwrap();
+        assert!(out.status.success());
+        assert!(check(&[dir.clone()], true, Some(USERS)).pop().unwrap().is_err(), "Users can change it before");
+        lock_admin_only(&dir).unwrap();
+        let after = check(&[dir.clone()], true, Some(USERS)).pop().unwrap();
+        // Our own way back in, to remove it: the owner may always change who may.
+        let me = std::env::var("USERNAME").unwrap();
+        let _ = Command::new("icacls").arg(&dir).arg("/grant").arg(format!("{me}:(OI)(CI)F")).creation_flags(0x0800_0000).output();
+        let _ = std::fs::remove_dir_all(&dir);
+        after.unwrap();
     }
 
     /// A program's own folder where others may only add files is still refused: Windows loads

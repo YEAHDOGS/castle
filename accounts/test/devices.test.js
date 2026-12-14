@@ -11,7 +11,8 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { castleApp, castleDoorProxy, castleHome } from '../lib/routes.js';
 import { startSession } from '../lib/sessions.js';
-import { signs, clientOf } from '../lib/device-worker.js';
+import { signs, clientOf, openedFrom } from '../lib/device-worker.js';
+import { entryNext } from '../lib/door-next.js';
 import { plainScript, signingWorker } from '../lib/worker-build.js';
 import { addCastle, addPerson, makeD1, makeEnv, nextFn, req, ticketClaims } from './helpers.js';
 
@@ -150,6 +151,17 @@ test('the worker signs an app page\'s calls, and nothing a stranger\'s page coul
   assert.equal(signs('/apps/money24', 'GET', { navigate: true }), true, 'the front page');
   assert.equal(signs('/apps/money24/', 'GET', { navigate: true }), true, 'the front page');
   assert.equal(signs('/apps/money24/', 'POST', { navigate: true, fromHere: true }), false);
+  // Opened from: this castle's page, or the same app's page; never another castle's, app's or site's.
+  const ORIGIN = 'https://castle.dogs.red';
+  assert.equal(openedFrom('/home', `${ORIGIN}/home/`, '/apps/money24/export', ORIGIN), true);
+  assert.equal(openedFrom('/home', `${ORIGIN}/home/enter`, '/apps/money24/', ORIGIN), true);
+  assert.equal(openedFrom('/home', `${ORIGIN}/home/apps/money24/desk`, '/apps/money24/export', ORIGIN), true);
+  assert.equal(openedFrom('/home', `${ORIGIN}/home/apps/other/`, '/apps/money24/export', ORIGIN), false, 'another app');
+  assert.equal(openedFrom('/home', `${ORIGIN}/mom/`, '/apps/money24/export', ORIGIN), false, 'another castle');
+  assert.equal(openedFrom('/home', `${ORIGIN}/mom/apps/money24/`, '/apps/money24/export', ORIGIN), false, 'another castle\'s app');
+  assert.equal(openedFrom('/home', 'https://evil.example/home/', '/apps/money24/export', ORIGIN), false, 'another site');
+  assert.equal(openedFrom('/home', '', '/apps/money24/export', ORIGIN), false);
+  assert.equal(openedFrom('/home', 'not a url', '/apps/money24/export', ORIGIN), false);
   // A stranger's picture, script or form: nothing signed.
   assert.equal(signs('/apps/money24/app.js', 'GET'), false);
   assert.equal(signs('/apps/money24/export.csv', 'GET', { client: null }), false);
@@ -192,4 +204,24 @@ test('the worker a browser loads is one plain script that compiles', () => {
   // The entry page's script imports the key module from beside itself in /static/.
   assert.match(source('accounts', 'lib', 'door-entry.js'), /from '\.\/device-key\.js';/);
   assert.doesNotMatch(key, /^import /m, 'device-key.js is copied as it is: it imports nothing');
+});
+
+test('the entry page goes on only to this castle\'s page or an app\'s front page', () => {
+  const O = 'https://castle.dogs.red';
+  assert.equal(entryNext('home', '', O), `${O}/home/`);
+  assert.equal(entryNext('home', '/home', O), `${O}/home/`);
+  assert.equal(entryNext('home', '/home/?x=1#storage', O), `${O}/home/?x=1#storage`);
+  assert.equal(entryNext('home', '/home/apps/money24', O), `${O}/home/apps/money24/`);
+  assert.equal(entryNext('home', '/home/apps/money24/', O), `${O}/home/apps/money24/`);
+  assert.equal(entryNext('home', '/home/apps/money24/?all=1', O), `${O}/home/apps/money24/`, 'the query is dropped');
+  assert.equal(entryNext('home', '/home/apps/money24/export?all=1', O), null, 'an inner page');
+  assert.equal(entryNext('home', '/home/apps/money24%2Fexport', O), null);
+  assert.equal(entryNext('home', '/home/apps/', O), null);
+  assert.equal(entryNext('home', '/home/apps/%2e%2e/', O), `${O}/home/`, 'dots are the castle page, as the browser reads them');
+  assert.equal(entryNext('home', '/home/settings', O), null);
+  assert.equal(entryNext('home', '/mom/', O), null, 'another castle');
+  assert.equal(entryNext('home', '/homes/', O), null);
+  assert.equal(entryNext('home', 'https://evil.example/home/', O), null);
+  assert.equal(entryNext('home', '//evil.example/home/', O), null);
+  assert.equal(entryNext('home', 'javascript:alert(1)', O), null);
 });

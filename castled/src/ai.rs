@@ -150,6 +150,13 @@ pub struct Status {
     pub log: String,
 }
 
+/// Whether the dogs server is started with a key the app must send. Off this computer, always;
+/// as the Windows service too, where the server runs as SYSTEM and anything on this computer
+/// could reach its port.
+fn needs_key(loopback: bool, service: bool) -> bool {
+    !loopback || service
+}
+
 pub struct Ai {
     child: Mutex<Option<Child>>,
     /// The first port to try, and the one in use once a server is running.
@@ -167,7 +174,7 @@ impl Ai {
         let port = std::env::var("CASTLE_AI_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
         let loopback = listen.ip().is_loopback();
         let host = if loopback { "127.0.0.1".to_string() } else { listen.ip().to_string() };
-        let key = if loopback {
+        let key = if !needs_key(loopback, crate::service_paths::as_service()) {
             String::new()
         } else {
             let file = private.join("ai-key");
@@ -424,5 +431,8 @@ mod tests {
         assert_eq!(Ai::new("192.168.1.5:8787".parse().unwrap(), &dir).key, lan.key, "the key is kept");
         assert!(lan.origins.contains("http://192.168.1.5:8787"));
         std::fs::remove_dir_all(dir).unwrap();
+        // As the Windows service the server runs as SYSTEM: a key even on this computer.
+        assert!(needs_key(true, true) && needs_key(false, true) && needs_key(false, false));
+        assert!(!needs_key(true, false));
     }
 }

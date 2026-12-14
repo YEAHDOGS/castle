@@ -9,6 +9,7 @@
   import { every } from '../../lib/poll.svelte.js';
   import { Smartphone, BatteryCharging, Battery, Thermometer, Sun, Moon, Hand, Wifi, Bluetooth, Cable, TriangleAlert, MonitorSmartphone, ListChecks } from '@lucide/svelte';
   import Notice from '../Notice.svelte';
+  import { NOT_HOSTED } from '../../lib/hosted.js';
   import PhoneScreen from './PhoneScreen.svelte';
   import PhoneTasks from './PhoneTasks.svelte';
 
@@ -98,6 +99,8 @@
   <Notice icon={Smartphone} title="NO PHONES IN THE DEMO">
     Plug an Android phone into a Castle box with its cable and it shows here: whether it is awake, its battery, and when it was last touched.
   </Notice>
+{:else if problem === NOT_HOSTED}
+  <p class="text-[13px] text-text-dim">{NOT_HOSTED}</p>
 {:else if problem}
   <Notice icon={Smartphone} title="DOCKED PHONES UNAVAILABLE">{problem}</Notice>
 {:else if !docked}

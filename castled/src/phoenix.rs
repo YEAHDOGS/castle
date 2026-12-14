@@ -94,7 +94,8 @@ fn adb(kit: &Path) -> Option<PathBuf> {
     let name = if cfg!(windows) { "adb.exe" } else { "adb" };
     let data = std::env::var_os("CASTLE_CLONEWARS_DATA").map(PathBuf::from).or_else(|| kit.parent().map(|app| app.join("data").join("clonewars")))?;
     let path = data.join("android-sdk").join("platform-tools").join(name);
-    path.is_file().then_some(path)
+    // As the service (where Phoenix is off anyway): only an adb nobody else can change.
+    (path.is_file() && crate::service_paths::runnable(&path).is_ok()).then_some(path)
 }
 
 /// Whether a program of that name is on the PATH (the Linux engine finds adb there too).

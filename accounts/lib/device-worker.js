@@ -53,10 +53,11 @@ export function clientOf(root, address) {
  *   door is somebody else's pages: it never reaches the person's files this way.
  * - An app's own paths: for the castle's pages, and for that app's own pages. A page of
  *   another app, or of another site (a picture, a form), gets nothing signed. Opening an
- *   app's page (a navigation, GET or HEAD) is signed when it was opened from castle.dogs.red
- *   itself (`fromHere`: the request's referrer is this origin), or when it is the app's front
- *   page (/apps/<app> or /apps/<app>/): another site's link can open an app, never one of its
- *   inner pages (/apps/money24/export?all=1) as the person.
+ *   app's page (a navigation, GET or HEAD) is signed when it was opened from this castle's
+ *   own page or that app's own page (`fromHere`, from the referrer: `openedFrom`), or when it
+ *   is the app's front page (/apps/<app> or /apps/<app>/): another site's link, another
+ *   castle's page or another app's can open an app, never one of its inner pages
+ *   (/apps/money24/export?all=1) as the person.
  */
 export function signs(path, method, { signed = false, client = null, navigate = false, fromHere = false } = {}) {
   if (signed) return false;
@@ -67,6 +68,23 @@ export function signs(path, method, { signed = false, client = null, navigate = 
   if (client?.app === app) return true;
   if (!navigate || (method !== 'GET' && method !== 'HEAD')) return false;
   return fromHere || /^\/apps\/[^/?#]+\/?$/.test(path);
+}
+
+/**
+ * Whether a navigation to `path` (under /<castle>) was opened from this castle's own page or
+ * from the same app's own page, by its referrer: castle.dogs.red is one origin for every
+ * castle, so the origin alone says nothing.
+ */
+export function openedFrom(root, referrer, path, origin) {
+  try {
+    if (!referrer || new URL(referrer).origin !== origin) return false;
+  } catch {
+    return false;
+  }
+  const from = clientOf(root, referrer);
+  if (from?.castle) return true;
+  const app = appOf(path);
+  return !!app && from?.app === app;
 }
 
 if (typeof ServiceWorkerGlobalScope !== 'undefined' && self instanceof ServiceWorkerGlobalScope) {
@@ -87,12 +105,7 @@ if (typeof ServiceWorkerGlobalScope !== 'undefined' && self instanceof ServiceWo
       (async () => {
         const page = event.clientId ? await self.clients.get(event.clientId) : null;
         const client = page ? clientOf(root, page.url) : null;
-        let fromHere = false;
-        try {
-          fromHere = !!request.referrer && new URL(request.referrer).origin === self.location.origin;
-        } catch {
-          fromHere = false;
-        }
+        const fromHere = openedFrom(root, request.referrer, path, self.location.origin);
         if (!signs(path, request.method, { signed, client, navigate, fromHere })) return fetch(request);
         const body = request.method === 'GET' || request.method === 'HEAD' ? undefined : await request.arrayBuffer();
         // eslint-disable-next-line no-undef -- device-key.js is put in front of this file when the site is built

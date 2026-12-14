@@ -98,12 +98,24 @@ restart, a power cut or a signed-out computer does not take the castle down
   (`GIT_CONFIG_GLOBAL=NUL`, `GIT_CONFIG_NOSYSTEM=1`, `core.hooksPath=NUL`, `core.fsmonitor=false`),
   docker with `DOCKER_CONFIG` in `%ProgramFiles%\Castle Box\docker`. A program that fails the
   check is not started (the box's log says why, once). Off the service none of this applies.
-- **DOGS AI and Phoenix under the service** use the service's own profile, never the owner's:
-  `%LOCALAPPDATA%\DOGS AI` (its ComfyUI runtime and custom nodes are programs) and
-  `%APPDATA%\Phoenix\phoenix.config.json` (packs, steps, programs to install) are SYSTEM's own
+- **Off under the service: Phoenix, the Automation Stable, docked phones, a deployment's adb
+  and fastboot.** Each kept turning up another way for a person to plant a script or program that
+  SYSTEM then runs, so a hosted Windows castle does not run them at all: their calls answer "Not
+  on a hosted Windows castle yet." (`service_paths::off_as_service`), the app shows that line in
+  their place, the service never starts adb, fastboot or an emulator, and the Stable is not
+  started from `--clonewars`. The plan, a later change: run them as the signed-in person, not
+  SYSTEM. The desktop app and a Linux box are unchanged.
+- **Docker under the service** runs only while `%ProgramData%\Docker` (where docker looks for
+  plugins; any signed-in person may make folders in ProgramData) is the administrators' alone:
+  the box makes it with only SYSTEM and Administrators allowed, nothing inherited, or finds it
+  there already; either way it must pass the same check, or docker is refused (the box's log says
+  why). A pass of any check is kept for the life of the service process.
+- **DOGS AI under the service** uses the service's own profile, never the owner's:
+  `%LOCALAPPDATA%\DOGS AI` (its ComfyUI runtime and custom nodes are programs) is SYSTEM's own
   (`C:\Windows\System32\config\systemprofile\...`), which only administrators can change. A
-  hosted castle's DOGS AI downloads its own runtime and models once, and Phoenix's Set up starts
-  from its example; the owner's desktop copies are left as they are.
+  hosted castle's DOGS AI downloads its own runtime and models once; the owner's desktop copy is
+  left as it is. It always gets an API key, as off this computer: anything on this computer could
+  reach its port.
 - **Sleep, lid, network**: the power plan never sleeps on power, lid closed too (powercfg, as
   before; Health reads it back, since switching power plans undoes it), and the service holds the
   system awake besides. A network change or a castle.dogs.red outage only closes the uplink: it

@@ -8,6 +8,7 @@
 // when this device is one it was told to allow; a new device waits, and is told who allows it.
 
 import { proveDevice, rememberDevice, knownSession, canKeepKey, DEVICES_HEADER, LEGACY } from './device-key.js';
+import { entryNext } from './door-next.js';
 
 const panel = document.getElementById('device-entry');
 const again = document.getElementById('device-again');
@@ -96,9 +97,10 @@ async function open() {
     return stop(`New device · code ${result.code}. ${who}`);
   }
   await rememberDevice(base, result);
-  const next = new URL(result.next || `/${castle}/`, location.origin);
-  const inside = next.origin === location.origin && (next.pathname === `/${castle}/` || next.pathname.startsWith(`/${castle}/apps/`));
-  if (!inside) return stop('That address is not in this castle.');
+  // Only this castle's page, or an app's front page: `next` is anyone's to put in a link.
+  const href = entryNext(castle, result.next, location.origin);
+  if (!href) return stop('That address is not in this castle.');
+  const next = new URL(href);
   const app = next.pathname.startsWith(`/${castle}/apps/`);
   // An app's own pages cannot sign their calls, so a worker of castle.dogs.red's signs them
   // (device-worker.js). Only on castles whose pages may run here at all.

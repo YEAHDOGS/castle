@@ -18,6 +18,7 @@
   import { fmtSize } from '../../lib/format.js';
   import SectionFrame from '../SectionFrame.svelte';
   import Notice from '../Notice.svelte';
+  import { NOT_HOSTED } from '../../lib/hosted.js';
 
   const VIEWS = [
     { id: 'pc', label: 'This PC', icon: Monitor },
@@ -422,6 +423,8 @@
 <SectionFrame title="Phoenix" {subtitle} tag={store.isDemo ? 'SAMPLE DATA' : ''} items={railItems} active={view} onselect={(id) => (view = id)}>
   {#if !source}
     <Notice icon={Flame} title="NO BOX CONNECTED">Phoenix runs on your box. Connect one from Settings, or switch to Demo to look around.</Notice>
+  {:else if problem === NOT_HOSTED}
+    <p class="text-[13px] text-text-dim">{NOT_HOSTED}</p>
   {:else if problem}
     <Notice icon={CircleAlert} title="PHOENIX COULD NOT BE READ">{problem}</Notice>
   {:else if !status}

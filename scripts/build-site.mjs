@@ -55,6 +55,7 @@ cpSync(shell, join(out, 'static', 'shell'), { recursive: true });
 const deviceKey = readFileSync(join(app, 'src', 'lib', 'device-key.js'), 'utf8');
 writeFileSync(join(out, 'static', 'device-key.js'), deviceKey);
 cpSync(join(root, 'accounts', 'lib', 'door-entry.js'), join(out, 'static', 'door-entry.js'));
+cpSync(join(root, 'accounts', 'lib', 'door-next.js'), join(out, 'static', 'door-next.js'));
 try {
   writeFileSync(join(out, 'static', 'device-worker.js'), signingWorker(deviceKey, readFileSync(join(root, 'accounts', 'lib', 'device-worker.js'), 'utf8')));
 } catch (error) {
