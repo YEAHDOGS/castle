@@ -77,6 +77,8 @@ class Alerts {
   /** Starts watching the box this window is signed in to, if the person is an admin. */
   follow(adapter, admin) {
     if (!adapter?.isBox || (!adapter.session && !adapter.cookie) || !admin) return this.stop();
+    // Through castle.dogs.red every call is signed by the device's key, which lives in the
+    // app's own page: the phone's watcher cannot sign yet, so the open window watches there.
     const watcher = adapter.door ? null : native();
     if (watcher) {
       // The phone's watcher runs by itself; it stays off only if the person turned it off.
@@ -111,7 +113,7 @@ class Alerts {
   /** The switch in Security > Global log, on a phone. */
   setPhone(on) {
     const watcher = native();
-    if (!watcher) return;
+    if (!watcher || store.adapter?.door) return;
     try {
       if (on) watcher.start(store.adapter.url, store.adapter.session);
       else watcher.stop(true);
@@ -135,7 +137,7 @@ class Alerts {
   }
 
   get onPhone() {
-    return !!native();
+    return !!native() && !store.adapter?.door;
   }
 
   async #run(adapter) {

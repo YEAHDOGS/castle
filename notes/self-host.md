@@ -85,6 +85,10 @@ Device-flow style, the box's own secret never shown to anyone (`castled/src/door
    person its owner, and nudges the box.
 4. The box polls (`/api/door/pair/poll`), writes `door-pair.json` (castle, title, owner), and
    restarts with its door on. The owner's account is the box's Owner at the door.
+5. The app that ran the wizard, on the computer itself, is the Owner's first allowed device:
+   it sends its own key with `POST /door/pair`, a call the box takes from that computer only.
+   Every other device asks, and the Owner allows it there (`notes/zero-trust.md`, "Devices").
+   castle.dogs.red's part in pairing gives it no way in.
 
 The page says, under the machine's name and where it asked from (city and country, as
 Cloudflare saw it): **"Only continue if you are setting up this machine right now."** A code

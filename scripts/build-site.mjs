@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync, rmSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { signingWorker } from '../accounts/lib/worker-build.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const app = join(root, 'app');
@@ -48,6 +49,17 @@ mkdirSync(out, { recursive: true });
 cpSync(landing, out, { recursive: true });
 cpSync(showcase, join(out, 'demo'), { recursive: true });
 cpSync(shell, join(out, 'static', 'shell'), { recursive: true });
+// What a browser signs in at a castle's door with (notes/zero-trust.md, "Devices"): this
+// device's key, the entry page's script, and the worker that signs an app page's calls. The
+// worker is one plain script: the key module with its `export`s taken off, then the worker.
+const deviceKey = readFileSync(join(app, 'src', 'lib', 'device-key.js'), 'utf8');
+writeFileSync(join(out, 'static', 'device-key.js'), deviceKey);
+cpSync(join(root, 'accounts', 'lib', 'door-entry.js'), join(out, 'static', 'door-entry.js'));
+try {
+  writeFileSync(join(out, 'static', 'device-worker.js'), signingWorker(deviceKey, readFileSync(join(root, 'accounts', 'lib', 'device-worker.js'), 'utf8')));
+} catch (error) {
+  fail(error.message);
+}
 // The self-host installer, at castle.dogs.red/install.sh (notes/self-host.md).
 cpSync(join(root, 'scripts', 'install-castle.sh'), join(out, 'install.sh'));
 

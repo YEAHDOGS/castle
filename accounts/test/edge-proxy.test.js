@@ -168,10 +168,11 @@ test('/<castle>/apps/<app>/* does cloud ticket redirect without __Secure-castle 
   assert.equal(ticketClaims(loc.searchParams.get('t')).p, person.id);
   assert.equal(env.EDGE.received.length, 0);
 
-  // 2. Subsequent browser request WITH __Secure-castle -> proxies straight through to VPC!
+  // 2. Subsequent browser request WITH __Secure-castle, signed by the castle's worker
+  //    (Castle-Proof) -> proxies straight through to VPC!
   const signedIn = await castleApp({
     request: req('https://castle.dogs.red/home/apps/money24/assets/desk.js', {
-      headers: { Cookie: `${cloudCookie}; __Secure-castle=box-door-sess` },
+      headers: { Cookie: `${cloudCookie}; __Secure-castle=box-door-sess`, 'Castle-Proof': '1.aa.bb.cc' },
     }),
     env,
     params: { name: 'home', path: ['money24', 'assets', 'desk.js'] },

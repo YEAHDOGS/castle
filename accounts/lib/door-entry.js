@@ -1,37 +1,110 @@
-// Served by Pages, including for an uplink box. Never execute HTML from a box.
-// build-site includes the same device-key.js module used by the installed app.
+// The page castle.dogs.red shows at /<castle>/enter, and the device line on a join request
+// that waits: a browser signs in at a castle's door with this device's own key
+// (app/src/lib/device-key.js, castled/src/door/devices.rs).
+//
+// castle.dogs.red serves this script itself, from /static/ (scripts/build-site.mjs), for
+// every castle: a box, self-hosted or not, never sends a page that runs here. The ticket in
+// the address only says who signed in at castle.dogs.red. The castle's box gives a session
+// when this device is one it was told to allow; a new device waits, and is told who allows it.
+
+import { proveDevice, rememberDevice, knownSession, canKeepKey } from './device-key.js';
+
 const panel = document.getElementById('device-entry');
-const base = location.origin + '/' + panel.dataset.castle;
-const join = panel.dataset.join;
+const again = document.getElementById('device-again');
+const castle = panel.dataset.castle;
+const base = `${location.origin}/${castle}`;
 const query = new URL(location.href).searchParams;
-const fields = join ? { mode: 'join', join } : { mode: 'browser', t: query.get('t'), next: query.get('next') || '' };
-if (!join) history.replaceState(null, '', location.pathname);
+const join = panel.dataset.join === '1';
+const ticket = panel.dataset.t || query.get('t') || '';
+const fields = join ? { mode: 'join', t: ticket } : { mode: 'browser', t: ticket, next: query.get('next') || '' };
+// The ticket is good once, for a minute: it does not stay in the address bar or the history.
+if (!join && query.has('t')) history.replaceState(null, '', location.pathname);
+
+const say = (text) => {
+  panel.textContent = text;
+};
+
+function stop(text) {
+  say(text);
+  if (again) again.hidden = false;
+}
 
 async function post(path, data) {
-  const reply = await fetch(base + '/api/v1' + path, {
-    method: 'POST', credentials: 'same-origin', cache: 'no-store',
-    headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+  const reply = await fetch(`${base}/api/v1${path}`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(data),
   });
-  if (!reply.ok) throw new Error('Device check failed');
+  if (!reply.ok && reply.status !== 202) throw Object.assign(new Error('refused'), { status: reply.status });
   return reply.json();
 }
 
-async function openDevice() {
-  const result = await proveDevice(base, fields, post);
-  if (result.pending) {
-    panel.textContent = 'Compare this code · ' + result.code;
+/** Opening an app page twice in a row with nothing between means its calls are not being signed. */
+function looping(next) {
+  try {
+    const last = JSON.parse(sessionStorage.getItem('castle-entry') || 'null');
+    sessionStorage.setItem('castle-entry', JSON.stringify({ next, at: Date.now() }));
+    return !!last && last.next === next && Date.now() - last.at < 15_000;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A member who was signed in on this browser before devices were approved keeps it, once:
+ * the session they still have takes this device's key (devices.rs "migrate"). Tried only
+ * when the browser carries a door cookie and this device never signed in the new way.
+ */
+async function keptFromBefore() {
+  if (panel.dataset.migrate !== '1' || (await knownSession(base))) return null;
+  try {
+    const kept = await proveDevice(base, { mode: 'migrate' }, post);
+    return kept.sessionId ? kept : null;
+  } catch {
+    return null;
+  }
+}
+
+async function open() {
+  if (!ticket) return stop('This link has ended.');
+  if (!canKeepKey()) return stop('This browser cannot keep a key for this device. Use the Castle app, or another browser.');
+  if (join) {
+    // Nothing opens yet: the owner sees this device, with this code, beside the request.
+    const shown = await proveDevice(base, fields, post);
+    if (shown.pending) say(`This device · code ${shown.code}`);
     return;
   }
-  if (join) return;
-  await rememberDevice(base, result);
-  const next = new URL(result.next, location.origin);
-  if (next.origin !== location.origin || !(next.href === base + '/' || next.href.startsWith(base + '/apps/'))) throw new Error('Wrong castle');
-  // Only VPC boxes offer apps. The worker signs browser navigations and
-  // resource requests, which cannot supply headers themselves.
-  if (panel.dataset.apps && navigator.serviceWorker) {
-    await navigator.serviceWorker.register(base + '/device-worker.js', { scope: base + '/', type: 'module' });
-    await navigator.serviceWorker.ready;
+  let result = await keptFromBefore();
+  if (result) result.next = fields.next;
+  else result = await proveDevice(base, fields, post);
+  if (result.pending) {
+    const who = panel.dataset.role === 'owner' ? 'Open Castle on the castle computer, or over Tailscale, and allow it.' : 'Ask the owner to allow it.';
+    return stop(`New device · code ${result.code}. ${who}`);
   }
+  await rememberDevice(base, result);
+  const next = new URL(result.next || `/${castle}/`, location.origin);
+  const inside = next.origin === location.origin && (next.pathname === `/${castle}/` || next.pathname.startsWith(`/${castle}/apps/`));
+  if (!inside) return stop('That address is not in this castle.');
+  const app = next.pathname.startsWith(`/${castle}/apps/`);
+  // An app's own pages cannot sign their calls, so a worker of castle.dogs.red's signs them
+  // (device-worker.js). Only on castles whose pages may run here at all.
+  if (panel.dataset.worker === '1' && navigator.serviceWorker) {
+    try {
+      await navigator.serviceWorker.register(`${base}/device-worker.js`, { scope: `${base}/` });
+      await Promise.race([navigator.serviceWorker.ready, new Promise((_, late) => setTimeout(() => late(new Error('slow')), 8000))]);
+    } catch {
+      if (app) return stop('This browser cannot open apps here. Use the Castle app.');
+    }
+  } else if (app) {
+    return stop('This browser cannot open apps here. Use the Castle app.');
+  }
+  if (app && looping(next.href)) return stop('This browser cannot open apps here. Use the Castle app.');
   location.replace(next.href);
 }
-openDevice().catch(() => { panel.textContent = 'Device check failed. Open the castle again.'; });
+
+open().catch((error) => {
+  if (join) return;
+  stop(error?.status === 429 ? 'Too many tries. Wait a minute.' : 'This device could not sign in. Try again.');
+});

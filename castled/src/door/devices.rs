@@ -689,10 +689,11 @@ pub(super) fn has_session(st: &AppState, door: &Door, headers: &HeaderMap) -> bo
 /// on an allowed device, and the call must be that device's own.
 ///
 /// `Castle-Proof` is `<secs>.<nonce>.<sha256(body)>.<signature>` over
-/// `castle-request-v1\n<session id>\n<secs>\n<nonce>\n<METHOD>\n<path?query>\n<X-Castle-Master>\n<sha256(body)>`.
+/// `castle-request-v1\n<session id>\n<secs>\n<nonce>\n<METHOD>\n<path?query>\n<sha256(body)>`.
 /// The body is read and its hash compared before the call goes on, so nothing between the
-/// device and the box can change what was asked, turn Master on, or send it twice. A call the
-/// sealed channel already proved (`Proven`) is taken as it is.
+/// device and the box can change what was asked or send it twice. A call the sealed channel
+/// already proved (`Proven`) is taken as it is. (No header is signed: none a door session
+/// sends changes what it may do. Master is a switch kept on the box, per session.)
 ///
 /// The session is not counted as used until this passes: a session read on the way and sent
 /// without its device does not even stay alive.
@@ -712,8 +713,7 @@ pub(super) async fn authenticated(st: &AppState, door: &Door, req: Request) -> R
     }
     let at_secs = at.parse::<u64>().map_err(|_| signed_out())?;
     let uri = req.extensions().get::<axum::extract::OriginalUri>().map(|u| &u.0).unwrap_or(req.uri()).path_and_query().map(|pq| pq.as_str().to_string()).ok_or_else(signed_out)?;
-    let master = req.headers().get(crate::master::HEADER).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let message = format!("{REQUEST_LABEL}\n{}\n{at}\n{nonce}\n{}\n{uri}\n{master}\n{hash}", session.id, req.method());
+    let message = format!("{REQUEST_LABEL}\n{}\n{at}\n{nonce}\n{}\n{uri}\n{hash}", session.id, req.method());
     if !verify(&key, message.as_bytes(), signature) {
         return Err(signed_out());
     }
@@ -828,13 +828,13 @@ pub(crate) mod tests {
         }
 
         pub fn proof(&self, session: &str, method: &str, path: &str, body: &str) -> String {
-            self.proof_at(session, method, path, body, now_secs(), "")
+            self.proof_at(session, method, path, body, now_secs())
         }
 
-        pub fn proof_at(&self, session: &str, method: &str, path: &str, body: &str, at: u64, master: &str) -> String {
+        pub fn proof_at(&self, session: &str, method: &str, path: &str, body: &str, at: u64) -> String {
             let nonce = random_hex(16);
             let hash = digest(body.as_bytes());
-            let signature = self.sign(&format!("{REQUEST_LABEL}\n{session}\n{at}\n{nonce}\n{method}\n{path}\n{master}\n{hash}"));
+            let signature = self.sign(&format!("{REQUEST_LABEL}\n{session}\n{at}\n{nonce}\n{method}\n{path}\n{hash}"));
             format!("{at}.{nonce}.{hash}.{signature}")
         }
 
@@ -974,12 +974,6 @@ pub(crate) mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .header(PROOF, client.proof(sid, "POST", "/home/api/v1/door/devices", &approval));
         assert_eq!(router(st.clone()).oneshot(req.body(Body::from(swapped.to_string())).unwrap()).await.unwrap().status(), 401);
-        // Nor can Master be switched on for a call that was signed without it.
-        let req = edge_req(&key, "GET", "/home/api/v1/me")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(crate::master::HEADER, "on")
-            .header(PROOF, client.proof(sid, "GET", "/home/api/v1/me", ""));
-        assert_eq!(router(st.clone()).oneshot(req.body(Body::empty()).unwrap()).await.unwrap().status(), 401);
         // Revoked: the session is over at once, and the device waits again.
         assert_eq!(private(&st, &owner.secret, "POST", "/door/devices", Some(action("revoke"))).await.status(), 200);
         assert!(!st.sessions.alive_id(sid));
@@ -1139,16 +1133,16 @@ pub(crate) mod tests {
             async move { get_me(&st, &key, &token, &proof).await }
         };
         // Ten minutes slow: refused, with the box's time for the device to sign again with.
-        let slow = me(client.proof_at(&sid, "GET", "/home/api/v1/me", "", now_secs() - 600, "")).await;
+        let slow = me(client.proof_at(&sid, "GET", "/home/api/v1/me", "", now_secs() - 600)).await;
         assert_eq!(slow.status(), 401);
         let told: u64 = slow.headers().get(TIME_HEADER).unwrap().to_str().unwrap().parse().unwrap();
         assert!(told.abs_diff(now_secs()) <= 2);
-        assert_eq!(me(client.proof_at(&sid, "GET", "/home/api/v1/me", "", told, "")).await.status(), 200);
+        assert_eq!(me(client.proof_at(&sid, "GET", "/home/api/v1/me", "", told)).await.status(), 200);
         // Someone without the key learns nothing about the time.
-        let stranger = me(Client::new().proof_at(&sid, "GET", "/home/api/v1/me", "", now_secs() - 600, "")).await;
+        let stranger = me(Client::new().proof_at(&sid, "GET", "/home/api/v1/me", "", now_secs() - 600)).await;
         assert!(stranger.headers().get(TIME_HEADER).is_none());
         // A little off is fine.
-        assert_eq!(me(client.proof_at(&sid, "GET", "/home/api/v1/me", "", now_secs() - 200, "")).await.status(), 200);
+        assert_eq!(me(client.proof_at(&sid, "GET", "/home/api/v1/me", "", now_secs() - 200)).await.status(), 200);
         // The sealed channel's proof of the device stands in for Castle-Proof; another
         // device's channel does not carry this session.
         let sealed = |device: String| {

@@ -23,6 +23,7 @@ import {
   castleByName,
   castlesOf,
   enterCastle,
+  joinTicket,
   inviteByKey,
   linkedCastle,
   membership,
@@ -40,6 +41,7 @@ import {
   approvePage,
   castlePage,
   claimPage,
+  entryPage,
   finishPage,
   hubPage,
   messagePage,
@@ -81,6 +83,33 @@ function stateFor(member) {
   if (member?.status === 'pending') return 'pending';
   if (member?.status === 'denied') return 'denied';
   return 'none';
+}
+
+/**
+ * For the page of someone waiting to be let in: a ticket their device shows itself to the
+ * castle's box with, so the owner sees the device (and its code) beside the request. Null
+ * for anyone else, and for the owner's own link.
+ */
+async function waitingDevice(env, request, castle, person, member) {
+  if (!person || member?.status !== 'pending' || member.role === 'owner') return null;
+  const ticket = await joinTicket(env, castle, person);
+  return ticket ? { ticket, origin: new URL(request.url).origin } : null;
+}
+
+/** /<castle>/device-worker.js: signs an app page's calls. Never for a self-hosted castle. */
+async function deviceWorker(env, request, castle) {
+  const none = () => new Response('Not found', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+  if (castle.reach === 'uplink' || !env?.ASSETS) return none();
+  const built = await env.ASSETS.fetch(new Request(`${new URL(request.url).origin}/static/device-worker.js`));
+  if (!built.ok) return none();
+  return new Response(built.body, {
+    headers: {
+      'Content-Type': 'text/javascript; charset=utf-8',
+      'Cache-Control': 'no-cache',
+      'Service-Worker-Allowed': `/${castle.name}/`,
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
 }
 
 async function castleOf(env, name) {
@@ -364,7 +393,7 @@ export async function castleHome({ request, env, params, next }) {
     return castlePage({ castle, page: doc, state: 'signin', signIn });
   }
   if (member?.status === 'approved') {
-    const entered = await enterCastle(env, castle, person);
+    const entered = await enterCastle(env, castle, person, '', member.role);
     return withSessionCookie(entered || notReady(), session);
   }
   return withSessionCookie(
@@ -374,6 +403,7 @@ export async function castleHome({ request, env, params, next }) {
       state: stateFor(member),
       person,
       role: member?.role,
+      join: await waitingDevice(env, request, castle, person, member),
     }),
     session,
   );
@@ -399,11 +429,12 @@ export async function castleInvite({ request, env, params, next }) {
 
   if (person) {
     if (member?.status === 'approved') {
-      const entered = await enterCastle(env, castle, person);
+      const entered = await enterCastle(env, castle, person, '', member.role);
       return withSessionCookie(entered || notReady(), session);
     }
     if (member?.status === 'pending') {
-      return withSessionCookie(castlePage({ castle, page: doc, state: 'pending', person, role: member.role }), session);
+      const join = await waitingDevice(env, request, castle, person, member);
+      return withSessionCookie(castlePage({ castle, page: doc, state: 'pending', person, role: member.role, join }), session);
     }
     const again = member?.status === 'denied' && invite && invite.created > (member.decided || 0);
     if (invite?.live && (!member || again)) {
@@ -455,9 +486,13 @@ export async function castleApp({ request, env, params, next }) {
   if (!onSite(request, env)) return toCanonical(request, env);
   // A self-hosted box's apps would run on castle.dogs.red: not until each box has its own address.
   if (castle.reach === 'uplink') return messagePage('Not here yet', 'Apps open on castles Castle hosts, for now.', 404);
-  // Already-signed-in browsers, app bearer calls, non-GETs, and WebSockets pass straight to VPC door.
+  // The Castle app's calls, non-GETs, WebSockets, and a signed-in browser's calls pass straight
+  // to the door. A browser's are signed by the castle's worker (device-worker.js): one that
+  // carries the door cookie but no signature would only be refused there (the worker is not
+  // in this browser yet, or was cleared), so it goes through /enter again, which starts it.
   const isWs = (request.headers.get('Upgrade') || '').toLowerCase() === 'websocket';
-  if (hasDoorCookie(request) || bearer(request) || isWs || (request.method !== 'GET' && request.method !== 'HEAD')) {
+  const signedBrowser = hasDoorCookie(request) && request.headers.has('Castle-Proof');
+  if (signedBrowser || bearer(request) || isWs || (request.method !== 'GET' && request.method !== 'HEAD')) {
     if (!env.EDGE) return notReady();
     return env.EDGE.fetch(request);
   }
@@ -480,10 +515,11 @@ export async function castleApp({ request, env, params, next }) {
     return castlePage({ castle, page: doc, state: 'signin', signIn, forceSignIn: true });
   }
   if (member?.status === 'approved') {
-    const entered = await enterCastle(env, castle, person, target.next);
+    const entered = await enterCastle(env, castle, person, target.next, member.role);
     return withSessionCookie(entered || notReady(), session);
   }
-  return withSessionCookie(castlePage({ castle, page: doc, state: stateFor(member), person, role: member?.role }), session);
+  const join = await waitingDevice(env, request, castle, person, member);
+  return withSessionCookie(castlePage({ castle, page: doc, state: stateFor(member), person, role: member?.role, join }), session);
 }
 
 // ---- /<castle>/<rest> : catch-all door proxy via env.EDGE ----
@@ -506,6 +542,13 @@ export async function castleDoorProxy({ request, env, params, next }) {
   }
   if (parts[0] === 'apps') {
     return castleApp({ request, env, params, next });
+  }
+  // The page where this device signs in at the castle's own door, and the worker that signs
+  // an app page's calls: castle.dogs.red's own, for every castle, never a box's.
+  if (parts.length === 1 && request.method === 'GET') {
+    const url = new URL(request.url);
+    if (parts[0] === 'enter') return entryPage({ castle, origin: url.origin, owner: url.searchParams.get('o') === '1', worker: castle.reach !== 'uplink', migrate: hasDoorCookie(request) });
+    if (parts[0] === 'device-worker.js') return deviceWorker(env, request, castle);
   }
   if (castle.reach === 'uplink' && (request.method === 'GET' || request.method === 'HEAD')) {
     const file = shellFile(parts);

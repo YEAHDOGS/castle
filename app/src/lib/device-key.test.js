@@ -61,15 +61,15 @@ test('a device nobody allowed waits, with a code to compare, and gets no session
   await assert.rejects(proveDevice(BASE, { mode: 'app', t: 't' }, async (path) => (path === '/enter' ? { nonce: 'cd'.repeat(32) } : {}), async () => key));
 });
 
-test('a call is signed over its session, time, method, address, Master and body', async () => {
+test('a call is signed over its session, time, method, address and body', async () => {
   const { key, signed } = await device();
   const body = JSON.stringify({ id: 'Shared/a b.txt' });
-  const proof = await requestProof(key, 's1', `${BASE}/api/v1/delete?x=1&y=a%20b`, 'post', body, 'on', 1_800_000_000);
+  const proof = await requestProof(key, 's1', `${BASE}/api/v1/delete?x=1&y=a%20b`, 'post', body, 1_800_000_000);
   const [at, nonce, digest, signature] = proof.split('.');
   assert.equal(at, '1800000000');
   assert.match(nonce, /^[0-9a-f]{32}$/);
   assert.equal(digest, await sha256(utf8(body)));
-  const text = ['castle-request-v1', 's1', at, nonce, 'POST', '/home/api/v1/delete?x=1&y=a%20b', 'on', digest].join('\n');
+  const text = ['castle-request-v1', 's1', at, nonce, 'POST', '/home/api/v1/delete?x=1&y=a%20b', digest].join('\n');
   assert.equal(await signed(signature, text), true);
   // No body is the hash of nothing; bytes and blobs hash as they are sent.
   const empty = (await requestProof(key, 's1', `${BASE}/api/v1/me`, 'GET')).split('.')[2];
@@ -94,7 +94,7 @@ test('doorFetch adds the proof for the session the call carries', async () => {
   const res = await doorFetch(BASE, `${BASE}/api/v1/me`, { headers: { Authorization: 'Bearer bearer-1' } }, fetcher, { getKey: async () => key, store });
   assert.equal(res.status, 200);
   const [at, nonce, digest, signature] = seen[0].headers.get('Castle-Proof').split('.');
-  assert.equal(await signed(signature, ['castle-request-v1', 's1', at, nonce, 'GET', '/home/api/v1/me', '', digest].join('\n')), true);
+  assert.equal(await signed(signature, ['castle-request-v1', 's1', at, nonce, 'GET', '/home/api/v1/me', digest].join('\n')), true);
   assert.equal(seen[0].headers.get('Authorization'), 'Bearer bearer-1');
 });
 

@@ -138,6 +138,15 @@ export async function rememberDevice(base, answer) {
   await kept.write(await slot(base, answer.session), answer.sessionId);
 }
 
+/** Whether this device signed in at `base` before (and so has a session to sign for). */
+export async function knownSession(base, secret = '') {
+  try {
+    return !!(await kept.read(await slot(base, secret)));
+  } catch {
+    return false;
+  }
+}
+
 /** Signing out: the session's id is forgotten with it. */
 export async function forgetDevice(base, secret = '') {
   try {
@@ -159,13 +168,13 @@ async function bodyBytes(body) {
 
 /**
  * `Castle-Proof` for one call: `<secs>.<nonce>.<sha256(body)>.<signature>`, the signature over
- * `castle-request-v1\n<session id>\n<secs>\n<nonce>\n<METHOD>\n<path?query>\n<master>\n<sha256(body)>`.
+ * `castle-request-v1\n<session id>\n<secs>\n<nonce>\n<METHOD>\n<path?query>\n<sha256(body)>`.
  */
-export async function requestProof(key, sessionId, url, method, body, master = '', at = Math.floor(Date.now() / 1000)) {
+export async function requestProof(key, sessionId, url, method, body, at = Math.floor(Date.now() / 1000)) {
   const nonce = hex(crypto.getRandomValues(new Uint8Array(16)));
   const digest = await sha256(await bodyBytes(body));
   const target = new URL(url);
-  const signed = ['castle-request-v1', sessionId, at, nonce, String(method).toUpperCase(), target.pathname + target.search, master, digest].join('\n');
+  const signed = ['castle-request-v1', sessionId, at, nonce, String(method).toUpperCase(), target.pathname + target.search, digest].join('\n');
   return [at, nonce, digest, await key.sign(utf8(signed))].join('.');
 }
 
@@ -225,7 +234,7 @@ export async function doorFetch(base, url, init = {}, fetcher = fetch, deps = {}
   }
   const method = init.method || 'GET';
   const send = async () => {
-    headers.set(PROOF_HEADER, await requestProof(key, id, url, method, init.body, headers.get('X-Castle-Master') || '', nowFor(base)));
+    headers.set(PROOF_HEADER, await requestProof(key, id, url, method, init.body, nowFor(base)));
     return fetcher(url, { ...init, headers });
   };
   const res = await send();
