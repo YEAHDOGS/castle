@@ -97,7 +97,8 @@ write_updater() {
 # The old castled and web app stay as .prev; if the new one does not answer within two
 # minutes they are put back. Castle setup can turn updates off (setup.json "updates": false).
 # Nothing is installed unless its SHA256SUMS is signed by the Castle releases key: the castled
-# already here checks it (castled verify-release); a first install asks the one downloaded.
+# already here checks it (castled verify-release); a first install, or a castled too old to tell,
+# leaves it to the key written below. With no key anywhere yet, only --install puts it in place.
 set -euo pipefail
 export LC_ALL=C
 REPO="YEAHDOGS/castle"
@@ -148,27 +149,42 @@ curl -fsSL -m 60 --retry 3 -o "$work/SHA256SUMS.sig" "https://github.com/$REPO/r
 (cd "$work" && sha256sum --quiet -c SHA256SUMS 2>/dev/null) || { say "$tag does not match its SHA256SUMS: not installed"; exit 1; }
 # Signed by Castle releases, for this very release? The signed list must name its own tag, once
 # (an old build published again under a newer tag is refused). Asked of the castled that is
-# already trusted here. On a first install there is none yet: never the downloaded one (it
-# would vouch for itself), but the releases key written here (castled/src/release-key.pub;
-# castled's tests keep the two the same).
+# already trusted here; never the downloaded one (it would vouch for itself). When there is none,
+# or it cannot tell (a build with no key in it says 2; one from before verify-release prints its
+# usage), the releases key written here checks it instead, as on a first install
+# (castled/src/release-key.pub; castled's tests keep the two the same).
 RELEASE_KEY=""
 names_itself() { [ "$(grep -c '^tag:' "$work/SHA256SUMS" || true)" = 1 ] && grep -qx "tag: $tag" "$work/SHA256SUMS"; }
-verifier="$PREFIX/bin/castled"
-if [ -x "$verifier" ]; then
-  [ "$signed" = 1 ] && names_itself && "$verifier" verify-release "$work/SHA256SUMS" "$work/SHA256SUMS.sig" "$tag" >/dev/null \
-    || { say "$tag is not signed by Castle releases for $tag: not installed"; exit 1; }
+refuse() { say "$tag is not signed by Castle releases for $tag: not installed"; exit 1; }
+# 0 signed for $tag, 1 not, 2 this castled cannot tell.
+installed_says() {
+  local verifier="$PREFIX/bin/castled" rc=0 err
+  [ -x "$verifier" ] || return 2
+  err=$(timeout 60 "$verifier" verify-release "$work/SHA256SUMS" "$work/SHA256SUMS.sig" "$tag" 2>&1 >/dev/null) || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) case "$err" in *"castled verify-release:"*) return 1 ;; *) return 2 ;; esac ;;
+    *) return 2 ;;
+  esac
+}
+[ "$signed" = 1 ] || : >"$work/SHA256SUMS.sig"
+said=0; installed_says || said=$?
+if [ "$said" = 0 ]; then
+  [ "$signed" = 1 ] && names_itself || refuse
+elif [ "$said" = 1 ]; then
+  refuse
 elif [ -n "$RELEASE_KEY" ]; then
   # An Ed25519 public key in PEM: the fixed DER head for Ed25519, then the 32 bytes.
   # shellcheck disable=SC2059
   { echo '-----BEGIN PUBLIC KEY-----'; printf "$(printf '302a300506032b6570032100%s' "$RELEASE_KEY" | sed 's/../\\x&/g')" | base64; echo '-----END PUBLIC KEY-----'; } >"$work/release-key.pem"
   [ "$signed" = 1 ] && names_itself \
     && openssl pkeyutl -verify -pubin -inkey "$work/release-key.pem" -rawin -in "$work/SHA256SUMS" -sigfile "$work/SHA256SUMS.sig" >/dev/null 2>&1 \
-    || { say "$tag is not signed by Castle releases for $tag: not installed"; exit 1; }
+    || refuse
 elif [ "${1:-}" = "--install" ]; then
   # Only while castled/src/release-key.pub is still the placeholder: there is no key to check with.
   say "WARNING: this installer has no Castle releases key yet, so $tag is installed without its signature checked."
 else
-  say "no castled here to check $tag with: not installed"; exit 1
+  say "no Castle releases key here to check $tag with: not installed"; exit 1
 fi
 mkdir -p "$work/web"
 tar -xzf "$work/web.tgz" -C "$work/web"

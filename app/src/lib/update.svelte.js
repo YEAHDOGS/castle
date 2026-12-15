@@ -159,13 +159,17 @@ class Update {
   }
 }
 
-/** Whether the Castle service runs a castle on this Windows computer (src-tauri host_here.rs). */
+/**
+ * Whether the Castle service runs a castle on this Windows computer (src-tauri host_here.rs).
+ * When that cannot be told it is taken as yes: only promoted, signed builds are offered.
+ */
 async function hostsCastle() {
   try {
     const { invoke } = await import('@tauri-apps/api/core');
-    return !!(await invoke('host_state'))?.service;
+    const state = await invoke('host_state');
+    return state && typeof state === 'object' ? state.service !== false : true;
   } catch {
-    return false;
+    return true;
   }
 }
 

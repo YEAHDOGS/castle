@@ -157,6 +157,12 @@ fn needs_key(loopback: bool, service: bool) -> bool {
     !loopback || service
 }
 
+/// Whether the pids listening on a port (None: the table could not be read) are `pid` alone.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn holds_only(listening: Option<Vec<u32>>, pid: u32) -> bool {
+    listening.is_some_and(|pids| !pids.is_empty() && pids.iter().all(|&p| p == pid))
+}
+
 pub struct Ai {
     child: Mutex<Option<Child>>,
     /// The first port to try, and the one in use once a server is running.
@@ -221,10 +227,39 @@ impl Ai {
         self.dogs_on(self.port())
     }
 
-    /// Whether the dogs server is up. As the Windows service, only the one castled started:
-    /// anything on this computer could answer on the port as dogs.
+    /// Whether the dogs server is up. As the Windows service, only the one castled started, and
+    /// only while it is the program listening on the port: anything on this computer could
+    /// answer there as dogs, or take the port before the server castled started does.
     fn running(&self, service: bool) -> bool {
-        (!service || self.ours_alive()) && self.answering()
+        (!service || self.ours_listening()) && self.answering()
+    }
+
+    /// Whether the port in use is held by the dogs server castled started, and only by it. Where
+    /// this cannot be told (not Windows: there it is never the service) it is taken as so.
+    fn ours_listening(&self) -> bool {
+        let Some(pid) = self.ours_pid() else { return false };
+        #[cfg(windows)]
+        {
+            holds_only(crate::tcp_owner::listening(self.port()), pid)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
+            true
+        }
+    }
+
+    fn ours_pid(&self) -> Option<u32> {
+        if !self.ours_alive() {
+            return None;
+        }
+        self.child.lock().ok()?.as_ref().map(|c| c.id())
+    }
+
+    /// Whether the key may be sent to the port in use: as the Windows service, only to the dogs
+    /// server castled started, listening there.
+    fn key_goes_to_port(&self) -> bool {
+        !crate::service_paths::as_service() || self.ours_listening()
     }
 
     /// A dogs server castled did not start that it uses instead: on the port in use, the one
@@ -352,6 +387,9 @@ impl Ai {
 
     /// One POST with a JSON body to the dogs server; true when it answered 2xx.
     fn post(&self, path: &str, body: &str, wait: Duration) -> bool {
+        if !self.key_goes_to_port() {
+            return false;
+        }
         let Ok(addr) = format!("{}:{}", self.probe_host(), self.port()).parse::<SocketAddr>() else { return false };
         let Ok(mut stream) = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) else { return false };
         let _ = stream.set_read_timeout(Some(wait));
@@ -370,6 +408,9 @@ impl Ai {
 
     /// Asks the dogs server to stop ComfyUI (its own POST /api/comfy/stop), and waits for it.
     fn stop_comfy(&self) {
+        if !self.key_goes_to_port() {
+            return;
+        }
         let Ok(addr) = format!("{}:{}", self.probe_host(), self.port()).parse::<SocketAddr>() else { return };
         let Ok(mut stream) = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) else { return };
         let _ = stream.set_read_timeout(Some(COMFY_STOP_TIMEOUT));
@@ -459,6 +500,16 @@ mod tests {
         assert_eq!(ai.running_elsewhere(true), None);
         assert!(!ai.running(true));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_service_trusts_the_port_only_while_its_own_server_holds_it() {
+        assert!(holds_only(Some(vec![40]), 40));
+        assert!(holds_only(Some(vec![40, 40]), 40), "IPv4 and IPv6");
+        assert!(!holds_only(Some(vec![40, 41]), 40), "another program on the same port");
+        assert!(!holds_only(Some(vec![41]), 40), "another program took the port");
+        assert!(!holds_only(Some(vec![]), 40), "no one listening yet");
+        assert!(!holds_only(None, 40), "the table could not be read");
     }
 
     #[test]

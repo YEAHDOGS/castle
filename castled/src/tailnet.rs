@@ -226,53 +226,9 @@ fn loopback_hex(addr: &str) -> bool {
     }
 }
 
-/// Which program holds the other end of a loopback connection, on Windows (iphlpapi's TCP
-/// table with owning process ids, then the process's own path). No crate: the API directly.
+/// Which program holds the other end of a loopback connection, on Windows (tcp_owner.rs).
 #[cfg_attr(not(windows), allow(dead_code))]
 mod windows_owner {
-    use std::net::SocketAddr;
-
-    /// A MIB_TCPROW_OWNER_PID: state, local address, local port, remote address, remote port, pid.
-    const ROW4: usize = 24;
-    /// A MIB_TCP6ROW_OWNER_PID: local address (16), scope, port, remote address (16), scope, port,
-    /// state, pid.
-    const ROW6: usize = 56;
-
-    fn word(b: &[u8], at: usize) -> Option<u32> {
-        Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
-    }
-
-    /// The ports in these tables are in network order in the low 16 bits.
-    fn port_of(dw: u32) -> u16 {
-        u16::from_be((dw & 0xffff) as u16)
-    }
-
-    /// The pids of IPv4 rows whose local end is 127.x.x.x:`port`, from a MIB_TCPTABLE_OWNER_PID.
-    pub fn pids4(table: &[u8], port: u16) -> Vec<u32> {
-        let count = word(table, 0).unwrap_or(0) as usize;
-        (0..count)
-            .filter_map(|i| {
-                let row = table.get(4 + i * ROW4..4 + (i + 1) * ROW4)?;
-                let local = word(row, 4)?.to_le_bytes();
-                (local[0] == 127 && port_of(word(row, 8)?) == port).then(|| word(row, 20)).flatten()
-            })
-            .collect()
-    }
-
-    /// The same for IPv6 rows (::1, or ::ffff:127.x.x.x), from a MIB_TCP6TABLE_OWNER_PID.
-    pub fn pids6(table: &[u8], port: u16) -> Vec<u32> {
-        let count = word(table, 0).unwrap_or(0) as usize;
-        (0..count)
-            .filter_map(|i| {
-                let row = table.get(4 + i * ROW6..4 + (i + 1) * ROW6)?;
-                let addr: [u8; 16] = row.get(0..16)?.try_into().ok()?;
-                let ip = std::net::Ipv6Addr::from(addr);
-                let loopback = ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback());
-                (loopback && port_of(word(row, 20)?) == port).then(|| word(row, 52)).flatten()
-            })
-            .collect()
-    }
-
     /// Whether `path` is Tailscale's own service program.
     pub fn is_tailscaled_path(path: &str, program_files: &str) -> bool {
         let want = format!("{}\\Tailscale\\tailscaled.exe", program_files.trim_end_matches('\\'));
@@ -280,60 +236,10 @@ mod windows_owner {
     }
 
     #[cfg(windows)]
-    pub fn is_tailscaled(peer: SocketAddr) -> bool {
-        let pids = if peer.is_ipv4() { table(2).map(|t| pids4(&t, peer.port())) } else { table(23).map(|t| pids6(&t, peer.port())) }.unwrap_or_default();
+    pub fn is_tailscaled(peer: std::net::SocketAddr) -> bool {
+        let pids = crate::tcp_owner::loopback_pids(peer);
         let program_files = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
-        !pids.is_empty() && pids.iter().all(|&pid| image(pid).is_some_and(|p| is_tailscaled_path(&p, &program_files)))
-    }
-
-    #[cfg(windows)]
-    #[link(name = "iphlpapi")]
-    unsafe extern "system" {
-        fn GetExtendedTcpTable(table: *mut u8, size: *mut u32, order: i32, family: u32, class: u32, reserved: u32) -> u32;
-    }
-
-    #[cfg(windows)]
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
-        fn QueryFullProcessImageNameW(process: *mut std::ffi::c_void, flags: u32, name: *mut u16, size: *mut u32) -> i32;
-        // Declared as drives.rs declares it: one signature per foreign function.
-        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
-    }
-
-    /// The whole TCP table with owning pids, for AF_INET (2) or AF_INET6 (23).
-    #[cfg(windows)]
-    fn table(family: u32) -> Option<Vec<u8>> {
-        const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
-        let mut size = 0u32;
-        for _ in 0..4 {
-            let mut buf = vec![0u8; size as usize + 4096];
-            size = buf.len() as u32;
-            let said = unsafe { GetExtendedTcpTable(buf.as_mut_ptr(), &mut size, 0, family, TCP_TABLE_OWNER_PID_ALL, 0) };
-            if said == 0 {
-                buf.truncate(size as usize);
-                return Some(buf);
-            }
-            if said != 122 {
-                return None; // not ERROR_INSUFFICIENT_BUFFER
-            }
-        }
-        None
-    }
-
-    /// The full path of a process's program.
-    #[cfg(windows)]
-    fn image(pid: u32) -> Option<String> {
-        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-        if handle.is_null() {
-            return None;
-        }
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
-        unsafe { CloseHandle(handle) };
-        (ok != 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+        !pids.is_empty() && pids.iter().all(|&pid| crate::tcp_owner::image(pid).is_some_and(|p| is_tailscaled_path(&p, &program_files)))
     }
 }
 
@@ -342,29 +248,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_tables_name_the_owner_of_a_loopback_port() {
-        // Two IPv4 rows: 127.0.0.1:54321 (pid 4242) and 192.168.1.5:54321 (pid 7).
-        let mut t = 2u32.to_le_bytes().to_vec();
-        for (addr, pid) in [([127u8, 0, 0, 1], 4242u32), ([192, 168, 1, 5], 7)] {
-            t.extend_from_slice(&5u32.to_le_bytes()); // state
-            t.extend_from_slice(&addr);
-            t.extend_from_slice(&(u16::to_be(54321) as u32).to_le_bytes());
-            t.extend_from_slice(&[127, 0, 0, 1]);
-            t.extend_from_slice(&(u16::to_be(8787) as u32).to_le_bytes());
-            t.extend_from_slice(&pid.to_le_bytes());
-        }
-        assert_eq!(windows_owner::pids4(&t, 54321), vec![4242]);
-        assert!(windows_owner::pids4(&t, 8787).is_empty(), "the box's own end is not the caller");
-        let mut t6 = 1u32.to_le_bytes().to_vec();
-        t6.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
-        t6.extend_from_slice(&0u32.to_le_bytes());
-        t6.extend_from_slice(&(u16::to_be(50000) as u32).to_le_bytes());
-        t6.extend_from_slice(&[0u8; 16]);
-        t6.extend_from_slice(&0u32.to_le_bytes());
-        t6.extend_from_slice(&0u32.to_le_bytes());
-        t6.extend_from_slice(&5u32.to_le_bytes());
-        t6.extend_from_slice(&99u32.to_le_bytes());
-        assert_eq!(windows_owner::pids6(&t6, 50000), vec![99]);
+    fn only_tailscales_own_program_is_tailscaled() {
         assert!(windows_owner::is_tailscaled_path(r"C:\PROGRAM FILES\Tailscale\tailscaled.exe", r"C:\Program Files"));
         assert!(!windows_owner::is_tailscaled_path(r"C:\Users\x\Tailscale\tailscaled.exe", r"C:\Program Files"));
         assert!(!windows_owner::is_tailscaled_path(r"C:\Program Files\Tailscale\tailscale.exe", r"C:\Program Files\"));

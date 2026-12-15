@@ -10,8 +10,9 @@
 //! address that must be this repo's windows-N release, and the digest. A computer that hosts a
 //! castle (the Castle service is installed) also needs the release's SHA256SUMS signed by the
 //! Castle releases key built into this app (castled/src/release-key.pub, Ed25519 checked with
-//! ring), listing this installer with that very hash; the page offers it only builds the owner
-//! promoted (release.js). Nothing runs that does not match.
+//! ring), listing this installer with that very hash, and the release must be one the owner
+//! promoted (a full release: GitHub's releases/tags/<tag> says not a draft, not a pre-release),
+//! asked here as well as by the page (release.js). Nothing runs that does not match.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -25,6 +26,7 @@ const FILE: &str = "castle-windows-latest.exe";
 const SUMS: &str = "SHA256SUMS";
 const SIG: &str = "SHA256SUMS.sig";
 const RELEASE_KEY: &str = include_str!("../../../castled/src/release-key.pub");
+const RELEASE_API: &str = "https://api.github.com/repos/YEAHDOGS/castle/releases/tags/";
 
 #[derive(Clone, Serialize)]
 struct Said {
@@ -240,11 +242,30 @@ fn check_signature(app: &tauri::AppHandle, sums_url: &str, sig_url: &str, sha256
   download(app, sig_url, &sig_file, 0)?;
   let (sums, sig) = (std::fs::read(&sums_file).unwrap_or_default(), std::fs::read(&sig_file).unwrap_or_default());
   let tag = release_file(sums_url).map(|(tag, _)| tag).unwrap_or_default();
-  if signed_for(&key, &sums, &sig, FILE, sha256, tag) {
-    Ok(())
-  } else {
-    Err("This build is not signed by Castle releases. Nothing was installed.".to_string())
+  if !signed_for(&key, &sums, &sig, FILE, sha256, tag) {
+    return Err("This build is not signed by Castle releases. Nothing was installed.".to_string());
   }
+  if hosting && !full_release(tag) {
+    return Err("This computer hosts a castle: it installs only builds the owner promoted, and this one is not. Nothing was installed.".to_string());
+  }
+  Ok(())
+}
+
+/// Whether GitHub says `tag` is a full release (the owner promoted it), asked now.
+fn full_release(tag: &str) -> bool {
+  let out = hidden(&system_tool("curl.exe").to_string_lossy())
+    .args(["--fail", "--silent", "--show-error", "--proto", "=https", "--max-time", "60", "--header", "Accept: application/vnd.github+json"])
+    .arg(format!("{RELEASE_API}{tag}"))
+    .output();
+  out.is_ok_and(|o| o.status.success() && promoted(&String::from_utf8_lossy(&o.stdout), tag))
+}
+
+/// Whether GitHub's answer for releases/tags/`tag` is that very release, promoted: not a draft,
+/// not a pre-release. Anything else, or an answer that is not that, is no.
+pub fn promoted(answer: &str, tag: &str) -> bool {
+  let Ok(release) = serde_json::from_str::<serde_json::Value>(answer) else { return false };
+  let no = |field: &str| release.get(field).and_then(|v| v.as_bool()) == Some(false);
+  !tag.is_empty() && release.get("tag_name").and_then(|v| v.as_str()) == Some(tag) && no("draft") && no("prerelease")
 }
 
 /// The browser way, for when the install inside the app fails: opens the release file's page.
@@ -277,6 +298,19 @@ mod tests {
     ] {
       assert!(!allowed(bad), "{bad}");
     }
+  }
+
+  #[test]
+  fn a_host_installs_only_a_promoted_release() {
+    assert!(promoted(r#"{"tag_name":"windows-12","draft":false,"prerelease":false}"#, "windows-12"));
+    assert!(!promoted(r#"{"tag_name":"windows-12","draft":false,"prerelease":true}"#, "windows-12"), "a pre-release");
+    assert!(!promoted(r#"{"tag_name":"windows-12","draft":true,"prerelease":false}"#, "windows-12"), "a draft");
+    assert!(!promoted(r#"{"tag_name":"windows-11","draft":false,"prerelease":false}"#, "windows-12"), "another release");
+    assert!(!promoted(r#"{"tag_name":"windows-12","draft":false}"#, "windows-12"), "no prerelease field");
+    assert!(!promoted(r#"{"tag_name":"windows-12","draft":false,"prerelease":"false"}"#, "windows-12"));
+    assert!(!promoted(r#"{"message":"Not Found"}"#, "windows-12"));
+    assert!(!promoted("", "windows-12"));
+    assert!(!promoted(r#"{"tag_name":"","draft":false,"prerelease":false}"#, ""));
   }
 
   #[test]
