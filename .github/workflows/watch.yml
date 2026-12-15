@@ -1,0 +1,61 @@
+name: Watch dogs.red
+
+# Every 30 minutes: is castle.dogs.red up, are its Functions running (404 = free quota gone),
+# does the dogs box answer, are wordsmith and money24 up, and (with the CF_API_TOKEN and
+# CF_ACCOUNT_ID secrets) how much of the 100k/day Cloudflare quota is used.
+# A failure opens one "alarm" issue that pings the owner; it closes itself when all is ok.
+# Free: public repo, no third-party actions, about 150 Cloudflare requests a day.
+
+on:
+  schedule:
+    - cron: '7,37 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: scripts/watch
+      - id: check
+        continue-on-error: true
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: node scripts/watch/check.mjs
+      - name: Alarm issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAILED: ${{ steps.check.outputs.failed }}
+          SUMMARY: ${{ steps.check.outputs.summary }}
+          PING: ${{ vars.ALARM_PING }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create alarm --color B60205 --description "Watch dogs.red" 2>/dev/null || true
+          open=$(gh issue list --label alarm --state open --json number -q '.[0].number')
+          if [ "$FAILED" = "yes" ]; then
+            body=$(printf '%s\n\n[Run](%s)' "$SUMMARY" "$RUN")
+            if [ -z "$open" ]; then
+              gh issue create --label alarm --title "ALARM: dogs.red check failing" \
+                --body "$(printf '%s\n\n%s' "${PING:+@$PING}" "$body")"
+            else
+              last=$(gh issue view "$open" --json body,comments -q '.comments[-1].body // .body')
+              # Comment only when what is broken changed, so it does not ping every 30 minutes.
+              if [ "$(printf '%s' "$last" | grep '^- ' | sed 's/:.*//')" != "$(printf '%s' "$SUMMARY" | grep '^- ' | sed 's/:.*//')" ]; then
+                gh issue comment "$open" --body "$body"
+              fi
+            fi
+            exit 1
+          elif [ -n "$open" ]; then
+            gh issue close "$open" --comment "All ok again. [Run]($RUN)"
+          fi
