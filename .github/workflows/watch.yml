@@ -10,6 +10,11 @@ on:
   schedule:
     - cron: '7,37 * * * *'
   workflow_dispatch:
+    inputs:
+      drill:
+        description: Fail on purpose to test the alarm
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -32,6 +37,7 @@ jobs:
         env:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          DRILL: ${{ inputs.drill }}
         run: node scripts/watch/check.mjs
       - name: Alarm issue
         env:

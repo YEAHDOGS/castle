@@ -95,6 +95,8 @@ try {
   failed.push(`Cloudflare quota check: ${e.message}`);
 }
 
+if (process.env.DRILL === 'true') failed.push('drill: alarm test, not a real failure');
+
 if (process.env.GITHUB_OUTPUT) {
   appendFileSync(process.env.GITHUB_OUTPUT, `failed=${failed.length ? 'yes' : 'no'}\nsummary<<EOF\n${failed.map(f => '- ' + f).join('\n') || '- all ok'}\n${quota ? '\n' + quota : ''}\nEOF\n`);
 }
