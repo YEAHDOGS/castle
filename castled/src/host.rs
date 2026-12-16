@@ -571,7 +571,7 @@ impl Host {
                 break;
             }
             let child = entry.path();
-            if entry.file_name().to_str().is_none() || is_within(&child, &self.keep_out) {
+            if entry.file_name().to_str().is_none() || is_within(&child, &self.keep_out) || is_within(&Self::real(&child), &self.keep_out) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else { continue };

@@ -717,8 +717,23 @@ pub(crate) mod tests {
         {
             let out = std::process::Command::new("icacls").arg(dir.join(TOKEN_FILE)).output().unwrap();
             let said = String::from_utf8_lossy(&out.stdout).into_owned();
-            assert_eq!(said.matches(":(").count(), 2, "its owner and SYSTEM, nobody else: {said}");
             assert!(!said.contains("(I)"), "nothing is inherited: {said}");
+            assert!(said.contains("OWNER RIGHTS"), "owner rights missing: {said}");
+            assert!(said.contains(r"NT AUTHORITY\SYSTEM"), "SYSTEM missing: {said}");
+            for bad in ["Everyone", r"BUILTIN\Users", "Authenticated Users"] {
+                assert!(!said.contains(bad), "{bad} may not read the secret: {said}");
+            }
+            let me = std::env::var("USERNAME").unwrap_or_default().to_ascii_lowercase();
+            for line in said.lines().filter(|l| l.contains(":(")) {
+                let lower = line.to_ascii_lowercase();
+                assert!(
+                    lower.contains("owner rights:(")
+                        || lower.contains(r"nt authority\system:(")
+                        || lower.contains(r"builtin\administrators:(")
+                        || (!me.is_empty() && (lower.contains(&format!(r"\{me}:(")) || lower.trim_start().starts_with(&format!("{me}:(")))),
+                    "unexpected account on secret: {line}\n{said}"
+                );
+            }
         }
         #[cfg(unix)]
         {

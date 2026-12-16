@@ -2,7 +2,8 @@
 // windows-N for the Windows app (the Windows shell downloads, checks and runs the installer).
 
 import { isDesktopApp } from './box.js';
-import { releasedUpdate, newestUpdate } from './release.js';
+import { releasedUpdate, newestUpdate, entryScriptSrc } from './release.js';
+import { SHOWCASE } from './showcase.js';
 
 const RELEASE = 'https://api.github.com/repos/YEAHDOGS/castle/releases/latest';
 /** Windows builds are never marked latest (Android's are), so Windows reads the newest few. */
@@ -16,8 +17,14 @@ const BUILT = typeof __CASTLE_BUILD_ID__ === 'number' ? __CASTLE_BUILD_ID__ : 0;
 
 export const isAndroidApp = () => isDesktopApp() && /Android/i.test(navigator.userAgent);
 export const isWindowsApp = () => isDesktopApp() && /Windows/i.test(navigator.userAgent);
-/** The installed app that updates itself here: 'android', 'windows', or '' (the browser, or a build made by hand). */
-export const updateKind = () => (!BUILT ? '' : isAndroidApp() ? 'android' : isWindowsApp() ? 'windows' : '');
+const isDemoPage = () => typeof location !== 'undefined' && (location.pathname === '/demo' || location.pathname.startsWith('/demo/'));
+/** The installed or web app that checks for updates: 'android', 'windows', 'desktop', 'web', or '' in demo/showcase. */
+export const updateKind = () => {
+  if (isAndroidApp()) return BUILT ? 'android' : '';
+  if (isWindowsApp()) return 'windows';
+  if (isDesktopApp()) return 'desktop';
+  return SHOWCASE || isDemoPage() ? '' : 'web';
+};
 
 class Update {
   /** This build's number (android-N or windows-N), 0 for a build made by hand. */
@@ -45,15 +52,54 @@ class Update {
     if (!kind) return;
     this.checking = true;
     try {
-      const res = await fetch(kind === 'windows' ? RELEASES : RELEASE, { cache: 'no-store', signal: AbortSignal.timeout(15000), headers: { Accept: 'application/vnd.github+json' } });
+      if (kind === 'web' && typeof document !== 'undefined' && typeof location !== 'undefined') {
+        const runningSrc = document.querySelector('script[type="module"][src]')?.getAttribute('src') || '';
+        if (runningSrc) {
+          try {
+            const pageRes = await fetch(new URL('./', location.href).href, { cache: 'no-store', signal: AbortSignal.timeout(10000) });
+            if (pageRes.ok) {
+              const servedSrc = entryScriptSrc(await pageRes.text());
+              if (servedSrc && servedSrc !== runningSrc) {
+                const candidate = { kind: 'reload', url: location.href, page: location.href, published: 'latest', size: 0, sha256: '', sums: '', sig: '' };
+                this.problem = '';
+                this.checkedAt = Date.now();
+                this.latest = candidate;
+                this.ready = !dismissed(candidate) ? candidate : null;
+                return;
+              }
+            }
+          } catch {
+            /* fall through to release check */
+          }
+        }
+      }
+      const res = await fetch(kind === 'android' ? RELEASE : RELEASES, { cache: 'no-store', signal: AbortSignal.timeout(15000), headers: { Accept: 'application/vnd.github+json' } });
       if (!res.ok) {
         this.problem = `GitHub answered ${res.status}`;
         return;
       }
       const answer = await res.json();
-      // A computer that hosts a castle takes only promoted, signed builds (release.js).
-      const hosting = kind === 'windows' && (await hostsCastle());
-      const candidate = kind === 'windows' ? newestUpdate(answer, BUILT, kind, { hosting }) : releasedUpdate(answer, BUILT, kind);
+      let candidate = null;
+      if (kind === 'windows') {
+        // A computer that hosts a castle takes only promoted, signed builds (release.js).
+        const hosting = await hostsCastle();
+        candidate = newestUpdate(answer, BUILT, kind, { hosting });
+      } else if (kind === 'web') {
+        const found = newestUpdate(answer, BUILT, 'box');
+        if (found) candidate = { ...found, kind: 'box' };
+      } else if (kind === 'desktop') {
+        const found = newestUpdate(answer, BUILT, 'box');
+        if (found) {
+          candidate = { ...found, kind: 'desktop' };
+        } else {
+          const tagged = (Array.isArray(answer) ? answer : []).find((r) => r && r.draft === false && typeof r.tag_name === 'string' && r.tag_name.startsWith('v') && r.html_url);
+          if (tagged) {
+            candidate = { kind: 'desktop', url: tagged.html_url, page: tagged.html_url, published: tagged.tag_name.slice(1), size: 0, sha256: '', sums: '', sig: '' };
+          }
+        }
+      } else {
+        candidate = releasedUpdate(answer, BUILT, kind);
+      }
       this.problem = '';
       this.checkedAt = Date.now();
       this.latest = candidate;
@@ -68,15 +114,28 @@ class Update {
     }
   }
 
+  reload() {
+    if (typeof window !== 'undefined') window.location.reload();
+  }
+
   /**
    * Installs the newer build without leaving the app: the app's shell downloads it, keeps
    * it, and hands it to Android's installer (scripts/android-shell.mjs). A file it already
    * kept is not downloaded again. A shell too old to do that sends the download to the
-   * phone's browser instead.
+   * phone's browser instead. Web and non-Windows desktop open the release or reload.
    */
   async install() {
     await this.check();
     if (!this.latest) return;
+    if (this.latest.kind === 'reload') {
+      this.reload();
+      return;
+    }
+    if (this.latest.kind === 'box') {
+      window.open(this.latest.page, '_blank', 'noopener');
+      return;
+    }
+    if (this.latest.kind === 'desktop') return this.installOutside();
     if (updateKind() === 'windows') return this.installOnWindows(this.latest);
     if (!window.CastleShell?.update) return this.installOutside();
     this.progress = { state: 'downloading', got: 0, total: 0, why: '' };
@@ -108,9 +167,9 @@ class Update {
     await this.check();
     if (!this.latest) return;
     this.progress = null;
-    if (updateKind() === 'windows') {
+    if (updateKind() === 'windows' || updateKind() === 'desktop') {
       const { invoke } = await import('@tauri-apps/api/core');
-      return invoke('open_update_page', { url: this.latest.url }).catch(() => {});
+      return invoke('open_update_page', { url: this.latest.url }).catch(() => window.open(this.latest.url, '_blank', 'noopener'));
     }
     if (window.CastleShell?.open) window.CastleShell.open(this.latest.url);
     else window.open(this.latest.url, '_blank', 'noopener');

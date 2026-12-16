@@ -34,7 +34,10 @@ export function clampLimit(limit) {
 
 /** One account on one castle, as a cache key. '' when either half is missing: nothing is kept for nobody. */
 export function accountKey(boxUrl, personId) {
-  const box = typeof boxUrl === 'string' ? boxUrl.trim().replace(/\/+$/, '') : '';
+  let box = typeof boxUrl === 'string' ? boxUrl.trim() : '';
+  let end = box.length;
+  while (end > 0 && box.charCodeAt(end - 1) === 47) end -= 1;
+  box = box.slice(0, end);
   const person = typeof personId === 'string' ? personId.trim() : '';
   return box && person ? `${box}\n${person}` : '';
 }

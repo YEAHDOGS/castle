@@ -681,8 +681,20 @@ impl Keeper {
     pub fn undo_new(&self, person: &str) {
         let Ok(_work) = self.work.lock() else { return };
         let Ok(dir) = self.folder(person) else { return };
-        if matches!(self.kernel.policy(&dir), Ok(Policy::V2(_))) && std::fs::remove_dir(&dir).is_ok() {
-            let _ = std::fs::create_dir(&dir);
+        if matches!(self.kernel.policy(&dir), Ok(Policy::V2(_))) {
+            let fresh = dir.with_extension(format!("plain-{}", crate::random_hex(4)));
+            if std::fs::create_dir(&fresh).is_ok() {
+                if std::fs::remove_dir(&dir).is_ok() {
+                    if std::fs::rename(&fresh, &dir).is_err() {
+                        let _ = std::fs::remove_dir(&fresh);
+                        let _ = std::fs::create_dir(&dir);
+                    }
+                } else {
+                    let _ = std::fs::remove_dir(&fresh);
+                }
+            } else if std::fs::remove_dir(&dir).is_ok() {
+                let _ = std::fs::create_dir(&dir);
+            }
         }
     }
 

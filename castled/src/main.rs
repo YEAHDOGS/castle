@@ -909,6 +909,7 @@ async fn hello(State(st): State<Shared>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "name": "castle",
         "version": env!("CARGO_PKG_VERSION"),
+        "build": release::built(),
         "auth": "token",
         // The token is traded for a session of the device's own (POST /session/start).
         "sessions": true,

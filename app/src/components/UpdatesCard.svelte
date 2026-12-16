@@ -8,7 +8,7 @@
 
   const kind = updateKind();
   const shown = kind !== '';
-  const here = kind === 'windows' ? 'this PC' : 'this phone';
+  const here = kind === 'windows' || kind === 'desktop' ? 'this PC' : kind === 'web' ? 'this site' : 'this phone';
   const going = $derived(update.progress);
   const says = $derived(progressWords(going));
   /** Waiting on Android's switch for installing apps: no spinner, a button instead. */
@@ -34,10 +34,14 @@
         {:else}
           <div class="mt-2 h-0.5 w-full bg-white/[0.1]"><div class="h-full bg-chiral" style:width="{progressPercent(going)}%"></div></div>
         {/if}
+      {:else if update.latest?.kind === 'reload'}
+        <p class="mt-1 text-[13px] text-white">A newer web build is ready <span class="text-text-dim">· reload to switch</span></p>
+      {:else if update.latest?.kind === 'box'}
+        <p class="mt-1 text-[13px] text-white">Build {update.latest.published} is out <span class="text-text-dim">· {here} has {update.built || 'older'}</span></p>
       {:else if update.latest}
-        <p class="mt-1 text-[13px] text-white">Build {update.latest.published} is out <span class="text-text-dim">· {here} has {update.built}</span></p>
+        <p class="mt-1 text-[13px] text-white">Build {update.latest.published} is out <span class="text-text-dim">· {here} has {update.built || 'older'}</span></p>
       {:else}
-        <p class="mt-1 text-[13px] text-white">Up to date <span class="text-text-dim">· build {update.built}</span></p>
+        <p class="mt-1 text-[13px] text-white">Up to date {#if update.built}<span class="text-text-dim">· build {update.built}</span>{/if}</p>
         {#if update.problem}
           <p class="micro mt-0.5 text-text-faint">{update.problem.toUpperCase()}</p>
         {:else if checked}
@@ -50,9 +54,18 @@
       <button class="micro expo t-hover h-10 shrink-0 bg-chiral px-3 font-bold text-black" onclick={() => update.install()}>TRY AGAIN</button>
     {:else if asking}
       <button class="micro expo t-hover h-10 shrink-0 bg-chiral px-3 font-bold text-black" onclick={() => update.install()}>{going.state === 'blocked' ? 'ALLOW' : 'CONTINUE'}</button>
+    {:else if !going && update.latest?.kind === 'reload'}
+      <button class="expo t-hover flex h-10 shrink-0 items-center gap-2 bg-chiral px-3 font-semibold text-black" onclick={() => update.reload()}>
+        <RefreshCw class="h-4 w-4" strokeWidth={2.25} /><span class="micro font-bold">RELOAD</span>
+      </button>
+    {:else if !going && update.latest?.kind === 'box'}
+      <button class="micro expo t-hover h-10 shrink-0 border border-hairline px-3 font-bold text-white" onclick={() => update.reload()}>RELOAD</button>
+      <button class="expo t-hover flex h-10 shrink-0 items-center gap-2 bg-chiral px-3 font-semibold text-black" onclick={() => update.install()}>
+        <Download class="h-4 w-4" strokeWidth={2.25} /><span class="micro font-bold">VIEW UPDATE</span>
+      </button>
     {:else if !going && update.latest}
       <button class="expo t-hover flex h-10 shrink-0 items-center gap-2 bg-chiral px-3 font-semibold text-black" onclick={() => update.install()}>
-        <Download class="h-4 w-4" strokeWidth={2.25} /><span class="micro font-bold">INSTALL</span>
+        <Download class="h-4 w-4" strokeWidth={2.25} /><span class="micro font-bold">{kind === 'desktop' ? 'DOWNLOAD' : 'INSTALL'}</span>
       </button>
     {:else if !going}
       <button class="micro expo t-hover h-10 shrink-0 border border-hairline px-3 font-bold text-white disabled:opacity-50" disabled={update.checking} onclick={() => update.check()}>

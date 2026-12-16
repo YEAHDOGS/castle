@@ -21,7 +21,12 @@ export function siteAddress(boxUrl, port) {
 
 /** A folder as the box takes it: no slashes at either end, '\' turned to '/'. */
 export function cleanFolder(folder) {
-  return String(folder || '').trim().replaceAll('\\', '/').replace(/^\/+|\/+$/g, '');
+  const raw = String(folder || '').trim().replaceAll('\\', '/');
+  let start = 0;
+  let end = raw.length;
+  while (start < end && raw.charCodeAt(start) === 47) start += 1;
+  while (end > start && raw.charCodeAt(end - 1) === 47) end -= 1;
+  return raw.slice(start, end);
 }
 
 /** What a site is doing, in a word. */

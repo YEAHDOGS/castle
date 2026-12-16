@@ -13,6 +13,7 @@ const REPO = 'https://github.com/YEAHDOGS/castle';
 const KINDS = {
   android: { tag: /^android-(\d+)$/, file: 'castle-android-latest.apk', digest: false },
   windows: { tag: /^windows-(\d+)$/, file: 'castle-windows-latest.exe', digest: true, prereleases: true },
+  box: { tag: /^box-(\d+)$/, file: 'web.tgz', digest: false, prereleases: true },
 };
 
 /**
@@ -50,4 +51,30 @@ export function newestUpdate(releases, installed, kind, options) {
     if (candidate && (!best || candidate.published > best.published)) best = candidate;
   }
   return best;
+}
+
+/** Finds the entry `<script type="module" src="...">` in built HTML without backtracking regexes. */
+export function entryScriptSrc(html) {
+  if (typeof html !== 'string' || !html) return '';
+  let at = 0;
+  while (at < html.length) {
+    const start = html.indexOf('<script', at);
+    if (start < 0) return '';
+    const end = html.indexOf('>', start);
+    if (end < 0) return '';
+    const tag = html.slice(start, end + 1);
+    if (tag.includes('type="module"') || tag.includes("type='module'")) {
+      for (const quote of ['"', "'"]) {
+        const key = `src=${quote}`;
+        const s = tag.indexOf(key);
+        if (s >= 0) {
+          const valStart = s + key.length;
+          const valEnd = tag.indexOf(quote, valStart);
+          if (valEnd > valStart) return tag.slice(valStart, valEnd);
+        }
+      }
+    }
+    at = end + 1;
+  }
+  return '';
 }

@@ -43,14 +43,20 @@ function storageOf(given) {
   }
 }
 
+function trimTrailingSlashes(value) {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) end -= 1;
+  return value.slice(0, end);
+}
+
 /** A box's address as one account key part: no spaces, no trailing slash, host in lowercase. */
 function cleanBox(boxUrl) {
   if (typeof boxUrl !== 'string') return '';
-  const text = boxUrl.trim().replace(/\/+$/, '');
+  const text = trimTrailingSlashes(boxUrl.trim());
   if (!text) return '';
   try {
     const url = new URL(text);
-    return `${url.protocol}//${url.host.toLowerCase()}${url.pathname.replace(/\/+$/, '')}`;
+    return `${url.protocol}//${url.host.toLowerCase()}${trimTrailingSlashes(url.pathname)}`;
   } catch {
     return text;
   }

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { releasedUpdate, newestUpdate } from './release.js';
+import { releasedUpdate, newestUpdate, entryScriptSrc } from './release.js';
 const url = 'https://github.com/YEAHDOGS/castle/releases/download/android-42/castle-android-latest.apk';
 const release = { tag_name: 'android-42', html_url: 'https://github.com/YEAHDOGS/castle/releases/tag/android-42', draft: false, prerelease: false, published_at: '2026-11-30T00:00:00Z', assets: [{ name: 'castle-android-latest.apk', state: 'uploaded', size: 100, browser_download_url: url }] };
 test('only newer public releases with the exact uploaded APK qualify', () => {
@@ -56,4 +56,30 @@ test('a computer that hosts a castle takes only promoted builds with a signed SH
   assert.equal(hosted.sig, at(11, 'SHA256SUMS.sig'));
   assert.equal(releasedUpdate({ ...release, prerelease: true }, 41), null, 'Android takes only full releases');
   assert.equal(releasedUpdate({ ...windows(15), prerelease: undefined }, 4, 'windows'), null, 'no answer is not a pre-release');
+});
+
+test('box releases and entryScriptSrc work for web and desktop update checks', () => {
+  const boxRel = (n, extra = {}) => ({
+    tag_name: `box-${n}`,
+    html_url: `https://github.com/YEAHDOGS/castle/releases/tag/box-${n}`,
+    draft: false,
+    prerelease: true,
+    published_at: '2026-12-16T00:00:00Z',
+    assets: [{
+      name: 'web.tgz',
+      state: 'uploaded',
+      size: 1024,
+      browser_download_url: `https://github.com/YEAHDOGS/castle/releases/download/box-${n}/web.tgz`,
+    }],
+    ...extra,
+  });
+  const list = [boxRel(71), boxRel(73, { draft: true }), boxRel(72)];
+  assert.equal(newestUpdate(list, 71, 'box').published, 72);
+  assert.equal(newestUpdate(list, 72, 'box'), null);
+  assert.equal(newestUpdate(list, 0, 'box').published, 72);
+
+  assert.equal(entryScriptSrc('<!doctype html><script type="module" crossorigin src="./assets/index-ABC123.js"></script>'), './assets/index-ABC123.js');
+  assert.equal(entryScriptSrc("<script defer type='module' src='/demo/assets/main.js'></script>"), '/demo/assets/main.js');
+  assert.equal(entryScriptSrc('<script src="./other.js"></script>'), '');
+  assert.equal(entryScriptSrc(''), '');
 });

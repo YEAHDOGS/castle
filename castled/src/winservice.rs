@@ -1221,10 +1221,14 @@ mod tests {
 
     #[test]
     fn install_flags() {
-        let args: Vec<String> = ["--data", r"D:\Castle", "--port", "8790", "--profile", r"C:\Users\o", "--build", "41", "--report", r"C:\t\r.txt"].iter().map(|s| s.to_string()).collect();
-        let (cfg, report, dry) = parse_install(&args).unwrap();
+        #[cfg(windows)]
+        let (data, profile, report) = (r"D:\Castle", r"C:\Users\o", r"C:\t\r.txt");
+        #[cfg(not(windows))]
+        let (data, profile, report) = ("/data/Castle", "/home/o", "/tmp/r.txt");
+        let args: Vec<String> = ["--data", data, "--port", "8790", "--profile", profile, "--build", "41", "--report", report].iter().map(|s| s.to_string()).collect();
+        let (cfg, got_report, dry) = parse_install(&args).unwrap();
         assert_eq!((cfg.port, cfg.build, dry), (8790, 41, false));
-        assert_eq!(report.as_deref(), Some(Path::new(r"C:\t\r.txt")));
+        assert_eq!(got_report.as_deref(), Some(Path::new(report)));
         assert!(parse_install(&["--data".into(), "relative".into()]).is_err());
         assert!(parse_install(&["--what".into()]).is_err());
     }

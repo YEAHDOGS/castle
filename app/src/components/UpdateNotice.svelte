@@ -44,7 +44,15 @@
     {:else}
       <button class="expo t-hover flex h-10 min-w-0 flex-1 items-center gap-2 bg-chiral px-3 font-semibold text-black" onclick={() => update.install()}>
         <Download class="h-4 w-4 shrink-0" strokeWidth={2.25} />
-        <span class="micro truncate font-bold">A NEWER CASTLE IS OUT. INSTALL</span>
+        <span class="micro truncate font-bold">
+          {#if update.ready.kind === 'reload'}
+            A NEWER CASTLE IS OUT. RELOAD
+          {:else if update.ready.kind === 'box'}
+            CASTLE BUILD {update.ready.published} IS OUT. UPDATE
+          {:else}
+            A NEWER CASTLE IS OUT. INSTALL
+          {/if}
+        </span>
       </button>
     {/if}
     <button class="p-2.5 text-text-faint hover:text-white" onclick={() => update.dismiss()} aria-label="Not now">

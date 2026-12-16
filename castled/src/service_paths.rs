@@ -227,8 +227,9 @@ fn docker_folder() -> Result<(), String> {
 
 /// What a program is called, for finding it: its file name without .exe, in lower case.
 fn stem(name: &OsStr) -> String {
-    let name = Path::new(name).file_name().unwrap_or(name).to_string_lossy().to_ascii_lowercase();
-    name.strip_suffix(".exe").unwrap_or(&name).to_string()
+    let raw = name.to_string_lossy();
+    let tail = raw.rsplit(['/', '\\']).next().unwrap_or(&raw).to_ascii_lowercase();
+    tail.strip_suffix(".exe").unwrap_or(&tail).to_string()
 }
 
 /// `CASTLE_TOOL_<NAME>` for a program called `stem`.

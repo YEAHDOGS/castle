@@ -303,7 +303,10 @@ export function createLockClient({ box, onLocked = null } = {}) {
 
   /** Where a ticket opens its file. The ticket is the only thing in the address: no name. */
   function openUrl(ticketId, { download = false } = {}) {
-    const base = `${String(box.url || '').replace(/\/+$/, '')}${box.apiBase || '/api/v1'}`;
+    const raw = String(box.url || '');
+    let end = raw.length;
+    while (end > 0 && raw.charCodeAt(end - 1) === 47) end -= 1;
+    const base = `${raw.slice(0, end)}${box.apiBase || '/api/v1'}`;
     return `${base}/lock/open/${encodeURIComponent(needText(ticketId, 'The ticket'))}${download ? '?download=true' : ''}`;
   }
 
