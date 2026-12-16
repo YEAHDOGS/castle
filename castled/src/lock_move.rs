@@ -9,12 +9,13 @@
 //! 1. the file is read and its encrypted copy written, synced and named (`Lock::put`);
 //! 2. that copy is read back from the drive, opened, and its SHA-256 compared with what was
 //!    read in step 1, and the original is checked to be the same size and age still;
-//! 3. only then the original gets a name that says nothing, is written over with zeros where it
-//!    lies, synced and deleted.
+//! 3. only then, while nothing in Lock can change and the copy is looked up once more, the
+//!    original gets a name that says nothing (its last step with a name of its own); it is then
+//!    written over with zeros where it lies, synced and deleted.
 //!
 //! Folders that end up empty go the same way. Begun again after a stop, what is already in Lock
 //! is known by its contents and not put in twice, and an original that step 3 had begun on is
-//! finished. What cannot be moved (a link, a file with a second name, one that cannot be read)
+//! finished: it is known by a tag kept in the list, never by what a file merely looks like. What cannot be moved (a link, a file with a second name, one that cannot be read)
 //! stays where it was, and the app says which and why.
 //!
 //! What this cannot promise, honestly: a drive's file system keeps a journal and may have kept
@@ -49,6 +50,15 @@ pub(super) struct Waits {
     to: String,
     files: u64,
     bytes: u64,
+    /// In the names of the originals this move is wiping, so no one else's file is ever taken
+    /// for one.
+    tag: String,
+}
+
+impl Waits {
+    fn going(&self) -> String {
+        format!("{GOING}{}-", self.tag)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -153,34 +163,72 @@ struct Tree {
 }
 
 impl Tree {
-    /// `top` may be a single file.
-    fn of(top: &Path) -> Self {
+    /// `going`: how the names of this move's own leftovers begin.
+    fn of(top: &Path, going: &str) -> Self {
         let mut tree = Self::default();
-        tree.walk(top, PathBuf::new());
+        let drive = top.symlink_metadata().ok().and_then(|meta| drive_of(&meta));
+        tree.walk(top, PathBuf::new(), drive, going);
         tree
     }
 
-    fn walk(&mut self, top: &Path, at: PathBuf) {
+    fn walk(&mut self, top: &Path, at: PathBuf, drive: Option<u64>, going: &str) {
         let path = if at.as_os_str().is_empty() { top.to_path_buf() } else { top.join(&at) };
         let Ok(meta) = path.symlink_metadata() else { return self.left.push((at, "it could not be read")) };
-        if meta.is_dir() {
+        if drive_of(&meta) != drive {
+            self.left.push((at, "another drive is mounted there"));
+        } else if meta.is_dir() && path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(META_DIR)) {
+            self.left.push((at, "it is a private folder of Castle's"));
+        } else if meta.is_dir() {
             let Ok(entries) = std::fs::read_dir(&path).and_then(|all| all.collect::<io::Result<Vec<_>>>()) else { return self.left.push((at, "that folder could not be read")) };
             let mut names: Vec<_> = entries.into_iter().map(|e| e.file_name()).collect();
             names.sort();
             self.folders.push(at.clone());
             for name in names {
-                self.walk(top, at.join(name));
+                self.walk(top, at.join(name), drive, going);
             }
         } else if !meta.is_file() {
             self.left.push((at, "it is a link, not a file"));
-        } else if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(GOING)) {
-            self.going.push(at);
         } else if has_second_name(&meta) {
             // Writing over it would take it from the other place as well.
             self.left.push((at, "it has a second name somewhere else on the drive"));
+        } else if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(going)) {
+            self.going.push(at);
         } else {
             self.files.push((at, meta.len()));
         }
+    }
+}
+
+fn drive_of(_meta: &std::fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    return Some(std::os::unix::fs::MetadataExt::dev(_meta));
+    #[cfg(not(unix))]
+    None
+}
+
+/// Which file this is and how it was when it was read: any change since shows.
+#[derive(Clone, PartialEq)]
+pub(super) struct Seen {
+    len: u64,
+    modified: Option<SystemTime>,
+    /// The drive, the file's number on it, and when anything about it last changed.
+    unix: Option<(u64, u64, i64, i64)>,
+}
+
+impl Seen {
+    pub(super) fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let unix = {
+            use std::os::unix::fs::MetadataExt;
+            Some((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+        };
+        #[cfg(not(unix))]
+        let unix = None;
+        Self { len: meta.len(), modified: meta.modified().ok(), unix }
+    }
+
+    fn modified_ms(&self) -> u64 {
+        self.modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
     }
 }
 
@@ -212,15 +260,30 @@ fn numbered(path: &str, n: usize) -> String {
     }
 }
 
-/// Removes an original: a name that says nothing, zeros where it lies, synced, deleted. One
-/// that may not be written to keeps its name and contents.
-fn destroy(path: &Path) -> io::Result<()> {
-    let file = patiently(|| std::fs::OpenOptions::new().write(true).open(path))?;
-    let gone = path.with_file_name(format!("{GOING}{}", random_hex(8)));
-    patiently(|| std::fs::rename(path, &gone))?;
-    wipe_out(file, &gone)
+/// The first half of removing an original: a name that says nothing. Only the very file that
+/// was read, unchanged; one that may not be written to keeps its name and contents.
+pub(super) fn take_name(path: &Path, seen: &Seen, going: &str) -> std::result::Result<(File, PathBuf), Stays> {
+    let stuck = |_: io::Error| Stays::Left("a locked copy is in, but the original could not be removed".into());
+    let file = patiently(|| std::fs::OpenOptions::new().write(true).open(path)).map_err(stuck)?;
+    if Seen::of(&file.metadata().map_err(stuck)?) != *seen {
+        return Err(Stays::Left(CHANGED.into()));
+    }
+    let gone = path.with_file_name(format!("{going}{}", random_hex(8)));
+    patiently(|| std::fs::rename(path, &gone)).map_err(stuck)?;
+    // Another file put in its place in between: it gets its name back, if that is still free.
+    let same = |meta: &std::fs::Metadata| Seen::of(meta).unix.map(|(drive, number, ..)| (drive, number)) == seen.unix.map(|(drive, number, ..)| (drive, number));
+    if !gone.symlink_metadata().is_ok_and(|meta| same(&meta) && meta.len() == seen.len) {
+        if path.symlink_metadata().is_err() {
+            let _ = std::fs::rename(&gone, path);
+        }
+        return Err(Stays::Left(CHANGED.into()));
+    }
+    Ok((file, gone))
 }
 
+const CHANGED: &str = "it changed while it was being moved";
+
+/// The second half: zeros where it lies, synced, deleted.
 fn wipe_out(mut file: File, path: &Path) -> io::Result<()> {
     let zeros = vec![0u8; 1 << 20];
     let mut left = file.metadata()?.len();
@@ -236,15 +299,26 @@ fn wipe_out(mut file: File, path: &Path) -> io::Result<()> {
 }
 
 /// An empty folder, the same way. One that is not empty stays.
-fn remove_folder(path: &Path) -> io::Result<()> {
+fn remove_folder(path: &Path, going: &str) -> io::Result<()> {
     sync_dir(path)?;
     if std::fs::read_dir(path)?.next().is_some() {
         return Ok(());
     }
-    let gone = path.with_file_name(format!("{GOING}{}", random_hex(8)));
+    let gone = path.with_file_name(format!("{going}{}", random_hex(8)));
     patiently(|| std::fs::rename(path, &gone))?;
     patiently(|| std::fs::remove_dir(&gone))?;
     path.parent().map_or(Ok(()), sync_dir)
+}
+
+/// Whether a folder may be moved in at all.
+fn may_go(lock: &Lock, from: &Path) -> Result<()> {
+    if !from.is_absolute() || !from.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return Err(LockError::BadInput("one of those is not a folder that is there"));
+    }
+    if is_lock_path(&from.to_string_lossy()) || lock.dir().is_ok_and(|dir| dir.starts_with(from)) {
+        return Err(LockError::BadInput("that is where Locked itself is kept"));
+    }
+    Ok(())
 }
 
 /// Why one file did not go: it stays and the rest go on, or nothing more can be done.
@@ -280,12 +354,7 @@ impl Lock {
         }
         let mut list: Vec<Waits> = Vec::new();
         for Asked { from, to } in asked {
-            if !from.is_absolute() || from.symlink_metadata().is_err() {
-                return Err(LockError::BadInput("one of those is not there"));
-            }
-            if is_lock_path(&from.to_string_lossy()) || self.dir().is_ok_and(|dir| dir.starts_with(&from)) {
-                return Err(LockError::BadInput("that is where Locked itself is kept"));
-            }
+            may_go(self, &from)?;
             if list.iter().any(|w| w.from.starts_with(&from) || from.starts_with(&w.from)) {
                 return Err(LockError::BadInput("one of those is inside another"));
             }
@@ -294,8 +363,12 @@ impl Lock {
             if to.is_empty() {
                 return Err(LockError::BadInput("that has no name Locked can keep"));
             }
-            let files = Tree::of(&from).files;
-            list.push(Waits { from, to, files: files.len() as u64, bytes: files.iter().map(|(_, size)| size).sum() });
+            // Named again, it goes on wiping what it had begun on.
+            let tag = held(&self.mover.list).iter().find(|w| w.from == from).map_or_else(|| random_hex(8), |w| w.tag.clone());
+            let mut waits = Waits { from, to, files: 0, bytes: 0, tag };
+            let files = Tree::of(&waits.from, &waits.going()).files;
+            (waits.files, waits.bytes) = (files.len() as u64, files.iter().map(|(_, size)| size).sum());
+            list.push(waits);
         }
         keep_quiet(&list);
         *held(&self.mover.list) = list;
@@ -340,7 +413,7 @@ impl Lock {
     }
 
     pub(super) fn move_all(&self, pass: &Pass, list: &[Waits], forget: &dyn Fn(&[PathBuf])) -> Result<()> {
-        let trees: Vec<Tree> = list.iter().map(|w| if w.from.symlink_metadata().is_ok() { Tree::of(&w.from) } else { Tree::default() }).collect();
+        let trees: Vec<Tree> = list.iter().map(|w| if may_go(self, &w.from).is_ok() { Tree::of(&w.from, &w.going()) } else { Tree::default() }).collect();
         let files = trees.iter().flat_map(|t| &t.files);
         let (count, bytes) = (files.clone().count() as u64, files.map(|(_, size)| size).sum());
         self.mover.note(|now| (now.files, now.bytes) = (count, bytes));
@@ -382,7 +455,7 @@ impl Lock {
         }
         for (at, size) in &tree.files {
             let moved = match inside(&waits.to, at) {
-                Some(to) => self.move_one(pass, &real(at), &to, *size),
+                Some(to) => self.move_one(pass, &real(at), &to, &waits.going()),
                 None => Err(Stays::Left("its name is not text".into())),
             };
             match moved {
@@ -398,7 +471,7 @@ impl Lock {
             }
         }
         for at in tree.folders.iter().rev() {
-            if remove_folder(&real(at)).is_err() {
+            if remove_folder(&real(at), &waits.going()).is_err() {
                 stays(at, "the empty folder could not be removed".into());
             }
         }
@@ -423,61 +496,90 @@ impl Lock {
         })
     }
 
-    pub(super) fn move_one(&self, pass: &Pass, from: &Path, to: &str, size: u64) -> std::result::Result<(), Stays> {
-        let before = from.symlink_metadata().map_err(unread)?;
-        let age = |meta: &std::fs::Metadata| meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-        if !before.is_file() || before.len() != size {
-            return Err(Stays::Left("it changed while the rest was being moved".into()));
+    pub(super) fn move_one(&self, pass: &Pass, from: &Path, to: &str, going: &str) -> std::result::Result<(), Stays> {
+        // Read through one handle, so what is hashed, copied and checked is one and the same file.
+        let mut file = File::open(from).map_err(unread)?;
+        let meta = file.metadata().map_err(unread)?;
+        let seen = Seen::of(&meta);
+        if !meta.is_file() {
+            return Err(Stays::Left(CHANGED.into()));
         }
         let mut own_sha: Option<String> = None;
-        let mut entry = None;
+        let mut kept = None;
         for n in 1..1000 {
             let at = numbered(to, n);
             match self.find(pass, &at) {
                 Ok(there) => {
-                    // In already, from a move that stopped? Then not twice.
-                    if there.size == size {
+                    // In already, from a move that stopped? Then not twice, if it is whole.
+                    if there.size == seen.len {
                         if own_sha.is_none() {
-                            own_sha = Some(self.sha_of(pass, from)?);
+                            own_sha = Some(self.sha_of(pass, &mut file)?);
                         }
-                        if own_sha.as_ref() == Some(&there.sha256) {
-                            entry = Some((at, there));
+                        if own_sha.as_ref() == Some(&there.sha256) && self.reads_back(pass, &there.blob_id, there.size, &there.sha256)? {
+                            kept = Some((at, there.blob_id));
                             break;
                         }
                     }
                 }
                 Err(LockError::NotFound) => {
                     let mime = mime_guess::from_path(from).first_or_octet_stream().to_string();
-                    let file = File::open(from).map_err(unread)?;
-                    match self.put(pass, &at, file, &mime, age(&before).map_or_else(now_ms, |d| d.as_millis() as u64)) {
-                        Ok(_) => {
-                            entry = Some((at.clone(), self.find(pass, &at)?));
-                            break;
-                        }
-                        Err(LockError::Exists) => {} // a folder of that name
+                    file.seek(SeekFrom::Start(0)).map_err(unread)?;
+                    let stored = match self.put(pass, &at, &mut file, &mime, seen.modified_ms()) {
+                        Ok(stored) => stored,
+                        Err(LockError::Exists) => continue, // a folder of that name
                         Err(e) => return Err(e.into()),
+                    };
+                    if stored.size != seen.len || !self.reads_back(pass, &stored.entry_id, stored.size, &stored.sha256)? {
+                        self.take_back(pass, &at, &stored.entry_id);
+                        return Err(Stays::Left("its locked copy did not read back the same".into()));
                     }
+                    kept = Some((at, stored.entry_id));
+                    break;
                 }
                 Err(e) => return Err(e.into()),
             }
         }
-        let Some((at, entry)) = entry else { return Err(Stays::Left("too many files have that name".into())) };
-        if !self.reads_back(pass, &entry)? {
-            let _ = self.delete(OWNER, &pass.session, &at);
-            return Err(Stays::Left("its locked copy did not read back the same".into()));
-        }
-        let after = from.symlink_metadata().map_err(unread)?;
-        if (after.len(), age(&after)) != (size, age(&before)) || entry.size != size {
-            let _ = self.delete(OWNER, &pass.session, &at);
-            return Err(Stays::Left("it changed while it was being moved".into()));
-        }
-        // Shut in the meantime, nothing more is removed.
-        self.still_open(pass)?;
-        destroy(from).map_err(|_| Stays::Left("a locked copy is in, but the original could not be removed".into()))
+        let Some((at, blob_id)) = kept else { return Err(Stays::Left("too many files have that name".into())) };
+        let taken = {
+            // Nothing in Lock changes while this is held, so nobody deletes the copy in between.
+            let _reading = self.tree.read().unwrap_or_else(|broken| broken.into_inner());
+            let (parents, name) = split_last(&at)?;
+            let manifest = self.load(&self.with_master(pass, manifest_key)?)?;
+            let named = manifest.root.folder(&parents).and_then(|f| f.files.get(name)).is_some_and(|e| e.blob_id == blob_id && e.size == seen.len);
+            let there = std::fs::metadata(self.blob(&blob_id)?).is_ok_and(|meta| Some(meta.len()) == sealed_len(seen.len));
+            if !named || !there {
+                return Err(Stays::Left("its locked copy was moved or deleted meanwhile".into()));
+            }
+            take_name(from, &seen, going)
+        };
+        // When it was refused the copy stays: it is whole, and the Owner's to delete.
+        let (old, gone) = taken?;
+        drop(file);
+        wipe_out(old, &gone).map_err(|_| Stays::Left("a locked copy is in, but the original could not be wiped".into()))
     }
 
-    fn sha_of(&self, pass: &Pass, from: &Path) -> std::result::Result<String, Stays> {
-        let mut file = File::open(from).map_err(unread)?;
+    /// Takes out what this move itself put in and cannot vouch for: that very copy, and
+    /// nothing else that may be at its path by now.
+    fn take_back(&self, pass: &Pass, at: &str, blob_id: &str) {
+        let out = split_last(at).and_then(|(parents, name)| {
+            self.edit(pass, |root| {
+                let folder = root.folder_mut(&parents).ok_or(LockError::NotFound)?;
+                if folder.files.get(name).is_none_or(|e| e.blob_id != blob_id) {
+                    return Err(LockError::NotFound);
+                }
+                folder.files.remove(name);
+                Ok(())
+            })
+        });
+        if out.is_ok()
+            && let Ok(blob) = self.blob(blob_id)
+        {
+            let _ = std::fs::remove_file(blob);
+        }
+    }
+
+    fn sha_of(&self, pass: &Pass, file: &mut File) -> std::result::Result<String, Stays> {
+        file.seek(SeekFrom::Start(0)).map_err(unread)?;
         let mut hasher = Sha256::new();
         let mut buf = Plain(vec![0u8; CHUNK]);
         loop {
@@ -490,13 +592,13 @@ impl Lock {
     }
 
     /// Whether the encrypted copy on the drive opens whole, with the contents that went in.
-    fn reads_back(&self, pass: &Pass, entry: &Entry) -> Result<bool> {
+    fn reads_back(&self, pass: &Pass, blob_id: &str, size: u64, sha256: &str) -> Result<bool> {
         let mut hasher = Sha256::new();
-        match self.read_blob(pass, &entry.blob_id, entry.size, 0, entry.size, &mut |part| {
+        match self.read_blob(pass, blob_id, size, 0, size, &mut |part| {
             hasher.update(part);
             Ok(())
         }) {
-            Ok(()) => Ok(to_hex(&hasher.finalize()) == entry.sha256),
+            Ok(()) => Ok(to_hex(&hasher.finalize()) == sha256),
             Err(LockError::Damaged(_)) => Ok(false),
             Err(e) => Err(e),
         }

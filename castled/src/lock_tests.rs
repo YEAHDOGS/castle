@@ -1452,31 +1452,93 @@ fn a_move_that_stopped_goes_on_where_it_was() {
     write(&from.join("a.jpg"), b"in already");
     write(&from.join("b.jpg"), b"a different one");
     write(&from.join("c.jpg"), b"not yet");
-    write(&from.join(format!("{GOING}00ff")), b"half wiped");
     // It stopped after a's copy was in and before its original went; b is someone else's name.
     lock.mkdir(OWNER, A, "things").unwrap();
     lock.put_file(OWNER, A, "things/a.jpg", &b"in already"[..], "").unwrap();
     lock.put_file(OWNER, A, "things/b.jpg", &b"the first b"[..], "").unwrap();
     lock.set_waiting(OWNER, A, vec![asked(&from, "")]).unwrap();
+    let list: serde_json::Value = serde_json::from_slice(&std::fs::read(it.keys.0.join("lock-waiting.json")).unwrap()).unwrap();
+    let tag = list[0]["tag"].as_str().unwrap().to_string();
+    write(&from.join(format!("{GOING}{tag}-00ff")), b"half wiped");
+    // Someone else's file that only looks like one of those is a file like any other.
+    write(&from.join(format!("{GOING}notes")), b"mine");
 
     // Shut before it begins on anything: nothing is lost.
     let pass = lock.enter(OWNER, A).unwrap();
     lock.lock_all();
     let list = vec![];
     assert_eq!(lock.move_all(&pass, &list, &|_| ()), Ok(()));
-    assert!(matches!(lock.move_one(&pass, &from.join("c.jpg"), "things/c.jpg", 7), Err(moving::Stays::End(LockError::Locked))));
+    assert!(matches!(lock.move_one(&pass, &from.join("c.jpg"), "things/c.jpg", GOING), Err(moving::Stays::End(LockError::Locked))));
     assert_eq!(std::fs::read(from.join("c.jpg")).unwrap(), b"not yet");
 
     lock.unlock(OWNER, A, "4821").unwrap();
     lock.move_in(OWNER, A, |_| ()).unwrap();
     let now = moved(&lock);
-    assert!(now.files_done == 3 && now.left.is_empty(), "{now:?}");
+    assert!(now.files_done == 4 && now.left.is_empty(), "{now:?}");
     assert!(!from.exists());
     let names: Vec<String> = lock.list(OWNER, A, "things").unwrap().into_iter().map(|i| i.name).collect();
-    assert_eq!(names, ["a.jpg", "b (2).jpg", "b.jpg", "c.jpg"]);
+    assert_eq!(names, [&*format!("{GOING}notes"), "a.jpg", "b (2).jpg", "b.jpg", "c.jpg"]);
     assert_eq!(read(&lock, "things/b.jpg").unwrap(), b"the first b");
     assert_eq!(read(&lock, "things/b (2).jpg").unwrap(), b"a different one");
-    assert_eq!(lock.verify_all(OWNER, A).unwrap().files, 4);
+    assert_eq!(lock.verify_all(OWNER, A).unwrap().files, 5);
+}
+
+/// Whatever happens to the copy or the original meanwhile, the original goes only while a whole
+/// copy of it is in Lock.
+#[test]
+fn an_original_never_goes_before_its_copy_is_safe() {
+    let it = Box3::new();
+    let lock = it.lock();
+    set_up_with(&lock, "4821");
+    lock.unlock(OWNER, A, "4821").unwrap();
+    let pass = lock.enter(OWNER, A).unwrap();
+    let file = it.big().join("a.jpg");
+    let going = format!("{GOING}tag-");
+    let stays = |done: std::result::Result<(), moving::Stays>| matches!(done, Err(moving::Stays::Left(_)));
+
+    // The copy there is damaged: it is not taken for the file, and it is left as it is.
+    write(&file, b"synthetic");
+    let old = lock.put_file(OWNER, A, "a.jpg", &b"synthetic"[..], "").unwrap();
+    let blob = lock.blob(&old.entry_id).unwrap();
+    flip(&blob, 20);
+    assert!(lock.move_one(&pass, &file, "a.jpg", &going).is_ok());
+    assert!(!file.exists() && blob.exists());
+    assert_eq!(read(&lock, "a (2).jpg").unwrap(), b"synthetic");
+
+    // Changed since it was read, to the same length: it stays, with its new contents.
+    write(&file, b"before 1!");
+    let seen = moving::Seen::of(&std::fs::metadata(&file).unwrap());
+    std::thread::sleep(Duration::from_millis(30));
+    write(&file, b"after 22!");
+    assert!(moving::take_name(&file, &seen, &going).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"after 22!");
+
+    // Deleted in Locked over and over while it goes in: each time either the original or a
+    // copy that was named is there when its name is taken.
+    for n in 0..40u32 {
+        let name = format!("r{n}.bin");
+        let from = it.big().join(&name);
+        let plain = synthetic(3 * CHUNK, u64::from(n) + 1);
+        write(&from, &plain);
+        let deleted = std::thread::scope(|all| {
+            let other = all.spawn(|| {
+                for _ in 0..400 {
+                    if lock.delete(OWNER, A, &name).is_ok() {
+                        return from.exists();
+                    }
+                }
+                false
+            });
+            let done = lock.move_one(&pass, &from, &name, &going);
+            assert!(done.is_ok() || stays(done));
+            other.join().unwrap()
+        });
+        // Deleted while the original was there: it must be there still.
+        assert!(!deleted || from.exists() || lock.find(&pass, &name).is_ok(), "{n}");
+        if from.exists() {
+            assert_eq!(std::fs::read(&from).unwrap(), plain);
+        }
+    }
 }
 
 #[test]
