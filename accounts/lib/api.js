@@ -593,6 +593,13 @@ export async function doorApi({ request, env, params }) {
   const route = `${method} ${path}`;
   const origin = request.headers.get('Origin') || '';
   const cors = APP_CALLS.has(route) ? corsHeaders(origin) : {};
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method) || request.headers.has('Upgrade')) {
+    // A box or a device's own protocol has no browser Origin and never a cookie. A browser's
+    // write must come from castle.dogs.red's own page, or be an installed app's (no cookie).
+    const native = !request.headers.has('Origin') && !request.headers.has('Cookie') && !request.headers.has('Sec-Fetch-Site') &&
+      (parts[0] === 'box' || ['pair/start', 'pair/poll', 'uplink'].includes(path) || (APP_CALLS.has(route) && bearer(request)));
+    if (!native && origin !== siteOf(env) && !(APP_CALLS.has(route) && isAppOrigin(origin) && !request.headers.has('Cookie'))) return refused();
+  }
   const answer = (res, caller = null) => {
     for (const [k, v] of Object.entries(cors)) res.headers.set(k, v);
     if (caller?.rotatedCookie && route !== 'POST signout' && route !== 'POST sessions/revoke-all') {

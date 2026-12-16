@@ -20,7 +20,7 @@ use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::Mutex,
     time::Duration,
 };
@@ -95,16 +95,21 @@ fn recorded_port() -> Option<u16> {
 }
 
 /// Every place a copy of DOGS AI may be, in order.
+/// As the Windows service (SYSTEM), never by looking around (C:\ai is anyone's to make):
+/// only CASTLE_AI_DIR, checked by `service_paths::runnable` before it runs.
 fn candidates() -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = std::env::var_os("CASTLE_AI_DIR").map(PathBuf::from).into_iter().collect();
-    for start in [std::env::current_exe().ok(), std::env::current_dir().ok()].into_iter().flatten() {
-        for dir in start.ancestors() {
-            found.push(dir.join("ai"));
-            found.push(dir.join("app").join("ai"));
-            found.push(dir.join("dogs-ai"));
+    let around = || {
+        let mut found = Vec::new();
+        for start in [std::env::current_exe().ok(), std::env::current_dir().ok()].into_iter().flatten() {
+            for dir in start.ancestors() {
+                found.push(dir.join("ai"));
+                found.push(dir.join("app").join("ai"));
+                found.push(dir.join("dogs-ai"));
+            }
         }
-    }
-    found
+        found
+    };
+    crate::service_paths::places(std::env::var_os("CASTLE_AI_DIR").map(PathBuf::from), around, crate::service_paths::as_service())
 }
 
 /// The copy to run: CASTLE_AI_DIR if it is one, else the first there is (Castle's own app/ai
@@ -117,6 +122,10 @@ pub fn find() -> Option<PathBuf> {
 fn node() -> Option<PathBuf> {
     if let Some(node) = std::env::var_os("CASTLE_NODE").map(PathBuf::from).filter(|p| p.is_file()) {
         return Some(node);
+    }
+    // The service's PATH can hold a folder of the person's own: only CASTLE_NODE there.
+    if crate::service_paths::as_service() {
+        return None;
     }
     let name = if cfg!(windows) { "node.exe" } else { "node" };
     std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(name)).find(|p| p.is_file()))
@@ -141,6 +150,19 @@ pub struct Status {
     pub log: String,
 }
 
+/// Whether the dogs server is started with a key the app must send. Off this computer, always;
+/// as the Windows service too, where the server runs as SYSTEM and anything on this computer
+/// could reach its port.
+fn needs_key(loopback: bool, service: bool) -> bool {
+    !loopback || service
+}
+
+/// Whether the pids listening on a port (None: the table could not be read) are `pid` alone.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn holds_only(listening: Option<Vec<u32>>, pid: u32) -> bool {
+    listening.is_some_and(|pids| !pids.is_empty() && pids.iter().all(|&p| p == pid))
+}
+
 pub struct Ai {
     child: Mutex<Option<Child>>,
     /// The first port to try, and the one in use once a server is running.
@@ -158,7 +180,7 @@ impl Ai {
         let port = std::env::var("CASTLE_AI_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
         let loopback = listen.ip().is_loopback();
         let host = if loopback { "127.0.0.1".to_string() } else { listen.ip().to_string() };
-        let key = if loopback {
+        let key = if !needs_key(loopback, crate::service_paths::as_service()) {
             String::new()
         } else {
             let file = private.join("ai-key");
@@ -205,6 +227,52 @@ impl Ai {
         self.dogs_on(self.port())
     }
 
+    /// Whether the dogs server is up. As the Windows service, only the one castled started, and
+    /// only while it is the program listening on the port: anything on this computer could
+    /// answer there as dogs, or take the port before the server castled started does.
+    fn running(&self, service: bool) -> bool {
+        (!service || self.ours_listening()) && self.answering()
+    }
+
+    /// Whether the port in use is held by the dogs server castled started, and only by it. Where
+    /// this cannot be told (not Windows: there it is never the service) it is taken as so.
+    fn ours_listening(&self) -> bool {
+        let Some(pid) = self.ours_pid() else { return false };
+        #[cfg(windows)]
+        {
+            holds_only(crate::tcp_owner::listening(self.port()), pid)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
+            true
+        }
+    }
+
+    fn ours_pid(&self) -> Option<u32> {
+        if !self.ours_alive() {
+            return None;
+        }
+        self.child.lock().ok()?.as_ref().map(|c| c.id())
+    }
+
+    /// Whether the key may be sent to the port in use: as the Windows service, only to the dogs
+    /// server castled started, listening there.
+    fn key_goes_to_port(&self) -> bool {
+        !crate::service_paths::as_service() || self.ours_listening()
+    }
+
+    /// A dogs server castled did not start that it uses instead: on the port in use, the one
+    /// DOGS AI recorded, or a nearby one. Never as the Windows service: whatever answers GET
+    /// /api as dogs there could be anyone's program, and would be handed the key.
+    fn running_elsewhere(&self, service: bool) -> Option<u16> {
+        if service {
+            return None;
+        }
+        let ports = self.first_port..self.first_port.saturating_add(PORTS_TRIED);
+        std::iter::once(self.port()).chain(recorded_port()).chain(ports).find(|p| self.dogs_on(*p))
+    }
+
     fn ours_alive(&self) -> bool {
         let Ok(mut child) = self.child.lock() else { return false };
         match child.as_mut().map(|c| c.try_wait()) {
@@ -224,7 +292,7 @@ impl Ai {
             String::from_utf8_lossy(&b[start..]).to_string()
         });
         Status {
-            running: self.answering(),
+            running: self.running(crate::service_paths::as_service()),
             ours: self.ours_alive(),
             port: self.port(),
             built: dir.as_ref().is_some_and(|d| d.join("app").join("dist").join("index.html").is_file()),
@@ -236,25 +304,28 @@ impl Ai {
         }
     }
 
-    /// Starts the dogs server, unless one is already running: Castle's, or one the standalone app
-    /// or the CLI started (recorded in the shared data folder, or on a nearby port). `ollama` is
-    /// the Ollama address from Castle's settings, which DOGS AI keeps for every copy.
+    /// Starts the dogs server, unless one is already running: Castle's, or (not as the Windows
+    /// service) one the standalone app or the CLI started (recorded in the shared data folder, or
+    /// on a nearby port). `ollama` is the Ollama address from Castle's settings, which DOGS AI
+    /// keeps for every copy.
     pub fn start(&self, ollama: Option<&str>) -> Result<(), String> {
-        if self.ours_alive() || self.answering() {
+        if self.ours_alive() {
             self.set_ollama(ollama);
             return Ok(());
         }
         // One already running is used as it is; otherwise the first free port.
-        let ports = self.first_port..self.first_port.saturating_add(PORTS_TRIED);
-        if let Some(port) = recorded_port().into_iter().chain(ports.clone()).find(|p| self.dogs_on(*p)) {
+        if let Some(port) = self.running_elsewhere(crate::service_paths::as_service()) {
             *self.port.lock().map_err(|_| "AI is unavailable".to_string())? = port;
             self.set_ollama(ollama);
             return Ok(());
         }
+        let ports = self.first_port..self.first_port.saturating_add(PORTS_TRIED);
         let port = ports.into_iter().find(|p| self.port_free(*p)).ok_or("Every port DOGS AI could use is taken.")?;
         *self.port.lock().map_err(|_| "AI is unavailable".to_string())? = port;
         let dir = find().ok_or("DOGS AI was not found. Castle's copy is the ai folder of the Castle checkout.")?;
         let node = node().ok_or("DOGS AI needs Node.js 22 or newer. Install it from nodejs.org.")?;
+        crate::service_paths::runnable(&dir)?;
+        crate::service_paths::runnable(&node)?;
         let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&self.log).map_err(|_| "The AI log could not be opened.".to_string())?;
         let _ = writeln!(log, "---- starting dogs server from {} on {}:{port}", dir.display(), self.host);
         let older = older_copies(&dir);
@@ -262,7 +333,7 @@ impl Ai {
         if let Some(joined) = &older {
             let _ = writeln!(log, "---- older copies whose data DOGS AI moves into its shared folder: {}", joined.to_string_lossy());
         }
-        let mut cmd = Command::new(node);
+        let mut cmd = crate::service_paths::command(node);
         cmd.arg(dir.join("server").join("bin").join("dogs.mjs"))
             .arg("serve")
             .current_dir(&dir)
@@ -316,6 +387,9 @@ impl Ai {
 
     /// One POST with a JSON body to the dogs server; true when it answered 2xx.
     fn post(&self, path: &str, body: &str, wait: Duration) -> bool {
+        if !self.key_goes_to_port() {
+            return false;
+        }
         let Ok(addr) = format!("{}:{}", self.probe_host(), self.port()).parse::<SocketAddr>() else { return false };
         let Ok(mut stream) = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) else { return false };
         let _ = stream.set_read_timeout(Some(wait));
@@ -334,6 +408,9 @@ impl Ai {
 
     /// Asks the dogs server to stop ComfyUI (its own POST /api/comfy/stop), and waits for it.
     fn stop_comfy(&self) {
+        if !self.key_goes_to_port() {
+            return;
+        }
         let Ok(addr) = format!("{}:{}", self.probe_host(), self.port()).parse::<SocketAddr>() else { return };
         let Ok(mut stream) = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) else { return };
         let _ = stream.set_read_timeout(Some(COMFY_STOP_TIMEOUT));
@@ -396,6 +473,46 @@ mod tests {
     }
 
     #[test]
+    fn as_the_service_only_its_own_server_is_used() {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let body = "{\"name\":\"dogs-ai\",\"endpoints\":[]}";
+                let mut stream = stream;
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("castled-ai-{}", crate::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ai = Ai::new("127.0.0.1:8787".parse().unwrap(), &dir);
+        *ai.port.lock().unwrap() = port;
+        // Another program answering as dogs on the port: used by the desktop app and a Linux box,
+        // never by the service, which neither reports it running nor hands it the key.
+        assert_eq!(ai.running_elsewhere(false), Some(port));
+        assert!(ai.running(false));
+        assert_eq!(ai.running_elsewhere(true), None);
+        assert!(!ai.running(true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_service_trusts_the_port_only_while_its_own_server_holds_it() {
+        assert!(holds_only(Some(vec![40]), 40));
+        assert!(holds_only(Some(vec![40, 40]), 40), "IPv4 and IPv6");
+        assert!(!holds_only(Some(vec![40, 41]), 40), "another program on the same port");
+        assert!(!holds_only(Some(vec![41]), 40), "another program took the port");
+        assert!(!holds_only(Some(vec![]), 40), "no one listening yet");
+        assert!(!holds_only(None, 40), "the table could not be read");
+    }
+
+    #[test]
     fn castles_own_copy_is_found_from_a_checkout() {
         // Tests run in castled/, so the checkout's ai/ folder is one level up.
         assert!(find().is_some(), "the ai folder of this checkout");
@@ -413,5 +530,8 @@ mod tests {
         assert_eq!(Ai::new("192.168.1.5:8787".parse().unwrap(), &dir).key, lan.key, "the key is kept");
         assert!(lan.origins.contains("http://192.168.1.5:8787"));
         std::fs::remove_dir_all(dir).unwrap();
+        // As the Windows service the server runs as SYSTEM: a key even on this computer.
+        assert!(needs_key(true, true) && needs_key(false, true) && needs_key(false, false));
+        assert!(!needs_key(true, false));
     }
 }

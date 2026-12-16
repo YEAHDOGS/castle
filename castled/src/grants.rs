@@ -197,6 +197,8 @@ const CALLS: &[(&str, Need)] = &[
     // Their own account and session.
     ("/hello", Anyone),
     ("/me", Anyone),
+    ("/door/devices", Anyone),
+    ("/door/devices/enroll", Anyone),
     ("/session", Anyone),
     ("/session/end", Anyone),
     ("/people", Anyone),
@@ -303,7 +305,7 @@ const CALLS: &[(&str, Need)] = &[
 const ADMIN_FAMILIES: &[&str] = &[
     "/theater", "/contacts", "/comms", "/links", "/steam", "/ai", "/phoenix", "/docked", "/deployments", "/clones", "/arcade", "/network",
     "/settings", "/box", "/system", "/specs", "/security", "/alerts", "/downloads", "/mullvad", "/torrents", "/addons", "/later", "/presence",
-    "/watch", "/sites", "/changes", "/host", "/sessions", "/door", "/setup",
+    "/watch", "/sites", "/changes", "/host", "/sessions", "/door", "/setup", "/updates",
 ];
 
 /// What a call on the private router needs. None: the call is not known here, and only an

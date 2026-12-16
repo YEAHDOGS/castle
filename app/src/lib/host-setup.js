@@ -146,3 +146,49 @@ export async function waitFor(check, { every = 1500, within = 90_000, sleep = (m
   }
   return false;
 }
+
+/** Tailscale's apps, for the devices that use the backup way in. */
+export const TAILSCALE_APPS = [
+  { label: 'IPHONE', url: 'https://apps.apple.com/app/tailscale/id1470499037' },
+  { label: 'ANDROID', url: 'https://play.google.com/store/apps/details?id=com.tailscale.ipn' },
+  { label: 'COMPUTER', url: 'https://tailscale.com/download' },
+];
+
+/**
+ * The Health line of a computer that hosts a castle, as short parts: { ok, text, fix? }.
+ * `health` from the app (host_health), `pair` from /door/pair, `updates` from /updates; any may be
+ * missing. `fix` names what a button can do about it: service, awake, wayin.
+ */
+export function healthParts({ health, pair, updates } = {}) {
+  const parts = [];
+  const service = health?.service;
+  if (service === 'running') parts.push({ ok: true, text: 'Runs 24/7' });
+  else if (service === 'starting') parts.push({ ok: false, text: 'Starting' });
+  else if (service === 'stopped') parts.push({ ok: false, text: 'Stopped', fix: 'service' });
+  else if (service === 'missing') parts.push({ ok: false, text: 'Runs only while signed in', fix: 'service' });
+  if (health?.awake === true) parts.push({ ok: true, text: 'Never sleeps' });
+  else if (health?.awake === false) parts.push({ ok: false, text: 'May sleep', fix: 'awake' });
+  if (pair?.state === 'paired' && pair.uplink) {
+    parts.push(pair.online === false ? { ok: false, text: 'castle.dogs.red can’t reach it' } : { ok: true, text: 'Online' });
+  }
+  const way = health?.wayIn;
+  if (way) {
+    if (way.on && way.serving) parts.push({ ok: true, text: 'Backup way in' });
+    else parts.push({ ok: false, text: 'No backup way in', fix: 'wayin' });
+  }
+  if (updates) {
+    if (updates.ready) parts.push({ ok: true, text: `Update ready: ${updates.ready.tag}` });
+    else if (!updates.key) parts.push({ ok: false, text: 'Updates by hand' });
+    else if (!updates.auto) parts.push({ ok: true, text: 'Updates off' });
+  }
+  return parts;
+}
+
+/** What the backup way in step says the person should do next: install, signin, wait, serve, done. */
+export function wayInStep(way) {
+  if (!way?.installed) return 'install';
+  if (way.busy || way.open) return 'wait';
+  if (!way.on) return 'signin';
+  if (!way.serving) return 'serve';
+  return 'done';
+}

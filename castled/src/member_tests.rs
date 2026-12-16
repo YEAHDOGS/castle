@@ -11,6 +11,7 @@ use axum::http::{StatusCode, header};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use crate::door::devices::tests::Client;
 use crate::tests::{edge_req, test_box_with_door};
 use crate::{Shared, door, grants, people};
 
@@ -30,9 +31,22 @@ impl Answer {
     }
 }
 
+/// The device each door session here signed in on, by its session: every call is signed by it.
+static DEVICES: std::sync::Mutex<Vec<(String, std::sync::Arc<Client>)>> = std::sync::Mutex::new(Vec::new());
+
+/// `Castle-Proof` for a call, from the device the session signed in on ("" for a session
+/// that never had one: the door refuses it).
+fn proof(st: &Shared, bearer: &str, method: &str, uri: &str, body: &str) -> String {
+    let device = DEVICES.lock().unwrap().iter().find(|(session, _)| session == bearer).map(|(_, device)| device.clone());
+    let id = st.sessions.inspect_door(bearer).map(|s| s.id).unwrap_or_default();
+    device.map(|device| device.proof(&id, method, uri, body)).unwrap_or_default()
+}
+
 /// One call at the door, as castle.dogs.red forwards it, with a door session.
 async fn ask(st: &Shared, key: &[u8], method: &str, path: &str, bearer: &str, body: Option<Value>) -> Answer {
-    let mut req = edge_req(key, method, &format!("/home/api/v1{path}")).header(header::AUTHORIZATION, format!("Bearer {bearer}"));
+    let uri = format!("/home/api/v1{path}");
+    let sent = body.as_ref().map(|b| b.to_string()).unwrap_or_default();
+    let mut req = edge_req(key, method, &uri).header(header::AUTHORIZATION, format!("Bearer {bearer}")).header("castle-proof", proof(st, bearer, method, &uri, &sent));
     let req = match body {
         Some(b) => {
             req = req.header(header::CONTENT_TYPE, "application/json");
@@ -55,22 +69,31 @@ async fn post(st: &Shared, key: &[u8], path: &str, bearer: &str, body: Value) ->
 }
 
 async fn put_file(st: &Shared, key: &[u8], path: &str, bearer: &str, bytes: &'static str) -> Answer {
-    let req = edge_req(key, "PUT", &format!("/home/api/v1{path}")).header(header::AUTHORIZATION, format!("Bearer {bearer}")).header(header::CONTENT_LENGTH, bytes.len().to_string()).body(Body::from(bytes)).unwrap();
+    let uri = format!("/home/api/v1{path}");
+    let req = edge_req(key, "PUT", &uri)
+        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+        .header("castle-proof", proof(st, bearer, "PUT", &uri, bytes))
+        .header(header::CONTENT_LENGTH, bytes.len().to_string())
+        .body(Body::from(bytes))
+        .unwrap();
     let res = door::router(st.clone()).oneshot(req).await.unwrap();
     let status = res.status();
     let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
     Answer { status, body: serde_json::from_slice(&bytes).unwrap_or(Value::Null), text: String::from_utf8_lossy(&bytes).to_string() }
 }
 
-/// Signs a castle.dogs.red person in at the door, as the Castle app does; answers the session.
+/// Signs a castle.dogs.red person in at the door, as the Castle app does on a device the
+/// Owner allowed; answers the session.
 async fn enter(st: &Shared, key: &[u8], cloud: &str) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let ticket = door::mint_test_ticket(key, "home", cloud, &crate::random_hex(8), now + 60, true);
-    let req = edge_req(key, "POST", "/home/api/v1/enter").header(header::CONTENT_TYPE, "application/json").body(Body::from(json!({ "t": ticket }).to_string())).unwrap();
-    let res = door::router(st.clone()).oneshot(req).await.unwrap();
+    let device = std::sync::Arc::new(Client::new());
+    device.trust(st, &st.door.as_ref().unwrap().member(cloud).expect("the door knows them"));
+    let res = device.enter(st, key, "app", &ticket).await;
     assert_eq!(res.status(), StatusCode::OK, "{cloud} enters");
-    let body: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1 << 16).await.unwrap()).unwrap();
-    body["session"].as_str().unwrap().to_string()
+    let session = door::devices::tests::body(res).await["session"].as_str().unwrap().to_string();
+    DEVICES.lock().unwrap().push((session.clone(), device));
+    session
 }
 
 /// The door lets `name` in, as `POST /door/decide` does on Approve: a person, their folder,
@@ -155,7 +178,7 @@ async fn a_new_member_lands_in_a_folder_of_their_own_with_nothing_asked_first() 
     assert!(!st.people.get("sam").unwrap().sealed);
     // Master is never theirs to turn on.
     assert_eq!(post(&st, &key, "/master", &sam, json!({ "on": true, "password": "" })).await.status, StatusCode::FORBIDDEN);
-    std::fs::remove_dir_all(root).unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -178,7 +201,7 @@ async fn a_member_made_by_an_older_box_is_not_asked_for_a_password_nobody_knows(
     let robin = crate::wallet::tests::sign_in(&st, "robin", "first-password-9").await;
     let listed = crate::wallet::tests::call(&st, "GET", "/people", &robin, None).await;
     assert_eq!(listed.body["me"]["firstPassword"], true, "{}", listed.text);
-    std::fs::remove_dir_all(root).unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -200,7 +223,7 @@ async fn a_newcomer_is_never_handed_a_folder_someone_left_behind() {
         let id = approve(&st, &format!("cloud-{taken}"), taken, grants::Grants::door_default());
         assert!(id.starts_with("guest"), "{taken} became {id}");
     }
-    std::fs::remove_dir_all(root).unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Every way a storage call could read, copy out, link to or change something that is not
@@ -290,7 +313,7 @@ async fn a_member_reaches_nothing_of_anyone_elses() {
     assert_eq!(get(&st, &key, "/home", &sam).await.status, StatusCode::FORBIDDEN);
     let pin = post(&st, &key, "/home/pin", &sam, json!({ "name": "Videos/theirs", "path": st.root.join("People/alex").to_string_lossy() })).await;
     assert_ne!(pin.status, StatusCode::OK, "{}", pin.text);
-    std::fs::remove_dir_all(root).unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Removed from the box: their Castle account opens nothing, and never becomes whoever is
@@ -311,11 +334,8 @@ async fn a_removed_members_account_never_comes_in_as_the_next_person_of_that_nam
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     for app in [true, false] {
         let ticket = door::mint_test_ticket(&key, "home", "cloud-sam", &crate::random_hex(8), now + 60, app);
-        let req = if app {
-            edge_req(&key, "POST", "/home/api/v1/enter").header(header::CONTENT_TYPE, "application/json").body(Body::from(json!({ "t": ticket }).to_string())).unwrap()
-        } else {
-            edge_req(&key, "GET", &format!("/home/enter?t={ticket}")).body(Body::empty()).unwrap()
-        };
+        let asked = json!({ "mode": if app { "app" } else { "browser" }, "t": ticket, "publicKey": Client::new().key() });
+        let req = edge_req(&key, "POST", "/home/api/v1/enter").header(header::CONTENT_TYPE, "application/json").body(Body::from(asked.to_string())).unwrap();
         let res = door::router(st.clone()).oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN, "app ticket: {app}");
         assert!(res.headers().get(header::SET_COOKIE).is_none());
@@ -323,9 +343,10 @@ async fn a_removed_members_account_never_comes_in_as_the_next_person_of_that_nam
     // A mapping left by an older box to someone who is gone is refused the same way.
     st.door.as_ref().unwrap().remember("cloud-ghost", Some("nobody-here")).unwrap();
     let ticket = door::mint_test_ticket(&key, "home", "cloud-ghost", &crate::random_hex(8), now + 60, false);
-    let res = door::router(st.clone()).oneshot(edge_req(&key, "GET", &format!("/home/enter?t={ticket}")).body(Body::empty()).unwrap()).await.unwrap();
-    assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    std::fs::remove_dir_all(root).unwrap();
+    let asked = json!({ "mode": "browser", "t": ticket, "publicKey": Client::new().key() });
+    let req = edge_req(&key, "POST", "/home/api/v1/enter").header(header::CONTENT_TYPE, "application/json").body(Body::from(asked.to_string())).unwrap();
+    assert_eq!(door::router(st.clone()).oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Looking only: an invite that opens Shared to read changes nothing anywhere.
@@ -353,7 +374,7 @@ async fn a_look_only_member_changes_nothing() {
     }
     assert_eq!(put_file(&st, &key, "/upload?parent=Shared&name=a.txt", &sam, "a").await.status, StatusCode::FORBIDDEN);
     assert_eq!(std::fs::read_to_string(st.root.join("Shared/list.txt")).unwrap(), "harbour shopping");
-    std::fs::remove_dir_all(root).unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Every call both routers have, asked by a member with the invite's default grants: the
@@ -395,7 +416,7 @@ async fn everything_that_is_the_boxs_is_refused_to_a_member() {
         "/apps/{app}/approval", "/calendar", "/calendar/delete", "/calendar/events", "/calendar/export", "/calendar/import", "/calendar/save", "/calendar/skip", "/calendar/upcoming",
         "/comms", "/comms/delete", "/comms/file", "/comms/import", "/comms/search", "/comms/thread",
         "/contacts", "/contacts/delete", "/contacts/duplicates", "/contacts/export", "/contacts/history", "/contacts/import", "/contacts/merge", "/contacts/photo", "/contacts/restore", "/contacts/save",
-        "/convert", "/copy", "/delete", "/download", "/download-progress", "/file", "/find/text", "/handoff", "/jobs", "/jobs/stop",
+        "/convert", "/copy", "/delete", "/door/devices", "/door/devices/enroll", "/download", "/download-progress", "/file", "/find/text", "/handoff", "/jobs", "/jobs/stop",
         "/link/down", "/link/up", "/list", "/master", "/me", "/mkdir", "/move", "/people", "/people/password", "/people/rename", "/play", "/rename", "/restore", "/rules",
         "/session", "/session/end", "/share", "/share/end", "/shares", "/signout", "/spaces", "/spaces/add", "/spaces/members", "/spaces/remove", "/star", "/starred", "/stat", "/stats",
         "/theater", "/theater/art", "/theater/cards", "/theater/details", "/theater/download", "/theater/items", "/theater/play", "/theater/search",
@@ -433,7 +454,7 @@ async fn everything_that_is_the_boxs_is_refused_to_a_member() {
     for stranger in ["t".repeat(64), crate::wallet::tests::sign_in(&st, "alex", ALEX_PASSWORD).await, String::new()] {
         assert_eq!(get(&st, &key, "/me", &stranger).await.status, StatusCode::UNAUTHORIZED);
     }
-    std::fs::remove_dir_all(root).unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Theater for a member: the libraries their kind of person may see, whatever role the call
@@ -508,7 +529,7 @@ async fn theater_shows_a_member_only_the_libraries_for_them() {
     // The Owner still sees all of it, paths included.
     let owner = crate::wallet::tests::call(&st, "GET", "/theater/items", &"t".repeat(64), None).await;
     assert!(owner.text.contains("Taxes") && owner.text.contains("Picnic.mp4"), "{}", owner.text);
-    std::fs::remove_dir_all(root).unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Comms and Contacts are each person's own: a member's calls reach theirs whoever they name.
@@ -538,5 +559,5 @@ async fn a_members_address_book_and_messages_are_their_own_whoever_they_name() {
     assert!(get(&st, &key, "/contacts", &sam).await.text.contains("Plumber"));
     let owners = crate::wallet::tests::call(&st, "GET", "/contacts?person=owner", &owner_token, None).await;
     assert!(owners.text.contains("Banker") && !owners.text.contains("Plumber"), "{}", owners.text);
-    std::fs::remove_dir_all(root).unwrap();
+    let _ = std::fs::remove_dir_all(root);
 }

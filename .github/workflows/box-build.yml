@@ -1,7 +1,10 @@
 name: Box build
 
-# Builds what a box installs: castled for Linux x86-64, the web app as web.tgz, and SHA256SUMS
-# over both. Every master push that touches castled or the app publishes them as a public
+# Builds what a box installs: castled for Linux x86-64 and the web app as web.tgz; then a
+# separate publish job makes SHA256SUMS over both and SHA256SUMS.sig, signed with the
+# CASTLE_RELEASE_KEY secret of the `release` environment (scripts/sign-release.sh;
+# notes/self-host.md, "Signed releases"): a castle checks it with the castled it already runs
+# before it installs anything. Every master push that touches castled or the app publishes them as a public
 # pre-release, box-<run number> (never marked latest: that stays the newest Android build).
 # Self-hosted boxes install and update only from full releases (scripts/install-castle.sh, its
 # castle-self-update): a box-N reaches them once the owner promotes it (untick "Set as a
@@ -15,6 +18,9 @@ on:
     paths:
       - "app/**"
       - "castled/**"
+      - "scripts/install-castle.sh"
+      - "scripts/install-castle.test.sh"
+      - "scripts/sign-release.sh"
       - ".github/workflows/box-build.yml"
   workflow_dispatch:
 
@@ -29,10 +35,15 @@ env:
   NODE_VERSION: "24"
 
 jobs:
+  # Builds with read-only access: only publish below writes.
   build:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v6
         with:
@@ -52,27 +63,60 @@ jobs:
           npm ci
           npm run build
 
+      - name: Installer
+        run: bash scripts/install-castle.test.sh
+
       - name: Bundle
         run: |
           mkdir -p out
           cp castled/target/release/castled out/castled
           tar -czf out/web.tgz -C app/dist .
-          (cd out && sha256sum castled web.tgz > SHA256SUMS && cat SHA256SUMS)
           ldd --version | head -n 1
 
       - uses: actions/upload-artifact@v7
         with:
           name: castle-box-${{ github.sha }}
           path: out/
+          if-no-files-found: error
           retention-days: 7
 
+  # Hashing, signing and publishing on a clean runner that never ran the build's code, in the
+  # `release` environment: the only place the CASTLE_RELEASE_KEY secret is given out, and only to
+  # master (notes/self-host.md, "Signed releases"). GitHub makes the environment, empty, the first
+  # time a job names it; with no secret in it the build is published unsigned, as before. A run
+  # started by hand on another branch only builds.
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    environment: release
+    steps:
+      # The whole history: the release notes list what changed since the last box-N.
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          path: repo
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: castle-box-${{ github.sha }}
+          path: out
+
       - name: Publish box-${{ github.run_number }}
-        if: github.ref == 'refs/heads/master'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          CASTLE_RELEASE_KEY: ${{ secrets.CASTLE_RELEASE_KEY }}
         run: |
+          [ -s out/castled ] && [ -s out/web.tgz ] || { echo "No castled or web.tgz in the artifact."; exit 1; }
+          rm -f out/SHA256SUMS out/SHA256SUMS.sig
+          (cd out && sha256sum castled web.tgz > SHA256SUMS && cat SHA256SUMS)
+          FILES="out/castled out/web.tgz out/SHA256SUMS"
+          # 0 signed, 1 no key yet (published unsigned: no castle installs it), else a wrong key: stop.
           TAG="box-${{ github.run_number }}"
+          signed=0; bash repo/scripts/sign-release.sh out/SHA256SUMS repo/castled/src/release-key.pub "$TAG" || signed=$?
+          if [ "$signed" = 0 ]; then FILES="$FILES out/SHA256SUMS.sig"; elif [ "$signed" != 1 ]; then exit 1; fi
           HEAD=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq '.object.sha')
           if [ "$HEAD" != "$GITHUB_SHA" ] && ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
             echo "Superseded build: the current master build will publish instead."
@@ -80,7 +124,16 @@ jobs:
           fi
           gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1 || \
             gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" out/castled out/web.tgz out/SHA256SUMS \
+          PREV=$(git -C repo tag -l 'box-*' --sort=-v:refname | grep -vx "$TAG" | head -n 1 || true)
+          RANGE=$GITHUB_SHA; [ -n "$PREV" ] && RANGE="$PREV..$GITHUB_SHA"
+          {
+            echo "castled (Linux x86-64) and the web app, built from $GITHUB_SHA. A pre-release until the owner promotes it; then castles install it by themselves overnight, only signed (SHA256SUMS.sig)."
+            echo
+            echo "What changed:"
+            git -C repo log --no-merges --format='- %s' -n 30 "$RANGE"
+          } > notes.md
+          # shellcheck disable=SC2086
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" $FILES \
             --verify-tag --latest=false --prerelease \
             --title "Castle box build ${{ github.run_number }}" \
-            --notes "castled (Linux x86-64) and the web app, built from $GITHUB_SHA. A pre-release until the owner promotes it; then self-hosted castles install it by themselves overnight."
+            --notes-file notes.md

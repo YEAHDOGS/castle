@@ -30,6 +30,7 @@
 //    WebSocket (already checked by Pages against the box's secret), and nudges for it.
 
 import { BoxUplink } from './uplink.js';
+import { bearer, isAppOrigin, siteOf } from '../lib/util.js';
 
 export { BoxUplink };
 
@@ -923,6 +924,7 @@ async function handleDoorProxy(request, env) {
     return json({ error: 'this castle is not ready: its box has not been linked yet' }, 503);
   }
   const { secret, reach } = target;
+  if (!allowedRequest(request, env, castle, url)) return json({ error: 'forbidden' }, 403);
   const through = reach === 'uplink' ? uplinkOf(env, castle) : env?.DOOR;
   if (!through || typeof through.fetch !== 'function') {
     return json({ error: 'this castle tunnel is not connected' }, 503);
@@ -934,14 +936,13 @@ async function handleDoorProxy(request, env) {
   for (const [name, value] of request.headers.entries()) {
     if (!isStrippedHeader(name.toLowerCase())) outbound.append(name, value);
   }
-  if (reach === 'uplink') {
-    // A self-hosted box is not trusted with anything of castle.dogs.red's: it sees only its
-    // own door cookie, never the account session or another castle's (uplinkGuard below).
-    const own = ownDoorCookies(request.headers.get('Cookie'));
-    if (own) outbound.set('Cookie', own);
-    else outbound.delete('Cookie');
-    if (wantsEventStream(request)) return liveOff(request);
-  }
+  // No box is given castle.dogs.red's own cookies (the account session, Clerk's, the TV
+  // door's). A self-hosted box sees only its own door cookie (uplinkGuard below); the owner's
+  // box also its apps' own cookies, which the browser sends only under /<castle>/apps/<app>/.
+  const own = reach === 'uplink' ? ownDoorCookies(request.headers.get('Cookie')) : boxCookies(request.headers.get('Cookie'));
+  if (own) outbound.set('Cookie', own);
+  else outbound.delete('Cookie');
+  if (reach === 'uplink' && wantsEventStream(request)) return liveOff(request);
   if (clientIp) outbound.set('X-Forwarded-For', clientIp);
   const place = visitorPlace(request);
   if (place) outbound.set('X-Castle-Place', place);
@@ -967,7 +968,13 @@ async function handleDoorProxy(request, env) {
 
   try {
     const res = await through.fetch(new Request(upstreamUrl, init));
-    return reach === 'uplink' ? uplinkGuard(res, castle, env, request) : res;
+    if (reach === 'uplink') return uplinkGuard(res, castle, env, request);
+    if (!res.headers.has('Set-Cookie')) return res;
+    // Even the owner's box sets cookies only inside its own castle's path.
+    const headers = new Headers(res.headers);
+    headers.delete('Set-Cookie');
+    for (const line of setCookiesOf(res)) if (castleCookie(line, castle)) headers.append('Set-Cookie', line);
+    return new Response(res.body, { status: res.status, statusText: res.statusText, headers, webSocket: res.webSocket });
   } catch {
     return json({ error: 'This castle could not be reached right now. Check that its box is online.' }, 502);
   }
@@ -1013,6 +1020,64 @@ const fromBox = (name) => {
   const n = name.toLowerCase();
   return ALLOWED_FROM_BOX.has(n) || (n.startsWith('x-castle-') && n !== 'x-castle-edge') || n.startsWith('access-control-');
 };
+
+// ---- Every castle shares castle.dogs.red: paths keep them apart ----
+//
+// Castles are castle.dogs.red/<castle> (one origin, no per-castle host). What keeps one
+// castle's box from another castle and from the account (notes/zero-trust.md, "One origin"):
+// cookies scoped to /<castle>/ and never castle.dogs.red's own; a browser write must come from
+// castle.dogs.red's own page (no box page can run script there: uplinkGuard); the apps talk to
+// the box end to end (door/seal.rs) and sign with a key the box approved (door/devices.rs).
+
+/** castle.dogs.red's own cookies (the account session, Clerk's, the TV door): never to a box. */
+const SITE_COOKIE = /^(__host-|__secure-(?!castle$)|__session|__client|__clerk|__refresh|castle_tv)/i;
+
+/** The visitor's cookies the owner's box may see: everything but castle.dogs.red's own. */
+export function boxCookies(header) {
+  return String(header || '')
+    .split(';')
+    .map((part) => part.trim())
+    .filter((part) => part.includes('=') && !SITE_COOKIE.test(part.slice(0, part.indexOf('=')).trim()))
+    .join('; ');
+}
+
+/** A Set-Cookie any box may send: path-scoped inside its castle, no Domain, never a site name. */
+export function castleCookie(line, castle) {
+  const [pair, ...attrs] = String(line || '').split(';').map((part) => part.trim());
+  const name = pair.slice(0, pair.indexOf('=')).trim();
+  if (!name || (SITE_COOKIE.test(name) && name !== DOOR_COOKIE)) return false;
+  let path = '';
+  for (const attr of attrs) {
+    const [key, ...rest] = attr.split('=');
+    const field = key.trim().toLowerCase();
+    if (field === 'domain') return false;
+    if (field === 'path') path = rest.join('=').trim();
+  }
+  if (path.includes('..') || path.includes('%')) return false;
+  return path === `/${castle}` || path.startsWith(`/${castle}/`);
+}
+
+const setCookiesOf = (res) => (typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [res.headers.get('Set-Cookie')].filter(Boolean));
+
+/**
+ * A browser's write (any method but GET, HEAD, OPTIONS, or a WebSocket) that carries cookies
+ * must come from castle.dogs.red's own page. An installed app sends no cookies (its Origin is
+ * the app's own, or none); its calls carry their own proof (bearer, ticket, sealed channel).
+ * Entering by a ticket link is a plain navigation.
+ */
+export function allowedRequest(request, env, castle, url = new URL(request.url)) {
+  const origin = request.headers.get('Origin');
+  const upgrade = request.headers.has('Upgrade');
+  const write = upgrade || !['GET', 'HEAD', 'OPTIONS'].includes(request.method);
+  if (url.pathname === `/${castle}/enter` && request.method === 'GET') {
+    const mode = request.headers.get('Sec-Fetch-Mode');
+    return !upgrade && (!mode || mode === 'navigate') && (origin === null || origin === siteOf(env));
+  }
+  if (!write || origin === siteOf(env)) return true;
+  if (request.headers.has('Cookie')) return false;
+  if (origin === null) return !request.headers.has('Sec-Fetch-Site') || !!bearer(request);
+  return isAppOrigin(origin);
+}
 
 /** The visitor's cookies a box may see: its own door cookie only. */
 export function ownDoorCookies(header) {
@@ -1075,8 +1140,7 @@ export function uplinkGuard(res, castle, env, request) {
   for (const [name, value] of res.headers) {
     if (fromBox(name)) headers.append(name, value);
   }
-  const cookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [res.headers.get('Set-Cookie')].filter(Boolean);
-  for (const line of cookies) if (allowedBoxCookie(line, castle)) headers.append('Set-Cookie', line);
+  for (const line of setCookiesOf(res)) if (allowedBoxCookie(line, castle)) headers.append('Set-Cookie', line);
   const location = res.headers.get('Location');
   if (location) {
     const inside = insideCastle(location, castle, env);

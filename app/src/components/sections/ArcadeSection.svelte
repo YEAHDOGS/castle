@@ -30,6 +30,7 @@
   import Notice from '../Notice.svelte';
   import SteamCache from '../arcade/SteamCache.svelte';
   import { swipe } from '../../lib/swipe.js';
+  import { NOT_HOSTED } from '../../lib/hosted.js';
 
   const NO_ARCADE = 'not started with --arcade';
   const CONSOLES = '@consoles'; // rail ids that are not systems
@@ -463,6 +464,9 @@
     <SteamCache {source} />
   {:else if loading}
     <p class="micro text-text-faint">READING THE LIBRARY</p>
+  {:else if problem === NOT_HOSTED}
+    <!-- a box that runs as the Windows service starts no emulators (lib/hosted.js) -->
+    <p class="text-[13px] text-text-dim">{NOT_HOSTED}</p>
   {:else if problem.includes(NO_ARCADE)}
     <Notice icon={HardDrive} title="NO GAMES FOLDER ON THIS BOX">
       This box has no games folder yet. Plug in the drive that has <span class="text-white">Games</span> (with

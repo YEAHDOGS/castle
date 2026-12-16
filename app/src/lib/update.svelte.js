@@ -51,7 +51,9 @@ class Update {
         return;
       }
       const answer = await res.json();
-      const candidate = kind === 'windows' ? newestUpdate(answer, BUILT, kind) : releasedUpdate(answer, BUILT, kind);
+      // A computer that hosts a castle takes only promoted, signed builds (release.js).
+      const hosting = kind === 'windows' && (await hostsCastle());
+      const candidate = kind === 'windows' ? newestUpdate(answer, BUILT, kind, { hosting }) : releasedUpdate(answer, BUILT, kind);
       this.problem = '';
       this.checkedAt = Date.now();
       this.latest = candidate;
@@ -95,7 +97,7 @@ class Update {
       const { invoke } = await import('@tauri-apps/api/core');
       this.unlisten?.();
       this.unlisten = await listen('castle-update', (e) => (this.progress = e.payload));
-      await invoke('install_update', { url: build.url, size: build.size, sha256: build.sha256 });
+      await invoke('install_update', { url: build.url, size: build.size, sha256: build.sha256, sums: build.sums || null, sig: build.sig || null });
     } catch (e) {
       this.progress = { state: 'failed', got: 0, total: 0, why: String(e?.message || e) };
     }
@@ -154,6 +156,20 @@ class Update {
       clearInterval(timer);
       document.removeEventListener('visibilitychange', onShow);
     };
+  }
+}
+
+/**
+ * Whether the Castle service runs a castle on this Windows computer (src-tauri host_here.rs).
+ * When that cannot be told it is taken as yes: only promoted, signed builds are offered.
+ */
+async function hostsCastle() {
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const state = await invoke('host_state');
+    return state && typeof state === 'object' ? state.service !== false : true;
+  } catch {
+    return true;
   }
 }
 

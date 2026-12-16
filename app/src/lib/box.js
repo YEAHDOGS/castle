@@ -15,6 +15,7 @@
 // it was made with (signed out in another tab, or the stored session wiped), and tells the
 // app, which then drops everything it was showing (store.svelte.js, lostSession).
 
+import { doorFetch, deviceKey, canKeepKey, forgetDevice } from './device-key.js';
 import { StorageAdapter, LocalStorageAdapter } from './adapter.js';
 import { isDemoRoute, demoNodes, demoComputer } from './demo.js';
 import { HOST_ROOT, isHostId, hostPath, hostId } from './computer.js';
@@ -24,6 +25,72 @@ import { foundLine, parentOf } from './inside-search.js';
 import { sendInPieces, isNoPieces, PIECE_BYTES } from './upload-pieces.js';
 import { downloadWatch } from './download-watch.svelte.js';
 import { liveOff } from './live.js';
+import { channelFor, helloChecked, pinFromHello, SealError } from './seal.js';
+
+/**
+ * Everything to and from a castle's door (castle.dogs.red/<castle>) goes through the sealed
+ * channel (seal.js): castle.dogs.red carries only ciphertext. A box reached straight (this
+ * computer, the home network, the tailnet) is fetched as it is. A box too old for the channel,
+ * that this device never saw sealed, is fetched plain until it is updated.
+ */
+export async function boxFetch(box, url, init = {}) {
+  if (!box?.door) return fetch(url, init);
+  // The device key (device-key.js) proves this device in the channel's first request.
+  const channel = channelFor(box.url, { cookie: !!box.cookie, device: deviceKey });
+  try {
+    return await channel.fetch(url, init);
+  } catch (err) {
+    if (err?.kind === 'old') return fetch(url, init);
+    throw err;
+  }
+}
+
+/**
+ * A call that carries a session: through a castle's door it is also signed by this device's
+ * key (`Castle-Proof`, device-key.js), inside the sealed channel. A box that had the device
+ * proved by the channel's handshake takes that instead (castled/src/door/devices.rs).
+ */
+export function signedFetch(box, url, init = {}) {
+  return box?.door ? doorFetch(box.url, url, init, (u, i) => boxFetch(box, u, i)) : fetch(url, init);
+}
+
+/** The channel's own words (a changed key, an altered answer) are fit to show; others are not. */
+const sealWords = (err) => (err instanceof SealError ? err.message : null);
+
+/** A host reached without castle.dogs.red: this computer, the home network, or the tailnet. */
+export function directHost(url) {
+  let host;
+  try {
+    host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  } catch {
+    return false;
+  }
+  if (host === 'localhost' || host === '::1' || host.endsWith('.ts.net') || host.endsWith('.local')) return true;
+  const ip = host.split('.').map(Number);
+  if (ip.length !== 4 || ip.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = ip;
+  return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 100 && b >= 64 && b <= 127);
+}
+
+/**
+ * Pins the sealed channel's key of the castle a box is the door of, heard straight from the
+ * box (its /hello), never through castle.dogs.red. Nothing to do for a box with no door.
+ *
+ * Checked (`verified`) only where nothing else could have answered: this computer's own box,
+ * or a box this device just signed in to (`signedIn`: it took this device's token, password,
+ * session or Tailscale identity) over the tailnet. The home network and .local names pin
+ * unchecked: anything on the network can answer there. A pin is never replaced (seal.js).
+ */
+export async function learnBoxKey(url, { hello = null, signedIn = false } = {}) {
+  if (!directHost(url)) return false;
+  try {
+    const said = hello || (await (await fetch(`${url}${API_BASE}/hello`, { cache: 'no-store' })).json());
+    if (!said?.seal) return false;
+    return await pinFromHello(said.seal, { verified: helloChecked(url, signedIn) });
+  } catch {
+    return false;
+  }
+}
 
 const BOX_KEY = 'castle-box-v1';
 const API_BASE = '/api/v1';
@@ -155,6 +222,7 @@ async function signIn(url, token) {
 export async function signInPerson(rawUrl, name, password) {
   const url = cleanBoxUrl(rawUrl);
   const session = await requestSession(url, name, password, deviceName());
+  learnBoxKey(url, { signedIn: true });
   const box = { url, session };
   const adapter = new HttpAdapter(box);
   writeBox(box);
@@ -191,6 +259,7 @@ export async function signInByTailnet(rawUrl) {
     throw new Error(message.charAt(0).toUpperCase() + message.slice(1));
   }
   const { session } = await res.json();
+  learnBoxKey(url, { signedIn: true });
   const box = { url, session };
   const adapter = new HttpAdapter(box);
   writeBox(box);
@@ -277,16 +346,17 @@ async function endSession(box) {
   const timer = setTimeout(() => stop.abort(), SIGN_OUT_MS);
   try {
     const headers = { Authorization: `Bearer ${box.session}` };
-    let res = await fetch(box.url + API_BASE + SESSION_END, { method: 'POST', headers, signal: stop.signal, cache: 'no-store' });
+    let res = await signedFetch(box, box.url + API_BASE + SESSION_END, { method: 'POST', headers, signal: stop.signal, cache: 'no-store' });
     // A castle's public door may know sign-out only by its own name (castled/src/door.rs).
     if (box.door && (res.status === 404 || res.status === 405)) {
-      res = await fetch(`${box.url}/signout`, { method: 'POST', headers: { ...headers, 'x-castle-door': '1' }, signal: stop.signal, cache: 'no-store' });
+      res = await boxFetch(box, `${box.url}/signout`, { method: 'POST', headers: { ...headers, 'x-castle-door': '1' }, signal: stop.signal, cache: 'no-store' });
     }
     return res.ok || res.status === 401; // 401: it had already ended
   } catch {
     return false;
   } finally {
     clearTimeout(timer);
+    if (box.door) forgetDevice(box.url, box.session);
   }
 }
 
@@ -386,6 +456,7 @@ export async function probeBox(url, ms = PROBE_MS, signal = null) {
   signal?.addEventListener('abort', onOuter);
   try {
     const res = await fetch(`${url}${API_BASE}/hello`, { signal: stop.signal, cache: 'no-store' });
+    // Anything on the network can answer a probe: no key is learned from it.
     const hello = res.ok ? await res.json() : null;
     return hello?.name === 'castle' ? { version: hello.version || '' } : null;
   } catch {
@@ -476,6 +547,14 @@ export class HttpAdapter extends StorageAdapter {
     if (this.guarded) onLost?.(this.door ? DOOR_SIGNED_OUT : SIGNED_OUT);
   }
 
+  /**
+   * fetch(), for this box. Through a castle's door every call goes through the sealed channel
+   * and is signed by this device's key (lib/device-key.js): the session alone opens nothing.
+   */
+  send(url, init) {
+    return signedFetch(this, url, init);
+  }
+
   /** One request to the box. Throws an Error whose message is fit to show in a toast. */
   async call(path, { within = 0, ...init } = {}) {
     if (!this.cookie && (!this.token || !this.stillHeld())) {
@@ -501,13 +580,15 @@ export class HttpAdapter extends StorageAdapter {
       const headers = this.cookie
         ? { ...init.headers, 'X-Castle-Door': '1' }
         : { ...init.headers, Authorization: `Bearer ${this.token}` };
-      res = await fetch(this.url + API_BASE + path, {
+      res = await this.send(this.url + API_BASE + path, {
         cache: 'no-store',
         ...(this.cookie ? { credentials: 'same-origin' } : {}),
         ...init,
         headers,
       });
-    } catch {
+    } catch (err) {
+      const sealed = sealWords(err);
+      if (sealed) throw Object.assign(new Error(sealed), { sealed: err.kind });
       throw Object.assign(new Error(late ? slowWords(within) : UNREACHABLE), { slow: late });
     } finally {
       clearTimeout(timer);
@@ -1217,7 +1298,7 @@ export class HttpAdapter extends StorageAdapter {
     const times = [];
     for (let i = 0; i < PINGS; i++) {
       const start = performance.now();
-      await fetch(`${this.url}${API_BASE}/hello`, { cache: 'no-store' });
+      await boxFetch(this, `${this.url}${API_BASE}/hello`, { cache: 'no-store' });
       times.push(performance.now() - start);
     }
     times.sort((a, b) => a - b);
@@ -1419,7 +1500,7 @@ export class HttpAdapter extends StorageAdapter {
    * aborts or the line drops (then it resolves; the caller decides whether to follow again).
    */
   async followDownloads(onData, signal) {
-    const res = await fetch(this.url + API_BASE + '/downloads/stream', { headers: { Authorization: `Bearer ${this.token}`, Accept: 'text/event-stream' }, signal, cache: 'no-store' });
+    const res = await this.send(this.url + API_BASE + '/downloads/stream', { headers: { ...(this.cookie ? {} : { Authorization: `Bearer ${this.token}` }), Accept: 'text/event-stream' }, signal, cache: 'no-store' });
     // A self-hosted castle reached through castle.dogs.red holds no line open: ask now and then instead.
     if (liveOff(res)) return 'off';
     if (!res.ok || !res.body) throw new Error(res.status === 403 ? 'Only an admin can see downloads' : 'The box did not answer');
@@ -1513,7 +1594,7 @@ export class HttpAdapter extends StorageAdapter {
    * notice and progress until `signal` aborts or the line drops (then it resolves).
    */
   async followTorrents(on, signal) {
-    const res = await fetch(this.url + API_BASE + '/torrents/notices', { headers: { Authorization: `Bearer ${this.token}`, Accept: 'text/event-stream' }, signal, cache: 'no-store' });
+    const res = await this.send(this.url + API_BASE + '/torrents/notices', { headers: { ...(this.cookie ? {} : { Authorization: `Bearer ${this.token}` }), Accept: 'text/event-stream' }, signal, cache: 'no-store' });
     if (res.status === 401 || res.status === 403) return 'refused';
     if (liveOff(res)) return 'off';
     if (!res.ok || !res.body) throw new Error('The box did not answer');
@@ -1636,6 +1717,37 @@ export class HttpAdapter extends StorageAdapter {
    * invite, label, role, grants }], invites }. `role: 'owner'` is the Owner linking their own
    * Castle account, confirmed like any request.
    */
+  /**
+   * The devices allowed through castle.dogs.red, the ones waiting, and the newest calls that
+   * came that way (castled/src/door/devices.rs): { on, devices: [{ id, person, name, device,
+   * place, at, by, code, current, active }], pending: [...], recent: [{ at, until, count,
+   * person, device, place, category, allowed }] }. A member gets their own only.
+   */
+  async doorDevices() {
+    return (await this.call('/door/devices')).json();
+  }
+
+  /** 'allow' or 'deny' a waiting device; 'revoke' an allowed one (its sessions end). */
+  async decideDoorDevice({ id, person }, action) {
+    return (await this.post('/door/devices', { id, person, action })).json();
+  }
+
+  /**
+   * At home, on the castle computer or over Tailscale: this device is the person's own
+   * through castle.dogs.red too, with nobody asked. The box takes it from its Owner only
+   * (and once from a member signed in before devices were approved); anyone else's is
+   * refused, which is fine. Never through the door.
+   */
+  async enrollDevice() {
+    if (this.door || !canKeepKey()) return false;
+    try {
+      await this.post('/door/devices/enroll', { publicKey: (await deviceKey()).publicKey });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async doorStatus() {
     return (await this.call('/door')).json();
   }
@@ -1713,9 +1825,14 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.post('/door/invites/revoke', { id })).json();
   }
 
-  /** Approve or deny a join request (or end an approved member's way in). Optionally applies edited grants on approval. */
-  async doorDecide(person, approve, grants = null) {
-    return (await this.post('/door/decide', { person, approve, ...(approve && grants ? { grants } : {}) })).json();
+  /**
+   * Approve or deny a join request (or end an approved member's way in). Optionally applies
+   * edited grants on approval. `device`: the waiting device the request showed
+   * (`joiningDevice.id`), which comes in with a new member; `owner`: what the request said it
+   * was, so nothing between can turn a member's request into an owner link.
+   */
+  async doorDecide(person, approve, grants = null, device = undefined, owner = false) {
+    return (await this.post('/door/decide', { person, approve, owner, ...(device ? { device } : {}), ...(approve && grants ? { grants } : {}) })).json();
   }
 
   // ---- Shared spaces and share links (castled/src/spaces.rs) ----
@@ -1778,7 +1895,7 @@ export class HttpAdapter extends StorageAdapter {
     if (this.cookie) {
       let heard = false;
       try {
-        const res = await fetch(`${this.url}${API_BASE}/signout`, {
+        const res = await this.send(`${this.url}${API_BASE}/signout`, {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'X-Castle-Door': '1' },
@@ -1787,6 +1904,7 @@ export class HttpAdapter extends StorageAdapter {
       } catch {
         /* redirect either way */
       }
+      await forgetDevice(this.url);
       if (typeof location !== 'undefined') {
         if (account) {
           await fetch(`${location.origin}/api/door/signout`, { method: 'POST', credentials: 'same-origin' }).catch(() => {});
@@ -2516,6 +2634,7 @@ export async function connectBox(rawUrl, rawToken) {
   const adapter = new HttpAdapter(box);
   await adapter.stats(); // proves the address and the session
   writeBox(box);
+  learnBoxKey(url, { signedIn: true });
   adapter.guarded = true;
   // The machine's own name, for the list of boxes; a box too old to say keeps its address.
   adapter
@@ -2622,6 +2741,7 @@ export function startingAdapter() {
   }
   const box = readBox();
   if (box) {
+    if (!box.door) learnBoxKey(box.url);
     const adapter = new HttpAdapter(box);
     adapter.guarded = true;
     return adapter;

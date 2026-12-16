@@ -30,6 +30,8 @@ test('edge proxy strips spoofed headers, forwards path unchanged, and sets valid
         Forwarded: 'for=127.0.0.1',
         'X-Custom-Ok': 'keep-me',
         Cookie: '__Secure-castle=door-cookie-val',
+        // A browser's write with the door cookie comes from castle.dogs.red's own page.
+        Origin: 'https://castle.dogs.red',
       },
       body: '{"hello":"world"}',
     }),
@@ -130,7 +132,7 @@ test('edge proxy passes WebSocket upgrade headers through to the box', async () 
 
   const res = await castleApp({
     request: req('https://castle.dogs.red/home/apps/money24/ws', {
-      headers: { Upgrade: 'websocket', Connection: 'Upgrade', Cookie: '__Secure-castle=abc' },
+      headers: { Upgrade: 'websocket', Connection: 'Upgrade', Cookie: '__Secure-castle=abc', Origin: 'https://castle.dogs.red' },
     }),
     env,
     params: { name: 'home', path: ['money24', 'ws'] },
@@ -168,10 +170,11 @@ test('/<castle>/apps/<app>/* does cloud ticket redirect without __Secure-castle 
   assert.equal(ticketClaims(loc.searchParams.get('t')).p, person.id);
   assert.equal(env.EDGE.received.length, 0);
 
-  // 2. Subsequent browser request WITH __Secure-castle -> proxies straight through to VPC!
+  // 2. Subsequent browser request WITH __Secure-castle, signed by the castle's worker
+  //    (Castle-Proof) -> proxies straight through to VPC!
   const signedIn = await castleApp({
     request: req('https://castle.dogs.red/home/apps/money24/assets/desk.js', {
-      headers: { Cookie: `${cloudCookie}; __Secure-castle=box-door-sess` },
+      headers: { Cookie: `${cloudCookie}; __Secure-castle=box-door-sess`, 'Castle-Proof': '1.aa.bb.cc' },
     }),
     env,
     params: { name: 'home', path: ['money24', 'assets', 'desk.js'] },

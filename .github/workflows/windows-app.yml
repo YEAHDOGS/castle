@@ -1,12 +1,17 @@
 name: Windows app
 
 # Every master push that touches the app, the box daemon or the tunnel builds the Windows
-# installer and publishes it as its own public release, windows-<run number>, with the file
-# castle-windows-latest.exe. The Windows app checks those releases and installs a newer one
-# itself (app/src/lib/release.js, app/src-tauri/src/update.rs), after checking the file's
-# SHA-256 against the digest GitHub keeps for the upload. These releases are never marked
-# latest: that stays the newest Android build, which the README's download button uses.
-# A newer push cancels an older build that has not finished; only the newest is published.
+# installer and publishes it as a public pre-release, windows-<run number>, with
+# castle-windows-latest.exe (the app), castled-windows.exe (what the Castle service runs on a
+# Windows host), SHA256SUMS over both, and SHA256SUMS.sig: an Ed25519 signature made with the
+# CASTLE_RELEASE_KEY secret (notes/self-host.md, "Signed releases").
+#
+# A computer that only uses Castle installs every windows-N itself (app/src/lib/release.js,
+# app/src-tauri/src/update.rs, after checking the SHA-256 GitHub keeps for the upload). A
+# computer that hosts a castle installs one only after the owner promotes it (untick "Set as
+# a pre-release"), and only with a valid signature from the key built into the app and castled.
+# These releases are never marked latest: that stays the newest Android build, which the
+# README's download button uses. A newer push cancels an older build that has not finished.
 
 on:
   push:
@@ -58,11 +63,16 @@ jobs:
       - name: Build the desktop app
         run: npx tauri build --bundles nsis
       - name: Collect into build/
-        run: node scripts/collect-builds.js windows
+        run: |
+          node scripts/collect-builds.js windows
+          mkdir -p build/server
+          cp src-tauri/binaries/castled-x86_64-pc-windows-msvc.exe build/server/castled-windows.exe
       - uses: actions/upload-artifact@v7
         with:
           name: castle-windows
-          path: app/build/*.exe
+          path: |
+            app/build/*.exe
+            app/build/server/castled-windows.exe
           if-no-files-found: error
           retention-days: 1
 
@@ -71,18 +81,32 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      # The whole history: the release notes list what changed since the last windows-N.
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          path: repo
       - uses: actions/download-artifact@v8
         with:
           name: castle-windows
+          path: artifact
       - name: Publish windows-${{ github.run_number }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          CASTLE_RELEASE_KEY: ${{ secrets.CASTLE_RELEASE_KEY }}
         run: |
-          EXE=$(find . -name "*.exe" | head -1)
-          if [ -z "$EXE" ]; then echo "No installer in the artifact."; exit 1; fi
+          EXE=$(find artifact -maxdepth 1 -name "*.exe" | head -1)
+          SERVER=$(find artifact -name castled-windows.exe | head -1)
+          if [ -z "$EXE" ] || [ -z "$SERVER" ]; then echo "No installer or castled in the artifact."; exit 1; fi
           cp "$EXE" castle-windows-latest.exe
+          cp "$SERVER" castled-windows.exe
+          sha256sum castle-windows-latest.exe castled-windows.exe > SHA256SUMS
+          FILES="castle-windows-latest.exe castled-windows.exe SHA256SUMS"
+          # 0 signed, 1 no key yet (published unsigned: no castle installs it), else a wrong key: stop.
           TAG="windows-${{ github.run_number }}"
+          signed=0; bash repo/scripts/sign-release.sh SHA256SUMS repo/castled/src/release-key.pub "$TAG" || signed=$?
+          if [ "$signed" = 0 ]; then FILES="$FILES SHA256SUMS.sig"; elif [ "$signed" != 1 ]; then exit 1; fi
           HEAD=$(gh api "repos/$GH_REPO/git/ref/heads/master" --jq '.object.sha')
           if [ "$HEAD" != "$GITHUB_SHA" ] && ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
             echo "Superseded build: the current master build will publish instead."
@@ -90,9 +114,18 @@ jobs:
           fi
           gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1 || \
             gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" castle-windows-latest.exe \
-            --verify-tag --latest=false \
+          PREV=$(git -C repo tag -l 'windows-*' --sort=-v:refname | grep -vx "$TAG" | head -n 1 || true)
+          RANGE=$GITHUB_SHA; [ -n "$PREV" ] && RANGE="$PREV..$GITHUB_SHA"
+          {
+            echo "Built from $GITHUB_SHA. A pre-release: computers that only use Castle install it by themselves; castles install it once the owner promotes it, and only signed (SHA256SUMS.sig)."
+            echo
+            echo "What changed:"
+            git -C repo log --no-merges --format='- %s' -n 30 "$RANGE"
+          } > notes.md
+          # shellcheck disable=SC2086
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" $FILES \
+            --verify-tag --latest=false --prerelease \
             --title "Castle Windows build ${{ github.run_number }}" \
-            --notes "Windows installer built from $GITHUB_SHA. The Windows app installs this by itself from Home, Updates."
+            --notes-file notes.md
           # The app only installs a file GitHub has a digest for.
           gh api "repos/$GH_REPO/releases/tags/$TAG" --jq '.assets[] | select(.name == "castle-windows-latest.exe") | .digest'

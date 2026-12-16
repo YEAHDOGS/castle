@@ -1705,7 +1705,7 @@ impl Downloads {
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "converted".into());
         let out = dir.join(crate::free_name(dir, &format!("{stem}.{to}")));
         let has_video = has_video(&ffprobe, path);
-        let mut cmd = std::process::Command::new(ffmpeg);
+        let mut cmd = crate::service_paths::command(ffmpeg);
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
         match to {
             "mp4" if !has_video => {
@@ -1854,7 +1854,7 @@ fn ext_of(path: &Path) -> String {
 }
 
 fn has_video(ffprobe: &Path, file: &Path) -> bool {
-    std::process::Command::new(ffprobe)
+    crate::service_paths::command(ffprobe)
         .args(["-v", "error", "-select_streams", "v", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
         .arg(file)
         .stdin(std::process::Stdio::null())

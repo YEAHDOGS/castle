@@ -441,7 +441,7 @@ pub fn ffmpeg_paths() -> Option<(PathBuf, PathBuf)> {
 
 /// How long a video runs, in milliseconds, as ffprobe reads it. 0 when it cannot say.
 pub fn duration_ms(ffprobe: &Path, file: &Path) -> u64 {
-    std::process::Command::new(ffprobe)
+    crate::service_paths::command(ffprobe)
         .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"])
         .arg(file)
         .stdin(std::process::Stdio::null())
@@ -498,7 +498,7 @@ impl Theater {
     pub fn overview(&self) -> Overview {
         let libraries = self.index.lock().map(|i| i.libraries.clone()).unwrap_or_default();
         let taken: HashSet<String> = libraries.iter().map(|l| l.path.to_lowercase()).collect();
-        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+        let home = crate::service_paths::owner_home();
         let mut suggestions = Vec::new();
         if let Some(home) = home {
             for (folder, kind) in [("Videos", "videos"), ("Movies", "movies"), ("Music", "music"), ("Pictures", "photos")] {
@@ -717,7 +717,7 @@ impl Theater {
         if let Some(kept) = self.probes.get(&item.id).filter(|p| p.modified == item.modified) {
             return Some(kept);
         }
-        let mut cmd = quiet(Command::new(ffprobe));
+        let mut cmd = quiet(crate::service_paths::command(ffprobe));
         cmd.args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]).arg(&item.path);
         let out = self.gate.run(|| cmd.output()).ok().filter(|o| o.status.success())?;
         let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
@@ -773,7 +773,7 @@ impl Theater {
             }
             return Err("Install ffmpeg for pictures of videos.".into());
         };
-        let mut cmd = quiet(Command::new(ffmpeg));
+        let mut cmd = quiet(crate::service_paths::command(ffmpeg));
         cmd.args(["-v", "error", "-y"]);
         if item.kind != "photo" {
             // A tenth of the way in, past the opening titles, but no later than two minutes.

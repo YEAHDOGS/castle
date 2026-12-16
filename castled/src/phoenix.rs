@@ -15,7 +15,9 @@
 //!   answer file that runs it at the first logon.
 //!
 //! Which copy runs: CASTLE_PHOENIX_DIR when set; otherwise Castle's own `app/phoenix/`, or
-//! else a `phoenix` checkout beside Castle. Every copy shares one config file, the one the
+//! else a `phoenix` checkout beside Castle. As the Windows service (SYSTEM) only the copy
+//! service.json names, and only from a folder only administrators can change
+//! (service_paths.rs): never one found by looking around, which a person could plant. Every copy shares one config file, the one the
 //! standalone app keeps (%APPDATA%\Phoenix\phoenix.config.json), so the app list is the
 //! same in both.
 //!
@@ -30,7 +32,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::Mutex,
 };
 
@@ -47,14 +49,17 @@ fn looks_like_phoenix(dir: &Path) -> bool {
 }
 
 fn candidates() -> Vec<PathBuf> {
-    let mut found: Vec<PathBuf> = std::env::var_os("CASTLE_PHOENIX_DIR").map(PathBuf::from).into_iter().collect();
-    for start in [std::env::current_exe().ok(), std::env::current_dir().ok()].into_iter().flatten() {
-        for dir in start.ancestors() {
-            found.push(dir.join("app").join("phoenix"));
-            found.push(dir.join("phoenix"));
+    let around = || {
+        let mut found = Vec::new();
+        for start in [std::env::current_exe().ok(), std::env::current_dir().ok()].into_iter().flatten() {
+            for dir in start.ancestors() {
+                found.push(dir.join("app").join("phoenix"));
+                found.push(dir.join("phoenix"));
+            }
         }
-    }
-    found
+        found
+    };
+    crate::service_paths::places(std::env::var_os("CASTLE_PHOENIX_DIR").map(PathBuf::from), around, crate::service_paths::as_service())
 }
 
 /// The copy to run, or None when there is none on this computer.
@@ -64,7 +69,14 @@ pub fn find() -> Option<PathBuf> {
 
 /// Why Phoenix cannot run here, in words for the app, or the folder it runs from.
 fn kit() -> PhoenixResult<PathBuf> {
-    let kit = find().ok_or_else(|| "Phoenix is not on this computer. In Castle's folder, run: git submodule update --init app/phoenix".to_string())?;
+    let kit = find().ok_or_else(|| {
+        if crate::service_paths::as_service() {
+            "The Castle service runs Phoenix only from the folder service.json names (phoenix), in a folder only administrators can change.".to_string()
+        } else {
+            "Phoenix is not on this computer. In Castle's folder, run: git submodule update --init app/phoenix".to_string()
+        }
+    })?;
+    crate::service_paths::runnable(&kit)?;
     if !cfg!(windows) && !linux_engine(&kit).is_file() {
         return Err("This copy of Phoenix has no Linux engine (scripts/engine/phoenix.py). Update app/phoenix.".into());
     }
@@ -82,7 +94,8 @@ fn adb(kit: &Path) -> Option<PathBuf> {
     let name = if cfg!(windows) { "adb.exe" } else { "adb" };
     let data = std::env::var_os("CASTLE_CLONEWARS_DATA").map(PathBuf::from).or_else(|| kit.parent().map(|app| app.join("data").join("clonewars")))?;
     let path = data.join("android-sdk").join("platform-tools").join(name);
-    path.is_file().then_some(path)
+    // As the service (where Phoenix is off anyway): only an adb nobody else can change.
+    (path.is_file() && crate::service_paths::runnable(&path).is_ok()).then_some(path)
 }
 
 /// Whether a program of that name is on the PATH (the Linux engine finds adb there too).
@@ -93,9 +106,11 @@ fn on_path(name: &str) -> bool {
 /// Phoenix's answer-file generator, which is built, not checked in: the copy that runs may
 /// not have it while another copy on this computer does (a `phoenix` checkout beside Castle
 /// where it was built). The engine looks in its own folder; this is handed to it as well.
+/// As the service: only PHOENIX_UNATTEND_EXE (service.json), only where administrators alone
+/// can change it, and never one inside the copy found (that copy was checked as a whole).
 fn unattend_exe() -> Option<PathBuf> {
     if let Some(exe) = std::env::var_os("PHOENIX_UNATTEND_EXE").map(PathBuf::from).filter(|p| p.is_file()) {
-        return Some(exe);
+        return crate::service_paths::runnable(&exe).is_ok().then_some(exe);
     }
     candidates().into_iter().map(|dir| dir.join("app").join("unattend").join("bin").join("phoenix-unattend.exe")).find(|exe| exe.is_file())
 }
@@ -133,7 +148,7 @@ fn run(kit: &Path, work: &Path, command: &str, args: &Value) -> PhoenixResult<Va
     std::fs::write(&args_path, serde_json::to_vec(args).map_err(|e| e.to_string())?).map_err(|e| format!("Castle could not write the engine's arguments: {e}"))?;
     let mut cmd;
     if cfg!(windows) {
-        cmd = Command::new("powershell.exe");
+        cmd = crate::service_paths::command("powershell.exe");
         cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(kit.join("scripts").join("engine").join("phoenix.ps1"))
             .arg(command)
@@ -147,7 +162,7 @@ fn run(kit: &Path, work: &Path, command: &str, args: &Value) -> PhoenixResult<Va
         }
     } else {
         // -I: no PYTHON* variables, no user site folder; -B: no .pyc beside a read-only kit.
-        cmd = Command::new("python3");
+        cmd = crate::service_paths::command("python3");
         cmd.args(["-I", "-B"]).arg(linux_engine(kit)).arg(command).arg("--args-path").arg(&args_path);
         if let Some(path) = config_path() {
             cmd.env("PHOENIX_CONFIG", path);

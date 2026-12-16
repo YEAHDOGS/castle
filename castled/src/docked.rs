@@ -148,7 +148,7 @@ impl Adb {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(&self.program);
+        let mut cmd = crate::service_paths::command(&self.program);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

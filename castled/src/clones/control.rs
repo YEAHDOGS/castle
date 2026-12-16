@@ -19,7 +19,6 @@
 use std::{
     io::{BufRead, BufReader, Write},
     net::TcpStream,
-    process::Command,
 };
 
 use serde::Deserialize;
@@ -364,7 +363,7 @@ impl Clones {
                 let (line, skipped) = android_command(&body.input, size)?;
                 let port = std::fs::read_to_string(self.android_state_dir().join(format!("{avd}.port"))).map_err(|_| "this machine is not running".to_string())?;
                 let adb = self.data().join("android-sdk").join("platform-tools").join(if cfg!(windows) { "adb.exe" } else { "adb" });
-                let mut cmd = hidden(Command::new(adb));
+                let mut cmd = hidden(crate::service_paths::command(adb));
                 cmd.args(["-s", &format!("emulator-{}", port.trim()), "shell", &line]);
                 ran(cmd.output().map_err(|_| "adb is not installed in the Android SDK folder".to_string())?)?;
                 skipped

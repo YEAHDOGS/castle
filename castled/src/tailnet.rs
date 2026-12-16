@@ -55,8 +55,22 @@ pub fn in_tailnet(ip: IpAddr) -> bool {
     }
 }
 
+/// The Tailscale command line: on Windows where its installer puts it, since a service started
+/// before Tailscale was installed does not have it on its PATH.
+fn tailscale_program() -> String {
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("ProgramFiles").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files"));
+        let exe = base.join("Tailscale").join("tailscale.exe");
+        if exe.is_file() {
+            return exe.to_string_lossy().into_owned();
+        }
+    }
+    "tailscale".to_string()
+}
+
 fn tailscale(args: &[&str]) -> Result<serde_json::Value, String> {
-    let mut cmd = access::quiet("tailscale");
+    let mut cmd = access::quiet(&tailscale_program());
     cmd.args(args);
     let (out, err) = access::run_bounded(cmd)?;
     serde_json::from_str(&out).map_err(|_| {
@@ -158,24 +172,34 @@ pub fn owner_device_seen(peer: SocketAddr, ip: IpAddr) -> Result<String, String>
     Ok(login)
 }
 
-/// Whether the loopback connection from `peer` was opened by root. On the box only tailscaled
-/// runs as root and calls Castle, so a call another local program makes (which could write
-/// any X-Forwarded-For it likes) is not taken for a tailnet device. Linux reads it from
-/// /proc/net/tcp; elsewhere nothing can be told, and the answer is no.
+/// Whether the loopback connection from `peer` was opened by tailscaled. On Linux: by root (on
+/// the box only tailscaled runs as root and calls Castle), read from /proc/net/tcp. On Windows:
+/// by the program `%ProgramFiles%\Tailscale\tailscaled.exe` (a folder only administrators can
+/// change), found from the connection's owning process (`windows_owner`). So a call another local
+/// program makes (which could write any X-Forwarded-For it likes) is not taken for a tailnet
+/// device. Elsewhere nothing can be told, and the answer is no.
 pub fn opened_by_tailscaled(peer: SocketAddr) -> bool {
     if !peer.ip().is_loopback() {
         return false;
     }
-    let mut uids = Vec::new();
-    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        if let Ok(text) = std::fs::read_to_string(table) {
-            uids.extend(uids_on_port(&text, peer.port()));
-        }
+    #[cfg(windows)]
+    {
+        windows_owner::is_tailscaled(peer)
     }
-    !uids.is_empty() && uids.iter().all(|&uid| uid == 0)
+    #[cfg(not(windows))]
+    {
+        let mut uids = Vec::new();
+        for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            if let Ok(text) = std::fs::read_to_string(table) {
+                uids.extend(uids_on_port(&text, peer.port()));
+            }
+        }
+        !uids.is_empty() && uids.iter().all(|&uid| uid == 0)
+    }
 }
 
 /// The owners (uid) of the sockets in a /proc/net/tcp table whose own end is on loopback `port`.
+#[cfg_attr(windows, allow(dead_code))]
 fn uids_on_port(table: &str, port: u16) -> Vec<u32> {
     table
         .lines()
@@ -193,6 +217,7 @@ fn uids_on_port(table: &str, port: u16) -> Vec<u32> {
 }
 
 /// 127.x.x.x as /proc writes it (little-endian hex), or ::1 and ::ffff:127.x.x.x.
+#[cfg_attr(windows, allow(dead_code))]
 fn loopback_hex(addr: &str) -> bool {
     match addr.len() {
         8 => addr.ends_with("7F"),
@@ -201,9 +226,33 @@ fn loopback_hex(addr: &str) -> bool {
     }
 }
 
+/// Which program holds the other end of a loopback connection, on Windows (tcp_owner.rs).
+#[cfg_attr(not(windows), allow(dead_code))]
+mod windows_owner {
+    /// Whether `path` is Tailscale's own service program.
+    pub fn is_tailscaled_path(path: &str, program_files: &str) -> bool {
+        let want = format!("{}\\Tailscale\\tailscaled.exe", program_files.trim_end_matches('\\'));
+        path.eq_ignore_ascii_case(&want)
+    }
+
+    #[cfg(windows)]
+    pub fn is_tailscaled(peer: std::net::SocketAddr) -> bool {
+        let pids = crate::tcp_owner::loopback_pids(peer);
+        let program_files = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+        !pids.is_empty() && pids.iter().all(|&pid| crate::tcp_owner::image(pid).is_some_and(|p| is_tailscaled_path(&p, &program_files)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_tailscales_own_program_is_tailscaled() {
+        assert!(windows_owner::is_tailscaled_path(r"C:\PROGRAM FILES\Tailscale\tailscaled.exe", r"C:\Program Files"));
+        assert!(!windows_owner::is_tailscaled_path(r"C:\Users\x\Tailscale\tailscaled.exe", r"C:\Program Files"));
+        assert!(!windows_owner::is_tailscaled_path(r"C:\Program Files\Tailscale\tailscale.exe", r"C:\Program Files\"));
+    }
 
     #[test]
     fn only_a_call_through_tailscale_serve_names_a_tailnet_caller() {

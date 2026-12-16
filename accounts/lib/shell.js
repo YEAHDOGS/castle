@@ -71,5 +71,7 @@ export async function serveShellFile(env, request, path) {
   const origin = new URL(request.url).origin;
   const res = await env.ASSETS.fetch(new Request(`${origin}${SHELL}${path}`, { method: request.method }));
   if (!res.ok) return new Response('Not found', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
-  return res;
+  const headers = new Headers(res.headers);
+  headers.set('X-Content-Type-Options', 'nosniff');
+  return new Response(res.body, { status: res.status, headers });
 }

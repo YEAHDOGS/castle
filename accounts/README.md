@@ -13,6 +13,8 @@ and a Workers VPC reverse proxy under `https://castle.dogs.red/<castle>/`.
 - `https://castle.dogs.red/u/<username>` (+ `/castles`, `/devices`, `/security`) — strictly private user hub (identical plain `404` for anyone other than the signed-in owner; zero handle enumeration)
 - `https://castle.dogs.red/sso-callback`, `/link`, `/claim` — Clerk callback, device-flow approval, and Owner castle claim
 - `https://castle.dogs.red/<castle>` — approved member receives a browser ticket redirect to `/<castle>/enter?t=...`; everyone else sees the castle's customizable base page
+- `https://castle.dogs.red/<castle>/enter?t=...` — castle.dogs.red's own page (never a box's): the browser signs in at the castle's door with this device's own key. The ticket only says who signed in; the box lets a device in when it was allowed there (`notes/zero-trust.md`, "Devices")
+- `https://castle.dogs.red/<castle>/device-worker.js` — the worker that signs an app page's calls, for castles whose pages run here (404 for a self-hosted castle)
 - `https://castle.dogs.red/<castle>/invite?k=<key>` — expiring invite page (only `?k=` is read; permissions live on the box; note and grant summary rendered escaped)
 - `https://castle.dogs.red/<castle>/<rest>` — proxied through the `castle-edge` Worker over Workers VPC to `http://127.0.0.1:8788` with path unchanged and `X-Castle-Edge` HMAC-SHA256 authentication
 - `https://c.dogs.red/<anything>` — `301` redirect to `https://castle.dogs.red/<same path and query>`
@@ -23,6 +25,7 @@ and a Workers VPC reverse proxy under `https://castle.dogs.red/<castle>/`.
 | --- | --- |
 | Pages Functions | `functions/_middleware.js`, `functions/account.js`, `functions/u/[handle].js`, `functions/u/[handle]/[[section]].js`, `functions/[name].js`, `functions/[name]/invite.js`, `functions/[name]/apps/[[path]].js`, `functions/[name]/[segment]/[[rest]].js`, `functions/api/door/[[path]].js`, `functions/sso-callback.js`, `functions/link.js`, `functions/claim.js` |
 | Cloud libraries | `accounts/lib/` (`util.js`, `clerk.js`, `sessions.js`, `door.js`, `box.js`, `basepage.js`, `markdown.js`, `apppath.js`, `pages.js`, `routes.js`, `api.js`, `limits.js`) |
+| Device scripts (browser) | `accounts/lib/door-entry.js`, `accounts/lib/device-worker.js` (+ `worker-build.js`), with `app/src/lib/device-key.js`: `scripts/build-site.mjs` puts them in `/static/` |
 | Dedicated Edge Worker | `accounts/edge/wrangler.jsonc` + `accounts/edge/worker.js` (`castle-edge`: Workers VPC `DOOR` binding + SQLite-backed `SessionStore` Durable Object) |
 | D1 Schema | `accounts/migrations/` (`0001_accounts.sql`, `0002_clerk_accounts.sql`, `0003_handles_invites_edge.sql`, `0004_self_host.sql`) |
 | Self-hosted boxes | `accounts/edge/uplink.js` (`BoxUplink` Durable Object: a paired box's own WebSocket), pairing at `/pair` and `/new` (`notes/self-host.md`) |

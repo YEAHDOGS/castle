@@ -27,7 +27,7 @@
 use std::{
     collections::HashMap,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -161,7 +161,7 @@ fn disk_info(name: &str) -> DiskInfo {
 /// Runs a command with no window and no input, and answers what it printed, or None when it
 /// failed or ran past the time limit (it is stopped then).
 fn run_quiet(program: &str, args: &[&str]) -> Option<String> {
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::service_paths::command(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

@@ -1,0 +1,3 @@
+# Castle releases: the Ed25519 public key every hosting machine checks a server build against
+# before it installs it (castled release.rs, notes/self-host.md "Signed releases").
+# One line of 64 hex characters, made by the owner. Until it is here, no castle updates itself.
