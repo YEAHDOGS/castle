@@ -13,6 +13,7 @@ export const SETTING_GROUPS = [
   { id: 'connections', label: 'Connections', icon: Cable, blurb: 'How your devices reach this box when you are away from home.' },
   { id: 'box', label: 'This box', icon: Server, blurb: 'What this Castle is called and how it was started.' },
   { id: 'people', label: 'People and sign-in', icon: Users, blurb: 'Who can use the box and how they unlock it.' },
+  { id: 'notifications', label: 'Notifications', icon: Bell, blurb: 'What Castle tells you about as it happens.' },
   { id: 'storage', label: 'Storage', icon: HardDrive, blurb: 'How files, trash and old versions are kept.' },
   { id: 'arcade', label: 'Arcade', icon: Gamepad2, blurb: 'How the game library looks and how games start.' },
   { id: 'theater', label: 'Theater', icon: Clapperboard, blurb: 'Where film, show and album details come from, and subtitles.' },

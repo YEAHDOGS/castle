@@ -62,7 +62,20 @@ struct Job {
     from_key: Option<crate::space::Key>,
     /// The space key to keep the copies under, when the folder is in an encrypted space.
     to_key: Option<crate::space::Key>,
+    /// What runs once every item is copied (a move of the storage root checks the copy and
+    /// switches over): its error fails the job.
+    then: Mutex<Option<Then>>,
+    /// Copies keep their names exactly (a move of the storage root): a name that is taken
+    /// fails the job, rather than becoming "name (2)". Each item made is listed here, so
+    /// whoever started the job can take away exactly what it made.
+    exact: Option<Made>,
 }
+
+/// The items an exact copy made, each once it was whole.
+pub type Made = Arc<Mutex<Vec<PathBuf>>>;
+
+/// Work done after a copy, before the job is called done.
+pub type Then = Box<dyn FnOnce() -> Result<(), String> + Send>;
 
 #[derive(Default)]
 pub struct Jobs {
@@ -105,9 +118,11 @@ impl Job {
         change(&mut self.view.lock().unwrap_or_else(|e| e.into_inner()));
     }
 
-    fn copy_file(&self, from: &Path, to: &Path) -> Result<(), Halt> {
+    /// `made` is set once `to` is there, made by this copy (never something that was there).
+    fn copy_file(&self, from: &Path, to: &Path, made_it: &mut bool) -> Result<(), Halt> {
         let source = std::fs::File::open(from)?;
         let mut made = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+        *made_it = true;
         // Between two places kept the same way the bytes go across as they are; into an
         // encrypted space they are sealed, out of one they are opened.
         let same = self.from_key == self.to_key;
@@ -146,18 +161,21 @@ impl Job {
         Ok(())
     }
 
-    fn copy_tree(&self, from: &Path, to: &Path) -> Result<(), Halt> {
+    /// Copies `from` to `to`, which must not be there. `made_it` is set once `to` is made by
+    /// this copy: only then may a copy that fails take it away.
+    fn copy_tree(&self, from: &Path, to: &Path, made_it: &mut bool) -> Result<(), Halt> {
         let meta = std::fs::symlink_metadata(from)?;
         if meta.file_type().is_symlink() {
             return Ok(());
         }
         if !meta.is_dir() {
-            return self.copy_file(from, to);
+            return self.copy_file(from, to, made_it);
         }
         std::fs::create_dir(to)?;
+        *made_it = true;
         for entry in std::fs::read_dir(from)? {
             let entry = entry?;
-            self.copy_tree(&entry.path(), &to.join(entry.file_name()))?;
+            self.copy_tree(&entry.path(), &to.join(entry.file_name()), &mut false)?;
         }
         Ok(())
     }
@@ -173,10 +191,24 @@ impl Job {
         });
         let mut ended = (DONE, String::new());
         for item in items {
-            let Some(name) = item.file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
-            let made = target.join(crate::free_name(target, &name));
-            if let Err(halt) = self.copy_tree(item, &made) {
-                remove_unfinished(&made);
+            let Some(os_name) = item.file_name() else { continue };
+            let name = os_name.to_string_lossy();
+            let made = if self.exact.is_some() { target.join(os_name) } else { target.join(crate::free_name(target, &name)) };
+            let mut made_it = false;
+            let copied = match std::fs::symlink_metadata(&made) {
+                // Never written over, and never taken away: it was there before.
+                Ok(_) => Err(Halt::Failed(std::io::Error::from(std::io::ErrorKind::AlreadyExists))),
+                Err(_) => self.copy_tree(item, &made, &mut made_it),
+            };
+            if made_it {
+                if let Some(list) = &self.exact {
+                    list.lock().unwrap_or_else(|e| e.into_inner()).push(made.clone());
+                }
+            }
+            if let Err(halt) = copied {
+                if made_it && self.exact.is_none() {
+                    remove_unfinished(&made);
+                }
                 ended = match halt {
                     Halt::Stopped => (STOPPED, String::new()),
                     Halt::Failed(e) => {
@@ -186,6 +218,15 @@ impl Job {
                 };
                 break;
             }
+        }
+        // Taken whatever happened: a copy that did not finish lets go of it now.
+        let then = self.then.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if ended.0 == DONE {
+            if let Some(Err(why)) = then.map(|then| then()) {
+                ended = (FAILED, why);
+            }
+        } else {
+            drop(then);
         }
         self.update(|v| {
             v.state = ended.0;
@@ -299,6 +340,7 @@ fn plain_reason(e: &std::io::Error) -> &'static str {
         std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem => "that folder cannot be written to",
         std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => "the drive is full",
         std::io::ErrorKind::NotFound => "it is no longer there",
+        std::io::ErrorKind::AlreadyExists => "something of that name is there already",
         _ => "the drive reported an error",
     }
 }
@@ -321,6 +363,31 @@ impl Jobs {
     /// A copy out of or into an encrypted space: `from_key` opens the items, `to_key` seals
     /// the copies.
     pub fn copy_between(&self, items: Vec<PathBuf>, target: PathBuf, owner: &str, from_key: Option<crate::space::Key>, to_key: Option<crate::space::Key>) -> JobView {
+        self.copy_with(items, target, owner, from_key, to_key, None, None)
+    }
+
+    /// A copy whose `then` runs once every item is copied; its error fails the job. A
+    /// stopped or failed copy never runs it.
+    /// Each item keeps its name exactly (one that is taken fails the job), and `made` lists
+    /// each item once it is whole.
+    pub fn copy_then(&self, items: Vec<PathBuf>, target: PathBuf, owner: &str, made: Made, then: Then) -> JobView {
+        self.copy_with(items, target, owner, None, None, Some(then), Some(made))
+    }
+
+    /// How many jobs are running, anyone's.
+    pub fn running_count(&self) -> usize {
+        let list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        list.iter().filter(|job| job.view.lock().is_ok_and(|v| v.state == RUNNING)).count()
+    }
+
+    /// Whether a job is running, anyone's (a copy, a conversion).
+    pub fn any_running(&self) -> bool {
+        let list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        list.iter().any(|job| job.view.lock().is_ok_and(|v| v.state == RUNNING))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn copy_with(&self, items: Vec<PathBuf>, target: PathBuf, owner: &str, from_key: Option<crate::space::Key>, to_key: Option<crate::space::Key>, then: Option<Then>, exact: Option<Made>) -> JobView {
         let name = match items.as_slice() {
             [one] => one.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
             many => format!("{} items", many.len()),
@@ -340,7 +407,7 @@ impl Jobs {
             ended: 0,
             owner: owner.to_string(),
         };
-        let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false), from_key, to_key });
+        let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false), from_key, to_key, then: Mutex::new(then), exact });
         {
             let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
             prune(&mut list);
@@ -368,7 +435,7 @@ impl Jobs {
             ended: 0,
             owner: owner.to_string(),
         };
-        let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false), from_key: None, to_key: None });
+        let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false), from_key: None, to_key: None, then: Mutex::new(None), exact: None });
         {
             let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
             prune(&mut list);
@@ -446,6 +513,32 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("to/one.txt")).unwrap(), b"already here", "nothing is written over");
         assert_eq!(std::fs::read(dir.join("to/one (2).txt")).unwrap(), b"one");
         assert!(dir.join("from/album/b.txt").exists(), "the originals stay");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_exact_copy_keeps_names_refuses_a_taken_one_and_lists_only_what_it_made() {
+        let dir = std::env::temp_dir().join(format!("castled-jobs-{}", crate::random_hex(6)));
+        std::fs::create_dir_all(dir.join("from/a")).unwrap();
+        std::fs::create_dir_all(dir.join("to/b")).unwrap();
+        std::fs::write(dir.join("from/a/x.txt"), b"x").unwrap();
+        std::fs::create_dir_all(dir.join("from/b")).unwrap();
+        std::fs::write(dir.join("to/b/mine.txt"), b"mine").unwrap();
+        let jobs = Jobs::default();
+        let made: Made = Arc::default();
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let started = jobs.copy_then(vec![dir.join("from/a"), dir.join("from/b")], dir.join("to"), "owner", made.clone(), Box::new(move || {
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        }));
+        let ended = wait_for(&jobs, &started.id);
+        assert_eq!(ended.state, FAILED);
+        assert!(ended.error.contains("is there already"), "{}", ended.error);
+        assert!(!ran.load(Ordering::SeqCst), "a failed copy never runs what comes after");
+        assert_eq!(*made.lock().unwrap(), vec![dir.join("to/a")], "only what it made is listed");
+        assert_eq!(std::fs::read(dir.join("to/b/mine.txt")).unwrap(), b"mine", "what was there is never taken away");
+        assert!(!dir.join("to/b (2)").exists(), "no other name is made");
         let _ = std::fs::remove_dir_all(dir);
     }
 

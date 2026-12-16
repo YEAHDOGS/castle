@@ -3,13 +3,14 @@
      times nothing was running are in it too), Castle starting and stopping, the wired network
      going and coming back, the 06:20 update window, sign-ins to the box, every change to
      Castle's drives and setup, and everything a person did on the box (each command, word for
-     word, and each file they wrote), through Castle or behind its back. Newest first,
+     word, and each file they wrote), through Castle or behind its back, and what hosted apps
+     (Money24) did in their own accounts. Newest first,
      with the time the box was off shown between its last record and its next start. -->
 <script>
   import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
-  import { RefreshCw, Link2, Power, PlugZap, Wifi, WifiOff, LogIn, Package, Castle as CastleIcon, BellRing, BellOff, FilePen, SquareTerminal, ChevronDown, ChevronRight, LoaderCircle } from '@lucide/svelte';
+  import { RefreshCw, Link2, Power, PlugZap, Wifi, WifiOff, LogIn, Package, Castle as CastleIcon, BellRing, BellOff, FilePen, SquareTerminal, ChevronDown, ChevronRight, LoaderCircle, AppWindow } from '@lucide/svelte';
   import ChainBreaks from './ChainBreaks.svelte';
   import SessionRunList from './SessionRunList.svelte';
   import SessionRunsPage from './SessionRunsPage.svelte';
@@ -25,6 +26,7 @@
   const GROUPS = [
     { id: '', label: 'Everything' },
     { id: 'person', label: 'What people did' },
+    { id: 'app', label: 'What apps did' },
     { id: 'files', label: 'File changes' },
     { id: 'box', label: 'Box' },
     { id: 'castle', label: 'Castle' },
@@ -62,12 +64,14 @@
     'files.by-castle': 'Files changed by Castle',
     'person.ran': 'Command run',
     'person.wrote': 'File written',
+    'app.wrote': 'App wrote files',
+    'app.ran': 'App ran a program',
     'box.config-changed': "Castle's setup changed",
     'box.castle-changed': 'Castle program changed',
     'box.audit-changed': 'Change watch changed',
     'box.drive-mount': 'Drive mounted or unmounted',
   };
-  const ICONS = { files: FilePen, box: Power, castle: CastleIcon, update: Package, signin: LogIn, person: SquareTerminal };
+  const ICONS = { files: FilePen, box: Power, castle: CastleIcon, update: Package, signin: LogIn, person: SquareTerminal, app: AppWindow };
   const TONES = { alert: 'text-red-400', notice: 'text-live', warn: 'text-chiral', info: 'text-text-dim' };
   const DOTS = { alert: 'bg-red-400', notice: 'bg-[var(--color-live)]', warn: 'bg-[var(--color-chiral)]', info: 'bg-white/30' };
 

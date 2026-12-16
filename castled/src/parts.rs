@@ -155,6 +155,11 @@ impl Parts {
         self.open.lock().unwrap().get(id).cloned()
     }
 
+    /// Whether any upload is still receiving or landing, anyone's.
+    pub fn any_open(&self) -> bool {
+        self.open.lock().unwrap().values().any(|u| u.outcome().is_none())
+    }
+
     fn open_for(&self, person: &str) -> usize {
         self.open.lock().unwrap().values().filter(|u| u.person == person && u.outcome().is_none()).count()
     }
@@ -220,6 +225,9 @@ pub struct StartBody {
     batch_name: String,
     #[serde(default)]
     route: Route,
+    /// The backup job this file is for (backups.rs): its transfer is its person's alone.
+    #[serde(default)]
+    job: String,
 }
 
 pub async fn start(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Json(b): Json<StartBody>) -> ApiResult<Json<Value>> {
@@ -231,7 +239,7 @@ pub async fn start(State(st): State<Shared>, Extension(caller): Extension<Caller
         return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too many uploads under way: finish some first".into()));
     }
     let size = b.size;
-    let q = UploadQuery { parent: b.parent, name: b.name, size: Some(size), sha256: b.sha256, batch: b.batch, batch_name: b.batch_name };
+    let q = UploadQuery { parent: b.parent, name: b.name, size: Some(size), sha256: b.sha256, batch: b.batch, batch_name: b.batch_name, job: b.job };
     let id = match b.route {
         Route::Vault => {
             let ready = crate::vault_upload_ready(&st, &caller, &who, &q)?;

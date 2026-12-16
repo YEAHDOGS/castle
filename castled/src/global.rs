@@ -19,7 +19,9 @@
 //!   everything a signed-in person does on the box (each program they run, word for word,
 //!   and each file they write), from the kernel's audit records (audit.rs). What is done
 //!   over SSH or with sudo is written here just like what is done through Castle. What
-//!   anything but Castle changes on its drives is an alert.
+//!   anything but Castle changes on its drives is an alert. What a hosted app (Money24) does in
+//!   its own account is written as the app's (`app.*`), not a person's; each person chooses
+//!   whether they are told of it as it happens (notices.rs). It is in the log either way.
 //!
 //! How it is kept. One append-only file in the box's private security folder where every
 //! entry carries the hash of the one before it (security.rs), so an entry changed or removed
@@ -79,7 +81,7 @@ fn now_ms() -> u64 {
 }
 
 /// What an entry is about, for the view's filters: box, castle, network, update, signin,
-/// files or person (what people did on the box).
+/// files, person (what people did on the box) or app (what a hosted app did in its own account).
 pub fn group(action: &str) -> &str {
     action.split('.').next().unwrap_or("")
 }
@@ -93,6 +95,7 @@ pub fn level(action: &str) -> &'static str {
         "box.castle-changed" | "box.drive-mount" | "files.marked-system" | "files.unmarked-system" => "notice",
         "box.started" | "castle.started" | "network.back" | "person.ran" => "notice",
         "download.finished" | "door.join-request" => "notice",
+        "storage.root-set" | "storage.root-moved" => "notice",
         "update.failed" | "update.rolled-back" | "network.reconnect" | "network.bounce" | "network.tailscale" | "download.failed" => "warn",
         a if a.ends_with(".refused") => "warn",
         _ => "info",
@@ -270,8 +273,9 @@ impl Global {
         }
     }
 
-    /// Reads what is new in the kernel's audit log into the log (audit.rs). Blocking.
-    pub fn look_at_audit(&self) {
+    /// Reads what is new in the kernel's audit log into the log (audit.rs). `apps` are the
+    /// hosted apps' accounts (notices.rs). Blocking.
+    pub fn look_at_audit(&self, apps: &[String]) {
         if !cfg!(target_os = "linux") {
             return;
         }
@@ -280,7 +284,7 @@ impl Global {
         let text = crate::audit::read_new(&mut state.audit, now_ms());
         if !text.is_empty() {
             let names = crate::audit::account_names();
-            for change in crate::audit::changes(&crate::audit::parse(&text), &names) {
+            for change in crate::audit::changes(&crate::audit::parse(&text), &names, apps) {
                 self.record_at(change.at, change.action, &change.detail);
             }
         }

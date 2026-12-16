@@ -15,9 +15,10 @@
 // it was made with (signed out in another tab, or the stored session wiped), and tells the
 // app, which then drops everything it was showing (store.svelte.js, lostSession).
 
+import { trimEndOf } from './text.js';
 import { doorFetch, deviceKey, canKeepKey, forgetDevice } from './device-key.js';
 import { StorageAdapter, LocalStorageAdapter } from './adapter.js';
-import { isDemoRoute, demoNodes, demoComputer } from './demo.js';
+import { isDemoRoute, demoNodes, demoComputer, demoHiding } from './demo.js';
 import { HOST_ROOT, isHostId, hostPath, hostId } from './computer.js';
 import { isBucketId, bucketKey, bucketId } from './bucket.js';
 import { SHOWCASE, readOnly } from './showcase.js';
@@ -559,7 +560,7 @@ export class HttpAdapter extends StorageAdapter {
   async call(path, { within = 0, ...init } = {}) {
     if (!this.cookie && (!this.token || !this.stillHeld())) {
       this.lost();
-      throw new Error(SIGNED_OUT);
+      throw Object.assign(new Error(SIGNED_OUT), { signedOut: true });
     }
     // `within` (ms): give up on an answer that takes longer, and say so.
     let timer = null;
@@ -589,14 +590,14 @@ export class HttpAdapter extends StorageAdapter {
     } catch (err) {
       const sealed = sealWords(err);
       if (sealed) throw Object.assign(new Error(sealed), { sealed: err.kind });
-      throw Object.assign(new Error(late ? slowWords(within) : UNREACHABLE), { slow: late });
+      throw Object.assign(new Error(late ? slowWords(within) : UNREACHABLE), { slow: late, unreachable: true });
     } finally {
       clearTimeout(timer);
     }
     if (res.ok) return res;
     if (res.status === 401) {
       this.lost();
-      throw new Error(SIGNED_OUT);
+      throw Object.assign(new Error(SIGNED_OUT), { signedOut: true, status: 401 });
     }
     let message = `Box error ${res.status}`;
     let body = null;
@@ -934,7 +935,7 @@ export class HttpAdapter extends StorageAdapter {
   href(path) {
     try {
       const { origin, pathname } = new URL(this.url);
-      const prefix = pathname.replace(/\/+$/, '');
+      const prefix = trimEndOf(pathname, '/');
       if (prefix && (path === prefix || path.startsWith(`${prefix}/`))) return origin + path;
     } catch {
       /* not an address: as it is */
@@ -1384,6 +1385,42 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.post('/storage/place', { id })).json();
   }
 
+  /**
+   * The storage root (castled storage.rs): where everyone's files live.
+   * { root, vault, there, folders, user, shared, moving, old: [path], canSet }. null on a box
+   * that has none to offer (older, or Master is off).
+   */
+  async storageRoot() {
+    try {
+      return await (await this.call('/storage/root')).json();
+    } catch (err) {
+      if (err?.status === 404 || err?.status === 405 || err?.status === 403) return null;
+      throw err;
+    }
+  }
+
+  /**
+   * The Owner sets the storage root (`move: false`, the first time) or moves it to another
+   * folder (`move: true`: a background copy, read back, then the switch; the old copy stays).
+   * Answers { root, job? }.
+   */
+  async storageRootSet(path, move = false) {
+    return (await this.post('/storage/root', { path, move })).json();
+  }
+
+  /**
+   * Hides one of the eight folders from this person's My Drive top, or shows it again (each
+   * person's own; nothing on the disk changes). Answers { hidden: [name] }.
+   */
+  async hideFolder(name, hidden) {
+    return (await this.post('/me/folders', { name, hidden })).json();
+  }
+
+  /** Stops listing an old copy a move left behind. Nothing on the disk is touched. */
+  async storageRootForget(path) {
+    return (await this.post('/storage/root/forget', { path })).json();
+  }
+
   /** Processor, memory, disk and uptime of the machine the box runs on. */
   async system() {
     return (await this.call('/system', { within: QUICK_MS })).json();
@@ -1465,6 +1502,16 @@ export class HttpAdapter extends StorageAdapter {
   /** What a sign-in in the global log ran: its session's commands and how each ended. */
   async globalSession(seq) {
     return (await this.call(`/security/global/session?seq=${encodeURIComponent(seq)}`)).json();
+  }
+
+  /** Settings > Notifications: the box's hosted apps, and whether this person is told of each one's own work (castled/src/notices.rs). */
+  async notices() {
+    return (await this.call('/me/notices')).json();
+  }
+
+  async setNotice(app, tell) {
+    const res = await this.call('/me/notices', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ app, tell }) });
+    return res.json();
   }
 
   // ---- Links and Downloads: the box downloads for people (castled/src/downloads.rs) ----
@@ -2482,7 +2529,9 @@ export class HttpAdapter extends StorageAdapter {
   async hostSearch(folderId, q) {
     const under = hostPath(folderId);
     const found = await (await this.call(`/host/search?path=${encodeURIComponent(under)}&q=${encodeURIComponent(q)}`)).json();
-    const cut = under.replace(/[\\/]+$/, '').length + 1;
+    let end = under.length;
+    while (end > 0 && (under[end - 1] === '/' || under[end - 1] === '\\')) end--;
+    const cut = end + 1;
     // `where`: the folder a result is in, from the folder searched, shown under its name.
     return { ...found, results: found.results.map((raw) => ({ ...this.toHostNode(raw), where: raw.parentId.slice(cut) })) };
   }
@@ -2714,6 +2763,7 @@ export function fixedDemoAdapter(person = null) {
   const computer = demoComputer();
   const adapter = new LocalStorageAdapter({ nodes: [...demoNodes(person), ...computer.nodes], computer });
   adapter.isDemo = true;
+  demoHiding(adapter); // hide and show the eight folders at the top, as a box does
   return readOnly(adapter); // the showcase build: look, don't touch (see showcase.js)
 }
 

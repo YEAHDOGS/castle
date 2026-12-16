@@ -55,7 +55,7 @@ function examplesMarkdown() {
 /** GitHub's anchor for a heading, so links written for the repository work here too. */
 function slug(text) {
   return text
-    .replace(/<[^>]+>/g, '')
+    .replace(/<[^<>]+>/g, '')
     .replace(/&[a-z]+;|&#\d+;/g, '')
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\- _]/gu, '')
@@ -84,7 +84,7 @@ function render(page) {
       const n = used.get(id) || 0;
       used.set(id, n + 1);
       if (n) id = `${id}-${n}`;
-      const plain = inner.replace(/<[^>]+>/g, '').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+      const plain = inner.replace(/<[^<>]+>/g, '').replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
       if (depth === 2) toc.push({ id, text: plain });
       if (depth > 1) lastHeading = plain;
       return `<h${depth} id="${id}">${inner}</h${depth}>`;

@@ -212,12 +212,12 @@ async fn a_newcomer_is_never_handed_a_folder_someone_left_behind() {
     std::fs::create_dir_all(st.root.join("People/sam/Documents")).unwrap();
     std::fs::write(st.root.join("People/sam/Documents/will.txt"), "old sam's own").unwrap();
     let id = approve(&st, "cloud-sam2", "Sam", grants::Grants::door_default());
-    assert_eq!(id, "guest", "a name whose folder holds something is passed over");
-    assert!(!st.root.join("People/guest/Documents/will.txt").exists());
+    assert_eq!(id, "sam-2", "their name, and an id nothing was left under");
+    assert!(!st.root.join("People/sam-2/Documents/will.txt").exists());
     // An empty folder (made ready for them) is theirs; a name with a heart is their name.
     std::fs::create_dir_all(st.root.join("People/jo/Pictures")).unwrap();
-    assert_eq!(approve(&st, "cloud-jo", "Jo \u{2764}", grants::Grants::door_default()), "jo");
-    assert_eq!(st.people.get("jo").unwrap().name, "Jo");
+    assert_eq!(approve(&st, "cloud-jo", "Jo \u{2764}", grants::Grants::door_default()), "jo-2");
+    assert_eq!(st.people.get("jo-2").unwrap().name, "Jo");
     // Nobody becomes the Owner, an existing member or one of Castle's own folders by a name.
     for taken in ["Owner", "Alex", "Shared", "\u{2764}\u{2764}"] {
         let id = approve(&st, &format!("cloud-{taken}"), taken, grants::Grants::door_default());
@@ -413,11 +413,11 @@ async fn everything_that_is_the_boxs_is_refused_to_a_member() {
     open.sort();
     open.dedup();
     let expected = [
-        "/apps/{app}/approval", "/calendar", "/calendar/delete", "/calendar/events", "/calendar/export", "/calendar/import", "/calendar/save", "/calendar/skip", "/calendar/upcoming",
+        "/apps/{app}/approval", "/backups", "/backups/adopt", "/backups/fits", "/backups/new", "/backups/sample", "/backups/{id}", "/backups/{id}/cancel", "/backups/{id}/file", "/backups/{id}/step", "/backups/{id}/verify", "/calendar", "/calendar/delete", "/calendar/events", "/calendar/export", "/calendar/import", "/calendar/save", "/calendar/skip", "/calendar/upcoming",
         "/comms", "/comms/delete", "/comms/file", "/comms/import", "/comms/search", "/comms/thread",
         "/contacts", "/contacts/delete", "/contacts/duplicates", "/contacts/export", "/contacts/history", "/contacts/import", "/contacts/merge", "/contacts/photo", "/contacts/restore", "/contacts/save",
         "/convert", "/copy", "/delete", "/door/devices", "/door/devices/enroll", "/download", "/download-progress", "/file", "/find/text", "/handoff", "/jobs", "/jobs/stop",
-        "/link/down", "/link/up", "/list", "/master", "/me", "/mkdir", "/move", "/people", "/people/password", "/people/rename", "/play", "/rename", "/restore", "/rules",
+        "/link/down", "/link/up", "/list", "/master", "/me", "/me/folders", "/me/notices", "/mkdir", "/move", "/people", "/people/password", "/people/rename", "/play", "/rename", "/restore", "/rules",
         "/session", "/session/end", "/share", "/share/end", "/shares", "/signout", "/spaces", "/spaces/add", "/spaces/members", "/spaces/remove", "/star", "/starred", "/stat", "/stats",
         "/theater", "/theater/art", "/theater/cards", "/theater/details", "/theater/download", "/theater/items", "/theater/play", "/theater/search",
         "/thumb", "/trash", "/tree", "/upload", "/upload/parts/start", "/upload/parts/{id}",

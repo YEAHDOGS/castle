@@ -25,6 +25,8 @@
   import DoorAccessView from '../security/DoorAccessView.svelte';
   import GrantsEditor from '../settings/GrantsEditor.svelte';
   import SealPanel from '../settings/SealPanel.svelte';
+  import StorageRootPanel from '../settings/StorageRootPanel.svelte';
+  import NotificationsPanel from '../settings/NotificationsPanel.svelte';
   import { door } from '../../lib/door.svelte.js';
   import { alerts } from '../../lib/alerts.svelte.js';
   import MasterSwitch from '../MasterSwitch.svelte';
@@ -92,6 +94,16 @@
     if (group === 'people' && accounts && shell.peopleKnown) untrack(loadSpaces);
   });
 
+  // With a storage root each space has its own row under Shared (StorageSection), from what
+  // the box says about this person: asked again once a space is made, changed or deleted.
+  async function spacesChanged() {
+    await loadSpaces();
+    if (store.files) await shell.loadPeople();
+  }
+
+  // Where a space is found: under Shared once there is a storage root, in My Drive's Spaces before.
+  const spaceWhere = $derived(store.files ? 'under Shared' : 'in My Drive under Spaces');
+
   async function makeSpace(e) {
     e.preventDefault();
     if (makingSpace) return;
@@ -99,10 +111,10 @@
     try {
       const members = Object.keys(spaceMembers).filter((id) => spaceMembers[id]);
       const space = await store.adapter.spacesAdd(spaceName.trim(), members);
-      store.toast(`${space.name} is ready: Spaces/${space.id} in My Drive, for ${space.members.length} ${space.members.length === 1 ? 'person' : 'people'}`);
+      store.toast(`${space.name} is ready ${spaceWhere}, for ${space.members.length} ${space.members.length === 1 ? 'person' : 'people'}`);
       spaceName = '';
       spaceMembers = {};
-      await loadSpaces();
+      await spacesChanged();
     } catch (err) {
       store.toast(err?.message || 'That space could not be made');
     }
@@ -113,7 +125,7 @@
     const members = space.members.includes(id) ? space.members.filter((m) => m !== id) : [...space.members, id];
     try {
       await store.adapter.spacesMembers(space.id, members);
-      await loadSpaces();
+      await spacesChanged();
     } catch (err) {
       store.toast(err?.message || 'The members could not be changed');
     }
@@ -123,7 +135,7 @@
     if (!(await ask(`Delete the shared space ${space.name}? It must be empty: deleting it never deletes what is in it.`, { yes: 'Delete it', danger: true }))) return;
     try {
       await store.adapter.spacesRemove(space.id);
-      await loadSpaces();
+      await spacesChanged();
     } catch (err) {
       store.toast(err?.message || 'It could not be deleted');
     }
@@ -478,7 +490,7 @@
       <section class="glass mb-4 p-5" aria-label="Private spaces">
         <h2 class="text-[15px] font-bold text-white">Private spaces</h2>
         <p class="mt-1 text-[13px] leading-relaxed text-text-dim">
-          Create a folder in My Drive under Spaces and choose who can open it. Only space members have access, even if someone else is a Castle admin. Members can add or remove people.
+          Create a folder {spaceWhere} and choose who can open it. Only space members have access, even if someone else is a Castle admin. Members can add or remove people.
         </p>
         {#if spaces.length}
           <ul class="mt-3 border border-hairline">
@@ -588,6 +600,8 @@
       <AddonsView />
     {:else if group === 'live'}
       <LiveUpdatesView />
+    {:else if group === 'notifications'}
+      <NotificationsPanel />
     {:else if group === 'connections'}
       <section class="glass mb-4 p-5">
         <h2 class="text-[15px] font-bold text-white">Where the box answers</h2>
@@ -678,7 +692,7 @@
           These are chosen when the box starts, not from this screen: a web page should not be able to point the box at a new folder of programs to run.
         </p>
       </section>
-    {:else if group === 'storage' && storage}
+    {:else if group === 'storage'}
       {#if hostsHere && isOwner}
         <section class="glass mb-4 flex items-center gap-4 p-5" aria-label="Castle setup">
           <div class="min-w-0 flex-1">
@@ -695,9 +709,14 @@
           </div>
         </section>
       {/if}
+      <StorageRootPanel from={source} />
+      {#if storage}
       <section class="glass mb-4 p-5">
-        <h2 class="flex items-center gap-2 text-[15px] font-bold text-white"><HardDrive class="h-4 w-4 text-chiral" />Where Castle keeps everything</h2>
+        <h2 class="flex items-center gap-2 text-[15px] font-bold text-white"><HardDrive class="h-4 w-4 text-chiral" />Where the vault lives</h2>
         <p class="mt-1 break-all font-mono text-[12px] text-bridge">{storage.current}</p>
+        <p class="mt-2 text-[12px] leading-relaxed text-text-dim">
+          Castle's own state, everyone's Private space and the shared spaces. Once a storage root is chosen (above), everyone's folders and Shared live there instead.
+        </p>
         {#if storage.missing}
           <p class="mt-2 text-[13px] leading-relaxed text-bridge">The place chosen before, “{storage.missing}”, was not there when the box started (is the drive plugged in?), so it is using the folder above. Plug the drive in and restart the box, or choose a place below.</p>
         {/if}
@@ -721,7 +740,7 @@
             {/each}
           </ul>
           <p class="mt-3 text-[12px] leading-relaxed text-text-dim">
-            Each drive given to the box is a place. Choosing one restarts Castle there; nothing is moved or deleted, and every device stays connected. To add a drive, name it in the box's .env file (docker-box.env.example shows how).
+            Each drive given to the box is a place. Choosing one restarts Castle with its vault there; nothing is moved or deleted (the storage root stays where it is), and every device stays connected. To add a drive, name it in the box's .env file (docker-box.env.example shows how).
           </p>
         {:else}
           <p class="mt-3 text-[12px] leading-relaxed text-text-dim">
@@ -729,6 +748,7 @@
           </p>
         {/if}
       </section>
+      {/if}
     {:else if group === 'look'}
       {@const theme = currentTheme()}
       {@const colors = themeColors()}

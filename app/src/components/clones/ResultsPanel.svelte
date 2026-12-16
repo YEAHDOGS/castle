@@ -3,6 +3,7 @@
      run and the line it is on or failed at, its pictures, the rows of each dataset, and the
      runs before it. -->
 <script>
+  import { trimOf } from '../../lib/text.js';
   import { untrack } from 'svelte';
   import { TrendingDown, TrendingUp, CircleAlert, CircleCheck, LoaderCircle, Image, ScrollText, Table, FileText, Download } from '@lucide/svelte';
   import { BTN } from '../../lib/clones-ui.js';
@@ -99,7 +100,7 @@
       folder in any browser. The site's own links are left out: outside the run they lead to an
       error page. */
   let exporting = $state('');
-  const slug = (text) => String(text).replace(/[^\w.-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 80) || 'results';
+  const slug = (text) => trimOf(String(text).replace(/[^\w.-]+/g, '-'), '-').slice(0, 80) || 'results';
   async function exportZip(d) {
     exporting = d.name;
     pageProblem = '';

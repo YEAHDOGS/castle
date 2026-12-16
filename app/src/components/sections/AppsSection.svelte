@@ -1,7 +1,7 @@
 <!-- AppsSection: one dedicated home for every app running behind this castle's door
      (Money24, and future self-hosted apps). Keeps the section wheel uncluttered as apps grow. -->
 <script>
-  import { AppWindow, ArrowUpRight, ShieldAlert, Settings, LayoutGrid } from '@lucide/svelte';
+  import { AppWindow, ArrowUpRight, ShieldAlert, Settings, LayoutGrid, Bell } from '@lucide/svelte';
   import SectionFrame from '../SectionFrame.svelte';
   import { shell } from '../../lib/shell.svelte.js';
 
@@ -11,6 +11,14 @@
 <SectionFrame title="Apps" subtitle="Apps running on this castle" {items} active="all">
   {#snippet actions()}
     {#if shell.isAdmin}
+      <!-- Whether you are told when an app writes its own files: Settings > Notifications. -->
+      <button
+        class="expo t-hover inline-flex items-center gap-1.5 border border-hairline bg-white/[0.03] px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:border-chiral/60"
+        onclick={() => shell.openWith('settings', { group: 'notifications' })}
+      >
+        <Bell size={14} />
+        Notifications
+      </button>
       <button
         class="expo t-hover inline-flex items-center gap-1.5 border border-hairline bg-white/[0.03] px-3 py-1.5 text-[12px] font-semibold text-white transition-colors hover:border-chiral/60"
         onclick={() => shell.setSection('settings')}

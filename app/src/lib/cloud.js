@@ -20,6 +20,7 @@
 // The ticket only says who signed in at castle.dogs.red. The castle's box lets a device in
 // when it was allowed there, and the device proves itself with its own key (lib/device-key.js).
 
+import { trimEndOf } from './text.js';
 import { proveDevice, rememberDevice } from './device-key.js';
 import { SealError } from './seal.js';
 
@@ -221,7 +222,7 @@ export function cleanDoor(raw, castle = '') {
     throw refuse();
   }
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password) throw refuse();
-  const path = parsed.pathname.replace(/\/+$/, '');
+  const path = trimEndOf(parsed.pathname, '/');
   if (!DOOR_PATH.test(path) || path.split('/').some((part) => part === '.' || part === '..')) throw refuse();
   // A castle's door is castle.dogs.red/<castle>: the one this sign-in is for, no other.
   if (castle && path !== `/${castle}`) throw refuse();

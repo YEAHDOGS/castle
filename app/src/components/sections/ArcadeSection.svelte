@@ -14,6 +14,7 @@
      B closes the card, LB and RB change console, Y shuffles. In a card, left and right (or
      LB and RB) move through the games and Y deals another. -->
 <script>
+  import { inParens } from '../../lib/text.js';
   import { Gamepad2, Search, Play, X, HardDrive, Power, Save, History, RotateCcw, RefreshCw, Dices, ChevronLeft, ChevronRight, Disc3, ExternalLink, HardDriveDownload } from '@lucide/svelte';
   import { untrack } from 'svelte';
   import { scale, fade, fly } from 'svelte/transition';
@@ -173,7 +174,7 @@
   function splitTitle(title) {
     const cut = title.indexOf(' (');
     if (cut === -1) return { name: title, tags: '' };
-    const tags = [...title.slice(cut).matchAll(/\(([^)]*)\)/g)].map((m) => m[1]).join(' · ');
+    const tags = inParens(title.slice(cut)).join(' · ');
     return { name: title.slice(0, cut), tags };
   }
 

@@ -126,7 +126,7 @@ export class DemoLinks {
   }
 
   async linkAdd(person, url, note = '') {
-    const address = String(url).split(/\s+/).find((word) => /^https?:\/\//i.test(word)) || (/^\S+\.\S+$/.test(String(url).trim()) ? `https://${String(url).trim()}` : null);
+    const address = String(url).split(/\s+/).find((word) => /^https?:\/\//i.test(word)) || (looksLikeHost(String(url).trim()) ? `https://${String(url).trim()}` : null);
     if (!address) throw new Error('that does not look like a web address');
     const known = this.of(person).find((l) => l.url === address);
     if (known) return this.link(person, known.id);
@@ -158,4 +158,9 @@ export class DemoLinks {
     const at = shelf.findIndex((l) => l.id === id);
     if (at >= 0) shelf.splice(at, 1);
   }
+}
+
+/** One word with a dot inside it ("example.com"). */
+function looksLikeHost(word) {
+  return !/\s/.test(word) && word.slice(1, -1).includes('.');
 }

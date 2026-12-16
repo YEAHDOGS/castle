@@ -1315,7 +1315,7 @@ pub(crate) mod tests {
         access.record("Files", "sam", "iPhone Safari", "203.0.113.9 Dallas, US", true);
         access.record("Files", "sam", "iPhone Safari", "203.0.113.9 Dallas, US", false);
         access.record("Sign-in", "owner", "Castle app", "198.51.100.7", true);
-        let admin = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: Vec::new(), master: false, shut: None, grants: None, door: false, mode: grants::Mode::Read };
+        let admin = Who { person: "owner".into(), admin: true, sealed: false, space: None, first: false, spaces: Vec::new(), master: false, shut: None, grants: None, door: false, mode: grants::Mode::Read, folder: None, on_root: false, removed: Vec::new() };
         let all = access.recent(&admin).unwrap();
         assert_eq!(all.len(), 4);
         assert_eq!((all[3]["category"].as_str(), all[3]["count"].as_i64()), (Some("Media"), Some(50)));

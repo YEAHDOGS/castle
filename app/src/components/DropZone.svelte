@@ -4,6 +4,9 @@
      cannot take new files (none is open, or it is sealed), the drop opens Storage and says
      so; nothing is sent anywhere unasked.
 
+     One folder dropped on a box opens the backup dialog first (components/BackupDialog.svelte):
+     Back up, Copy, or Just upload as before.
+
      Comms and Contacts read dropped files themselves (an export, a backup): there this
      steps aside, and a drop their own area took is left alone. -->
 <script>
@@ -12,6 +15,7 @@
   import { store } from '../lib/store.svelte.js';
   import { shell } from '../lib/shell.svelte.js';
   import { carriesFiles, readDrop } from '../lib/dropped.js';
+  import { backupFlow } from '../lib/backup-flow.svelte.js';
   import { SHOWCASE, refused } from '../lib/showcase.js';
   import { reducedMotion } from '../lib/motion.js';
 
@@ -48,8 +52,19 @@
     }
     // The folders are read now, while the drop is still being handled; walking them is after.
     readDrop(e.dataTransfer)
-      .then((items) => store.uploadItems(items))
+      .then((items) => {
+        if (!oneFolder(items) || !backupFlow.boxCall) return store.uploadItems(items);
+        // Storage has the folder picker the dialog's "where" opens.
+        if (shell.section !== 'storage') shell.setSection('storage');
+        return backupFlow.fromItems(items);
+      })
       .catch((err) => store.toast(err?.message || 'The dropped files could not be read'));
+  }
+
+  /** One folder and nothing else: what a backup is made of. */
+  function oneFolder(items) {
+    const tops = new Set(items.map((i) => i.path.split('/')[0]));
+    return tops.size === 1 && items.some((i) => i.path.includes('/'));
   }
 
   // A drag that leaves the window without a dragleave (Esc, a drop elsewhere) ends here.

@@ -32,6 +32,9 @@
 //      Every other global log entry (commands people ran on the box, files changed,
 //      Castle's setup) goes to one Global log notification that lists the newest few and
 //      rings at most every 15 seconds; update-window results and network changes get their own.
+//      What a hosted app (Money24) does in its own account is sent only to a person who asked
+//      for that app in Settings > Notifications: the box leaves it out of their stream
+//      (castled/src/notices.rs), so the phone needs no setting of its own.
 //      The phone's settings list five kinds, and nothing in them says "torrent": Network (the
 //      box going and coming back, and the silent watching line), Downloads (notices and
 //      silent progress bars), Updates, Global log, and Sign-ins.
@@ -541,6 +544,8 @@ class ${SERVICE} : Service() {
   private fun globalTitle(action: String): String = when (action) {
     "person.ran" -> "Command run on the box"
     "person.wrote" -> "File written on the box"
+    "app.wrote" -> "App wrote files"
+    "app.ran" -> "App ran a program"
     "files.changed" -> "Files changed, not by Castle"
     "files.by-castle" -> "Files changed by Castle"
     "box.config-changed" -> "Castle's setup changed"

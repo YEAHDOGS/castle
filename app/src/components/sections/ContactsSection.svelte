@@ -162,7 +162,9 @@
     const f = shell.focus;
     if (f?.section !== 'contacts') return;
     shell.focus = null;
-    if (f.contactId) {
+    if (f.view === BACKUP) {
+      view = BACKUP; // Storage's Backups folder sent them to the book's own backups
+    } else if (f.contactId) {
       const c = book.find((x) => x.id === f.contactId);
       if (c) open = c;
     } else if (f.draft) {

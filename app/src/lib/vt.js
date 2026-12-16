@@ -313,11 +313,11 @@ export class Terminal {
       lead = text[0];
       text = text.slice(1);
     }
-    const inter = /[ -/]+$/.exec(text)?.[0] || '';
-    if (inter) text = text.slice(0, -inter.length);
+    // A CSI with an intermediate byte (0x20..0x2f) has no drawing action here.
+    const last = text.charCodeAt(text.length - 1);
+    if (last >= 0x20 && last <= 0x2f) return;
     const p = text.split(';').map((v) => parseInt(v.split(':')[0], 10) || 0);
     const n = (i = 0, d = 1) => p[i] || d;
-    if (inter) return; // cursor shape and the like: nothing to draw
 
     switch (final) {
       case '@': {
@@ -599,7 +599,7 @@ export function rowHtml(row, cursorAt = -1) {
 }
 
 /** The plain text of a row, trailing spaces dropped. */
-export const rowText = (row) => row.map((c) => c.ch).join('').replace(/\s+$/, '');
+export const rowText = (row) => row.map((c) => c.ch).join('').trimEnd();
 
 // ---- Keys to bytes ----
 

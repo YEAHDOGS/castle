@@ -6,6 +6,8 @@
 // name in the bucket ("bucket:music/2026/song.mp3"). A folder's name ends with a slash, and
 // the top of the bucket is "bucket:" alone.
 
+import { trimOf } from './text.js';
+
 export const BUCKET_PREFIX = 'bucket:';
 /** The top of the bucket. */
 export const BUCKET_ROOT = BUCKET_PREFIX;
@@ -28,10 +30,10 @@ export function bucketTrail(key = '', name = BUCKET_NAME) {
 
 /** "Gta6 Freestyle!" -> "gta6-freestyle": a name safe in an address and as an id. */
 export function slug(text) {
-  return String(text || '')
+  const words = String(text || '')
     .normalize('NFKD')
     .replace(/[̀-ͯ]/g, '')
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '');
+    .replace(/[^a-z0-9]+/g, '-');
+  return trimOf(words, '-');
 }

@@ -301,6 +301,19 @@ impl Layout {
         VAR_DIRS.iter().filter(|(_, own)| *own).map(|(d, _)| self.var.join(d)).any(|dir| within(path, &dir) || within(&led, &dir) || within(&led, &real(&dir)))
     }
 
+    /// Whether `path` holds something `is_private` answers for: the top of /castle (or what
+    /// holds it), or what holds one of the box's own folders. Copied whole, it would carry
+    /// them along.
+    pub fn holds_private(&self, path: &Path) -> bool {
+        let led = real(path);
+        let mut inside = vec![self.castle.clone(), real(&self.castle)];
+        for dir in VAR_DIRS.iter().filter(|(_, own)| *own).map(|(d, _)| self.var.join(d)) {
+            inside.push(real(&dir));
+            inside.push(dir);
+        }
+        inside.iter().any(|p| within(p, path) || within(p, &led))
+    }
+
     /// A folder inside one of the public trees (`sites` or `inboxes`), named as the vault names
     /// things ("recipes", "blog/2026"). Refused unless it is really in there: every name must
     /// be a plain one (no dot names, no `..`), no link may be on the way, and where it leads

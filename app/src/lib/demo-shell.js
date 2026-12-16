@@ -3,6 +3,7 @@
 // Real boxes replace each of these with a call to the box; where a section has no box
 // call yet, the section says it is showing sample data.
 
+import { trimOf } from './text.js';
 import { svgThumb } from './adapter.js';
 import { cardsPage } from './theater-cards.js';
 import { searchTheater } from './theater-search.js';
@@ -859,7 +860,7 @@ export class DemoNetwork {
   }
 
   async siteSave(site) {
-    const folder = site.app ? '' : String(site.folder || '').replace(/^\/+|\/+$/g, '');
+    const folder = site.app ? '' : trimOf(String(site.folder || ''), '/');
     if (!folder && !site.app) throw new Error('Pick a folder in the vault, not the whole vault.');
     if (/^(People|Spaces)(\/|$)/.test(folder)) throw new Error("People's own folders and shared spaces cannot be a site.");
     const old = this.demoSites.find((s) => s.id === site.id);
@@ -1050,6 +1051,36 @@ export class DemoBox {
   async storagePlaceChoose(id) {
     this.place = id;
     return { restarting: true };
+  }
+
+  /** The demo box keeps everyone's files on its big drive (castled storage.rs). */
+  async storageRoot() {
+    const root = this.filesRoot ?? 'H:\\Castle';
+    return {
+      root,
+      vault: 'C:\\Castle',
+      there: true,
+      folders: ['Documents', 'Music', 'Videos', 'Pictures', 'Games', 'Projects', 'Downloads', 'Backups'],
+      user: `${root}\\user`,
+      shared: `${root}\\shared`,
+      moving: false,
+      old: this.filesOld || [],
+      canSet: true,
+    };
+  }
+
+  /** Nothing moves in the demo: the new place is simply the one shown, the old one listed. */
+  async storageRootSet(path, move = false) {
+    const before = this.filesRoot ?? 'H:\\Castle';
+    if (before && !move) throw new Error(`everyone's files are in ${before} now: move them there`);
+    this.filesOld = [...(this.filesOld || []), before];
+    this.filesRoot = path;
+    return { root: await this.storageRoot() };
+  }
+
+  async storageRootForget(path) {
+    this.filesOld = (this.filesOld || []).filter((p) => p !== path);
+    return this.storageRoot();
   }
 
   /** The pretend box's inventory: the same reports a real one gives, with a few rows each. */
