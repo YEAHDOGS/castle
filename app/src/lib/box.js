@@ -16,6 +16,7 @@
 // app, which then drops everything it was showing (store.svelte.js, lostSession).
 
 import { trimEndOf } from './text.js';
+import { boxWords } from './box-words.js';
 import { doorFetch, deviceKey, canKeepKey, forgetDevice } from './device-key.js';
 import { StorageAdapter, LocalStorageAdapter } from './adapter.js';
 import { isDemoRoute, demoNodes, demoComputer, demoHiding } from './demo.js';
@@ -603,14 +604,8 @@ export class HttpAdapter extends StorageAdapter {
       this.lost({ expired: said?.expired === true });
       throw Object.assign(new Error(SIGNED_OUT), { signedOut: true, status: 401 });
     }
-    let message = `Box error ${res.status}`;
-    let body = null;
-    try {
-      body = await res.json();
-      message = body.error || message;
-    } catch {
-      /* no JSON body: keep the status message */
-    }
+    const body = await res.json().catch(() => null); // no JSON body: the status says it
+    const message = boxWords(res.status, body?.error);
     // The status and the box's whole answer go along, for a caller that acts on more than
     // the words (a copy out of a private space answers { unseal: true }).
     throw Object.assign(new Error(message), { status: res.status, body });

@@ -8,15 +8,19 @@
   import { store, SORT_LABELS } from '../lib/store.svelte.js';
 
   let { between = null } = $props();
+
+  // The folder tiles keep their own order and size, and Locked is always a list.
+  const noLayout = $derived(store.atFolders || store.atLocked);
 </script>
 
 {#if between}{@render between()}{/if}
 
 
 <!-- density toggle: compact grid / comfortable list -->
-<div class="flex items-center border border-hairline" role="group" aria-label="Density">
+<div class="flex items-center border border-hairline transition-opacity {noLayout ? 'opacity-40' : ''}" role="group" aria-label="Density">
   <button
     class="expo t-hover p-2.5 transition-colors {store.viewMode === 'grid' ? 'bg-white/[0.07] text-chiral' : 'text-text-faint hover:text-white'}"
+    disabled={noLayout}
     onclick={() => store.setViewMode('grid')}
     aria-label="Compact grid"
     aria-pressed={store.viewMode === 'grid'}
@@ -25,6 +29,7 @@
   </button>
   <button
     class="expo t-hover p-2.5 transition-colors {store.viewMode === 'list' ? 'bg-white/[0.07] text-chiral' : 'text-text-faint hover:text-white'}"
+    disabled={noLayout}
     onclick={() => store.setViewMode('list')}
     aria-label="Comfortable list"
     aria-pressed={store.viewMode === 'list'}
@@ -34,9 +39,10 @@
 </div>
 
 <!-- sort control -->
-<div class="flex items-center border border-hairline" role="group" aria-label="Sort">
+<div class="flex items-center border border-hairline transition-opacity {store.atFolders ? 'opacity-40' : ''}" role="group" aria-label="Sort">
   <button
     class="expo t-hover flex items-center gap-1.5 p-2.5 transition-colors text-text-faint hover:text-white"
+    disabled={store.atFolders}
     onclick={() => store.cycleSortKey()}
     title={`Sort by ${SORT_LABELS[store.sortKey]} (${store.sortDir === 1 ? 'ascending' : 'descending'}) — tap to cycle`}
     aria-label={`Sort key: ${SORT_LABELS[store.sortKey]}. Activate to cycle name, size, modified.`}
@@ -46,6 +52,7 @@
   </button>
   <button
     class="expo t-hover border-l border-hairline p-2.5 transition-colors text-chiral hover:brightness-125"
+    disabled={store.atFolders}
     onclick={() => store.toggleSortDir()}
     aria-label={store.sortDir === 1 ? 'Sort ascending — activate for descending' : 'Sort descending — activate for ascending'}
   >

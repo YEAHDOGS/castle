@@ -305,10 +305,9 @@
     change(setting, value);
   }
 
-  /** Show the tutorial again: every section's is new again, starting with Home's (Settings has none). Works in the showcase too. */
+  /** The full Tour, through every section this person may open. */
   function showTour() {
-    tour.restart();
-    shell.goHome();
+    tour.startOverview(shell.sections.filter((s) => !s.app));
   }
 
   async function copy(text) {
@@ -804,12 +803,11 @@
       </section>
       <section class="glass mb-4 flex flex-wrap items-center gap-x-4 gap-y-3 p-4">
         <div class="min-w-[12rem] flex-1">
-          <p class="text-[14px] font-semibold text-white">The tutorial</p>
-          <p class="mt-0.5 text-[12px] leading-relaxed text-text-dim">A few pop-ups in a section, one at a time, that point out the wheel, the rail and the bar. Each section shows its own once.</p>
-          <p class="micro mt-2 text-bridge">THIS DEVICE</p>
+          <p class="text-[14px] font-semibold text-white">The Tour</p>
+          <p class="mt-0.5 text-[12px] leading-relaxed text-text-dim">A short walk through every section you can open. It only ever starts from here or the person menu. A new account is shown each section's own pop-ups once; skipping one ends them all, on every device.</p>
         </div>
         <button class="micro expo t-hover shrink-0 border border-chiral/60 px-3 py-2 font-bold text-chiral transition-colors hover:bg-chiral hover:text-black" onclick={showTour}>
-          SHOW THE TUTORIAL AGAIN
+          TAKE THE TOUR
         </button>
       </section>
     {/if}

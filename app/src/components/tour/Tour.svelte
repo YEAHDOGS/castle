@@ -7,6 +7,7 @@
 <script>
   import { untrack } from 'svelte';
   import { shell } from '../../lib/shell.svelte.js';
+  import { store } from '../../lib/store.svelte.js';
   import { tour } from './tour.svelte.js';
   import Steps from './Steps.svelte';
 
@@ -14,7 +15,8 @@
   $effect(() => {
     const section = shell.section;
     const allowed = shell.sections.filter((s) => !s.app).map((s) => s.id);
-    untrack(() => tour.arrive(section, allowed));
+    const adapter = store.adapter;
+    untrack(() => tour.arrive(section, allowed, adapter));
   });
 
   // The full Tour walks the castle: open the section the current step is about.

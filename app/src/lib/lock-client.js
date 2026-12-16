@@ -32,18 +32,18 @@ export const LOCK_ERRORS = Object.freeze({
 });
 
 const FALLBACK_WORDS = {
-  forbidden: 'That is not right, or Lock is not yours to open.',
-  locked: 'Lock is shut. Open it with your passphrase.',
+  forbidden: 'That is not right, or Locked is not yours to open.',
+  locked: 'Locked is shut. Open it with your passphrase.',
   wait: 'Too many wrong tries. Wait a little and try again.',
-  conflict: 'Lock could not do that as things are.',
+  conflict: 'Locked could not do that as things are.',
   'setup-expired': 'That set-up ran out. Start again.',
-  'not-found': 'That is not in Lock.',
-  'bad-input': 'Lock could not take that.',
+  'not-found': 'That is not in Locked.',
+  'bad-input': 'Locked could not take that.',
   'too-large': 'That is too large to send this way.',
   range: 'That part of the file is not there.',
   'signed-out': 'You are signed out.',
   unreachable: 'The box cannot be reached.',
-  failed: 'Lock could not do that. Try again.',
+  failed: 'Locked could not do that. Try again.',
 };
 
 /** An Error from a Lock call: `kind` says what it was, `status` the box's status, `retryAfterSecs` how long to wait (429). */
@@ -71,7 +71,9 @@ export function toLockError(err) {
   const status = Number(err?.status) || 0;
   const kind = LOCK_ERRORS[status] || 'failed';
   // The box's own words when it gave any ("Box error 423" is the adapter's stand-in for none).
-  const words = typeof err?.body?.error === 'string' && err.body.error ? err.body.error.slice(0, 300) : '';
+  // A bare "not found" says nothing to a person: this file's own sentence for it is used.
+  const said = typeof err?.body?.error === 'string' ? err.body.error.slice(0, 300) : '';
+  const words = /^not found\.?$/i.test(said.trim()) ? '' : said;
   return new LockError(kind, words, { status, retryAfterSecs: kind === 'wait' ? waitSeconds(words) || 60 : 0 });
 }
 

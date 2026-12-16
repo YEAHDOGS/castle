@@ -39,6 +39,11 @@
     debounce = setTimeout(() => store.setQuery(v), 160);
   }
 
+  // Opening a folder or another view ends a search: the box must not keep its words.
+  $effect(() => {
+    if (!store.query && searchEl && searchEl !== document.activeElement) searchEl.value = '';
+  });
+
   function clearSearch() {
     if (searchEl) searchEl.value = '';
     store.setQuery('');
@@ -95,7 +100,8 @@
     <button
       bind:this={newButton}
       aria-label="New"
-      disabled={store.inFolders && !store.canAdd}
+      disabled={(store.inFolders || store.atLocked) && !store.canAdd}
+      title={store.atFolders ? 'Open a folder first' : store.atLocked ? 'Add files with the button in Locked' : undefined}
       class="expo t-hover hud-corners flex h-10 items-center gap-2 bg-chiral px-3 font-semibold text-black transition-all disabled:opacity-40 hover:brightness-110 active:scale-[0.97] md:px-4"
       onclick={() => (store.newMenuOpen = !store.newMenuOpen)}
       aria-haspopup="menu"

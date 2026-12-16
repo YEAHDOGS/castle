@@ -1,10 +1,12 @@
-<!-- Storage opens on the categories (lib/core-folders.js). More holds the traditional drive browser.
+<!-- Storage opens on the categories (lib/core-folders.js), in the same frame as its other views:
+     the rail, the bar, and the folders where the files would be. The Owner also has Locked
+     (LockedView), their encrypted folder.
      On a phone the rail is one row under the bar: the view in use, which opens the list of
      all of them, with the box, layout and sort controls beside it. -->
 <script>
   import { every } from '../../lib/poll.svelte.js';
   import { onMount } from 'svelte';
-  import { Files, Gamepad2, Music, Images, ArrowUpRight, Film, FolderKanban, Smartphone, Download, AppWindow, LayoutGrid, HardDrive, Users, History, Star, Trash2, Monitor, Usb, Disc3, MemoryStick, Cloud, ChevronDown, Folder, FolderLock, Lock, DatabaseBackup, UsersRound } from '@lucide/svelte';
+  import { Files, Gamepad2, Music, Images, Film, FolderKanban, Smartphone, Download, AppWindow, LayoutGrid, HardDrive, Users, History, Star, Trash2, Monitor, Usb, Disc3, MemoryStick, Cloud, ChevronDown, Folder, FolderLock, Lock, LockKeyhole, DatabaseBackup, UsersRound } from '@lucide/svelte';
   import { railFor, SPACE_ROW } from '../../lib/storage-root.js';
   import { attachShortcuts } from '../../lib/keys.js';
   import { store } from '../../lib/store.svelte.js';
@@ -13,6 +15,7 @@
   import TopBar from '../TopBar.svelte';
   import Breadcrumbs from '../Breadcrumbs.svelte';
   import FileBrowser from '../FileBrowser.svelte';
+  import LockedView from '../LockedView.svelte';
   import ComputerView from '../ComputerView.svelte';
   import BucketDoor from '../BucketDoor.svelte';
   import BucketBar from '../BucketBar.svelte';
@@ -24,7 +27,6 @@
   import { hostId } from '../../lib/computer.js';
 
   import { categories } from '../../lib/core-folders.js';
-  import Avatar from '../Avatar.svelte';
 
   const artwork = {
     Documents: { icon: Files, color: '#63c8ff' },
@@ -38,7 +40,7 @@
     'App Data': { icon: AppWindow, color: '#b8c0cc' },
   };
   const PLAIN_TILE = { icon: Folder, color: 'var(--color-chiral)' };
-  const folders = { id: 'folders', label: 'Storage', icon: LayoutGrid, action: true };
+  const folders = { id: 'folders', label: 'Storage', short: 'Storage', icon: LayoutGrid };
   let ready = $state(false);
   const tiles = $derived(!ready || store.atFolders);
 
@@ -102,8 +104,18 @@
     return [...list.slice(0, at + 1), ...plugged, ...list.slice(at + 1)];
   });
 
+  // Locked is the Owner's alone, whatever else anyone was granted (castled/src/lock.rs).
+  const LOCKED_VIEW = { id: 'locked', label: 'Locked', short: 'Locked', icon: LockKeyhole };
+  const hasLocked = $derived(!!store.adapter?.isBox && !store.isDemo && shell.me?.id === 'owner');
+  const rows = $derived([folders, ...(hasLocked ? [LOCKED_VIEW] : []), ...views]);
+  // Someone else signed in here, or another castle was opened: Locked is not theirs to look at.
+  $effect(() => {
+    if (store.atLocked && !hasLocked) store.showFolders();
+  });
+
   // Inside a plugged-in drive, its own row is the one lit.
   const active = $derived.by(() => {
+    if (tiles || store.inFolders) return 'folders';
     if (held && store.view === 'drive') return PLACE_ITEM + (store.path[0]?.id || '');
     if (store.view === 'drive') return railFor(store.files, store.path);
     if (store.view === 'shared') return 'shared';
@@ -128,7 +140,7 @@
 
   // The phone's list of views: closed until its row is tapped, and Back closes it.
   let viewsOpen = $state(false);
-  const current = $derived(views.find((v) => v.id === active) || views[0]);
+  const current = $derived(rows.find((v) => v.id === active) || rows[0]);
   $effect(() =>
     backStep(() => {
       if (viewsOpen) {
@@ -155,16 +167,16 @@
     ready = true;
   });
   $effect(() => {
-    if (!tiles) return attachShortcuts();
+    if (!tiles && !store.atLocked) return attachShortcuts();
   });
 
   $effect(() => {
-    if (!ready || store.inFolders) return;
+    if (!ready) return;
     return every('storage.drives', () => store.loadComputer(), DRIVE_POLL_MS);
   });
 
   $effect(() => {
-    if (!ready || store.inFolders) return;
+    if (!ready) return;
     store.items; // refresh the meter whenever the drive changes
     if (inBucket) store.adapter.bucketUsage().then((u) => (bucketUsage = u)).catch(() => {});
     else store.loadStats();
@@ -187,47 +199,13 @@
   </div>
 {/snippet}
 
-{#if tiles}
-  <main class="flex h-app flex-col overflow-y-auto bg-void px-5 pb-20 text-white md:px-12 md:pb-10">
-    <div class="mx-auto my-auto w-full max-w-[980px] pt-12">
-      <header class="mb-6 flex items-center gap-3">
-        <button onclick={() => (shell.userMenuOpen = true)} aria-label={shell.user.name}><Avatar person={shell.user} /></button>
-        <h1 class="text-2xl font-semibold tracking-tight md:text-3xl">Storage</h1>
-      </header>
-      <nav aria-label="Folders" class="grid grid-cols-2 gap-3 sm:gap-5 lg:grid-cols-4">
-        {#each categories as name, i (name)}
-          {@const art = artwork[name] || PLAIN_TILE}
-          {@const Icon = art.icon}
-          <button class="tile hud-corners group" style:--ink={art.color} data-autofocus={i === 0 ? '' : undefined}
-            onclick={() => store.openCategory(name)}>
-            <span class="folder-art" aria-hidden="true">
-              <svg class="w-full" viewBox="0 0 112 88" fill="currentColor">
-                <path opacity=".52" d="M2 12Q2 4 10 4H40L54 15H101Q109 15 109 23V74Q109 82 101 82H10Q2 82 2 74Z"/>
-                <path fill="white" opacity=".6" d="M11 22H101V42H11Z"/>
-                <path d="M2 28H110V74Q110 83 101 83H11Q2 83 2 74Z"/>
-              </svg>
-              <Icon class="absolute left-1/2 top-[63%] h-[41%] w-[41%] -translate-x-1/2 -translate-y-1/2 text-black/80" strokeWidth={1.7} />
-            </span>
-            <span class="text-base font-semibold tracking-tight md:text-lg">{name}</span>
-          </button>
-        {/each}
-      </nav>
-      <button class="mt-4 flex min-h-11 items-center gap-1.5 text-sm text-text-dim hover:text-chiral" onclick={() => store.showFolders(true)}>
-        More <ArrowUpRight class="h-4 w-4" />
-      </button>
-    </div>
-  </main>
-{:else}
 <div class="flex h-app overflow-hidden bg-void text-white">
-  {#if !store.inFolders}
   <div class="hidden h-full shrink-0 md:block">
-    <Sidebar items={[folders, ...views]} {active} onselect={pick} footer={meter} />
+    <Sidebar items={rows} {active} onselect={pick} footer={meter} />
   </div>
 
-  {/if}
   <div class="flex min-w-0 flex-1 flex-col">
     <TopBar />
-    {#if !store.inFolders}
     <!-- phone: the view in use, which opens the list of views; then box, layout and sort -->
     <div class="flex shrink-0 items-center gap-2 border-b border-hairline-faint px-3 py-2 md:hidden" data-tour="tabs">
       <button
@@ -247,7 +225,7 @@
     </div>
     {#if viewsOpen}
       <nav id="drive-views" class="max-h-[60vh] shrink-0 overflow-y-auto border-b border-hairline bg-black/60 md:hidden" aria-label="Drive views">
-        {#each [folders, ...views] as item (item.id)}
+        {#each rows as item (item.id)}
           {@const Icon = item.icon}
           <button
             class="expo t-hover flex w-full items-center gap-3 py-3.5 pr-4 text-left transition-colors {item.indent ? 'pl-10' : 'pl-4'} {active === item.id ? 'text-chiral' : 'text-text-dim'}"
@@ -260,9 +238,32 @@
         {/each}
       </nav>
     {/if}
-    {/if}
-    <Breadcrumbs />
-    {#if held && !store.places.length}
+    {#if !store.atLocked}<Breadcrumbs />{/if}
+    {#if tiles}
+      <div class="flex min-h-0 flex-1 flex-col overflow-y-auto p-4 md:p-6">
+        <h1 class="sr-only">Storage</h1>
+        <nav aria-label="Folders" class="m-auto grid w-full max-w-[1080px] grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-5">
+          {#each categories as name, i (name)}
+            {@const art = artwork[name] || PLAIN_TILE}
+            {@const Icon = art.icon}
+            <button class="tile hud-corners group" style:--ink={art.color} data-autofocus={i === 0 ? '' : undefined}
+              onclick={() => store.openCategory(name)}>
+              <span class="folder-art" aria-hidden="true">
+                <svg class="w-full" viewBox="0 0 112 88" fill="currentColor">
+                  <path opacity=".52" d="M2 12Q2 4 10 4H40L54 15H101Q109 15 109 23V74Q109 82 101 82H10Q2 82 2 74Z"/>
+                  <path fill="white" opacity=".6" d="M11 22H101V42H11Z"/>
+                  <path d="M2 28H110V74Q110 83 101 83H11Q2 83 2 74Z"/>
+                </svg>
+                <Icon class="absolute left-1/2 top-[63%] h-[41%] w-[41%] -translate-x-1/2 -translate-y-1/2 text-black/80" strokeWidth={1.7} />
+              </span>
+              <span class="text-base font-semibold tracking-tight md:text-lg">{name}</span>
+            </button>
+          {/each}
+        </nav>
+      </div>
+    {:else if store.atLocked}
+      {#key store.adapter}<LockedView />{/key}
+    {:else if held && !store.places.length}
       <!-- given nothing in Storage (yet): say so, rather than show a folder that would refuse -->
       <div class="grid flex-1 place-items-center p-8 text-center">
         <div class="max-w-sm">
@@ -282,8 +283,9 @@
   </div>
 </div>
 
-<SelectionBar />
-<FolderPicker />
+{#if !tiles && !store.atLocked}
+  <SelectionBar />
+  <FolderPicker />
 {/if}
 
 <style>
@@ -293,7 +295,7 @@
     align-items: center;
     justify-content: center;
     gap: clamp(1rem, 3vh, 1.75rem);
-    min-height: clamp(9rem, 26vh, 16rem);
+    min-height: clamp(8.5rem, 22vh, 15rem);
     padding: 1.25rem .25rem;
     border: 1px solid color-mix(in srgb, var(--ink) 25%, transparent);
     background: linear-gradient(150deg, color-mix(in srgb, var(--ink) 12%, transparent), transparent 90%), #101115;

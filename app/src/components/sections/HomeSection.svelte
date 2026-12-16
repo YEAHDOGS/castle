@@ -2,10 +2,11 @@
   import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
-  import { Tv, CalendarDays, House, Server } from '@lucide/svelte';
+  import { CalendarDays, House, Server } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { tv, setTv } from '../../lib/tv.svelte.js';
+  import RemoteIcon from '../RemoteIcon.svelte';
   import { SECTIONS } from '../../lib/sections.js';
   import { fmtSize } from '../../lib/format.js';
   import { today, addDays, weekday, WEEKDAYS, whenOn } from '../../lib/calendar.js';
@@ -337,10 +338,10 @@
 <SectionFrame title={glance ? 'Home' : 'Specs'} {subtitle} tag={store.isDemo ? 'SAMPLE DATA' : ''} {items} active={view} onselect={pick}>
   {#snippet actions()}
     {#if glance}
-      <button class="inline-flex h-9 items-center gap-2 rounded-full border px-3 text-xs font-semibold {tv.on ? 'border-chiral bg-chiral/10 text-chiral' : 'border-hairline text-white hover:border-chiral'}"
-        aria-label="TV mode" title="TV mode" aria-pressed={tv.on}
+      <button class="grid h-9 w-9 place-items-center rounded-full border {tv.on ? 'border-chiral bg-chiral/10 text-chiral' : 'border-hairline text-white hover:border-chiral'}"
+        aria-label="TV remote" title={tv.on ? 'TV remote: on' : 'TV remote: off'} aria-pressed={tv.on}
         onclick={() => setTv(!tv.on, tv.on ? 'TV remote off' : 'TV remote on: nudge the cursor to move')}>
-        <Tv size={16} /> {tv.on ? 'TV on' : 'TV'}
+        <RemoteIcon size={18} />
       </button>
     {/if}
   {/snippet}

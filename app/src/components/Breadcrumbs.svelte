@@ -45,7 +45,7 @@
         {crumb.name}
       </button>
     {/each}
-    {#if (store.view !== 'computer' || hostPath(store.cwd.id)) && (store.view !== 'bucket' || store.bucket?.bucket)}
+    {#if !store.atFolders && (store.view !== 'computer' || hostPath(store.cwd.id)) && (store.view !== 'bucket' || store.bucket?.bucket)}
       <button class="ml-1 grid h-7 w-7 shrink-0 place-items-center rounded-full border border-hairline text-text-dim hover:border-chiral hover:text-chiral"
         aria-label={label} title={label} onclick={copyPath}>
         <Copy size={13} />

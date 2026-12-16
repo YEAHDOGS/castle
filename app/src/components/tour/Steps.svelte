@@ -117,7 +117,7 @@
     if (!shown || e.ctrlKey || e.metaKey || e.altKey || modalOpen() || e.target?.closest?.(TYPING)) return;
     if (e.key === 'ArrowRight') tour.next();
     else if (e.key === 'ArrowLeft') tour.back();
-    else if (e.key === 'Escape') tour.finish();
+    else if (e.key === 'Escape') tour.skip();
     else return;
     // The key was the tour's: no section and no focus move also acts on it.
     e.preventDefault();
@@ -216,7 +216,7 @@
       </div>
     </section>
 
-    <button bind:this={skipEl} class="micro skip" onclick={() => tour.finish()} transition:scale|global={pop()} data-nav-skip>{SKIP}</button>
+    <button bind:this={skipEl} class="micro skip" onclick={() => tour.skip()} transition:scale|global={pop()} data-nav-skip>{SKIP}</button>
 
     <button bind:this={backEl} class="arrow back" onclick={() => tour.back()} disabled={tour.at === 0} aria-label={BACK} transition:scale|global={pop()} data-nav-skip>
       <ArrowLeft class="h-6 w-6" strokeWidth={2.5} />

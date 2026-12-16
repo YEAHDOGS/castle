@@ -59,6 +59,7 @@ import {
   tokenState,
 } from './sessions.js';
 import { messagePage, namePage } from './pages.js';
+import { noteTutorial, tutorialsOf } from './tutorials.js';
 import {
   bearer,
   clientIp,
@@ -182,6 +183,16 @@ async function me(env, request, caller) {
     person: { id: caller.person.id, name: caller.person.name, handle: caller.person.handle || null },
     castles: castles.map(({ name, title, status, role }) => ({ name, title, status, role })),
   });
+}
+
+/** Which of the app's tutorials this account has had; a POST notes one ({ section }) or all ({ all: true }). */
+async function tutorials(env, request, caller) {
+  if (!(await allow(env.DB, 'app', clientIp(request)))) return slow();
+  if (!caller.person) return json({ error: 'signed out' }, 401);
+  if (request.method === 'GET') return json(await tutorialsOf(env.DB, caller.person.id));
+  const body = await readBody(request, 2048);
+  const kept = body ? await noteTutorial(env.DB, caller.person.id, body.fields) : null;
+  return kept ? json(kept) : json({ error: 'which tutorial?' }, 400);
 }
 
 async function signOut(env, request, caller) {
@@ -590,7 +601,7 @@ function preflight(request) {
   return new Response(null, { status: 204, headers: corsHeaders(origin) });
 }
 
-const APP_CALLS = new Set(['GET me', 'POST enter', 'POST signout', 'POST device/start', 'POST device/poll', 'GET reach', 'POST pair']);
+const APP_CALLS = new Set(['GET me', 'POST enter', 'POST signout', 'POST device/start', 'POST device/poll', 'GET reach', 'POST pair', 'GET tutorials', 'POST tutorials']);
 /** How long the box gets to answer a reach check. */
 const REACH_MS = 6000;
 
@@ -651,6 +662,8 @@ export async function doorApi({ request, env, params }) {
     if (route === 'GET uplink') return await uplink(env, request);
     const known = [
       'GET me',
+      'GET tutorials',
+      'POST tutorials',
       'POST enter',
       'POST signout',
       'GET status',
@@ -675,6 +688,7 @@ export async function doorApi({ request, env, params }) {
     if (caller.refused) return answer(refused());
     if (caller.kind === 'app' && !APP_CALLS.has(route)) return answer(json({ error: 'not with an app token' }, 403));
     if (route === 'GET me') return answer(await me(env, request, caller), caller);
+    if (path === 'tutorials') return answer(await tutorials(env, request, caller), caller);
     if (route === 'POST enter') return answer(await enter(env, request, caller), caller);
     if (route === 'POST signout') return answer(await signOut(env, request, caller));
     if (route === 'GET status') return answer(await status(env, request, caller), caller);

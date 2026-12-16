@@ -662,8 +662,13 @@ fn list_dir(st: &AppState, who: &Who, id: &str) -> ApiResult<Vec<Node>> {
         }
     }
     let dir = resolve_id(st, id)?;
+    let entries = match std::fs::read_dir(dir) {
+        // Their own folder, not made yet: nothing is in it, and nothing is wrong.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && id == format!("{PEOPLE_DIR}/{}", who.person) => return Ok(Vec::new()),
+        entries => entries?,
+    };
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
+    for entry in entries {
         let entry = entry?;
         let Some(name) = entry.file_name().to_str().map(str::to_string) else { continue };
         if !valid_name(&name) {
@@ -4069,8 +4074,14 @@ fn ensure_people_homes(st: &AppState) {
     let drives = people_drives(st);
     for person in st.people.list() {
         homes::ensure(&person.id, &drives);
+        let private = st.root.join(PEOPLE_DIR).join(&person.id);
+        // The Owner is there from the start and never added (add_person makes everyone else's).
+        // Where the kernel encrypts these folders it makes them itself, empty (fscrypt.rs `hold`).
+        if st.fscrypt.mode() == fscrypt::Mode::Off {
+            let _ = std::fs::create_dir(&private); // there already is as good
+        }
         // Documents, Music, Pictures, ... in their private Drive, where Storage opens.
-        home::ensure_categories(&st.root.join(PEOPLE_DIR).join(&person.id));
+        home::ensure_categories(&private);
     }
     refresh_homes(st, true);
 }
@@ -8889,6 +8900,28 @@ mod tests {
         // Kept on the box: read again after a restart, the same.
         let again = stars::Stars::open(stars_file(&st.root), BTreeSet::new(), people::OWNER).unwrap();
         assert!(again.mine("sam").vault.contains("Shared/Trip 2019"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn the_owners_own_folder_is_made_and_never_not_found() {
+        let root = std::env::temp_dir().join(format!("castled-owner-folder-{}", random_hex(6)));
+        let st = crate::wallet::tests::test_box(&root);
+        let _ = std::fs::create_dir_all(st.root.join(PEOPLE_DIR));
+        let owner = who_of(&st, &Caller::Owner, None, false).unwrap();
+        let own = st.root.join(PEOPLE_DIR).join(people::OWNER);
+        let _ = std::fs::remove_dir_all(&own);
+        // Not made yet: empty, not an error. Anything else that is missing still is one.
+        assert!(list_dir(&st, &owner, "People/owner").unwrap().is_empty());
+        assert_eq!(list_dir(&st, &owner, "People/owner/Nope").err().unwrap().0, StatusCode::NOT_FOUND);
+        ensure_people_homes(&st);
+        assert!(own.is_dir());
+        let names: Vec<String> = list_dir(&st, &owner, "People/owner").unwrap().into_iter().map(|n| n.name).collect();
+        assert!(names.contains(&"Documents".to_string()), "{names:?}");
+        // Run again with a file in it: left exactly as it was.
+        std::fs::write(own.join("kept.txt"), b"kept").unwrap();
+        ensure_people_homes(&st);
+        assert_eq!(std::fs::read(own.join("kept.txt")).unwrap(), b"kept");
         let _ = std::fs::remove_dir_all(root);
     }
 

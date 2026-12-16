@@ -7,6 +7,7 @@ import { torrentNotices } from './torrents.svelte.js';
 import { startingAdapter, fixedDemoAdapter, connectBox, signInPerson, signInByTailnet, takeConnectLink, isDesktopApp, localBox, onTunnel, whenSignedOut, dropSession, upgradeKnownBoxes, doorAdapter } from './box.js';
 import { endAccount, markReenter } from './account-store.js';
 import { ruleInPlace } from './grants.js';
+import { notMadeYet } from './box-words.js';
 import { categoryFolder, distinguishNames } from './core-folders.js';
 import { clearOutageCache } from './outage.js';
 import { door } from './door.svelte.js';
@@ -170,6 +171,8 @@ class DriveStore {
   loadingSlow = $state(false);
   loadingTimer = null;
   refreshRun = 0;
+  /** The search on screen was begun from the folder tiles (setQuery). */
+  searchedFromFolders = false;
   /** What is on screen now ({ view, path, query }), to return to when a load is cancelled. */
   shown = null;
   previewsStop = null;
@@ -211,10 +214,15 @@ class DriveStore {
     return this.inFolders && !!this.adapter.isBox;
   }
 
-  showFolders(more = false) {
+  /** In Locked: the Owner's encrypted folder (components/LockedView.svelte), which keeps its own trail. */
+  get atLocked() {
+    return this.view === 'locked';
+  }
+
+  showFolders() {
     this.cancelLoad();
     this.view = 'drive';
-    this.path = more ? this.homeTrail() : [{ id: 'core:', name: 'Storage' }];
+    this.path = [{ id: 'core:', name: 'Storage' }];
     this.items = [];
     this.query = '';
     this.newMenuOpen = false;
@@ -892,7 +900,7 @@ class DriveStore {
 
   /** The open folder's type. A view that is not one folder (Recent, a search) leaves it to the box. */
   async readRule() {
-    if (this.atFolders) return { ...OPEN_RULE, add: false, change: false };
+    if (this.atFolders || this.atLocked) return { ...OPEN_RULE, add: false, change: false };
     if (this.view === 'computer' && isSystemGroup(this.cwd.id)) return SYSTEM_RULE;
     if (!this.browsing || (!this.inFolders && this.query.trim()) || typeof this.adapter.folderRule !== 'function') return this.heldTo(OPEN_RULE);
     try {
@@ -914,7 +922,9 @@ class DriveStore {
 
   /** New things may be put in the open folder. */
   get canAdd() {
-    return !this.atFolders && !(this.inFolders && this.loading) && this.rule.add;
+    // Never from Locked: what is added there goes through its own page, encrypted. An upload
+    // here would put it, readable, in whatever folder was open before.
+    return !this.atFolders && !this.atLocked && !(this.inFolders && this.loading) && this.rule.add;
   }
 
   /**
@@ -939,7 +949,7 @@ class DriveStore {
   }
 
   async readView() {
-    if (this.atFolders) return [];
+    if (this.atFolders || this.atLocked) return [];
     if (this.inFolders) {
       const items = await this.adapter.listChildren(this.cwd.id);
       if (this.coreFiles && this.path.length === 2) distinguishNames(items);
@@ -956,7 +966,10 @@ class DriveStore {
     } else if (this.query.trim()) {
       items = await this.adapter.search(this.query);
     } else if (this.view === 'drive') {
-      items = await this.adapter.listChildren(this.cwd.id);
+      items = await this.adapter.listChildren(this.cwd.id).catch((err) => {
+        if (notMadeYet(err, this.cwd.id, this.myFolder)) return [];
+        throw err;
+      });
     } else if (this.view === 'shared') {
       items = await this.sharedView();
     } else if (this.view === 'recent') {
@@ -1064,7 +1077,7 @@ class DriveStore {
   get canSearchInside() {
     if (this.inFolders) return false;
     if (this.view === 'computer') return !this.atComputerTop && typeof this.adapter.hostSearchText === 'function';
-    return this.view !== 'bucket' && this.view !== 'trash' && typeof this.adapter.searchText === 'function';
+    return this.view !== 'bucket' && this.view !== 'trash' && !this.atLocked && typeof this.adapter.searchText === 'function';
   }
 
   async setSearchInside(on) {
@@ -1226,7 +1239,7 @@ class DriveStore {
 
   // ---------- navigation ----------
   async setView(v) {
-    const deep = (v === 'computer' && !this.atComputerTop) || (v === 'bucket' && this.path.length > 1);
+    const deep = (v === 'computer' && !this.atComputerTop) || (v === 'bucket' && this.path.length > 1) || (v === 'drive' && (this.inFolders || this.path.length > this.homeTrail().length));
     if (this.view === v && !deep) return;
     this.view = v;
     this.slideDir = 1;
@@ -1876,6 +1889,13 @@ class DriveStore {
   }
 
   async setQuery(q) {
+    const before = this.query.trim();
+    const now = q.trim();
+    // The folder tiles hold no files of their own: a search from them looks through all of My
+    // Drive, and clearing it goes back to the tiles.
+    if (!before) this.searchedFromFolders = !!now && this.atFolders;
+    if (now && this.atFolders) this.path = this.homeTrail();
+    if (before && !now && this.searchedFromFolders) return this.showFolders();
     this.query = q;
     await this.refresh();
   }

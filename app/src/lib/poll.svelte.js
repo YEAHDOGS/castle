@@ -132,6 +132,7 @@ export const CATALOG = {
   'comms.import': { label: 'Comms: an import in progress', ms: 2000, when: 'while an import runs' },
   'theater.scan': { label: 'Theater: a library scan in progress', ms: 2500, when: 'while a scan runs' },
   'storage.drives': { label: 'Storage: drives', ms: 4000, when: 'while Storage is open' },
+  'storage.locked': { label: 'Storage: whether Locked has shut itself', ms: 15_000, when: 'while Locked is open' },
   'security.checks': { label: 'Security: checks', ms: 10_000, when: 'while Security is open' },
   'security.global': { label: 'Security: global log', ms: 15_000, when: 'while the global log is open' },
   'security.access': { label: 'Security: access log', ms: 15_000, when: 'while the access log is open' },

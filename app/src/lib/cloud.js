@@ -11,6 +11,8 @@
 //   POST /api/door/device/poll  { device_code }  -> { status: 'pending' | 'expired' } | { status: 'approved', token, person }
 //   GET  /api/door/me                            -> { person: { id, name, handle }, castles: [{ name, title, status, role }] }
 //   POST /api/door/enter        { castle }       -> { door, ticket, token? }
+//   GET  /api/door/tutorials                     -> { all, seen: [section] }
+//   POST /api/door/tutorials    { section } | { all: true } -> the same
 //   POST /api/door/signout                       -> { ok }
 //   POST <door>/api/v1/enter    { mode: 'app', t, publicKey, device } -> { nonce }
 //   POST <door>/api/v1/prove    { nonce, signature } -> { session, sessionId, person, castle, grants }
@@ -194,6 +196,9 @@ export function createCloud({ base = CLOUD_URL, fetch: fetcher = (...a) => globa
     enter: (token, castle) => ask(fetcher, at('/enter'), { method: 'POST', token, body: { castle } }),
     /** Approves a box's pairing code (`castled pair`, or Use this as a Castle) as a new castle this person owns: { castle, title }. */
     pair: (token, { code, name, title }) => ask(fetcher, at('/pair'), { method: 'POST', token, body: { code, name, title } }),
+    /** Which tutorials this account has had, and noting one (`{ section }`) or all of them (`{ all: true }`). */
+    tutorials: (token) => ask(fetcher, at('/tutorials'), { token }),
+    noteTutorial: (token, body) => ask(fetcher, at('/tutorials'), { method: 'POST', token, body }),
     /** Ends this token at castle.dogs.red. */
     signOut: (token) => ask(fetcher, at('/signout'), { method: 'POST', token, body: {} }),
   };

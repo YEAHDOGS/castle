@@ -27,7 +27,7 @@ and a Workers VPC reverse proxy under `https://castle.dogs.red/<castle>/`.
 | Cloud libraries | `accounts/lib/` (`util.js`, `clerk.js`, `sessions.js`, `door.js`, `box.js`, `basepage.js`, `markdown.js`, `apppath.js`, `pages.js`, `routes.js`, `api.js`, `limits.js`) |
 | Device scripts (browser) | `accounts/lib/door-entry.js`, `accounts/lib/device-worker.js` (+ `worker-build.js`), with `app/src/lib/device-key.js`: `scripts/build-site.mjs` puts them in `/static/` |
 | Dedicated Edge Worker | `accounts/edge/wrangler.jsonc` + `accounts/edge/worker.js` (`castle-edge`: Workers VPC `DOOR` binding + SQLite-backed `SessionStore` Durable Object) |
-| D1 Schema | `accounts/migrations/` (`0001_accounts.sql`, `0002_clerk_accounts.sql`, `0003_handles_invites_edge.sql`, `0004_self_host.sql`) |
+| D1 Schema | `accounts/migrations/` (`0001_accounts.sql`, `0002_clerk_accounts.sql`, `0003_handles_invites_edge.sql`, `0004_self_host.sql`, `0005_tutorials.sql`) |
 | Self-hosted boxes | `accounts/edge/uplink.js` (`BoxUplink` Durable Object: a paired box's own WebSocket), pairing at `/pair` and `/new` (`notes/self-host.md`) |
 
 ## Session Store (`SessionStore` SQLite Durable Object)

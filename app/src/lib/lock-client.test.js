@@ -196,7 +196,7 @@ test('each refusal is told apart: 403, 423, 429 and the rest', async () => {
       assert.ok(err instanceof LockError, String(status));
       assert.equal(err.kind, kind);
       assert.equal(err.status, status);
-      assert.equal(err.message, words || 'Lock could not do that. Try again.', 'the box\'s own words, or plain ones');
+      assert.equal(err.message, words || 'Locked could not do that. Try again.', 'the box\'s own words, or plain ones');
       assert.ok(!err.message.includes(PASSPHRASE) && !JSON.stringify(err).includes(PASSPHRASE), 'what was typed is in no error');
       assert.equal(err.retryAfterSecs, status === 429 ? 180 : 0);
       return true;
@@ -214,7 +214,7 @@ test('each refusal is told apart: 403, 423, 429 and the rest', async () => {
   assert.equal(toLockError(null).kind, 'failed');
   const same = new LockError('locked');
   assert.equal(toLockError(same), same);
-  assert.equal(same.message, 'Lock is shut. Open it with your passphrase.');
+  assert.equal(same.message, 'Locked is shut. Open it with your passphrase.');
   // Words from the box are bounded.
   assert.equal(toLockError(refusal(409, 'x'.repeat(5000))).message.length, 300);
 });
@@ -463,4 +463,11 @@ test('openBlob fetches through box.call (sealed door channel) and wipeMemory rev
     URL.createObjectURL = origCreate;
     URL.revokeObjectURL = origRevoke;
   }
+});
+
+test('a bare "not found" from the box is said in words', async () => {
+  const { toLockError } = await import('./lock-client.js');
+  const said = toLockError(Object.assign(new Error('x'), { status: 404, body: { error: 'not found' } }));
+  assert.equal(said.kind, 'not-found');
+  assert.equal(said.message, 'That is not in Locked.');
 });

@@ -145,6 +145,6 @@ export function overviewSteps(sections) {
     steps.push({ id: `go-${s.id}`, go: s.id, title: blurb[0], text: blurb[1] });
   }
   steps.push(mid('hosting', 'Your box, your rules', 'Castle is self-hosted: it runs on a computer in your home and your things stay there. The owner looks after the box; everyone else just uses it.'));
-  steps.push(mid('bye', 'That is Castle', 'Reopen this Tour any time from the person menu, top left. Each section also teaches itself on a first visit.'));
+  steps.push(mid('bye', 'That is Castle', 'Reopen this Tour any time from the person menu, top left.'));
   return steps;
 }

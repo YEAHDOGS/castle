@@ -8,7 +8,8 @@
      Back up, Copy, or Just upload as before.
 
      Comms and Contacts read dropped files themselves (an export, a backup): there this
-     steps aside, and a drop their own area took is left alone. -->
+     steps aside, and a drop their own area took is left alone. So it does in Storage's Locked,
+     whose files must only ever arrive encrypted (LockedView). -->
 <script>
   import { Upload, FolderOpen } from '@lucide/svelte';
   import { fade } from 'svelte/transition';
@@ -20,7 +21,7 @@
   import { reducedMotion } from '../lib/motion.js';
 
   const OWN_DROPS = new Set(['comms', 'contacts']);
-  const mine = () => !OWN_DROPS.has(shell.section);
+  const mine = () => !OWN_DROPS.has(shell.section) && !(shell.section === 'storage' && store.atLocked);
 
   function enter(e) {
     if (!carriesFiles(e.dataTransfer) || !mine()) return;
