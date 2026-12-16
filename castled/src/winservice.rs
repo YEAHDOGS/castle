@@ -25,6 +25,14 @@
 //! signed by the Castle releases key (release.rs), unless Castle setup turned updates off. A new
 //! build that does not answer /api/v1/hello within two minutes is put back and never tried again.
 //!
+//! A build that answered and still turned out bad is put back by hand: `castled service rollback`
+//! (as an administrator; `--dry-run` says what it would do and changes nothing). The update kept
+//! the build before it as `castled.prev.exe`, and service.json says which windows-N that is
+//! (`prevBuild`). A rollback stops the service, puts that build back as castled.exe, writes
+//! service.json to say so (the build now there, and the one left behind added to `refused` so
+//! tonight's update does not bring it straight back), and starts the service. It changes those
+//! files in the service's own folder and nothing else: never the vault, never a setting.
+//!
 //! LocalSystem, not an account of its own: the box must read and write the vault wherever the
 //! owner put it (their own profile, another drive), see every drive, reach Docker and Tailscale's
 //! local API, and keep files the owner can open (files it makes take the folder's permissions,
@@ -51,6 +59,8 @@ const INSTALL_FOLDER: &str = "Castle Box";
 const EXE: &str = "castled.exe";
 const PREV: &str = "castled.prev.exe";
 const NEW: &str = "castled.new.exe";
+/// The build a rollback is leaving, moved aside while the saved one is put in its place.
+const BAD: &str = "castled.bad.exe";
 pub const CONFIG: &str = "service.json";
 /// The built web app beside the service's castled, when the app that installed it shipped one.
 const WEB: &str = "web";
@@ -99,6 +109,10 @@ pub struct ServiceConfig {
     /// Builds that were installed and did not answer: never tried again.
     #[serde(default)]
     pub refused: Vec<u64>,
+    /// The windows-N of the castled.prev.exe beside this file (the build before the last
+    /// update), which `castled service rollback` goes back to. None: not known, or none is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_build: Option<u64>,
     /// Programs the box runs as SYSTEM are never found by looking around (service_paths.rs):
     /// these name them, each in a folder only administrators can change.
     /// Phoenix's folder (CASTLE_PHOENIX_DIR) and its answer-file maker (PHOENIX_UNATTEND_EXE).
@@ -236,6 +250,8 @@ pub enum Step {
     AllowStart,
     StartService,
     Remove(PathBuf),
+    /// A file given another name in the same folder (a rollback's two swaps).
+    Move(PathBuf, PathBuf),
 }
 
 /// What an install does with the castled.exe already there, and the windows-N service.json then
@@ -294,7 +310,7 @@ pub fn plan_remove(exists: bool, dir: &Path, logs: &Path, vaults: &[PathBuf]) ->
         steps.push(Step::StopService);
         steps.push(Step::Sc(vec!["delete".into(), NAME.into()]));
     }
-    for file in [EXE, PREV, NEW, CONFIG] {
+    for file in [EXE, PREV, NEW, BAD, CONFIG] {
         steps.push(Step::Remove(dir.join(file)));
     }
     let kept = |folder: &Path| vaults.iter().any(|vault| within(vault, folder));
@@ -307,6 +323,177 @@ pub fn plan_remove(exists: bool, dir: &Path, logs: &Path, vaults: &[PathBuf]) ->
         steps.push(Step::Remove(logs.to_path_buf()));
     }
     steps
+}
+
+// ---- going back to the build before (`castled service rollback`) ---------------------------
+
+/// What a rollback does, in order: the service stopped, the build there moved aside, the saved
+/// one put in its place, service.json written to say so, the bad build removed, the service
+/// started. Every path is one of the service's own four files in `dir`: nothing of a vault's.
+pub fn plan_rollback(exists: bool, dir: &Path) -> Vec<Step> {
+    let (exe, prev, bad) = (dir.join(EXE), dir.join(PREV), dir.join(BAD));
+    let mut steps = Vec::new();
+    if exists {
+        steps.push(Step::StopService);
+    }
+    steps.extend([Step::Remove(bad.clone()), Step::Move(exe.clone(), bad.clone()), Step::Move(prev, exe), Step::WriteConfig(dir.join(CONFIG)), Step::Remove(bad)]);
+    if exists {
+        steps.push(Step::StartService);
+    }
+    steps
+}
+
+/// The windows-N of the castled.exe a running castled is: its own number when it knows it (a
+/// build made by CI), or what a stamped service.json says. None: not known.
+pub fn build_there(cfg: &ServiceConfig, built: u64) -> Option<u64> {
+    match built {
+        0 => Some(cfg.build).filter(|n| cfg.stamped && *n > 0),
+        n => Some(n),
+    }
+}
+
+/// The windows-N a rollback is leaving, which is then never installed again. `running_it`: this
+/// castled is the service's own castled.exe, so `built` (its own number) is that build's. Else
+/// it is what a stamped service.json says. None when neither knows: nothing is refused on a guess.
+pub fn leaving(cfg: &ServiceConfig, running_it: bool, built: u64) -> Option<u64> {
+    let known = if running_it { build_there(cfg, built) } else { build_there(cfg, 0) };
+    // The saved build and the one there with the same number are the same build: refusing it
+    // would refuse the build being gone back to.
+    known.filter(|n| Some(*n) != cfg.prev_build)
+}
+
+/// service.json after a rollback: `build` is the saved build's number (0 when that was never
+/// written down: not known, as for a build made by hand), no build is saved any more, and the
+/// build left behind is one never to install again. Everything else is as it was.
+pub fn rolled_back(cfg: &ServiceConfig, bad: Option<u64>) -> ServiceConfig {
+    let mut next = cfg.clone();
+    next.build = cfg.prev_build.unwrap_or(0);
+    next.stamped = true;
+    next.prev_build = None;
+    if let Some(bad) = bad.filter(|n| *n > 0 && !next.refused.contains(n)) {
+        next.refused.push(bad);
+    }
+    next
+}
+
+/// Whether there is a build to go back to in `dir`, and the service.json to say so in: the
+/// settings as they are now. Asked before the service is stopped, so a rollback that cannot
+/// happen stops nothing.
+pub fn can_roll_back(dir: &Path) -> Result<ServiceConfig, String> {
+    let prev = dir.join(PREV);
+    match std::fs::symlink_metadata(&prev) {
+        Ok(found) if found.is_file() && found.len() > 0 => {}
+        Ok(_) => return Err(format!("{} is not a program Castle saved, so it was left alone", prev.display())),
+        Err(_) => return Err(format!("there is no saved build to go back to ({} is not there): Castle keeps one only after it has updated itself", prev.display())),
+    }
+    read_config(dir).ok_or_else(|| format!("{} is missing or cannot be read, so Castle cannot say which build would be running. Install the service again from the Castle app.", dir.join(CONFIG).display()))
+}
+
+/// Puts the saved build (castled.prev.exe) back as the service's castled.exe in `dir` and writes
+/// service.json to match (`rolled_back`). `bad`: the windows-N being left (`leaving`). The
+/// service must not be running. All or nothing: a step that fails puts back what was moved, so
+/// castled.exe and service.json never disagree. `dry`: every check is made and the service.json
+/// that would be written is answered, and nothing is changed.
+///
+/// Only castled.exe, castled.prev.exe, castled.bad.exe and service.json in `dir` are touched.
+pub fn rollback_to_prev(dir: &Path, bad: Option<u64>, dry: bool) -> Result<ServiceConfig, String> {
+    let cfg = can_roll_back(dir)?;
+    let next = rolled_back(&cfg, bad);
+    if dry {
+        return Ok(next);
+    }
+    let (exe, prev, aside, config) = (dir.join(EXE), dir.join(PREV), dir.join(BAD), dir.join(CONFIG));
+    let _ = std::fs::remove_file(&aside);
+    let was_there = exe.exists();
+    if was_there {
+        std::fs::rename(&exe, &aside).map_err(|e| format!("the build there could not be moved aside ({e}). Is the Castle service stopped, and is this run as an administrator? Nothing was changed."))?;
+    }
+    let put_back = |why: String| {
+        if was_there {
+            let _ = std::fs::rename(&aside, &exe);
+        }
+        Err(format!("{why}. Nothing was changed."))
+    };
+    if let Err(e) = std::fs::rename(&prev, &exe) {
+        return put_back(format!("the saved build could not be put in place ({e})"));
+    }
+    if let Err(why) = write_config(&config, &next) {
+        // The program must never be one service.json does not describe: back as it was.
+        let _ = std::fs::rename(&exe, &prev);
+        return put_back(why);
+    }
+    // Windows keeps a program that is running (this castled, when it is the one being left): it
+    // is then removed by the next update, rollback or `service remove`.
+    let _ = std::fs::remove_file(&aside);
+    Ok(next)
+}
+
+/// Whether a castled.prev.exe is kept in `dir`, and the windows-N it is when service.json says.
+pub fn saved_build(dir: &Path) -> Option<Option<u64>> {
+    std::fs::symlink_metadata(dir.join(PREV)).ok().filter(|found| found.is_file() && found.len() > 0)?;
+    Some(read_config(dir).and_then(|cfg| cfg.prev_build))
+}
+
+fn named(build: Option<u64>) -> String {
+    match build {
+        Some(n) if n > 0 => format!("windows-{n}"),
+        _ => "a build whose number is not known".into(),
+    }
+}
+
+/// What a rollback changes, in words (printed before it happens, and by `--dry-run`).
+pub fn rollback_said(cfg: &ServiceConfig, next: &ServiceConfig, bad: Option<u64>) -> Vec<String> {
+    let mut lines = vec![format!("Going back from {} to {}.", named(bad.or_else(|| build_there(cfg, 0))), named(Some(next.build)))];
+    lines.push(match bad {
+        Some(n) => format!("windows-{n} will not be installed again."),
+        None => "The build being left is not known by number, so nothing is added to the builds never installed again: turn updates off in Castle setup if tonight's update would bring it back.".into(),
+    });
+    lines.push(format!("The vault ({}) and every setting stay as they are.", cfg.data.display()));
+    lines
+}
+
+/// Whether this castled is the file at `path` (Windows does not mind case in names).
+fn is_this_program(path: &Path) -> bool {
+    let whole = |p: &Path| std::fs::canonicalize(p).map(|p| p.to_string_lossy().to_lowercase()).ok();
+    std::env::current_exe().ok().and_then(|me| whole(&me)).is_some_and(|me| Some(me) == whole(path))
+}
+
+/// The flags `castled service rollback` takes: where to write how it went, if anywhere.
+pub fn parse_rollback(args: &[String]) -> Result<Option<PathBuf>, String> {
+    let mut report = None;
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        match flag.as_str() {
+            "--dry-run" => {}
+            "--report" => report = Some(PathBuf::from(it.next().ok_or("--report needs a value")?)),
+            other => return Err(format!("unknown flag {other}")),
+        }
+    }
+    Ok(report)
+}
+
+fn rollback(dry: bool) -> Result<(), String> {
+    let dir = install_dir();
+    let cfg = can_roll_back(&dir)?;
+    let bad = leaving(&cfg, is_this_program(&dir.join(EXE)), crate::release::built());
+    let exists = service_exists();
+    for line in rollback_said(&cfg, &rolled_back(&cfg, bad), bad) {
+        println!("{line}");
+    }
+    if dry {
+        rollback_to_prev(&dir, bad, true)?;
+        for step in plan_rollback(exists, &dir) {
+            println!("{step:?}");
+        }
+        return Ok(());
+    }
+    if exists {
+        stop_service()?;
+    }
+    let done = rollback_to_prev(&dir, bad, false);
+    // Started again whichever build is there now: a rollback that failed leaves the castle up.
+    let started = if exists { sc(&["start".to_string(), NAME.to_string()]).map(|_| ()) } else { Ok(()) };
+    done.map(|_| ()).and(started)
 }
 
 /// The flags `castled service install` takes.
@@ -334,7 +521,7 @@ pub fn parse_install(args: &[String]) -> Result<(ServiceConfig, Option<PathBuf>,
     Ok((cfg, report, dry))
 }
 
-/// `castled service install|remove|run`. Exit codes: 0 done, 1 failed, 2 not on Windows.
+/// `castled service install|remove|rollback|run`. Exit codes: 0 done, 1 failed, 2 not on Windows.
 pub fn cli(args: Vec<String>) -> i32 {
     let verb = args.first().cloned().unwrap_or_default();
     let rest = &args[args.len().min(1)..];
@@ -348,8 +535,12 @@ pub fn cli(args: Vec<String>) -> i32 {
             let report = rest.windows(2).find(|w| w[0] == "--report").map(|w| PathBuf::from(&w[1]));
             (remove(dry), report)
         }
+        "rollback" => match parse_rollback(rest) {
+            Ok(report) => (rollback(dry), report),
+            Err(e) => (Err(e), None),
+        },
         "run" => return run(),
-        _ => (Err("usage: castled service install --data DIR [--port N] [--profile DIR] [--build N] [--report FILE] [--dry-run] | remove | run".into()), None),
+        _ => (Err("usage: castled service install --data DIR [--port N] [--profile DIR] [--build N] [--report FILE] [--dry-run] | remove | rollback [--dry-run] [--report FILE] | run".into()), None),
     };
     let said = match &result {
         Ok(()) => "ok".to_string(),
@@ -386,6 +577,8 @@ fn install(cfg: &ServiceConfig, dry: bool) -> Result<(), String> {
     // What the box already is, when the service was installed before: kept.
     if let Some(old) = old {
         cfg.refused = old.refused;
+        // An install never touches castled.prev.exe, so what is known of it stays known.
+        cfg.prev_build = old.prev_build;
         // What an administrator named in service.json stays named.
         cfg.phoenix = cfg.phoenix.or(old.phoenix);
         cfg.phoenix_unattend = cfg.phoenix_unattend.or(old.phoenix_unattend);
@@ -449,6 +642,7 @@ fn carry_out(steps: &[Step], cfg: &ServiceConfig, dry: bool) -> Result<(), Strin
             Step::Remove(path) => {
                 let _ = if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
             }
+            Step::Move(from, to) => std::fs::rename(from, to).map_err(|e| format!("{} could not be moved to {}: {e}", from.display(), to.display()))?,
         }
     }
     Ok(())
@@ -862,6 +1056,7 @@ mod windows {
         stop_child(child, cfg);
         let (exe, prev) = (dir.join(EXE), dir.join(PREV));
         let _ = std::fs::remove_file(&prev);
+        let _ = std::fs::remove_file(dir.join(BAD));
         if std::fs::rename(&exe, &prev).is_err() || std::fs::rename(&new, &exe).is_err() {
             let _ = std::fs::rename(&prev, &exe);
             if let Ok(c) = spawn(dir, cfg) {
@@ -877,6 +1072,9 @@ mod windows {
                     std::thread::sleep(Duration::from_secs(2));
                 }
                 if answers(cfg.port) {
+                    // The build moved aside is this supervisor's own program: kept, with its
+                    // number, for `castled service rollback`.
+                    next.prev_build = build_there(cfg, crate::release::built());
                     next.build = n;
                     next.stamped = true;
                     let _ = write_config(&dir.join(CONFIG), &next);
@@ -891,6 +1089,7 @@ mod windows {
         // Put back, and never try this build again.
         let _ = std::fs::remove_file(&exe);
         let _ = std::fs::rename(&prev, &exe);
+        next.prev_build = None;
         next.refused.push(n);
         let _ = write_config(&dir.join(CONFIG), &next);
         if let Ok(c) = spawn(dir, cfg) {
@@ -1121,12 +1320,229 @@ mod tests {
         // The vault in the service's own folder: the service's files go, the folder stays.
         let inside = plan_remove(false, &dir, &logs, &[dir.join("Vault")]);
         assert!(!whole(&inside, &dir));
-        for file in [EXE, PREV, NEW, CONFIG] {
+        for file in [EXE, PREV, NEW, BAD, CONFIG] {
             assert!(inside.contains(&Step::Remove(dir.join(file))), "{file}");
         }
         assert!(whole(&inside, &logs));
         // A folder that only starts with the same letters is another folder.
         let beside = plan_remove(true, &dir, &logs, &[Path::new("data").join("Castle Vault")]);
         assert!(whole(&beside, &logs));
+    }
+    // ---- `castled service rollback` ----
+
+    /// A service's folder as an update leaves it: the new build running, the one before kept.
+    fn updated(name: &str) -> (PathBuf, ServiceConfig) {
+        let root = std::env::temp_dir().join(format!("castle-rollback-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dir, vault) = (root.join("Castle Box"), root.join("Vault"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(vault.join(VAULT_MARK)).unwrap();
+        std::fs::create_dir_all(vault.join("Photos")).unwrap();
+        std::fs::write(vault.join(VAULT_MARK).join("token"), "secret-token").unwrap();
+        std::fs::write(vault.join(VAULT_MARK).join("people.json"), r#"{"owner":{}}"#).unwrap();
+        std::fs::write(vault.join("Photos").join("beach.jpg"), [0xff, 0xd8, 0xff, 0x10, 0x20]).unwrap();
+        std::fs::write(dir.join(EXE), "the build that turned out bad (50)").unwrap();
+        std::fs::write(dir.join(PREV), "the build before it (48)").unwrap();
+        let mut cfg = ServiceConfig { data: vault, port: 8790, profile: Some(root.join("owner")), build: 50, stamped: true, refused: vec![49], prev_build: Some(48), node: Some(root.join("node.exe")), ..Default::default() };
+        cfg.tools.insert("ffmpeg".into(), root.join("ffmpeg.exe"));
+        write_config(&dir.join(CONFIG), &cfg).unwrap();
+        (root, cfg)
+    }
+
+    /// Every file under `dir` and what is in it.
+    fn everything(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut found = Vec::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(folder) = todo.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() { todo.push(path) } else { found.push((path.clone(), std::fs::read(&path).unwrap())) }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_rollback_puts_the_saved_build_back_and_says_so() {
+        let (root, cfg) = updated("swap");
+        let (dir, vault) = (root.join("Castle Box"), root.join("Vault"));
+        let vault_before = everything(&vault);
+        assert_eq!(saved_build(&dir), Some(Some(48)));
+
+        let next = rollback_to_prev(&dir, Some(50), false).unwrap();
+
+        assert_eq!(std::fs::read_to_string(dir.join(EXE)).unwrap(), "the build before it (48)");
+        assert!(!dir.join(PREV).exists() && !dir.join(BAD).exists() && !dir.join(NEW).exists());
+        // service.json says which program is there now, and never brings the bad one back.
+        let written = read_config(&dir).unwrap();
+        assert_eq!(written, next);
+        assert_eq!((written.build, written.stamped, written.prev_build), (48, true, None));
+        assert_eq!(written.refused, [49, 50]);
+        // Every setting is as it was.
+        assert_eq!(ServiceConfig { build: cfg.build, refused: cfg.refused.clone(), prev_build: cfg.prev_build, ..written.clone() }, cfg);
+        // Tonight's update takes neither the build left behind nor anything older.
+        let releases = serde_json::json!([50, 49, 48].map(|n| {
+            let tag = format!("windows-{n}");
+            let asset = |f: &str| serde_json::json!({ "name": f, "state": "uploaded", "browser_download_url": format!("https://github.com/{}/releases/download/{tag}/{f}", crate::release::REPO) });
+            serde_json::json!({ "tag_name": tag, "draft": false, "prerelease": false, "assets": [asset("SHA256SUMS"), asset("SHA256SUMS.sig"), asset(RELEASE_FILE)] })
+        }));
+        assert_eq!(crate::release::newest_promoted(&releases, "windows", written.build, &written.refused, &[RELEASE_FILE]), None);
+        assert_eq!(crate::release::newest_promoted(&releases, "windows", cfg.build - 2, &cfg.refused, &[RELEASE_FILE]).map(|p| p.n), Some(50), "which it would have, before");
+        // The vault: every file, byte for byte.
+        assert_eq!(everything(&vault), vault_before);
+        // Only the service's own files are in its folder, and nothing new anywhere else.
+        let left: Vec<String> = everything(&root).iter().filter(|(p, _)| p.starts_with(&dir)).map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, [EXE, CONFIG]);
+        // There is nothing saved now: a second rollback changes nothing.
+        assert_eq!(saved_build(&dir), None);
+        let all = everything(&root);
+        assert!(rollback_to_prev(&dir, Some(48), false).unwrap_err().contains("no saved build"));
+        assert_eq!(everything(&root), all);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dry_run_rollback_changes_nothing() {
+        let (root, cfg) = updated("dry");
+        let dir = root.join("Castle Box");
+        let before = everything(&root);
+        let next = rollback_to_prev(&dir, Some(50), true).unwrap();
+        assert_eq!((next.build, next.prev_build, next.refused.as_slice()), (48, None, &[49, 50][..]));
+        assert_eq!(everything(&root), before, "not a byte");
+        assert_eq!(read_config(&dir), Some(cfg.clone()));
+        let said = rollback_said(&cfg, &next, Some(50)).join(" ");
+        assert!(said.contains("from windows-50 to windows-48") && said.contains("windows-50 will not be installed again"), "{said}");
+        assert!(said.contains(&cfg.data.display().to_string()), "it names the vault it leaves alone");
+        // What it cannot do, it says without doing: dry or not.
+        std::fs::remove_file(dir.join(PREV)).unwrap();
+        assert!(rollback_to_prev(&dir, Some(50), true).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_rollback_that_cannot_finish_leaves_everything_as_it_was() {
+        let (root, _) = updated("undo");
+        let dir = root.join("Castle Box");
+        // Nothing saved, something that is no program, or a service.json that cannot be read.
+        let prev = std::fs::read(dir.join(PREV)).unwrap();
+        for spoil in 0..4 {
+            std::fs::write(dir.join(PREV), &prev).unwrap();
+            let config = std::fs::read(dir.join(CONFIG)).unwrap();
+            match spoil {
+                0 => std::fs::remove_file(dir.join(PREV)).unwrap(),
+                1 => std::fs::write(dir.join(PREV), "").unwrap(),
+                2 => std::fs::write(dir.join(CONFIG), "{ not json").unwrap(),
+                _ => {
+                    // service.json cannot be written (its half-written name is taken by a folder).
+                    std::fs::create_dir_all(dir.join("service.json.tmp").join("held")).unwrap();
+                }
+            }
+            let before = everything(&root);
+            let said = rollback_to_prev(&dir, Some(50), false).unwrap_err();
+            assert_eq!(everything(&root), before, "case {spoil}: {said}");
+            assert_eq!(std::fs::read_to_string(dir.join(EXE)).unwrap(), "the build that turned out bad (50)", "case {spoil}");
+            if spoil == 3 {
+                assert!(said.contains("Nothing was changed"), "{said}");
+                assert!(dir.join(PREV).is_file() && !dir.join(BAD).exists(), "the saved build is still saved");
+                std::fs::remove_dir_all(dir.join("service.json.tmp")).unwrap();
+            }
+            std::fs::write(dir.join(CONFIG), config).unwrap();
+        }
+        // A folder where the saved build would be is nobody's program.
+        std::fs::remove_file(dir.join(PREV)).unwrap();
+        std::fs::create_dir_all(dir.join(PREV)).unwrap();
+        assert!(can_roll_back(&dir).unwrap_err().contains("left alone"));
+        assert_eq!(saved_build(&dir), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_rollback_with_no_castled_there_still_puts_the_saved_one_back() {
+        let (root, _) = updated("gone");
+        let dir = root.join("Castle Box");
+        std::fs::remove_file(dir.join(EXE)).unwrap();
+        // A bad build left aside by an earlier try is cleared away.
+        std::fs::write(dir.join(BAD), "left over").unwrap();
+        let next = rollback_to_prev(&dir, None, false).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(EXE)).unwrap(), "the build before it (48)");
+        assert!(!dir.join(BAD).exists() && !dir.join(PREV).exists());
+        assert_eq!((next.build, next.refused.as_slice()), (48, &[49][..]), "nothing is refused on a guess");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_build_number_after_a_rollback_is_the_program_that_is_there() {
+        let was = |build, stamped, prev_build| ServiceConfig { build, stamped, prev_build, refused: vec![7], ..Default::default() };
+        // The update wrote down what it kept: that number, and the bad one refused.
+        let next = rolled_back(&was(50, true, Some(48)), Some(50));
+        assert_eq!((next.build, next.stamped, next.prev_build, next.refused.as_slice()), (48, true, None, &[7, 50][..]));
+        // A service.json from before `prevBuild`: the program there is not known by number, and
+        // says so (0), never the number of the build that was left.
+        let next = rolled_back(&was(50, true, None), Some(50));
+        assert_eq!((next.build, next.stamped, next.refused.as_slice()), (0, true, &[7, 50][..]));
+        // Refused once, however often it is said, and never build 0.
+        assert_eq!(rolled_back(&was(50, true, Some(48)), Some(7)).refused, [7]);
+        assert_eq!(rolled_back(&was(0, false, Some(48)), Some(0)).refused, [7]);
+        assert_eq!(rolled_back(&was(0, false, Some(48)), None).refused, [7]);
+
+        // Which build is being left: this castled's own number when it is the service's program,
+        // else a stamped service.json's; a guess is never refused.
+        assert_eq!(leaving(&was(50, true, Some(48)), false, 0), Some(50));
+        assert_eq!(leaving(&was(50, true, Some(48)), false, 61), Some(50), "another castled (the app's) runs the rollback: its number is not the service's");
+        assert_eq!(leaving(&was(49, true, Some(48)), true, 50), Some(50), "an update cut short left service.json behind: the program knows itself");
+        assert_eq!(leaving(&was(50, true, Some(48)), true, 0), Some(50), "a build made by hand does not know its number");
+        assert_eq!(leaving(&was(50, false, Some(48)), false, 0), None, "a number nobody stamped");
+        assert_eq!(leaving(&was(0, true, Some(48)), false, 0), None);
+        assert_eq!(leaving(&was(48, true, Some(48)), false, 0), None, "the same build as the saved one is not refused");
+
+        // What an update writes down about the build it keeps.
+        assert_eq!(build_there(&was(48, true, None), 0), Some(48));
+        assert_eq!(build_there(&was(48, false, None), 0), None);
+        assert_eq!(build_there(&was(47, true, None), 48), Some(48), "the running program's own number wins");
+        assert_eq!(build_there(&was(0, true, None), 0), None);
+    }
+
+    #[test]
+    fn a_rollback_plan_touches_only_the_services_own_files() {
+        let dir = Path::new("srv").join("Castle Box");
+        let plan = plan_rollback(true, &dir);
+        assert_eq!(plan.first(), Some(&Step::StopService));
+        assert_eq!(plan.last(), Some(&Step::StartService));
+        let at = |want: &Step| plan.iter().position(|s| s == want).unwrap();
+        let (aside, put, write) = (Step::Move(dir.join(EXE), dir.join(BAD)), Step::Move(dir.join(PREV), dir.join(EXE)), Step::WriteConfig(dir.join(CONFIG)));
+        assert!(at(&Step::StopService) < at(&aside) && at(&aside) < at(&put) && at(&put) < at(&write) && at(&write) < at(&Step::StartService));
+        let ours = [EXE, PREV, BAD, CONFIG].map(|f| dir.join(f));
+        for step in &plan {
+            match step {
+                Step::StopService | Step::StartService => {}
+                Step::Move(a, b) => assert!(ours.contains(a) && ours.contains(b), "{step:?}"),
+                Step::Remove(p) => assert_eq!(*p, dir.join(BAD), "only the build left behind is removed"),
+                Step::WriteConfig(p) => assert_eq!(*p, dir.join(CONFIG)),
+                other => panic!("a rollback does not {other:?}"),
+            }
+        }
+        // No service registered (it was removed by hand): the files are still put right.
+        let bare = plan_rollback(false, &dir);
+        assert!(!bare.contains(&Step::StopService) && !bare.contains(&Step::StartService));
+        assert!(bare.contains(&put));
+    }
+
+    #[test]
+    fn rollback_flags_and_what_service_json_keeps() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_rollback(&args(&[])), Ok(None));
+        assert_eq!(parse_rollback(&args(&["--dry-run", "--report", "r.txt"])), Ok(Some(PathBuf::from("r.txt"))));
+        assert!(parse_rollback(&args(&["--report"])).is_err());
+        assert!(parse_rollback(&args(&["--data", "D:\\Castle"])).unwrap_err().contains("--data"));
+        // `prevBuild` is written only when known, and a service.json without it reads as none.
+        let cfg = ServiceConfig { data: PathBuf::from("vault"), port: 8787, build: 50, stamped: true, prev_build: Some(48), ..Default::default() };
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(text.contains(r#""prevBuild":48"#), "{text}");
+        assert_eq!(serde_json::from_str::<ServiceConfig>(&text).unwrap(), cfg);
+        assert!(!serde_json::to_string(&ServiceConfig::default()).unwrap().contains("prevBuild"));
+        assert_eq!(serde_json::from_str::<ServiceConfig>(r#"{"data":"D:\\Castle","port":8787,"build":50}"#).unwrap().prev_build, None);
+        // Removing the service clears a bad build left aside, too.
+        assert!(plan_remove(true, Path::new("srv"), Path::new("logs"), &[]).contains(&Step::Remove(Path::new("srv").join(BAD))));
     }
 }

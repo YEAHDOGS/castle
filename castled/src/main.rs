@@ -23,6 +23,7 @@ mod audit;
 mod backup_send;
 mod backups;
 mod stars;
+mod stable_proxy;
 mod addons;
 mod activity;
 mod ai;
@@ -3527,6 +3528,10 @@ fn local_only(st: &AppState) -> ApiResult<()> {
 async fn clones_enable(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
     local_only(&st)?;
     tokio::task::spawn_blocking(move || {
+        // On already: what it runs is not forgotten for a second one.
+        if st.clones.read().is_ok_and(|slot| slot.is_some()) {
+            return Ok(Json(serde_json::json!({ "on": true })));
+        }
         let dir = clonewars_candidates()
             .into_iter()
             .filter_map(|dir| program_folder(&dir).ok())
@@ -3534,7 +3539,7 @@ async fn clones_enable(State(st): State<Shared>) -> ApiResult<Json<serde_json::V
             .ok_or_else(|| ApiError(StatusCode::CONFLICT, "No clonewars folder was found near the box. Start the box with --clonewars and its path.".into()))?;
         service_paths::runnable(&dir).map_err(|why| ApiError(StatusCode::CONFLICT, why))?;
         let port = st.listen.parse::<SocketAddr>().map(|a| a.port()).unwrap_or(8787);
-        let clones = running_clones(clones::Clones::new(dir, st.root.join(META_DIR).join("clones"), st.loopback), port);
+        let clones = running_clones(clones::Clones::new(dir, st.root.join(META_DIR).join("clones"), st.loopback).with_policy(stable_proxy::policy(&st.setup, &st.root)), port);
         *st.clones.write().map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))? = Some(clones);
         Ok(Json(serde_json::json!({ "on": true })))
     })
@@ -3675,6 +3680,7 @@ async fn clones_report(State(st): State<Shared>, headers: HeaderMap, body: axum:
         // A run waiting for a person: the global log says so, and the owner's phone rings.
         if let Some(said) = answer.as_object_mut().and_then(|o| o.remove("notify")) {
             st.global.note("stable.waiting", said.as_str().unwrap_or_default());
+            stable_proxy::waits(said.as_str().unwrap_or_default());
         }
         Ok(Json(answer))
     })
@@ -3824,8 +3830,30 @@ async fn clones_bot_delete(State(st): State<Shared>, Json(b): Json<BotIdBody>) -
     clones_call(st, move |c| c.delete_bot(&b.id, &b.bot)).await
 }
 
-async fn clones_start(State(st): State<Shared>, Json(b): Json<BotIdBody>) -> ClonesJson {
-    clones_call(st, move |c| c.start(&b.id, &b.bot)).await
+/// The key a start carries (results.rs): the Idempotency-Key header, or the body's field.
+pub(crate) fn start_key(headers: &HeaderMap, body: Option<&str>) -> ApiResult<Option<String>> {
+    let header = headers.get("idempotency-key").map(|v| v.to_str().map_err(|_| ApiError::bad("that Idempotency-Key has signs it cannot have"))).transpose()?;
+    results::start_key(header, body).map_err(|why| ApiError::bad(&why))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StartBody {
+    id: String,
+    #[serde(default)]
+    bot: String,
+    #[serde(default)]
+    idempotency_key: Option<String>,
+}
+
+async fn clones_start(State(st): State<Shared>, headers: HeaderMap, Json(b): Json<StartBody>) -> ClonesJson {
+    let key = start_key(&headers, b.idempotency_key.as_deref())?;
+    clones_call(st, move |c| c.start(&b.id, &b.bot, key.as_deref())).await
+}
+
+/// The emergency stop: every machine and bot of Castle's, at once.
+async fn clones_stop_all(State(st): State<Shared>) -> ClonesJson {
+    clones_call(st, |c| c.stop_everything()).await
 }
 
 async fn clones_stop(State(st): State<Shared>, Json(b): Json<BotIdBody>) -> ClonesJson {
@@ -3836,8 +3864,9 @@ async fn clones_machines(State(st): State<Shared>) -> ClonesJson {
     clones_call(st, |c| Ok(c.machines())).await
 }
 
-async fn clones_machine_start(State(st): State<Shared>, Json(b): Json<clones::MachineBody>) -> ClonesJson {
-    clones_call(st, move |c| c.start_machine(b)).await
+async fn clones_machine_start(State(st): State<Shared>, headers: HeaderMap, Json(b): Json<clones::MachineBody>) -> ClonesJson {
+    let key = start_key(&headers, b.idempotency_key.as_deref())?;
+    clones_call(st, move |c| c.start_machine(b, key.as_deref())).await
 }
 
 async fn clones_machine_stop(State(st): State<Shared>, Json(b): Json<IdBody>) -> ClonesJson {
@@ -3875,6 +3904,12 @@ async fn clones_host(State(st): State<Shared>) -> ApiResult<Json<serde_json::Val
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))
+}
+
+/// The same, asking every tool again now instead of using what it said a few seconds ago.
+async fn clones_host_recheck(st: State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    clones::recheck_host();
+    clones_host(st).await
 }
 
 /// One picture of a running automation's VM screen.
@@ -4803,7 +4838,7 @@ async fn box_info(State(st): State<Shared>) -> ApiResult<Json<serde_json::Value>
         "version": env!("CARGO_PKG_VERSION"),
         "listen": st.listen,
         "loopback": st.loopback,
-        "clones": st.clones.read().is_ok_and(|slot| slot.is_some()),
+        "clones": st.clones.read().is_ok_and(|slot| slot.is_some()) || stable_proxy::awake(&st).await,
         "arcade": st.arcade.read().is_ok_and(|slot| slot.is_some()),
         "hostFiles": st.host.is_some(),
         "links": links,
@@ -7207,7 +7242,7 @@ async fn checked_call(st: Shared, req: Request, next: Next) -> Response {
 /// reads, is recorded. `path` is the call's path under `/api/v1`; `via` names how the caller
 /// came in, for the access log.
 /// Calls that change what the box may touch on its own computer (setup.rs, door/pair.rs).
-const LOCAL_ONLY_CALLS: [&str; 2] = ["/setup", "/door/pair"];
+const LOCAL_ONLY_CALLS: [&str; 3] = ["/setup", "/door/pair", "/door/pair/forget"];
 
 pub(crate) async fn run_checked(st: Shared, caller: Caller, mut who: Who, path: String, via: &'static str, mut req: Request, next: Next) -> Response {
     if let Some(note) = req.extensions().get::<access::Note>() {
@@ -7232,9 +7267,15 @@ pub(crate) async fn run_checked(st: Shared, caller: Caller, mut who: Who, path: 
     if let Some(why) = service_paths::off_as_service(&path, service_paths::as_service()) {
         return ApiError(StatusCode::CONFLICT, why.into()).into_response();
     }
+    // The Stable and the docked phones are there, but not here: the worker of the person signed
+    // in to Windows answers for them (stable_proxy.rs), once this call has passed every check.
+    let worker = if stable_proxy::takes(&path) { stable_proxy::place(&st) } else { None };
     let need = if via == "door" { grants::door_need_of(&path).or_else(|| grants::need_of(&path)) } else { grants::need_of(&path) };
     if let Err(refused) = needs_met(&mut who, need) {
         return refused.into_response();
+    }
+    if worker.is_some() && !who.admin {
+        return ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()).into_response();
     }
     // While everyone's files are copied to a new storage root, nothing in them changes: a
     // change made in the old root after it was copied would be lost at the switch.
@@ -7255,7 +7296,10 @@ pub(crate) async fn run_checked(st: Shared, caller: Caller, mut who: Who, path: 
     // Nor anything of Lock's: a passphrase is in its body, and an upload is not read here.
     // Nor that a person chose who sees their transfers.
     if req.method() == Method::GET || path == "/security/verify" || path == "/link/up" || path == "/host/relay/in" || parts::is_piece(&path) || lock::is_lock_path(&path) || path == "/transfers/private" {
-        return next.run(req).await;
+        return match worker {
+            Some(place) => stable_proxy::forward(&st, place, &path, req).await,
+            None => next.run(req).await,
+        };
     }
 
     let action = path.trim_start_matches('/').replace('/', ".");
@@ -7274,7 +7318,10 @@ pub(crate) async fn run_checked(st: Shared, caller: Caller, mut who: Who, path: 
         let copy = bytes.to_vec();
         (Request::from_parts(parts, Body::from(bytes)), copy)
     };
-    let response = next.run(req).await;
+    let response = match worker {
+        Some(place) => stable_proxy::forward(&st, place, &path, req).await,
+        None => next.run(req).await,
+    };
     // A member's calls are recorded without what they touched: names in someone's private
     // space are not for the admin's record.
     // A wallet call is recorded as having happened, never with what it carried.
@@ -7447,7 +7494,7 @@ fn usage() -> ! {
         "castled -- the Castle box daemon\n\n\
          usage: castled [--data DIR] [--bind ADDR:PORT] [--web DIR] [--clonewars DIR] [--arcade DIR] [--host-files]\n                [--steam-cache ADDR:PORT] [--steam-cache-dir DIR] [--dns ADDR:PORT]\n                [--places DIR --state DIR] [--folder-types FILE] [--layout DIR [--var DIR]]\n       castled layout [--castle DIR] [--var DIR] [--opt DIR] [--data VAULT] [--person ID]... [--check]: makes the\n                storage layout's folders (or with --check says what is missing); never moves or deletes\n       castled owner-password [the same --data, --bind, --places, --state]: the Owner's first password,\n                one line on stdin, set at the box without the token in hand\n       castled storage migrate-old [--data VAULT] [--files ROOT] [--apply]: once, after a storage root is set, moves\n                what the old vault's My Drive holds into the storage root: Shared into shared/, the rest
                 into the Owner's folder; removes only what holds no data; carries stars (a dry run without
-                --apply, which runs only while castled is stopped)\n\n\
+                --apply, which runs only while castled is stopped)\n       castled --stable-worker --token-file FILE --clonewars DIR --data DIR [--port N]: the Automation Stable of a\n                castle that runs as the Windows service, as the person signed in (the Castle app starts it)\n\n\
          --data  the vault directory            (default {DEFAULT_DATA_DIR}, or CASTLE_DATA_DIR)\n\
          --bind  address to listen on           (default {DEFAULT_BIND}, or CASTLE_BIND)\n\
          --web   built Castle app to serve at / (optional, or CASTLE_WEB_DIR)
@@ -7706,6 +7753,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/clones/live", post(clones_live))
         .route("/clones/input", post(clones_input))
         .route("/clones/host", get(clones_host))
+        .route("/clones/host/recheck", post(clones_host_recheck))
         .route("/clones/script/check", post(clones_script_check))
         .route("/clones/results", get(clones_results))
         .route("/clones/results/shot", get(clones_result_shot))
@@ -7722,6 +7770,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/clones/machine/delete", post(clones_machine_delete))
         .route("/clones/start", post(clones_start))
         .route("/clones/stop", post(clones_stop))
+        .route("/clones/stop-all", post(clones_stop_all))
         .route("/arcade", get(arcade_systems))
         .route("/arcade/games", get(arcade_games))
         .route("/arcade/art", get(arcade_art))
@@ -7780,6 +7829,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/door/page", get(door::page_get).put(door::page_put).layer(DefaultBodyLimit::max(door::page::MAX_REQUEST)))
         .route("/door/link", post(door::link))
         .route("/door/pair", get(door::pair::status).post(door::pair::begin))
+        .route("/door/pair/forget", post(door::pair::forget))
         .route("/setup", get(setup::get).put(setup::put))
         .route("/updates", get(release::status))
         .route("/door/apps", get(door::apps_status))
@@ -7922,7 +7972,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(APP_ORIGINS.map(HeaderValue::from_static))
         .allow_methods([Method::GET, Method::POST, Method::PUT])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE, axum::http::HeaderName::from_static("idempotency-key")])
         .expose_headers([header::CONTENT_RANGE, header::ACCEPT_RANGES, header::CONTENT_LENGTH]);
 
     let mut app = Router::new().nest("/api/v1", api.layer(middleware::from_fn(api_private)));
@@ -8056,6 +8106,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("pair") {
         std::process::exit(door::pair::run_cli(std::env::args().skip(2)).await);
     }
+    if std::env::args().nth(1).as_deref() == Some("unpair") {
+        std::process::exit(door::pair::run_unpair_cli(std::env::args().skip(2)));
+    }
     // Whether this box keeps private spaces under the kernel's file encryption (fscrypt.rs).
     // A setting that is not one, or a box set up for it whose memory could still be dumped,
     // stops here rather than run less protected than it was told to.
@@ -8070,7 +8123,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
-    let mut cfg = config(std::env::args().skip(1));
+    // `castled --stable-worker`: the Automation Stable for a castle that runs as the Windows
+    // service, as the person signed in (stable_proxy.rs).
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let worker = match stable_proxy::asked_for(&args) {
+        Ok(None) => None,
+        Ok(Some((worker, flags))) => {
+            args = flags;
+            Some(worker)
+        }
+        Err(why) => {
+            eprintln!("castled: {why}");
+            std::process::exit(2);
+        }
+    };
+    let mut cfg = config(args.into_iter());
     // The state folder, before choosing the vault takes it: the public door keeps its secret there.
     let state_dir = cfg.state.clone();
     let (places, missing_place) = chosen_vault(&mut cfg)?;
@@ -8126,9 +8193,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if !clones::looks_like_clonewars(&dir) {
                 return Err(format!("--clonewars is not a clonewars folder: {}", dir.display()).into());
             }
-            // As the Windows service the Stable is off (service_paths::off_as_service).
+            // As the Windows service the Stable is the worker's, never this process's.
             match if service_paths::as_service() { Err(service_paths::NOT_HOSTED.to_string()) } else { service_paths::runnable(&dir) } {
-                Ok(()) => Some(clones::Clones::new(dir, root.join(META_DIR).join("clones"), addr.ip().is_loopback())),
+                Ok(()) => {
+                    let clones = clones::Clones::new(dir, root.join(META_DIR).join("clones"), addr.ip().is_loopback());
+                    Some(if worker.is_some() { clones.told_by_the_castle() } else { clones.with_policy(stable_proxy::policy(&box_setup, &root)) })
+                }
                 Err(why) => {
                     eprintln!("castled: Clones is off: {why}");
                     None
@@ -8241,6 +8311,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         backups,
     });
     state.access.spawn_writer();
+    if let Some(worker) = worker {
+        return worker.run(state, listener).await.map_err(Into::into);
+    }
+    if service_paths::as_service() {
+        tokio::spawn(stable_proxy::watch(state.clone()));
+    }
     // Ids of people removed before removed ids were kept (people.rs): never given again.
     retire_leftover_people(&state);
 

@@ -36,6 +36,8 @@
   let separator = $state('/');
   let host = $state(null);
   let checks = $state({ docker: false });
+  /** Whether the Stable can run here now: Docker's engine answers and PowerShell 7 is there. An older box only says Docker. */
+  const stableCan = $derived(checks.stable ?? checks.docker);
   let setup = $state(startingSetup({}));
   /** The drive the castle lives on (its path), and the other drives also used: path → name. */
   let mainDrive = $state('');
@@ -279,12 +281,15 @@
     <ul class="border border-hairline">
       {#each ACCESS_ROWS as row (row.key)}
         {@const on = isOn(setup, row.key)}
-        {@const blocked = row.key === 'stable' && !checks.docker && !on}
+        {@const stable = row.key === 'stable'}
+        {@const blocked = stable && !stableCan && !on}
         <li class="flex items-center gap-3 border-b border-hairline-faint px-4 py-3 last:border-0">
           <div class="min-w-0 flex-1">
             <p class="text-[14px] font-semibold text-white">{row.label}</p>
             <p class="text-[12px] text-text-dim">{row.key === 'remote' && on && title ? `castle.dogs.red/${slug.name}` : row.line}</p>
-            {#if blocked}<button class="micro expo t-hover mt-1 flex items-center gap-1 text-chiral" onclick={() => go(DOCKER_PAGE)}><ExternalLink size={11} /> GET DOCKER</button>{/if}
+            {#if stable && checks.stableNote}<p class="text-[12px] text-text-faint">{checks.stableNote}</p>{/if}
+            {#if stable && !stableCan && checks.stableProblem}<p class="text-[12px] text-chiral">{checks.stableProblem}</p>{/if}
+            {#if blocked && !checks.docker}<button class="micro expo t-hover mt-1 flex items-center gap-1 text-chiral" onclick={() => go(DOCKER_PAGE)}><ExternalLink size={11} /> GET DOCKER</button>{/if}
           </div>
           <button
             role="switch"
@@ -330,8 +335,8 @@
       {/if}
       {#if setup.stable}
         <li class="flex items-center gap-3 border-b border-hairline-faint px-4 py-3">
-          {#if checks.docker}<Check size={16} class="shrink-0 text-live" />{:else}<X size={16} class="shrink-0 text-chiral" />{/if}
-          <p class="flex-1 text-[14px] text-white">Docker, for the Stable</p>
+          {#if stableCan}<Check size={16} class="shrink-0 text-live" />{:else}<X size={16} class="shrink-0 text-chiral" />{/if}
+          <p class="flex-1 text-[14px] text-white">Docker and PowerShell 7, for the Stable {#if checks.stableProblem || checks.stableNote}<span class="block text-[12px] text-text-dim">{checks.stableProblem || checks.stableNote}</span>{/if}</p>
           {#if !checks.docker}<button class="micro expo t-hover flex items-center gap-1 text-chiral" onclick={() => go(DOCKER_PAGE)}><ExternalLink size={11} /> GET IT</button>{/if}
         </li>
       {/if}

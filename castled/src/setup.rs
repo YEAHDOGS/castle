@@ -142,24 +142,43 @@ impl Setup {
     }
 }
 
-/// Whether this computer could run the Automation Stable: Docker is installed.
-pub fn stable_possible() -> bool {
-    let exe = if cfg!(windows) { "docker.exe" } else { "docker" };
-    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(exe).is_file()))
-}
+/// What the app says beside the Stable's switch on Windows: its machines are the signed-in
+/// person's, and the castle's files are not.
+const STABLE_NOTE: &str = "Runs while you are signed in to Windows (files stay online 24/7).";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Checks {
-    /// Docker is installed (the Stable needs it).
+    /// Docker's engine answers (the Stable needs it), not only that it is installed.
     pub docker: bool,
+    /// PowerShell 7 is here, which starts the Stable's machines.
+    pub pwsh: bool,
+    /// Both: the Stable can run on this computer now.
+    pub stable: bool,
+    /// What keeps it from running, and what to do about it; empty when nothing does.
+    pub stable_problem: String,
+    pub stable_note: &'static str,
     /// The box runs as a system service (on a server) rather than in the app.
     pub service: bool,
     pub os: &'static str,
 }
 
-fn checks() -> Checks {
-    Checks { docker: stable_possible(), service: std::env::var_os("INVOCATION_ID").is_some(), os: std::env::consts::OS }
+/// Asks the tools the Stable needs. The Windows service starts none of them: it asks the
+/// worker of the person signed in (stable_proxy.rs).
+async fn checks(st: &crate::AppState) -> Option<Checks> {
+    let ready = match crate::stable_proxy::tools(st).await {
+        Some(ready) => ready,
+        None => tokio::task::spawn_blocking(crate::stable_proxy::ready_here).await.ok()?,
+    };
+    Some(Checks {
+        docker: ready.docker,
+        pwsh: ready.pwsh,
+        stable: ready.docker && ready.pwsh,
+        stable_problem: ready.problem,
+        stable_note: if cfg!(windows) { STABLE_NOTE } else { "" },
+        service: crate::service_paths::as_service() || std::env::var_os("INVOCATION_ID").is_some(),
+        os: std::env::consts::OS,
+    })
 }
 
 /// `GET /api/v1/setup`: { setup, saved, running, recommended, checks }. `running` is what the
@@ -167,12 +186,12 @@ fn checks() -> Checks {
 pub async fn get(State(st): State<Shared>, Extension(who): Extension<crate::Who>) -> ApiResult<Json<serde_json::Value>> {
     crate::door::owner_only(&who)?;
     let saved = crate::door::pair::key_dir().and_then(Setup::read);
-    let checks = tokio::task::spawn_blocking(checks).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
+    let checks = checks(&st).await.ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
     Ok(Json(serde_json::json!({
         "saved": saved.is_some(),
         "setup": saved.clone().unwrap_or_else(|| st.setup.clone()),
         "running": st.setup,
-        "recommended": Setup::recommended(checks.docker),
+        "recommended": Setup::recommended(checks.stable),
         "vault": st.root.to_string_lossy(),
         "checks": checks,
     })))
@@ -217,6 +236,24 @@ mod tests {
         let old = Setup::default();
         assert!(old.allowed(Path::new("/v")).is_none());
         assert!(old.refuses("/docked").is_none() && old.refuses("/clones/list").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_stable_is_offered_only_where_it_can_run_now() {
+        use crate::wallet::tests::{call, test_box};
+        let dir = std::env::temp_dir().join(format!("castle-setup-{}", crate::random_hex(6)));
+        let st = test_box(&dir.join("vault"));
+        let said = call(&st, "GET", "/setup", &"t".repeat(64), None).await.body;
+        let checks = &said["checks"];
+        assert_eq!(checks["stable"].as_bool().unwrap(), checks["docker"] == true && checks["pwsh"] == true);
+        assert_eq!(said["recommended"]["stable"], checks["stable"]);
+        assert_eq!(checks["stable"] == true, checks["stableProblem"] == "", "{checks}");
+        assert_eq!(checks["stableNote"], if cfg!(windows) { "Runs while you are signed in to Windows (files stay online 24/7)." } else { "" });
+        // A hosted castle asks the worker and nothing else; with nobody signed in it says so.
+        crate::stable_proxy::tests::PLACES.lock().unwrap().insert(st.root.clone(), dir.join("nobody"));
+        let hosted = call(&st, "GET", "/setup", &"t".repeat(64), None).await.body;
+        assert_eq!((&hosted["checks"]["stable"], hosted["checks"]["stableProblem"].as_str()), (&serde_json::json!(false), Some(crate::stable_proxy::SIGNED_OUT)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

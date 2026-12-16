@@ -7,17 +7,19 @@
 
      Where machines run (lib/clones-modes.js): on this computer when this is the desktop app
      (its own box, here), on the connected box (its screens come here, with controls), both
-     side by side when both can, or neither, and then the section says how to get one. -->
+     side by side when both can, or neither, and then the section says how to get one. The
+     place picked stays picked: when it cannot run machines, the section says why and offers
+     the other one, and nothing starts there until that is pressed. -->
 <script>
   import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
-  import { Boxes, Bot, Monitor, Play, Square, Power, Plus, Trash2, Pencil, Search, Timer, LayoutGrid, ScrollText, Container, Smartphone, Zap, FileCode, CalendarClock, BookOpen, ListChecks, Laptop, Server, Plug, WifiOff } from '@lucide/svelte';
+  import { Boxes, Bot, Monitor, Play, Square, Power, Plus, Trash2, Pencil, Search, Timer, LayoutGrid, ScrollText, Container, Smartphone, Zap, FileCode, CalendarClock, BookOpen, ListChecks, Laptop, Server, Plug, WifiOff, RefreshCw, OctagonX } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { backStep } from '../../lib/back.js';
-  import { fmtSize } from '../../lib/format.js';
+  import { fmtSize, uid } from '../../lib/format.js';
   import { isDesktopApp, localBox, HttpAdapter, knownBoxes } from '../../lib/box.js';
-  import { deviceKind, clonesModes, pickMode, guideSteps } from '../../lib/clones-modes.js';
+  import { deviceKind, clonesModes, pickMode, otherWays, startKeys, guideSteps } from '../../lib/clones-modes.js';
   import { prefs } from '../../lib/prefs.svelte.js';
   import { STATE_LABEL, STATE_TONE, INPUT, BTN, BTN_PRIMARY, BTN_STOP, FAMILIES, fmtSeconds } from '../../lib/clones-ui.js';
   import SectionFrame from '../SectionFrame.svelte';
@@ -115,8 +117,8 @@
   let local = $state(null); // the desktop app's own box: { state, url, host } (clones-modes.js)
   let localSource = $state.raw(null); // and the way to reach it
   let boxFacts = $state(null); // the connected box: { state, url, name, host }
-  let asked = $state(readAsked()); // remembered from the last visit
-  let clicked = $state(''); // picked on the screen just now: shown even when it is not ready, to say why
+  let asked = $state(readAsked()); // the place picked, remembered from the last visit
+  let rechecking = $state(false);
 
   function readAsked() {
     try {
@@ -128,7 +130,6 @@
 
   function choose(id) {
     asked = id;
-    clicked = id;
     try {
       localStorage.setItem(MODE_KEY, id);
     } catch {
@@ -136,13 +137,38 @@
     }
   }
 
-  /** The desktop app's own box: started if it is not running, then asked what it has. */
-  async function readLocal() {
+  /** What a box says it has for running machines. `again`: its tools are asked anew, not its last answer. */
+  async function hostOf(from, again) {
+    if (again && typeof from.call === 'function') {
+      try {
+        return await (await from.call('/clones/host/recheck', { method: 'POST' })).json();
+      } catch (err) {
+        if (err?.status !== 404 && err?.status !== 405) throw err; // an older box only answers the plain question
+      }
+    }
+    return typeof from.cloneHost === 'function' ? from.cloneHost() : null;
+  }
+
+  /** The reading as facts. An answer that is an error (an older box, or one that signed this
+   *  device out) still answered: the sections below say what is wrong. No answer at all is
+   *  unreachable, and 503 is a box that says why it runs no machines now. */
+  async function factsOf(from, again) {
+    try {
+      return { state: 'ok', host: await hostOf(from, again) };
+    } catch (err) {
+      if (err?.status === 503) return { state: 'paused', host: null, problem: err.message };
+      return { state: err?.status ? 'ok' : 'unreachable', host: null, problem: err?.message };
+    }
+  }
+
+  /** The desktop app's own box: started if it is not running, then asked what it has.
+   *  `quiet`: what the screen says now stays until the answer is here. */
+  async function readLocal({ again = false, quiet = false } = {}) {
     if (device !== 'desktop' || store.isDemo) {
       local = null;
       return;
     }
-    local = { state: 'checking' };
+    if (!quiet) local = { state: 'checking' };
     try {
       const own = await localBox();
       if (own.tunnel) {
@@ -150,31 +176,32 @@
         return;
       }
       localSource = store.boxUrl === own.url ? store.adapter : new HttpAdapter({ url: own.url, token: own.token });
-      // A box too old to say what it has (no /clones/host) is tried as it always was.
-      const host = await localSource.cloneHost().catch((err) => (err?.status ? null : Promise.reject(err)));
-      local = { state: 'ok', url: own.url, host };
+      const facts = await factsOf(localSource, again);
+      local = facts.state === 'unreachable' ? { ...facts, state: 'none' } : { ...facts, url: own.url };
     } catch (err) {
       local = { state: 'none', problem: typeof err === 'string' ? err : err?.message || 'The Castle app could not start its box on this computer.' };
     }
   }
 
   /** The connected box: what it has for running machines, or that it does not answer. */
-  async function readBoxFacts(from) {
+  async function readBoxFacts(from, { again = false, quiet = false } = {}) {
     if (!from) {
       boxFacts = null;
       return;
     }
     const url = from.url || 'demo';
     const name = knownBoxes().find((b) => b.url === url)?.name || '';
-    boxFacts = { state: 'checking', url, name };
-    try {
-      const host = typeof from.cloneHost === 'function' ? await from.cloneHost() : null;
-      if (shell.clonesSource === from) boxFacts = { state: 'ok', url, name, host };
-    } catch (err) {
-      // An answer that is an error (an older box, or one that signed this device out) still
-      // answered: the sections below say what is wrong. No answer at all is unreachable.
-      if (shell.clonesSource === from) boxFacts = { state: err?.status ? 'ok' : 'unreachable', url, name, host: null };
-    }
+    if (!quiet) boxFacts = { state: 'checking', url, name };
+    const facts = await factsOf(from, again);
+    if (shell.clonesSource === from) boxFacts = { ...facts, url, name };
+  }
+
+  /** Check again: both places are asked what they have now. */
+  async function recheck() {
+    rechecking = true;
+    await Promise.all([readLocal({ again: true, quiet: true }), readBoxFacts(shell.clonesSource, { again: true, quiet: true })]);
+    rechecking = false;
+    await refresh();
   }
 
   readLocal();
@@ -195,12 +222,19 @@
     };
   });
 
-  const ways = $derived(clonesModes({ device, online, local, box: boxFacts }));
-  const mode = $derived(ways.modes.some((m) => m.id === clicked) ? clicked : pickMode(ways.modes, asked));
+  const wanted = $derived(store.isDemo ? '' : asked); // the demo has one pretend box, whatever was picked
+  const ways = $derived(clonesModes({ device, online, local, box: boxFacts, asked: wanted }));
+  const mode = $derived(pickMode(ways.modes, wanted));
   const current = $derived(ways.modes.find((m) => m.id === mode) || null);
+  const others = $derived(otherWays(ways.modes, mode));
+  // Nothing picked yet: the place the section opened on is the one, so it does not move to the
+  // other machine when this one stops answering.
+  $effect(() => {
+    if (!asked && !store.isDemo && current?.ready && !ways.modes.some((m) => m.checking)) asked = mode;
+  });
   /** The machines' box: this computer's own, or the connected one. */
   const onConnected = $derived(mode === 'box' || (mode === 'here' && !!local?.url && local.url === store.boxUrl));
-  const source = $derived(mode === 'here' && !onConnected ? (local?.state === 'ok' ? localSource : null) : mode ? shell.clonesSource : null);
+  const source = $derived(current?.gone ? null : mode === 'here' && !onConnected ? (local?.state === 'ok' || local?.state === 'paused' ? localSource : null) : mode ? shell.clonesSource : null);
   const place = $derived(mode === 'here' ? 'this computer' : 'this box');
   // This computer's own box answers to its token: whoever sits here is its owner.
   const allowed = $derived(!onConnected || shell.user.role === ADMIN);
@@ -256,6 +290,39 @@
     }
   }
 
+  /** Starts carry a key, so one sent again after its answer was lost does not start twice. */
+  const once = startKeys(uid);
+  const startMachine = (body) => once(`${mode} ${JSON.stringify(body)}`, (idempotencyKey) => source.cloneMachineStart({ ...body, idempotencyKey }));
+  /** The same for a bot's START: its panel's source, with the key added to that one call. */
+  const botSource = $derived.by(() => {
+    const [from, where] = [source, mode];
+    if (typeof from?.post !== 'function') return from;
+    const cloneStart = (id, bot = '') => once(`${where} ${id}/${bot}`, async (idempotencyKey) => (await from.post('/clones/start', { id, bot, idempotencyKey })).json());
+    return new Proxy(from, {
+      get(target, name) {
+        if (name === 'cloneStart') return cloneStart;
+        const value = target[name];
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  });
+
+  /** The emergency stop: everything that runs or is starting there. It waits for nothing else. */
+  let stoppingAll = $state(false);
+  async function stopAll() {
+    stoppingAll = true;
+    try {
+      const { stopped, failed } = await (await source.call('/clones/stop-all', { method: 'POST' })).json();
+      if (failed.length) store.toast(`Not everything stopped. ${failed.join('; ')}`);
+      else store.toast(stopped.length ? `Stopped ${stopped.length} machine${stopped.length === 1 ? '' : 's'}` : 'Nothing was running');
+    } catch (err) {
+      store.toast(err?.message || 'The machines could not be stopped');
+    } finally {
+      stoppingAll = false;
+      refresh();
+    }
+  }
+
   async function refresh(from = source) {
     if (!from) {
       automations = [];
@@ -264,13 +331,23 @@
     }
     try {
       const [list, machines] = await Promise.all([from.clones(), from.cloneMachines()]);
+      if (from !== source) return; // another place was picked meanwhile: this is not its list
       automations = list;
       lab = machines;
       problem = '';
     } catch (err) {
+      if (from !== source) return;
       problem = err?.message || 'Automation Stable could not be read';
+      // It went away or was paused since it was last asked: say so in its own words.
+      if (current?.ready && (err?.status === 503 || err?.unreachable)) readAgain();
     }
     loaded = true;
+  }
+
+  /** Reads the picked place again without changing the screen until the answer is here. */
+  function readAgain() {
+    if (!onConnected) return readLocal({ quiet: true });
+    return readBoxFacts(shell.clonesSource, { quiet: true });
   }
 
   /** Runs one box call, hands its answer to `apply`, and resolves true when it worked. */
@@ -301,7 +378,7 @@
   const clearResults = (id) => act(() => source.cloneClearResults(id), 'Its results are cleared', () => refresh());
 
   async function launch(body) {
-    const ok = await act(() => source.cloneMachineStart(body), 'Starting the machine', applyLab);
+    const ok = await act(() => startMachine(body), 'Starting the machine', applyLab);
     if (!ok) return;
     picked = null;
     view = 'boxes';
@@ -321,7 +398,7 @@
     const name = nextName(q.label);
     const body = throwaway ? { mode: 'temporary', target: q.target } : { mode: 'new', target: q.target, name };
     const before = new Set(lab.machines.map((m) => m.id));
-    const ok = await act(() => source.cloneMachineStart(body), `Starting ${throwaway ? 'a throwaway ' + q.label : name}`, applyLab);
+    const ok = await act(() => startMachine(body), `Starting ${throwaway ? 'a throwaway ' + q.label : name}`, applyLab);
     if (!ok) return;
     // The machine this click made: a throwaway gets a name of the box's choosing, so it is the new one.
     const made = throwaway ? lab.machines.find((m) => m.target === q.target && !before.has(m.id)) : lab.machines.find((m) => m.id === name);
@@ -358,7 +435,10 @@
   // Re-read states and logs on the interval chosen in Settings > Automation Stable.
   $effect(() => {
     return every('stable.machines', () => {
-      if (!busy) return refresh();
+      if (busy) return;
+      // A place that cannot run machines now is asked again: it may have come back.
+      if (current && !current.ready && !current.checking && !current.gone && (onConnected || local?.state === 'paused')) readAgain();
+      return refresh();
     }, prefs.get('clones.pollSeconds') * SECOND_MS);
   });
 </script>
@@ -385,14 +465,28 @@
             <span class="min-w-0">
               <span class="block truncate text-[14px] font-bold text-white">{m.title}</span>
               <span class="micro block truncate {m.ready ? 'text-text-faint' : 'text-chiral'}">
-                {m.checking ? 'CHECKING' : m.ready ? [...m.engines, m.off ? 'OFF' : ''].filter(Boolean).join(' · ').toUpperCase() || 'READY' : 'NOT READY'}
+                {m.checking ? 'CHECKING' : m.ready ? [...m.engines, m.off ? 'OFF' : ''].filter(Boolean).join(' · ').toUpperCase() || 'READY' : m.paused ? 'PAUSED' : 'NOT READY'}
               </span>
             </span>
           </button>
         {/each}
       </div>
     {/if}
-    {#if current && !current.checking}
+    {#if current?.ready && !current.off && typeof source?.call === 'function'}
+      <div class="mb-2 flex flex-wrap items-center justify-end gap-2">
+        <button class={BTN} disabled={rechecking} onclick={recheck} title="Asks Docker, QEMU and PowerShell again">
+          <RefreshCw class="h-3.5 w-3.5 {rechecking ? 'animate-spin' : ''}" /> CHECK AGAIN
+        </button>
+        <!-- never waits for another call (busy): this is the way out when one hangs -->
+        <button class={BTN_STOP} disabled={stoppingAll} onclick={() => twice('stop-all', stopAll)} title="Stops every machine and bot that runs or is starting on {place}">
+          <OctagonX class="h-4 w-4" /> {stoppingAll ? 'STOPPING' : confirming === 'stop-all' ? 'STOP ALL OF IT?' : 'EMERGENCY STOP'}
+        </button>
+      </div>
+      {#each current.cautions || [] as said (said)}
+        <p class="mb-2 text-[12px] leading-relaxed text-chiral" role="status">{said}</p>
+      {/each}
+    {/if}
+    {#if current && !current.checking && current.note}
       <p class="mb-4 flex flex-wrap items-center gap-x-2 text-[12px] leading-relaxed text-text-dim">
         {#if ways.modes.length === 1}
           <span class="micro text-white">{current.title.toUpperCase()}{current.engines.length ? ` · ${current.engines.join(' · ').toUpperCase()}` : ''}</span>
@@ -422,11 +516,26 @@
       <ol class="mt-3 list-decimal space-y-2 pl-5 text-left">
         {#each guideSteps(device) as step, i (i)}<li>{step}</li>{/each}
       </ol>
+      <button class="{BTN} mx-auto mt-4" disabled={rechecking} onclick={recheck}><RefreshCw class="h-3.5 w-3.5 {rechecking ? 'animate-spin' : ''}" /> CHECK AGAIN</button>
       <button class="{BTN_PRIMARY} mx-auto mt-4" onclick={() => (store.connectOpen = true)}><Plug class="h-4 w-4" /> CONNECT TO A BOX</button>
       <p class="mt-3">Or open the <a class="text-bridge underline" href="/demo">demo</a> to try it with a pretend launch.</p>
     </Notice>
   {:else if current?.checking}
     <p class="micro text-text-faint">CHECKING WHERE MACHINES CAN RUN</p>
+  {:else if current && !current.ready && (current.gone || !(view === 'deployments' || (view === 'docked' && !current.paused)))}
+    <!-- The place picked cannot run machines now. Nothing moves to the other one by itself. -->
+    <Notice icon={ways.offline ? WifiOff : Boxes} title="{current.title.toUpperCase()}: {current.paused ? 'PAUSED' : 'UNAVAILABLE'}">
+      <p role="status">{current.reason}</p>
+      {#if others.length}<p class="mt-2">Nothing starts anywhere else unless you switch.</p>{/if}
+      <div class="mt-4 flex flex-wrap justify-center gap-2">
+        {#if !current.gone}
+          <button class={BTN} disabled={rechecking} onclick={recheck}><RefreshCw class="h-3.5 w-3.5 {rechecking ? 'animate-spin' : ''}" /> CHECK AGAIN</button>
+        {/if}
+        {#each others as other (other.id)}
+          <button class={BTN_PRIMARY} onclick={() => choose(other.id)}>{other.label}</button>
+        {/each}
+      </div>
+    </Notice>
   {:else if !source}
     <Notice icon={Boxes} title="NO BOX CONNECTED">
       Automation Stable runs on a Castle box. Connect to one from Storage, or open the
@@ -438,11 +547,6 @@
   {:else if view === 'deployments'}
     <!-- also before the checks below: deployments are the box's own, with or without clonewars -->
     <Deployments {source} />
-  {:else if current && !current.ready}
-    <Notice icon={Boxes} title="{current.title.toUpperCase()}: NOT READY">
-      {current.reason}
-      {#if ways.modes.some((m) => m.ready)}<p class="mt-2">Pick another place above.</p>{/if}
-    </Notice>
   {:else if !loaded}
     <p class="micro text-text-faint">CHECKING THE BOX</p>
   {:else if problem.includes(NO_CLONES)}
@@ -480,7 +584,7 @@
         </div>
         <p class="mt-2 text-[12px] leading-relaxed text-text-dim">
           {#if lab.docker === false}
-            Boxes are Docker containers, and Docker is not installed on {place}. Install Docker Desktop, then come back.
+            Boxes are Docker containers, and Docker is not installed on {place}. Install Docker Desktop, then press Check again.
           {:else}
             A container, not a VM: no kernel to boot, only the memory its programs use. The first box of a system builds its image once (a minute or two{quick.some((q) => q.system.family === 'android') ? ', a few for Android' : ''}); after that a box is up in seconds. {throwaway ? 'Throwaway: it is removed when it stops.' : 'It is kept when it stops, with what was installed in it.'}
           {/if}
@@ -524,7 +628,7 @@
                 <Square class="h-3.5 w-3.5 fill-current" /> STOP
               </button>
             {:else if m.kind !== 'temporary'}
-              <button disabled={busy} class={BTN} onclick={() => { openMachine = m.id; act(() => source.cloneMachineStart({ mode: 'existing', machine: m.id }), 'Starting the machine', applyLab); }}>
+              <button disabled={busy} class={BTN} onclick={() => { openMachine = m.id; act(() => startMachine({ mode: 'existing', machine: m.id }), 'Starting the machine', applyLab); }}>
                 <Play class="h-3.5 w-3.5 fill-current" /> START
               </button>
             {/if}
@@ -632,7 +736,7 @@
             {/if}
             <div class="grid gap-3 {a.bots.length > 1 ? 'xl:grid-cols-2' : ''}">
               {#each a.bots as bot (bot.id)}
-                <BotPanel {source} automation={a} {bot} {busy} onact={actAutomation} control={calledBot(a, bot)} oncontrolled={() => (stableWaiting.call = null)} local={mode === 'here'} android={lab.targets.find((t) => t.id === a.target)?.family === 'android'} />
+                <BotPanel source={botSource} automation={a} {bot} {busy} onact={actAutomation} control={calledBot(a, bot)} oncontrolled={() => (stableWaiting.call = null)} local={mode === 'here'} android={lab.targets.find((t) => t.id === a.target)?.family === 'android'} />
               {/each}
             </div>
             <button disabled={busy} class="{BTN} mt-3" onclick={() => actAutomation(() => source.cloneBotSave(a.id, '', '', {}), 'Bot added')}>

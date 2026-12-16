@@ -1949,7 +1949,13 @@ pub(crate) fn routes(st: Shared) -> Router {
     let cors = tower_http::cors::CorsLayer::new()
         .allow_origin(tower_http::cors::AllowOrigin::predicate(|origin, _| origin.to_str().is_ok_and(app_origin)))
         .allow_methods([Method::GET, Method::POST, Method::PUT])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE, axum::http::HeaderName::from_static(devices::PROOF)])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::RANGE,
+            axum::http::HeaderName::from_static(devices::PROOF),
+            axum::http::HeaderName::from_static("idempotency-key"),
+        ])
         .expose_headers([header::CONTENT_RANGE, header::ACCEPT_RANGES, header::CONTENT_LENGTH, axum::http::HeaderName::from_static(devices::TIME_HEADER), axum::http::HeaderName::from_static(devices::DEVICES_HEADER)]);
     // Media and download links carry their own short-lived permission (theater.rs, main.rs),
     // as on the private router.

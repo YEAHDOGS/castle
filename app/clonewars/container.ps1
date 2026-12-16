@@ -257,7 +257,12 @@ while ($Sw.Elapsed.TotalMinutes -lt $Limit) {
     # Only a real answer counts: a docker call that could not start says nothing about the container.
     if ((Get-ContainerState) -notin @("running", "?")) { Write-Host "  [FAIL] $Name stopped during setup." -ForegroundColor Red; Exit 1 }
 }
-if ($null -eq $Result) { Write-Host "  [FAIL] The setup did not finish within $Limit min; $Name keeps running." -ForegroundColor Red; Exit 1 }
+if ($null -eq $Result) {
+    # Nobody is waiting for it any more: left running, it would go on using this computer's memory.
+    Write-Host "  [FAIL] The setup did not finish within $Limit min; stopping $Name." -ForegroundColor Red
+    if ((Invoke-Docker stop -t 20 $Name).ExitCode -ne 0) { Invoke-Docker kill $Name | Out-Null }
+    Exit 1
+}
 if ($Result -ne 0) { Write-Host "  [FAIL] The setup failed; $Name keeps running so its screen can be looked at." -ForegroundColor Red; Exit 1 }
 
 Write-Host ""

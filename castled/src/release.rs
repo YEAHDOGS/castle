@@ -17,6 +17,10 @@
 //!   the newest promoted one, whether it is signed, its notes ("what changed"), and whether
 //!   updates install by themselves (Castle setup's "Updates").
 //! - The Windows service (winservice.rs) installs from the same `newest_promoted` + `verify`.
+//! - A build that was installed and turned out bad is left by hand (`castled service rollback`,
+//!   winservice.rs). It is then one of the service's `refused` builds: never installed again and
+//!   never shown as ready here. `/updates` says which builds those are and whether a build is
+//!   saved to go back to.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -227,20 +231,62 @@ fn installs() -> &'static str {
     }
 }
 
+/// A release's name: `windows-48`.
+pub fn tag_of(kind: &str, n: u64) -> String {
+    format!("{kind}-{n}")
+}
+
+/// What `/updates` says about going back a build, when the Windows service keeps one
+/// (`saved`: winservice::saved_build). `to` is the build it would go back to, null when its
+/// number was never written down; `command` is what an administrator runs on the box.
+pub fn rollback_offer(saved: Option<Option<u64>>) -> Option<serde_json::Value> {
+    let build = saved?;
+    Some(serde_json::json!({
+        "to": build.filter(|n| *n > 0).map(|n| tag_of("windows", n)),
+        "command": "castled service rollback",
+    }))
+}
+
+/// The service's folder when a Windows service runs this box, and what its service.json says.
+fn service_here() -> Option<(std::path::PathBuf, Option<crate::winservice::ServiceConfig>)> {
+    (installs() == "service").then(|| {
+        let dir = crate::winservice::install_dir();
+        let cfg = crate::winservice::read_config(&dir);
+        (dir, cfg)
+    })
+}
+
+/// The builds this box installed and left (they did not answer, or were rolled back from):
+/// never installed again, so never shown as ready.
+fn refused_here() -> Vec<u64> {
+    service_here().and_then(|(_, cfg)| cfg).map(|cfg| cfg.refused).unwrap_or_default()
+}
+
 /// `GET /api/v1/updates` (admins).
 pub async fn status(State(st): State<Shared>, Extension(who): Extension<crate::Who>) -> ApiResult<Json<serde_json::Value>> {
     crate::door::owner_only(&who)?;
     let known = KNOWN.lock().ok().and_then(|k| k.clone()).unwrap_or_default();
     let n = built();
+    let (refused, rollback) = tokio::task::spawn_blocking(|| {
+        let service = service_here();
+        let rollback = rollback_offer(service.as_ref().and_then(|(dir, _)| crate::winservice::saved_build(dir)));
+        (service.and_then(|(_, cfg)| cfg).map(|cfg| cfg.refused).unwrap_or_default(), rollback)
+    })
+    .await
+    .unwrap_or_default();
     Ok(Json(serde_json::json!({
         "kind": KIND,
-        "current": (n > 0).then(|| format!("{KIND}-{n}")),
+        "current": (n > 0).then(|| tag_of(KIND, n)),
         "key": release_key().is_some(),
         "auto": st.setup.updates,
         "installs": installs(),
         "checked": known.checked,
         "ready": known.ready,
         "problem": known.problem,
+        // Builds this box installed and left, by number: never installed again.
+        "refused": refused,
+        // A build saved to go back to (`castled service rollback`), when the service keeps one.
+        "rollback": rollback,
         // The Windows service's PATH folders others can change, which it does not use.
         "droppedPath": crate::service_paths::dropped_path(),
     })))
@@ -268,7 +314,8 @@ async fn look(client: &reqwest::Client) -> Known {
         _ => return fail("GitHub could not be reached".into()),
     };
     let needs: &[&str] = if cfg!(windows) { &[crate::winservice::RELEASE_FILE] } else { &["castled", "web.tgz"] };
-    let Some(found) = newest_promoted(&releases, KIND, built(), &[], needs) else { return Known { checked, ready: None, problem: None } };
+    let refused = tokio::task::spawn_blocking(refused_here).await.unwrap_or_default();
+    let Some(found) = newest_promoted(&releases, KIND, built(), &refused, needs) else { return Known { checked, ready: None, problem: None } };
     let get = |name: &str| {
         let url = found.url(name).unwrap_or_default().to_string();
         async move { client.get(url).send().await.ok().filter(|r| r.status().is_success())?.bytes().await.ok() }
@@ -343,6 +390,29 @@ mod tests {
         let sig = hex("364ae165c154625f046d03754ea68c247fd5aac5d1178a09484e822e9cd9a0dfa7cad62cd944cb01f3e01331fdac57d8c643e5fcb83629a90b0efedc5f173b07").unwrap();
         assert!(verify_with(&key, b"aa  castled\n", &sig));
         assert!(!verify_with(&key, b"aa  castled\r\n", &sig));
+    }
+
+    #[test]
+    fn a_saved_build_is_offered_to_go_back_to() {
+        assert_eq!(tag_of("windows", 48), "windows-48");
+        assert_eq!(rollback_offer(None), None, "nothing saved: nothing offered");
+        let known = rollback_offer(Some(Some(48))).unwrap();
+        assert_eq!(known["to"], "windows-48");
+        assert_eq!(known["command"], "castled service rollback");
+        // Saved by a service from before the number was written down: offered, not named.
+        assert!(rollback_offer(Some(None)).unwrap()["to"].is_null());
+        assert!(rollback_offer(Some(Some(0))).unwrap()["to"].is_null());
+    }
+
+    /// A build that was rolled back from is refused: it is not the newest ready one any more.
+    #[test]
+    fn a_refused_build_is_never_ready_again() {
+        let all = ["SHA256SUMS", "SHA256SUMS.sig", "castled-windows.exe"];
+        let list = serde_json::json!([release("windows-48", false, &all), release("windows-50", false, &all), release("windows-51", false, &all)]);
+        let needs = &["castled-windows.exe"];
+        assert_eq!(newest_promoted(&list, "windows", 48, &[], needs).unwrap().tag, "windows-51");
+        assert_eq!(newest_promoted(&list, "windows", 48, &[51], needs).unwrap().tag, "windows-50");
+        assert!(newest_promoted(&list, "windows", 48, &[50, 51], needs).is_none(), "both left: nothing is ready");
     }
 
     #[test]

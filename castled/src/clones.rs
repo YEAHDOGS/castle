@@ -19,9 +19,16 @@
 //! the daemon has a clonewars folder, and it only acts when the daemon listens on this
 //! machine alone: an automation's tasks are commands, so this API is for the owner at the
 //! keyboard and nobody else.
+//!
+//! What keeps it in bounds: a project or a file that goes into a machine must be in a folder
+//! Castle setup allows (`Policy`); memory and cores are held to what this computer can spare
+//! (`room`); every automation has a stop time; a launch that is cancelled takes every program
+//! it started with it (`job`); and a run an earlier Castle left open is settled at the start
+//! (`reconcile`). A start asked for twice with the same key happens once (results.rs).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    ffi::OsString,
     io::{BufRead, BufReader, Write},
     net::TcpStream,
     path::{Path, PathBuf},
@@ -37,12 +44,12 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    results::{Results, RunRef},
+    results::{Results, RunRef, INTERRUPTED},
     script,
 };
 
 mod control;
-pub use control::{host, recorded as recorded_input, InputBody};
+pub use control::{docker as docker_state, host, on_path, pwsh as pwsh_state, recheck as recheck_host, recorded as recorded_input, stable_problem, InputBody, Tool};
 
 const LOG_TAIL_LINES: usize = 60;
 const MAX_VALUE_LEN: usize = 200;
@@ -87,6 +94,22 @@ const TICK: Duration = Duration::from_secs(5);
 const STOP_AFTER_FINISH: Duration = Duration::from_secs(4);
 /// The scheduler looks at the clock every this many ticks (half a minute).
 const SCHEDULE_EVERY_TICKS: u64 = 6;
+/// An automation with no stop time of its own is stopped after this long.
+const DEFAULT_STOP_MINUTES: u32 = 8 * 60;
+/// The longest any automation's machine runs before it is stopped.
+const MAX_STOP_MINUTES: u32 = 24 * 60;
+/// A machine stops itself at its stop time. One that did not, this long after (setting it up
+/// takes time too), is stopped by the box.
+const OVERDUE_MINUTES: u32 = 60;
+/// Memory the computer itself always keeps.
+const KEPT_MEMORY_GB: u32 = 2;
+/// A machine's starts are kept with the runs, under this and its id. No automation's id has a slash.
+const MACHINE_RUN: &str = "machine/";
+const KEY_USED: &str = "that idempotency key already started something else";
+const STOPPED_MEANWHILE: &str = "everything was stopped while this was starting";
+const KEPT_CLOSED: &str = "Castle setup keeps that folder closed: choose one inside Castle's own places";
+const PRIVATE_FOLDER: &str = "Castle's own private folders cannot go into a machine";
+const LEFT_OPEN: &str = "Castle stopped while this was running, so how far it got is not known";
 /// What `report` answers for a secret the box never gave out.
 pub const REFUSED: &str = "this run needs its own secret";
 /// Hides the console of helper processes on Windows; the VM's own window still appears.
@@ -171,7 +194,8 @@ pub struct AutomationDef {
     fields: Vec<Field>,
     /// Start the tasks again whenever they finish.
     restart: bool,
-    /// Shut the machine down this many minutes after it starts. 0 means never.
+    /// Shut the machine down this many minutes after it starts. 0 means DEFAULT_STOP_MINUTES:
+    /// nothing runs for ever by accident.
     stop_after_minutes: u32,
     /// Every run is a throwaway: nothing a bot writes to its disk is kept.
     temporary: bool,
@@ -216,6 +240,8 @@ pub struct MachineBody {
     user_commands: Vec<String>,
     /// Files and folders on the box to put into the guest (they arrive in ~/castle-copy).
     paths: Vec<String>,
+    /// Asking again with the same key gives back what it started (or the Idempotency-Key header's).
+    pub idempotency_key: Option<String>,
 }
 
 /// A machine with a disk of its own, made from the app.
@@ -263,8 +289,262 @@ impl Engine {
 struct Launch {
     serial: u64,
     child: Child,
+    /// The launcher and every program it starts, while it is still setting the machine up.
+    job: Option<job::Job>,
     /// Exit code once the launcher finished; None while it is still setting the VM up.
     exit: Option<i32>,
+}
+
+impl Launch {
+    /// Looks whether the launcher finished. What it leaves running then (the VM itself) is the
+    /// machine, and no longer goes when the launch does.
+    fn look(&mut self) -> Option<i32> {
+        if self.exit.is_none() {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                self.exit = Some(status.code().unwrap_or(-1));
+                if let Some(job) = self.job.take() {
+                    job.let_go();
+                }
+            }
+        }
+        self.exit
+    }
+
+    /// Ends a launch that is still going, with every program it started. With `machine_up` the
+    /// VM is among them and is left running: it is asked to shut down instead, so its disk is
+    /// closed properly. True when the launch was still going.
+    fn cancel(mut self, machine_up: bool) -> bool {
+        if self.look().is_some() {
+            return false;
+        }
+        if let Some(job) = self.job.take() {
+            if machine_up { job.let_go() } else { job.end() }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        true
+    }
+}
+
+/// A Windows job object: a launcher's process tree as one thing. Killing pwsh alone leaves the
+/// `docker build` or `qemu-img` it started running; ending the job ends them all. It also ends
+/// when Castle itself goes while a launch is under way, however it goes.
+#[cfg(windows)]
+mod job {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle, process::Child};
+
+    const EXTENDED_LIMITS: i32 = 9;
+    const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    /// JOBOBJECT_BASIC_LIMIT_INFORMATION (winnt.h).
+    #[repr(C)]
+    #[derive(Default)]
+    struct Basic {
+        process_time: i64,
+        job_time: i64,
+        flags: u32,
+        min_working_set: usize,
+        max_working_set: usize,
+        active_processes: u32,
+        affinity: usize,
+        priority: u32,
+        scheduling: u32,
+    }
+
+    /// JOBOBJECT_EXTENDED_LIMIT_INFORMATION (winnt.h).
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct Extended {
+        basic: Basic,
+        io: [u64; 6],
+        process_memory: usize,
+        job_memory: usize,
+        peak_process_memory: usize,
+        peak_job_memory: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(security: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, size: u32) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
+        // Declared as drives.rs declares it: one signature per foreign function.
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    pub struct Job(*mut c_void);
+    // SAFETY: a job handle is a number the kernel looks up; any thread may use it.
+    unsafe impl Send for Job {}
+
+    impl Job {
+        /// A job with `child` in it, just after it was started: what it starts from now on is
+        /// in the job too. None when Windows would not make one; the launch goes on without.
+        pub fn around(child: &Child) -> Option<Self> {
+            // SAFETY: no security and no name are both allowed; the handle is checked and owned here.
+            let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if handle.is_null() {
+                return None;
+            }
+            let job = Self(handle);
+            // SAFETY: both handles are open for the length of the call.
+            let inside = job.limit(KILL_ON_JOB_CLOSE) && unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle()) } != 0;
+            inside.then_some(job)
+        }
+
+        fn limit(&self, flags: u32) -> bool {
+            let limits = Extended { basic: Basic { flags, ..Basic::default() }, ..Extended::default() };
+            // SAFETY: `limits` is the structure this class takes, with its own size.
+            unsafe { SetInformationJobObject(self.0, EXTENDED_LIMITS, (&raw const limits).cast(), std::mem::size_of::<Extended>() as u32) != 0 }
+        }
+
+        /// Ends every program in the job.
+        pub fn end(self) {
+            // SAFETY: the handle is open until this is dropped.
+            unsafe { TerminateJobObject(self.0, 1) };
+        }
+
+        /// Lets what is still running in the job go on without it.
+        pub fn let_go(self) {
+            if !self.limit(0) {
+                // Closing it now would end the machine, so it stays open as long as Castle runs.
+                std::mem::forget(self);
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            // SAFETY: the handle came from CreateJobObjectW and is closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Elsewhere a launch is its one process, as before.
+#[cfg(not(windows))]
+mod job {
+    pub struct Job;
+
+    impl Job {
+        pub fn around(_child: &std::process::Child) -> Option<Self> {
+            None
+        }
+        pub fn end(self) {}
+        pub fn let_go(self) {}
+    }
+}
+
+/// What Castle setup lets the Stable do and read (setup.rs). The box's own; when the Stable
+/// runs beside a hosted Windows castle, the castle tells it (stable_proxy.rs).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Policy {
+    /// The Automation Stable is on.
+    pub stable: bool,
+    /// The folders a project or a file may come from; None: anywhere on this computer.
+    pub roots: Option<Vec<PathBuf>>,
+    /// Folders nothing ever comes from: Castle's own state, people's private spaces.
+    pub closed: Vec<PathBuf>,
+}
+
+impl Policy {
+    fn everything() -> Self {
+        Self { stable: true, roots: None, closed: Vec::new() }
+    }
+
+    /// Whether `path`, and everything it holds, may go into a machine. Links are followed the
+    /// way a copy follows them: one that leads out of the allowed folders is refused.
+    fn allows(&self, path: &Path) -> ClonesResult<()> {
+        let real = path.canonicalize().map_err(|_| format!("not on the box: {}", path.display()))?;
+        let there = |folders: &[PathBuf]| folders.iter().filter_map(|f| f.canonicalize().ok()).collect::<Vec<_>>();
+        let closed = there(&self.closed);
+        let roots = self.roots.as_deref().map(there);
+        let fine = |at: &Path| {
+            if closed.iter().any(|c| at.starts_with(c)) {
+                return Err(PRIVATE_FOLDER.to_string());
+            }
+            if roots.as_ref().is_some_and(|roots| !roots.iter().any(|r| at.starts_with(r))) {
+                return Err(KEPT_CLOSED.to_string());
+            }
+            Ok(())
+        };
+        fine(&real)?;
+        if closed.is_empty() && roots.is_none() {
+            return Ok(());
+        }
+        let mut seen = HashSet::new();
+        let mut left = vec![real];
+        while let Some(dir) = left.pop() {
+            if closed.iter().any(|c| c.starts_with(&dir)) {
+                return Err(PRIVATE_FOLDER.into());
+            }
+            if !seen.insert(dir.clone()) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else { continue };
+                if kind.is_symlink() {
+                    // A broken link leads nowhere, and is not copied.
+                    if let Ok(target) = entry.path().canonicalize() {
+                        fine(&target)?;
+                        left.push(target);
+                    }
+                } else if kind.is_dir() {
+                    left.push(entry.path());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The most memory and cores one machine may have on this computer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Room {
+    pub memory_gb: u32,
+    pub cores: u32,
+}
+
+/// A quarter of the memory, and KEPT_MEMORY_GB at least, stays the computer's own; so does one
+/// core when there are more than two.
+fn room_in(total_gb: u32, cores: u32) -> Room {
+    Room { memory_gb: total_gb.saturating_sub((total_gb / 4).max(KEPT_MEMORY_GB)).max(1), cores: if cores > 2 { cores - 1 } else { cores.max(1) } }
+}
+
+pub(crate) fn room() -> Room {
+    static ROOM: OnceLock<Room> = OnceLock::new();
+    *ROOM.get_or_init(|| {
+        let total = sysinfo::System::new().ok().map(|mut sys| {
+            sys.refresh_memory();
+            sys.total_memory()
+        });
+        let cores = std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1);
+        match total.filter(|bytes| *bytes > 0) {
+            Some(bytes) => room_in((bytes as f64 / f64::from(1u32 << 30)).round() as u32, cores),
+            // A computer that does not say how much it has gets the size machines start at.
+            None => Room { memory_gb: 4, cores: cores.max(1) },
+        }
+    })
+}
+
+/// An automation's stop time: its own, the default when it has none, never past the longest.
+fn stop_minutes(asked: u32) -> u32 {
+    if asked == 0 { DEFAULT_STOP_MINUTES } else { asked.min(MAX_STOP_MINUTES) }
+}
+
+/// Holds an automation to what this computer can spare, and to a stop time.
+fn bound(a: &mut AutomationDef, room: Room) {
+    a.memory_gb = a.memory_gb.min(room.memory_gb);
+    a.cores = a.cores.min(room.cores);
+    a.stop_after_minutes = stop_minutes(a.stop_after_minutes);
+}
+
+/// The programs machines are started with, by name; tests put their own in.
+struct Programs {
+    pwsh: OsString,
+    docker: OsString,
 }
 
 struct Scan {
@@ -324,8 +604,13 @@ pub struct Clones {
     launches: Arc<Mutex<HashMap<String, Launch>>>,
     scan: Mutex<Option<Scan>>,
     containers: Mutex<Option<ContainerScan>>,
-    /// Whether a docker command is on this box, looked up once.
-    docker: std::sync::OnceLock<bool>,
+    programs: Programs,
+    /// What Castle setup allows; None until the castle this Stable works for has said.
+    policy: Mutex<Option<Policy>>,
+    /// One start at a time for each bot, and for machines.
+    turns: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// How many times everything was stopped at once: a start under way then is given up.
+    stops: AtomicU64,
     /// Held while a screen picture is taken: a VM's control port serves one caller at a time.
     screen: Mutex<()>,
     /// The size of the last picture of each machine (by key): input is in its pixels.
@@ -827,12 +1112,7 @@ fn watch(launches: Arc<Mutex<HashMap<String, Launch>>>, files: Arc<Mutex<()>>, k
             let mut map = launches.lock().unwrap();
             // Stopped, or started again since: that launch has a watcher of its own.
             let Some(launch) = map.get_mut(&key).filter(|l| l.serial == serial) else { return };
-            if launch.exit.is_none() {
-                if let Ok(Some(status)) = launch.child.try_wait() {
-                    launch.exit = Some(status.code().unwrap_or(-1));
-                }
-            }
-            if let Some(code) = launch.exit {
+            if let Some(code) = launch.look() {
                 break code;
             }
         };
@@ -856,7 +1136,10 @@ impl Clones {
             launches: Arc::new(Mutex::new(HashMap::new())),
             scan: Mutex::new(None),
             containers: Mutex::new(None),
-            docker: std::sync::OnceLock::new(),
+            programs: Programs { pwsh: "pwsh".into(), docker: "docker".into() },
+            policy: Mutex::new(Some(Policy::everything())),
+            turns: Mutex::new(HashMap::new()),
+            stops: AtomicU64::new(0),
             screen: Mutex::new(()),
             sizes: Mutex::new(HashMap::new()),
             targets: Mutex::new(None),
@@ -866,6 +1149,66 @@ impl Clones {
             port: AtomicU16::new(8787),
             to_stop: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Holds it to what Castle setup allows from the start.
+    pub fn with_policy(self, policy: Policy) -> Self {
+        *self.policy.lock().unwrap() = Some(policy);
+        self
+    }
+
+    fn policy_file(&self) -> PathBuf {
+        self.log_dir.join("policy.json")
+    }
+
+    /// For a Stable that works for a castle in another process: it goes by what that castle
+    /// last said, and starts nothing until it has said something.
+    pub fn told_by_the_castle(self) -> Self {
+        let last = load(&self.policy_file());
+        *self.policy.lock().unwrap() = last;
+        self
+    }
+
+    /// The castle says what its setup allows now. Turning the Stable off stops what runs.
+    pub fn told(self: &Arc<Self>, policy: Policy) {
+        let before = {
+            let mut now = self.policy.lock().unwrap();
+            if now.as_ref() == Some(&policy) {
+                return;
+            }
+            now.replace(policy.clone())
+        };
+        if let Err(e) = save(&self.policy_file(), &policy) {
+            eprintln!("castled: what Castle setup allows: {e}");
+        }
+        if !policy.stable && before.is_none_or(|b| b.stable) {
+            let clones = self.clone();
+            std::thread::spawn(move || clones.stop_now("the Automation Stable was turned off in Castle setup"));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allowed_now(&self) -> Option<Policy> {
+        self.policy.lock().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    fn told_now(&self, policy: Policy) {
+        *self.policy.lock().unwrap() = Some(policy);
+    }
+
+    fn policy(&self) -> ClonesResult<Policy> {
+        self.policy.lock().unwrap().clone().ok_or_else(|| "this castle has not said yet what its Stable may do. Try again in a minute".to_string())
+    }
+
+    fn require_on(&self) -> ClonesResult<()> {
+        if self.policy()?.stable { Ok(()) } else { Err("The Automation Stable is off in Castle setup.".into()) }
+    }
+
+    /// The lock a start of this bot (or of any machine) holds from its first check to its
+    /// launch, so two of them never both find it stopped.
+    fn turn(&self, key: &str) -> Arc<Mutex<()>> {
+        self.turns.lock().unwrap().entry(key.to_string()).or_default().clone()
     }
 
     fn require_loopback(&self) -> ClonesResult<()> {
@@ -911,7 +1254,7 @@ impl Clones {
         if let Some(known) = slot.as_ref() {
             return known.clone();
         }
-        let mut cmd = hidden(crate::service_paths::command("pwsh"));
+        let mut cmd = hidden(crate::service_paths::command(&self.programs.pwsh));
         cmd.current_dir(&self.dir).args(["-NoProfile", "-NonInteractive", "-Command", TARGETS_SCRIPT]);
         let list: Vec<Target> = cmd
             .output()
@@ -991,29 +1334,7 @@ impl Clones {
                 return s.qemu.clone();
             }
         }
-        #[cfg(windows)]
-        let cmd = {
-            let mut cmd = hidden(crate::service_paths::command("powershell"));
-            cmd.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Get-CimInstance Win32_Process -Filter \"Name like 'qemu-system%'\" | ForEach-Object { $_.CommandLine }",
-            ]);
-            cmd
-        };
-        // Linux and macOS: every process's full command line, the QEMU ones kept below.
-        #[cfg(not(windows))]
-        let cmd = {
-            let mut cmd = hidden(crate::service_paths::command("ps"));
-            cmd.args(["-axww", "-o", "command="]);
-            cmd
-        };
-        let mut cmd = cmd;
-        let qemu: Vec<String> = cmd
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).lines().filter(|line| line.contains("qemu-system")).map(str::to_string).collect())
-            .unwrap_or_default();
+        let qemu = qemu_processes();
         *scan = Some(Scan { at: Instant::now(), qemu: qemu.clone() });
         qemu
     }
@@ -1027,8 +1348,7 @@ impl Clones {
     /// one. Matching on the disk path means a VM from some other checkout, or on another
     /// disk, is never mistaken for it.
     fn vm_command_line(&self, disk: &Path) -> Option<String> {
-        let disk = disk.to_string_lossy().trim_start_matches(r"\\?\").to_lowercase();
-        self.qemu_command_lines().into_iter().find(|line| line.to_lowercase().contains(&disk))
+        self.qemu_command_lines().into_iter().find(|line| runs_disk(line, disk))
     }
 
     fn runtime_of(&self, target: &str) -> Option<String> {
@@ -1047,26 +1367,37 @@ impl Clones {
         Unit { key, target: target.to_string(), instance, engine }
     }
 
-    fn has_docker(&self) -> bool {
-        *self.docker.get_or_init(|| {
-            let mut cmd = hidden(crate::service_paths::command("docker"));
-            cmd.args(["--version"]);
-            cmd.output().is_ok_and(|o| o.status.success())
-        })
+    /// Docker as it is now: its engine can start or stop at any time, so it is asked again
+    /// every few seconds (control.rs).
+    fn docker_tool(&self) -> Tool {
+        if self.programs.docker == "docker" { control::docker() } else { control::ask_docker(&self.programs.docker) }
+    }
+
+    /// On Windows the launcher starts Docker Desktop when it is not running. Started from
+    /// inside a launch it would belong to that launch, and go with it when it is cancelled, so
+    /// it is started here first.
+    fn wake_docker(&self) {
+        #[cfg(windows)]
+        if self.programs.docker == "docker" && self.docker_tool().state == control::DAEMON_STOPPED {
+            let desktop = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_default().join("Docker").join("Docker").join("Docker Desktop.exe");
+            if desktop.is_file() {
+                let _ = hidden(crate::service_paths::command(&desktop)).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+            }
+        }
     }
 
     /// Every Castle container and whether it runs, refreshed at most every few seconds.
     fn container_list(&self) -> Vec<(String, bool)> {
-        if !self.has_docker() {
-            return Vec::new();
-        }
         let mut scan = self.containers.lock().unwrap();
         if let Some(s) = scan.as_ref() {
             if s.at.elapsed() < SCAN_CACHE {
                 return s.all.clone();
             }
         }
-        let mut cmd = hidden(crate::service_paths::command("docker"));
+        if !self.docker_tool().is_ready() {
+            return Vec::new();
+        }
+        let mut cmd = hidden(crate::service_paths::command(&self.programs.docker));
         cmd.args(["ps", "-a", "--filter", &format!("label={CONTAINER_LABEL}"), "--format", "{{.Names}}\t{{.State}}"]);
         let all: Vec<(String, bool)> = cmd
             .output()
@@ -1088,7 +1419,7 @@ impl Clones {
     }
 
     fn docker(&self, args: &[&str]) -> ClonesResult<std::process::Output> {
-        let mut cmd = hidden(crate::service_paths::command("docker"));
+        let mut cmd = hidden(crate::service_paths::command(&self.programs.docker));
         cmd.args(args);
         cmd.output().map_err(|_| "Docker is not installed on this box".to_string())
     }
@@ -1121,24 +1452,14 @@ impl Clones {
     }
 
     fn launcher(&self, script: &str) -> Command {
-        let mut cmd = hidden(crate::service_paths::command("pwsh"));
+        let mut cmd = hidden(crate::service_paths::command(&self.programs.pwsh));
         cmd.current_dir(&self.dir).args(["-NoProfile", "-NonInteractive", "-File", script]);
         cmd
     }
 
     /// stopped | launching | running | failed
     fn state_of(&self, unit: &Unit) -> &'static str {
-        let launch_state = {
-            let mut launches = self.launches.lock().unwrap();
-            launches.get_mut(&unit.key).map(|launch| {
-                if launch.exit.is_none() {
-                    if let Ok(Some(status)) = launch.child.try_wait() {
-                        launch.exit = Some(status.code().unwrap_or(-1));
-                    }
-                }
-                launch.exit
-            })
-        };
+        let launch_state = self.launches.lock().unwrap().get_mut(&unit.key).map(Launch::look);
         let running = self.is_up(unit);
         match launch_state {
             Some(None) => "launching",
@@ -1150,7 +1471,8 @@ impl Clones {
 
     // ---- starting and stopping ----
 
-    fn launch(&self, plan: Plan) -> ClonesResult<()> {
+    /// `stops` is what `self.stops` was when this start was asked for.
+    fn launch(&self, plan: Plan, stops: u64) -> ClonesResult<()> {
         let unit = &plan.unit;
         let state = self.state_of(unit);
         if state == "launching" || state == "running" {
@@ -1163,8 +1485,10 @@ impl Clones {
         let log_err = log.try_clone().map_err(no_log)?;
         let first_boot = self.disk(unit).is_some_and(|disk| !disk.exists());
 
-        let mut cmd = hidden(crate::service_paths::command("pwsh"));
-        cmd.current_dir(&self.dir).args(["-NoProfile", "-NonInteractive", "-File", "start.ps1"]);
+        if matches!(unit.engine, Engine::Container(_)) {
+            self.wake_docker();
+        }
+        let mut cmd = self.launcher("start.ps1");
         match &plan.profile {
             Some(profile) => {
                 let path = self.log_dir.join("profiles").join(format!("{}.psd1", Self::file_key(&unit.key)));
@@ -1204,26 +1528,68 @@ impl Clones {
         for (name, value) in &plan.env {
             cmd.env(name, value);
         }
-        let child = cmd.stdout(log).stderr(log_err).spawn().map_err(|_| "could not start PowerShell 7 (pwsh)".to_string())?;
         let serial = self.serial.fetch_add(1, Ordering::Relaxed);
-        self.launches.lock().unwrap().insert(unit.key.clone(), Launch { serial, child, exit: None });
+        {
+            // Started and written down in one go: stopping everything either finds it here, or
+            // was first and keeps it from starting.
+            let mut launches = self.launches.lock().unwrap();
+            if self.stops.load(Ordering::SeqCst) != stops {
+                return Err(STOPPED_MEANWHILE.into());
+            }
+            let child = cmd.stdout(log).stderr(log_err).spawn().map_err(|_| "could not start PowerShell 7 (pwsh)".to_string())?;
+            let job = job::Job::around(&child);
+            launches.insert(unit.key.clone(), Launch { serial, child, job, exit: None });
+        }
         self.forget_scan();
         let record = json!({ "at": now_ms(), "key": unit.key, "label": plan.label, "target": unit.target, "mode": plan.mode, "firstBoot": first_boot && plan.base.is_none() });
         watch(self.launches.clone(), self.files.clone(), unit.key.clone(), serial, log_file, self.bench_file(), record);
         Ok(())
     }
 
-    /// Asks the VM to shut down the way its power button would. Only the VM running this
-    /// unit's disk is ever addressed.
+    /// Stops a unit. A VM is asked to shut down the way its power button would, and switched
+    /// off if it has not within SHUTDOWN_GRACE; that is followed in the background.
     fn halt(&self, unit: &Unit) -> ClonesResult<()> {
-        if let Some(mut launch) = self.launches.lock().unwrap().remove(&unit.key) {
-            if launch.exit.is_none() {
-                let _ = launch.child.kill();
-                let _ = launch.child.wait();
-            }
+        if let Some((disk, port)) = self.ask_to_stop(unit)? {
+            std::thread::spawn(move || {
+                let until = Instant::now() + SHUTDOWN_GRACE;
+                // The same disk on the same port: the port alone may be another VM's by then.
+                let still_up = || qemu_processes().iter().any(|line| runs_disk(line, &disk) && qmp_port(line) == Some(port));
+                while still_up() {
+                    if Instant::now() >= until {
+                        if let Err(e) = switch_off(port) {
+                            eprintln!("castled: a VM did not shut down when asked and could not be switched off: {e}");
+                        }
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            });
         }
+        Ok(())
+    }
+
+    /// Ends a unit's launch and asks its machine to stop. A VM that was asked comes back as its
+    /// disk and control port, for the caller to see that it does. Only the VM running this
+    /// unit's disk is ever addressed. One that does not take the request is switched off now.
+    fn ask_to_stop(&self, unit: &Unit) -> ClonesResult<Option<(PathBuf, u16)>> {
+        let launch = self.launches.lock().unwrap().remove(&unit.key);
+        let machine_up = launch.is_some() && unit.engine == Engine::Vm && {
+            self.forget_scan();
+            self.is_up(unit)
+        };
+        let cancelled = launch.is_some_and(|launch| launch.cancel(machine_up));
+        if cancelled {
+            self.forget_scan();
+        }
+        let mut asked = None;
         match &unit.engine {
             Engine::Container(name) => {
+                // Cancelled between asking Docker for the container and hearing back, it may
+                // come up a moment later: it is stopped by name, seen or not.
+                if cancelled && self.docker_tool().is_ready() {
+                    let _ = self.docker(&["stop", "-t", "20", name]);
+                    self.forget_scan();
+                }
                 if self.container_list().iter().any(|(n, running)| n == name && *running) {
                     let out = self.docker(&["stop", "-t", "20", name])?;
                     if !out.status.success() {
@@ -1236,14 +1602,17 @@ impl Clones {
                 self.launcher("android.ps1").args(["-Name", avd, "-Stop"]).output().map_err(|_| "could not start PowerShell 7 (pwsh)".to_string())?;
             }
             Engine::Vm => {
-                if let Some(line) = self.disk(unit).and_then(|disk| self.vm_command_line(&disk)) {
+                if let Some((disk, line)) = self.disk(unit).and_then(|disk| self.vm_command_line(&disk).map(|line| (disk, line))) {
                     let port = qmp_port(&line).ok_or_else(|| "this VM has no control port".to_string())?;
-                    power_off(port)?;
+                    match power_off(port) {
+                        Ok(()) => asked = Some((disk, port)),
+                        Err(_) => switch_off(port)?,
+                    }
                 }
             }
         }
         self.forget_scan();
-        Ok(())
+        Ok(asked)
     }
 
     /// A fresh, empty payload folder for one launch.
@@ -1393,6 +1762,9 @@ impl Clones {
                 all.insert(at.min(all.len()), example);
             }
         }
+        for a in all.iter_mut() {
+            bound(a, room());
+        }
         all
     }
 
@@ -1436,7 +1808,7 @@ impl Clones {
     fn ensure_source(&self, a: &AutomationDef) -> ClonesResult<()> {
         let Some(dir) = self.source_dir(a) else { return Ok(()) };
         if dir.is_dir() {
-            return Ok(());
+            return self.check_source(a);
         }
         let url = if is_git_address(a.source.trim()) {
             a.source.trim().to_string()
@@ -1454,6 +1826,27 @@ impl Clones {
             Ok(out) => Err(format!("could not fetch the project: {}", String::from_utf8_lossy(&out.stderr).trim())),
             Err(_) => Err("could not fetch the project: git is not installed".into()),
         }
+    }
+
+    /// Whether Castle setup lets this automation's project be read. What Castle itself put on
+    /// the box (a fetched project, the one it writes for a script) and the projects its own
+    /// examples name are Castle's, not the rest of the computer's.
+    fn check_source(&self, a: &AutomationDef) -> ClonesResult<()> {
+        let Some(dir) = self.source_dir(a) else { return Ok(()) };
+        let shipped = a.builtin && builtins().iter().any(|e| e.id == a.id && e.source == a.source.trim());
+        if is_git_address(a.source.trim()) || shipped {
+            return Ok(());
+        }
+        let written = match (dir.canonicalize(), self.data().join("automations").canonicalize()) {
+            (Ok(dir), Ok(ours)) => dir != ours && dir.starts_with(ours),
+            _ => false,
+        };
+        let policy = self.policy()?;
+        // A folder that is not there yet is looked at when the automation starts.
+        if written || (policy.roots.is_none() && !dir.exists()) {
+            return Ok(());
+        }
+        policy.allows(&dir)
     }
 
     fn source_env(&self, a: &AutomationDef) -> String {
@@ -1482,7 +1875,7 @@ impl Clones {
             .map(|bot| {
                 let unit = self.bot_unit(a, bot);
                 let state = self.state_of(&unit);
-                self.settle_run(a, bot, state);
+                self.settle_run(&a.id, &bot.id, &unit, state);
                 if state == "running" || (state == "launching" && any_live != "running") || (state == "failed" && any_live == "stopped") {
                     any_live = state;
                 }
@@ -1574,6 +1967,8 @@ impl Clones {
         check_packages(&def.apt)?;
         check_packages(&def.pacman)?;
         check_commands(&def.tasks.iter().map(|t| t.command.clone()).collect::<Vec<_>>())?;
+        // Kept within bounds as it is saved, so what the app shows is what a run gets.
+        bound(&mut def, room());
         let wanted = if def.id.is_empty() { slug(&def.name) } else { def.id.clone() };
         if wanted.is_empty() {
             return Err("give the automation a name with letters or digits in it".into());
@@ -1593,12 +1988,14 @@ impl Clones {
                 def.setup = String::new();
                 def.builtin = false;
                 def.bots = vec![Bot { id: MAIN_BOT.into(), name: format!("{} 1", def.name), values: HashMap::new() }];
+                self.check_source(&def)?;
                 all.push(def);
             } else {
                 let existing = all.iter_mut().find(|a| a.id == id).ok_or_else(|| "unknown automation".to_string())?;
                 schedule_before = existing.schedule.clone();
                 def.setup = existing.setup.clone();
                 def.builtin = existing.builtin;
+                self.check_source(&def)?;
                 // A built-in's script counts as the person's own once it differs from Castle's.
                 def.own_script = def.builtin && builtins().iter().find(|e| e.id == id).is_some_and(|e| e.script.trim() != def.script.trim());
                 def.bots = std::mem::take(&mut existing.bots);
@@ -1697,6 +2094,7 @@ impl Clones {
         if matches!(self.state_of(&unit), "running" | "launching") {
             return Err("stop it first".into());
         }
+        self.settle_run(&a.id, &found.id, &unit, "stopped");
         self.remove_unit(&unit);
         self.launches.lock().unwrap().remove(&unit.key);
         self.change_automations(|all| {
@@ -1708,42 +2106,92 @@ impl Clones {
         self.automation_status(id)
     }
 
-    pub fn start(&self, id: &str, bot: &str) -> ClonesResult<Value> {
-        self.start_as(id, bot, "start")
+    /// Starts a bot. With a `key` that started it in the last day (results.rs), running still
+    /// or long finished, nothing is started: the answer names that same run.
+    pub fn start(&self, id: &str, bot: &str, key: Option<&str>) -> ClonesResult<Value> {
+        self.start_as(id, bot, "start", key)
+    }
+
+    /// The run a key already made. Err when it made another kind of thing.
+    fn replay(&self, key: Option<&str>, same: impl Fn(&RunRef) -> bool) -> ClonesResult<Option<RunRef>> {
+        let Some(key) = key else { return Ok(None) };
+        match self.results()?.by_key(key)? {
+            Some(run) if !same(&run) => Err(KEY_USED.into()),
+            found => Ok(found),
+        }
+    }
+
+    /// Writes down that something with no script of its own starts now (a project, a machine).
+    /// Without a key it may go on with no results database, as it always could.
+    fn begin_run(&self, what: &str, bot: &str, trigger: &str, key: Option<&str>) -> ClonesResult<Option<RunRef>> {
+        let results = match self.results() {
+            Err(_) if key.is_none() => return Ok(None),
+            results => results?,
+        };
+        let run = RunRef { id: run_id(), automation: what.into(), bot: bot.into(), finished: false };
+        match results.begin(&run.id, what, bot, &sha256_hex(&random_hex(32)), trigger, key)? {
+            Some(_) => Err(KEY_USED.into()),
+            None => Ok(Some(run)),
+        }
+    }
+
+    /// A start that came to nothing: its run says why, and its key can be used again.
+    fn never_started(&self, run: &RunRef, why: &str) {
+        if let Ok(results) = self.results() {
+            let _ = results.end(run, "failed", Some(0), "starting the machine", why);
+            let _ = results.free_key(&run.id);
+        }
     }
 
     /// Starts a bot. `trigger` says who asked: "start" from the app, "schedule" from the clock.
-    fn start_as(&self, id: &str, bot: &str, trigger: &str) -> ClonesResult<Value> {
+    fn start_as(&self, id: &str, bot: &str, trigger: &str, key: Option<&str>) -> ClonesResult<Value> {
         self.require_loopback()?;
+        self.require_on()?;
+        let stops = self.stops.load(Ordering::SeqCst);
         let a = self.automation(id)?;
         let bot = a.bots.iter().find(|b| b.id == bot || (bot.is_empty() && b.id == MAIN_BOT)).cloned().ok_or_else(|| "unknown bot".to_string())?;
         let unit = self.bot_unit(&a, &bot);
-        if matches!(self.state_of(&unit), "running" | "launching") {
+        let turn = self.turn(&unit.key);
+        let my_turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(run) = self.replay(key, |run| run.automation == a.id && run.bot == bot.id)? {
+            drop(my_turn);
+            return Ok(with_run(self.automation_status(id)?, &run.id, true));
+        }
+        let state = self.state_of(&unit);
+        if matches!(state, "running" | "launching") {
             return Err("it is already running".into());
         }
+        // A run whose machine is gone is settled before the next one begins.
+        self.settle_now(&a.id, &bot.id, state);
         // A Castle script runs as a project Castle writes for this run (see script_run).
         let (a, run) = if a.script.trim().is_empty() {
-            (a, None)
+            let run = self.begin_run(&a.id, &bot.id, trigger, key)?;
+            (a, run)
         } else {
             let env = self.source_env(&a);
             if let Some((field, _)) = a.fields.iter().zip(Self::field_sources(&a, &bot, &env)).find(|(_, (from, _))| *from == "missing") {
                 return Err(format!("this bot has no {} yet", field.label.to_lowercase()));
             }
-            let (def, run) = self.script_run(&a, &bot, &unit, trigger)?;
+            let (def, run) = self.script_run(&a, &bot, &unit, trigger, key)?;
             (def, Some(run))
         };
-        let started = self.start_unit(&a, &bot, unit);
-        if let (Err(e), Some(run), Ok(results)) = (&started, &run, self.results()) {
-            let _ = results.end(run, "failed", Some(0), "starting the machine", e);
+        let started = self.start_unit(&a, &bot, unit, stops);
+        if let (Err(e), Some(run)) = (&started, &run) {
+            self.never_started(run, e);
         }
         started?;
-        self.automation_status(id)
+        drop(my_turn);
+        let status = self.automation_status(id)?;
+        Ok(match run {
+            Some(run) => with_run(status, &run.id, false),
+            None => status,
+        })
     }
 
     /// Writes the project a script run takes into its machine: the compiled script, the
     /// castle library, and this run's ticket (castle-run.json: where to report, and the
     /// secret that lets it). Returns the automation as the launch sees it, and the run.
-    fn script_run(&self, a: &AutomationDef, bot: &Bot, unit: &Unit, trigger: &str) -> ClonesResult<(AutomationDef, RunRef)> {
+    fn script_run(&self, a: &AutomationDef, bot: &Bot, unit: &Unit, trigger: &str, key: Option<&str>) -> ClonesResult<(AutomationDef, RunRef)> {
         if self.runtime_kind(&a.target) == "android" {
             return Err("Castle scripts run on Linux machines. Pick a Linux system or container".into());
         }
@@ -1768,7 +2216,7 @@ impl Clones {
 ")).map_err(write_fail)?;
 
         let token = random_hex(32);
-        let id = format!("{:x}-{}", now_ms(), random_hex(3));
+        let id = run_id();
         let port = self.port.load(Ordering::Relaxed);
         // The box as the machine sees it: Docker's name for the host from a container, QEMU's
         // user network (10.0.2.2) from a VM. Both reach the box's own 127.0.0.1.
@@ -1782,7 +2230,9 @@ impl Clones {
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let ticket = json!({ "run": id, "token": token, "urls": urls, "automation": a.id, "bot": bot.id, "web": compiled.web, "today": today });
         std::fs::write(project.join(RUN_FILE), serde_json::to_vec_pretty(&ticket).unwrap_or_default()).map_err(write_fail)?;
-        results.begin(&id, &a.id, &bot.id, &sha256_hex(&token), trigger)?;
+        if results.begin(&id, &a.id, &bot.id, &sha256_hex(&token), trigger, key)?.is_some() {
+            return Err(KEY_USED.into());
+        }
 
         let mut def = a.clone();
         def.source = project.to_string_lossy().into_owned();
@@ -1794,7 +2244,7 @@ impl Clones {
     }
 
     /// Launches a bot's machine with the automation as given.
-    fn start_unit(&self, a: &AutomationDef, bot: &Bot, unit: Unit) -> ClonesResult<()> {
+    fn start_unit(&self, a: &AutomationDef, bot: &Bot, unit: Unit, stops: u64) -> ClonesResult<()> {
         self.ensure_source(a)?;
         let env = self.source_env(a);
         let sources = Self::field_sources(a, bot, &env);
@@ -1832,7 +2282,7 @@ impl Clones {
             if a.memory_gb > 0 && !in_container {
                 env_vars.push(("CASTLE_AVD_RAM_MB".into(), (a.memory_gb * 1024).to_string()));
             }
-            return self.launch(Plan { label, mode: "automation", profile: None, snapshot: a.temporary, base: None, memory_gb: a.memory_gb, cores: a.cores, copy_dir: Some(copy_dir), payload_only: true, env: env_vars, unit });
+            return self.launch(Plan { label, mode: "automation", profile: None, snapshot: a.temporary, base: None, memory_gb: a.memory_gb, cores: a.cores, copy_dir: Some(copy_dir), payload_only: true, env: env_vars, unit }, stops);
         }
 
         // The bot's own sign-in: the project's .env with this bot's values written over it.
@@ -1872,7 +2322,7 @@ impl Clones {
         profile.env = env_vars;
         // A bot with a disk of its own starts from the target's built disk when there is one.
         let base = self.target(&a.target).ok().filter(|t| t.runtime.is_empty()).map(|t| self.main_disk(&t)).filter(|disk| unit.instance.is_some() && Self::is_built(disk));
-        self.launch(Plan { label, mode: "automation", profile: Some(profile), snapshot: a.temporary, base, memory_gb: a.memory_gb, cores: a.cores, copy_dir: Some(copy_dir), payload_only: false, env: Vec::new(), unit })
+        self.launch(Plan { label, mode: "automation", profile: Some(profile), snapshot: a.temporary, base, memory_gb: a.memory_gb, cores: a.cores, copy_dir: Some(copy_dir), payload_only: false, env: Vec::new(), unit }, stops)
     }
 
     pub fn stop(&self, id: &str, bot: &str) -> ClonesResult<Value> {
@@ -1880,33 +2330,57 @@ impl Clones {
         let a = self.automation(id)?;
         let bot = a.bots.iter().find(|b| b.id == bot || (bot.is_empty() && b.id == MAIN_BOT)).ok_or_else(|| "unknown bot".to_string())?;
         self.halt(&self.bot_unit(&a, bot))?;
-        if let (false, Ok(results)) = (a.script.trim().is_empty(), self.results()) {
-            if let Some(run) = results.open_run(&a.id, &bot.id) {
-                let _ = results.end(&run, "stopped", None, "", "stopped from Castle");
-            }
-        }
+        self.end_open(&a.id, &bot.id, "stopped from Castle");
         self.automation_status(id)
     }
 
-    /// Stops every machine and bot of Castle's that is running, for when the box itself
-    /// stops. Only Castle's own: a VM started some other way, from a disk that is not one of
-    /// these, is not looked at. VMs are asked to shut down, and switched off if they have not
-    /// within SHUTDOWN_GRACE. Returns what could not be stopped.
+    fn end_open(&self, what: &str, bot: &str, why: &str) {
+        let Ok(results) = self.results() else { return };
+        if let Some(run) = results.open_run(what, bot) {
+            let _ = results.end(&run, "stopped", None, "", why);
+        }
+    }
+
+    /// Stops every machine and bot of Castle's that is running, for when the box itself stops.
     pub fn stop_all(&self) -> Vec<String> {
+        self.stop_now("Castle closed").1
+    }
+
+    /// The emergency stop: everything that runs or is starting, at once.
+    pub fn stop_everything(&self) -> ClonesResult<Value> {
+        self.require_loopback()?;
+        let (stopped, failed) = self.stop_now("everything was stopped from Castle");
+        Ok(json!({ "ok": failed.is_empty(), "stopped": stopped, "failed": failed }))
+    }
+
+    /// Stops every machine and bot of Castle's that is running, and gives up every start under
+    /// way. Only Castle's own: a VM started some other way, from a disk that is not one of
+    /// these, is not looked at. VMs are asked to shut down, and switched off if they have not
+    /// within SHUTDOWN_GRACE. Returns what was stopped, and what could not be.
+    fn stop_now(&self, why: &str) -> (Vec<String>, Vec<String>) {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+        self.to_stop.lock().unwrap().clear();
+        self.forget_scan();
         let mut units: Vec<Unit> = self.targets().iter().map(|t| self.unit(format!("m:{}", t.id), &t.id, None)).collect();
         units.extend(self.registry().into_iter().map(|m| self.unit(format!("m:{}", m.id), &m.target, Some(m.id))));
         for a in self.all_automations() {
             units.extend(a.bots.iter().map(|bot| self.bot_unit(&a, bot)));
         }
+        units.retain(|unit| matches!(self.state_of(unit), "launching" | "running"));
+        // All at the same time: a container may take 20 seconds to go.
+        let asked: Vec<_> = std::thread::scope(|all| {
+            let each: Vec<_> = units.iter().map(|unit| all.spawn(move || self.ask_to_stop(unit))).collect();
+            each.into_iter().map(|one| one.join().unwrap_or_else(|_| Err("it could not be stopped".into()))).collect()
+        });
+        let mut stopped = Vec::new();
         let mut failed = Vec::new();
         let mut vms = Vec::new();
-        for unit in units {
-            if !matches!(self.state_of(&unit), "launching" | "running") {
-                continue;
-            }
-            let port = matches!(unit.engine, Engine::Vm).then(|| self.disk(&unit).and_then(|d| self.vm_command_line(&d)).and_then(|l| qmp_port(&l))).flatten();
-            match self.halt(&unit) {
-                Ok(()) => vms.extend(port.map(|p| (unit.key.clone(), unit, p))),
+        for (unit, asked) in units.into_iter().zip(asked) {
+            match asked {
+                Ok(vm) => {
+                    stopped.push(unit.key.clone());
+                    vms.extend(vm.map(|(_, port)| (unit.key.clone(), unit, port)));
+                }
                 Err(e) => failed.push(format!("{}: {e}", unit.key)),
             }
         }
@@ -1921,10 +2395,20 @@ impl Clones {
         }
         for (key, _, port) in vms {
             if let Err(e) = switch_off(port) {
+                stopped.retain(|k| *k != key);
                 failed.push(format!("{key}: {e}"));
             }
         }
-        failed
+        // Their runs end with them; one whose machine would not stop is still going.
+        if let Ok(results) = self.results() {
+            for (run, _) in results.open_runs() {
+                let still = format!("{}: ", run_key(&run));
+                if !failed.iter().any(|f| f.starts_with(&still)) {
+                    let _ = results.end(&run, "stopped", None, "", why);
+                }
+            }
+        }
+        (stopped, failed)
     }
 
     // ---- script runs: what they report, the results they leave, the clock ----
@@ -1961,17 +2445,20 @@ impl Clones {
         }
         let text = |key: &str, max: usize| -> String { body[key].as_str().unwrap_or_default().chars().take(max).collect() };
         let line = body["line"].as_i64().unwrap_or(0).clamp(0, 1_000_000);
-        match body["kind"].as_str().unwrap_or_default() {
-            "hello" => results.running(&run.id)?,
-            "step" => results.step(&run.id, line, &text("said", 400))?,
-            "log" => results.log(&run.id, line, &text("text", 2000))?,
+        // The report's place in its run: one whose answer was lost comes again with the same.
+        let seq = body["seq"].as_i64().filter(|n| *n > 0);
+        let again = || Ok(json!({ "ok": true, "duplicate": true }));
+        let taken = match body["kind"].as_str().unwrap_or_default() {
+            "hello" => results.running(&run.id, seq)?,
+            "step" => results.step(&run.id, line, &text("said", 400), seq)?,
+            "log" => results.log(&run.id, line, &text("text", 2000), seq)?,
             "rows" => {
                 let dataset = text("dataset", 60);
                 let rows = body["rows"].as_array().ok_or("rows must be a list")?;
                 if dataset.trim().is_empty() || !rows.iter().all(Value::is_object) {
                     return Err("rows are a dataset name and a list of objects".into());
                 }
-                let kept = results.rows(&run, dataset.trim(), rows)?;
+                let Some(kept) = results.rows(&run, dataset.trim(), rows, seq)? else { return again() };
                 return Ok(json!({ "ok": true, "kept": kept }));
             }
             "metric" => {
@@ -1980,20 +2467,23 @@ impl Clones {
                     b @ ("lower" | "higher") => b.to_string(),
                     _ => String::new(),
                 };
-                results.metric(&run, &text("name", 60), value, &better)?;
+                results.metric(&run, &text("name", 60), value, &better, seq)?
             }
             "shot" => {
                 let png = base64_decode(body["png"].as_str().unwrap_or_default()).ok_or("a picture is a base64 PNG")?;
-                results.shot(&run.id, &text("label", 120), &png)?;
+                results.shot(&run.id, &text("label", 120), &png, seq)?
             }
             "page" => {
                 let html = base64_decode(body["html"].as_str().unwrap_or_default()).ok_or("a page is base64 HTML")?;
-                let kept = results.page(&run.id, text("name", 120).trim(), &html)?;
+                let Some(kept) = results.page(&run.id, text("name", 120).trim(), &html, seq)? else { return again() };
                 return Ok(json!({ "ok": true, "kept": kept }));
             }
             // The script waits for a person (a security check, say). The box's global log says so,
             // and the owner's phone rings with it (main.rs, clones_report).
             "waiting" => {
+                if !results.first_time(&run.id, seq)? {
+                    return again();
+                }
                 let name = self.automation(&run.automation).map(|a| a.name).unwrap_or_else(|_| run.automation.clone());
                 let message = text("message", 400);
                 return Ok(json!({ "ok": true, "notify": format!("{name} needs you: {message}") }));
@@ -2001,13 +2491,16 @@ impl Clones {
             kind @ ("finish" | "fail") => {
                 let failed = kind == "fail";
                 let ended = results.end(&run, if failed { "failed" } else { "done" }, failed.then_some(line), &text("said", 400), &text("message", 1000))?;
-                if ended {
+                // An interrupted run may end long after its bot was started again: that newer
+                // run's machine is not this one's to stop.
+                if ended && results.is_newest(&run) {
                     self.stop_when_done(&run);
                 }
+                Some(())
             }
             _ => return Err("unknown report".into()),
-        }
-        Ok(json!({ "ok": true }))
+        };
+        if taken.is_none() { again() } else { Ok(json!({ "ok": true })) }
     }
 
     /// A script that ended has done its work: its machine is stopped shortly, unless the
@@ -2046,19 +2539,77 @@ impl Clones {
         self.results()?.page_bytes(path)
     }
 
-    /// A run whose machine is no longer up never said how it ended: it is ended here.
-    fn settle_run(&self, a: &AutomationDef, bot: &Bot, state: &str) {
-        if a.script.trim().is_empty() || state == "launching" || state == "running" {
+    /// A run whose machine is no longer up never said how it ended: it is ended here. Not while
+    /// that bot is being started: its run begins a little before its machine is up.
+    fn settle_run(&self, what: &str, bot: &str, unit: &Unit, state: &str) {
+        if state == "launching" || state == "running" || !self.results().is_ok_and(|r| r.open_run(what, bot).is_some()) {
+            return;
+        }
+        let turn = self.turn(if what.starts_with(MACHINE_RUN) { MACHINE_RUN } else { &unit.key });
+        let _nobody_starts_it = match turn.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        // Looked at again: it may have started between the first look and now.
+        self.settle_now(what, bot, self.state_of(unit));
+    }
+
+    fn settle_now(&self, what: &str, bot: &str, state: &str) {
+        if state == "launching" || state == "running" {
             return;
         }
         let Ok(results) = self.results() else { return };
-        if let Some(run) = results.open_run(&a.id, &bot.id) {
-            let (status, message) = if state == "failed" {
+        if let Some(run) = results.open_run(what, bot) {
+            let (status, message) = if results.was_left_open(&run.id) {
+                (INTERRUPTED, LEFT_OPEN)
+            } else if state == "failed" {
                 ("failed", "the machine did not start; its launch log says why")
-            } else {
+            } else if self.automation(what).is_ok_and(|a| !a.script.trim().is_empty()) {
                 ("stopped", "the machine stopped before the script finished")
+            } else {
+                ("stopped", "the machine was shut down")
             };
             let _ = results.end(&run, status, None, "", message);
+        }
+    }
+
+    /// After a crash or a restart: every run an earlier Castle left open is ended as
+    /// interrupted, unless its machine is still up. Then it goes on, and its script's reports
+    /// still arrive. Answers the runs it ended.
+    fn reconcile(&self) -> Vec<String> {
+        let Ok(results) = self.results() else { return Vec::new() };
+        let mut ended = Vec::new();
+        for (run, _) in results.open_runs() {
+            if !results.was_left_open(&run.id) {
+                continue;
+            }
+            if self.unit_for(&run_key(&run)).is_ok_and(|unit| self.is_up(&unit)) {
+                results.goes_on(&run.id);
+            } else if results.end(&run, INTERRUPTED, None, "", LEFT_OPEN).unwrap_or(false) {
+                ended.push(run.id);
+            }
+        }
+        ended
+    }
+
+    /// Stops an automation's machine that is still up well past its stop time: the machine's
+    /// own clock should have stopped it.
+    fn stop_overdue(&self, now: u64) {
+        let Ok(results) = self.results() else { return };
+        for (run, started) in results.open_runs() {
+            let Ok(a) = self.automation(&run.automation) else { continue };
+            let limit = u64::from(a.stop_after_minutes + OVERDUE_MINUTES) * 60_000;
+            if now.saturating_sub(started.max(0) as u64) < limit {
+                continue;
+            }
+            let Ok(unit) = self.unit_for(&run_key(&run)) else { continue };
+            match self.halt(&unit) {
+                Ok(()) => {
+                    let _ = results.end(&run, "stopped", None, "", "it ran past its stop time");
+                }
+                Err(e) => eprintln!("castled: {} ran past its stop time and could not be stopped: {e}", a.name),
+            }
         }
     }
 
@@ -2067,12 +2618,18 @@ impl Clones {
     pub fn background(self: &Arc<Self>) {
         let clones = Arc::downgrade(self);
         std::thread::spawn(move || {
+            if let Some(clones) = clones.upgrade() {
+                for run in clones.reconcile() {
+                    eprintln!("castled: run {run} was going when Castle last stopped: it is marked interrupted");
+                }
+            }
             let mut ticks: u64 = 0;
             loop {
                 std::thread::sleep(TICK);
                 let Some(clones) = clones.upgrade() else { return };
                 clones.stop_finished();
                 if ticks % SCHEDULE_EVERY_TICKS == 0 {
+                    clones.stop_overdue(now_ms());
                     clones.run_schedules(chrono::Local::now().naive_local());
                 }
                 ticks += 1;
@@ -2100,7 +2657,7 @@ impl Clones {
     /// Starts every automation whose time has come today and has not run for it yet. A box
     /// that was off at that time runs it when it is next up, the same day.
     fn run_schedules(&self, now: chrono::NaiveDateTime) {
-        if !self.loopback {
+        if !self.loopback || self.require_on().is_err() {
             return;
         }
         let Ok(results) = self.results() else { return };
@@ -2113,7 +2670,7 @@ impl Clones {
             }
             let _ = results.set_last_scheduled(&a.id, &today);
             let Some(bot) = a.bots.first() else { continue };
-            match self.start_as(&a.id, &bot.id, "schedule") {
+            match self.start_as(&a.id, &bot.id, "schedule", None) {
                 Ok(_) => eprintln!("castled: started {} on its schedule ({})", a.name, a.schedule),
                 Err(e) => eprintln!("castled: {} did not start on its schedule: {e}", a.name),
             }
@@ -2184,7 +2741,9 @@ impl Clones {
             return;
         }
         for m in &closed {
-            self.remove_unit(&self.unit(format!("m:{}", m.id), &m.target, Some(m.id.clone())));
+            let unit = self.unit(format!("m:{}", m.id), &m.target, Some(m.id.clone()));
+            self.settle_run(&format!("{MACHINE_RUN}{}", m.id), &m.target, &unit, "stopped");
+            self.remove_unit(&unit);
             self.launches.lock().unwrap().remove(&format!("m:{}", m.id));
             let _ = std::fs::remove_file(self.log_file(&format!("m:{}", m.id)));
         }
@@ -2207,6 +2766,7 @@ impl Clones {
                 _ => disk.as_ref().is_some_and(|d| size(d) > EMPTY_DISK_BYTES),
             };
             let state = self.state_of(&unit);
+            self.settle_run(&format!("{MACHINE_RUN}{}", t.id), &t.id, &unit, state);
             if built || state != "stopped" {
                 machines.push(json!({
                     "id": t.id, "key": unit.key, "name": t.name, "target": t.id, "kind": "main", "state": state,
@@ -2224,22 +2784,39 @@ impl Clones {
         }
         for m in &registry {
             let unit = self.unit(format!("m:{}", m.id), &m.target, Some(m.id.clone()));
+            let state = self.state_of(&unit);
+            self.settle_run(&format!("{MACHINE_RUN}{}", m.id), &m.target, &unit, state);
             machines.push(json!({
                 "id": m.id, "key": unit.key, "name": m.name, "target": m.target, "kind": if m.temporary { "temporary" } else { "instance" },
                 "engine": unit.engine.label(), "controllable": matches!(unit.engine, Engine::Container(_)) && self.runtime_kind(&m.target) == "linux",
-                "state": self.state_of(&unit), "diskBytes": size(&self.instance_disk(&m.id)), "memoryGb": m.memory_gb, "cores": m.cores,
+                "state": state, "diskBytes": size(&self.instance_disk(&m.id)), "memoryGb": m.memory_gb, "cores": m.cores,
                 "log": tail(&self.log_file(&unit.key)),
             }));
         }
         let mut bench: Vec<Value> = load(&self.bench_file()).unwrap_or_default();
         bench.reverse();
         bench.truncate(50);
-        json!({ "targets": catalogue, "machines": machines, "bench": bench, "docker": self.has_docker() })
+        json!({ "targets": catalogue, "machines": machines, "bench": bench, "docker": self.docker_tool().is_here() })
     }
 
-    /// Starts a machine: one that exists, a new one with a disk it keeps, or a throwaway.
-    pub fn start_machine(&self, b: MachineBody) -> ClonesResult<Value> {
+    /// Starts a machine: one that exists, a new one with a disk it keeps, or a throwaway. A
+    /// `key` works as it does for a bot (`start`): the same key never makes a second machine.
+    pub fn start_machine(&self, mut b: MachineBody, key: Option<&str>) -> ClonesResult<Value> {
         self.require_loopback()?;
+        self.require_on()?;
+        let stops = self.stops.load(Ordering::SeqCst);
+        let turn = self.turn(MACHINE_RUN);
+        let my_turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+        let same = |run: &RunRef| match run.automation.strip_prefix(MACHINE_RUN) {
+            Some(id) if b.mode == "existing" => id == b.machine,
+            Some(id) if b.mode == "new" => id == slug(&b.name) && run.bot == b.target,
+            Some(_) => run.bot == b.target,
+            None => false,
+        };
+        if let Some(run) = self.replay(key, same)? {
+            drop(my_turn);
+            return Ok(with_run(self.machines(), &run.id, true));
+        }
         let apt = trimmed(&b.apt);
         let pacman = trimmed(&b.pacman);
         let root = trimmed(&b.root_commands);
@@ -2252,6 +2829,13 @@ impl Clones {
         check_commands(&paths)?;
         if b.memory_gb > 1024 || b.cores > 512 {
             return Err("that is more memory or more cores than a machine can have".into());
+        }
+        (b.memory_gb, b.cores) = (b.memory_gb.min(room().memory_gb), b.cores.min(room().cores));
+        if !paths.is_empty() {
+            let policy = self.policy()?;
+            for path in &paths {
+                policy.allows(Path::new(path))?;
+            }
         }
 
         let mut registered: Option<Machine> = None;
@@ -2322,20 +2906,40 @@ impl Clones {
             Some(m) => (if b.memory_gb > 0 { b.memory_gb } else { m.memory_gb }, if b.cores > 0 { b.cores } else { m.cores }),
             None => (b.memory_gb, b.cores),
         };
+        let (memory_gb, cores) = (memory_gb.min(room().memory_gb), cores.min(room().cores));
         if let Some(p) = profile.as_mut() {
             p.memory_gb = memory_gb;
             p.cores = cores;
         }
-        self.launch(Plan { unit, label, mode, profile, snapshot: mode == "temporary", base, memory_gb, cores, copy_dir, payload_only, env: Vec::new() })?;
+        let what = format!("{MACHINE_RUN}{}", unit.instance.as_deref().unwrap_or(&unit.target));
+        let state = self.state_of(&unit);
+        if matches!(state, "running" | "launching") {
+            return Err("it is already running".into());
+        }
+        self.settle_now(&what, &target.id, state);
+        let run = self.begin_run(&what, &target.id, "start", key)?;
+        if let Err(e) = self.launch(Plan { unit, label, mode, profile, snapshot: mode == "temporary", base, memory_gb, cores, copy_dir, payload_only, env: Vec::new() }, stops) {
+            if let Some(run) = &run {
+                self.never_started(run, &e);
+            }
+            return Err(e);
+        }
         if let Some(machine) = registered {
             self.change_registry(|all| all.push(machine))?;
         }
-        Ok(self.machines())
+        drop(my_turn);
+        let now = self.machines();
+        Ok(match run {
+            Some(run) => with_run(now, &run.id, false),
+            None => now,
+        })
     }
 
     pub fn stop_machine(&self, id: &str) -> ClonesResult<Value> {
         self.require_loopback()?;
-        self.halt(&self.machine_unit(id)?)?;
+        let unit = self.machine_unit(id)?;
+        self.halt(&unit)?;
+        self.end_open(&format!("{MACHINE_RUN}{id}"), &unit.target, "stopped from Castle");
         Ok(self.machines())
     }
 
@@ -2351,12 +2955,55 @@ impl Clones {
         if matches!(self.state_of(&unit), "running" | "launching") {
             return Err("stop it first".into());
         }
+        self.settle_run(&format!("{MACHINE_RUN}{id}"), &unit.target, &unit, "stopped");
         self.remove_instance(id);
         self.launches.lock().unwrap().remove(&unit.key);
         let _ = std::fs::remove_file(self.log_file(&unit.key));
         self.change_registry(|all| all.retain(|m| m.id != id))?;
         Ok(self.machines())
     }
+}
+
+fn run_id() -> String {
+    format!("{:x}-{}", now_ms(), random_hex(3))
+}
+
+/// An answer with the run it is about. `replayed`: it was already started, with the same key.
+fn with_run(mut answer: Value, run: &str, replayed: bool) -> Value {
+    answer["runId"] = json!(run);
+    answer["replayed"] = json!(replayed);
+    answer
+}
+
+/// The key of the unit a run is of.
+fn run_key(run: &RunRef) -> String {
+    match run.automation.strip_prefix(MACHINE_RUN) {
+        Some(id) => format!("m:{id}"),
+        None => format!("a:{}:{}", run.automation, run.bot),
+    }
+}
+
+/// Command lines of every running QEMU process.
+fn qemu_processes() -> Vec<String> {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = hidden(crate::service_paths::command("powershell"));
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", "Get-CimInstance Win32_Process -Filter \"Name like 'qemu-system%'\" | ForEach-Object { $_.CommandLine }"]);
+        cmd
+    };
+    // Linux and macOS: every process's full command line, the QEMU ones kept below.
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut cmd = hidden(crate::service_paths::command("ps"));
+        cmd.args(["-axww", "-o", "command="]);
+        cmd
+    };
+    cmd.output().map(|o| String::from_utf8_lossy(&o.stdout).lines().filter(|line| line.contains("qemu-system")).map(str::to_string).collect()).unwrap_or_default()
+}
+
+/// Whether this QEMU command line runs `disk`.
+fn runs_disk(line: &str, disk: &Path) -> bool {
+    line.to_lowercase().contains(&disk.to_string_lossy().trim_start_matches(r"\\?\").to_lowercase())
 }
 
 /// QMP handshake, then the ACPI power-button request.
@@ -2423,8 +3070,589 @@ pub fn looks_like_clonewars(dir: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A Clones whose programs are pretend ones, in `dir` (its clonewars folder): pwsh writes a
+    /// line to launches.txt and puts the container named in next.txt up, docker keeps the list
+    /// of them in up.txt. With a slow.txt there, a launch goes on until it is ended.
+    pub(crate) fn pretend(dir: &Path) -> Clones {
+        std::fs::create_dir_all(dir.join("profiles")).unwrap();
+        std::fs::create_dir_all(dir.join(LIBRARY_DIR)).unwrap();
+        std::fs::write(dir.join("start.ps1"), "").unwrap();
+        std::fs::write(dir.join(LIBRARY_DIR).join("__init__.py"), "").unwrap();
+        will_start(dir, "castle-walmart-motor-oil-main");
+        let at = dir.display();
+        #[cfg(windows)]
+        let (pwsh, docker, pwsh_does, docker_does) = (
+            dir.join("pretend-pwsh.bat"),
+            dir.join("pretend-docker.bat"),
+            format!("@echo off\r\n>>\"{at}\\launches.txt\" echo %*\r\nif exist \"{at}\\fails.txt\" exit /b 3\r\nif exist \"{at}\\slow.txt\" ping -n 120 127.0.0.1 >nul\r\necho CONTAINER:\r\ncopy /y \"{at}\\next.txt\" \"{at}\\up.txt\" >nul\r\n"),
+            format!("@echo off\r\nif \"%~1\"==\"info\" echo 29.0.0\r\nif \"%~1\"==\"ps\" if exist \"{at}\\up.txt\" type \"{at}\\up.txt\"\r\nif \"%~1\"==\"stop\" (\r\n>>\"{at}\\stops.txt\" echo %*\r\ndel /q \"{at}\\up.txt\" 2>nul\r\n)\r\nexit /b 0\r\n"),
+        );
+        #[cfg(not(windows))]
+        let (pwsh, docker, pwsh_does, docker_does) = (
+            dir.join("pretend-pwsh.sh"),
+            dir.join("pretend-docker.sh"),
+            format!("#!/bin/sh\necho \"$@\" >> '{at}/launches.txt'\n[ -f '{at}/fails.txt' ] && exit 3\n[ -f '{at}/slow.txt' ] && exec sleep 120\necho CONTAINER:\ncp '{at}/next.txt' '{at}/up.txt'\n"),
+            format!("#!/bin/sh\ncase \"$1\" in\ninfo) echo 29.0.0;;\nps) [ -f '{at}/up.txt' ] && cat '{at}/up.txt';;\nstop) echo \"$@\" >> '{at}/stops.txt'; rm -f '{at}/up.txt';;\nesac\nexit 0\n"),
+        );
+        for (file, does) in [(&pwsh, pwsh_does), (&docker, docker_does)] {
+            std::fs::write(file, does).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let mut clones = Clones::new(dir.to_path_buf(), dir.join("log"), true);
+        clones.programs = Programs { pwsh: pwsh.into(), docker: docker.into() };
+        *clones.targets.lock().unwrap() = Some(catalogue());
+        clones
+    }
+
+    pub(crate) fn launches(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("launches.txt")).unwrap_or_default().lines().count()
+    }
+
+    fn will_start(dir: &Path, container: &str) {
+        std::fs::write(dir.join("next.txt"), format!("{container}\trunning\n")).unwrap();
+    }
+
+    /// A folder of its own for one test's clonewars, with room beside it for the data folder.
+    /// Both go when the test ends: it is made before its Clones, so it is dropped after them
+    /// (Windows does not delete a database that is open).
+    struct Scratch(PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let all = self.0.parent().unwrap();
+            // A launch's own thread writes how long it took once it is over, folder and all: it
+            // is gone when it stays gone.
+            let mut gone = 0;
+            for _ in 0..40 {
+                let _ = std::fs::remove_dir_all(all);
+                gone = if all.exists() { 0 } else { gone + 1 };
+                if gone == 6 {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("castle-stable-{name}-{}", random_hex(6))).join("clonewars");
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir.canonicalize().map(|d| crate::plain_path(&d)).unwrap())
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < end, "waited too long until {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn walmart_state(clones: &Clones) -> &'static str {
+        let a = clones.automation(WALMART_ID).unwrap();
+        clones.state_of(&clones.bot_unit(&a, &a.bots[0]))
+    }
+
+    fn until_up(clones: &Clones) {
+        until("the machine is up", || {
+            clones.forget_scan();
+            walmart_state(clones) == "running"
+        });
+    }
+
+    fn status_of(clones: &Clones, automation: &str, run: &str) -> String {
+        let runs = clones.results().unwrap().overview(automation).unwrap()["runs"].clone();
+        runs.as_array().unwrap().iter().find(|r| r["id"] == run).unwrap_or_else(|| panic!("no run {run} in {runs}"))["status"].as_str().unwrap().to_string()
+    }
+
+    /// The secret a run took into its machine.
+    fn secret_of(clones: &Clones, automation: &str) -> String {
+        let ticket: Value = load(&clones.data().join("automations").join(format!("{automation}-{MAIN_BOT}")).join(RUN_FILE)).unwrap();
+        ticket["token"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn a_start_asked_for_twice_with_one_key_makes_one_run_running_or_ended() {
+        let dir = scratch("key");
+        let clones = pretend(&dir);
+        let first = clones.start(WALMART_ID, "", Some("tap-1")).unwrap();
+        let run = first["runId"].as_str().unwrap().to_string();
+        assert_eq!(first["replayed"], false);
+        until_up(&clones);
+        // Without the key it is refused as always; with it, the same run comes back.
+        assert_eq!(clones.start(WALMART_ID, "", None).unwrap_err(), "it is already running");
+        let again = clones.start(WALMART_ID, "", Some("tap-1")).unwrap();
+        assert_eq!((again["runId"].as_str(), &again["replayed"]), (Some(run.as_str()), &json!(true)));
+        // Ended, and after Castle itself started again.
+        clones.stop(WALMART_ID, "").unwrap();
+        assert_eq!(status_of(&clones, WALMART_ID, &run), "stopped");
+        assert_eq!(clones.start(WALMART_ID, "", Some("tap-1")).unwrap()["runId"], run);
+        let after = pretend(&dir);
+        assert_eq!(after.start(WALMART_ID, "", Some("tap-1")).unwrap()["runId"], run);
+        assert_eq!(launches(&dir), 1, "exactly one machine was ever started");
+        assert_eq!(after.results().unwrap().overview(WALMART_ID).unwrap()["runs"].as_array().unwrap().len(), 1);
+        // A key is for one thing.
+        assert_eq!(after.start(COLLIN_ID, "", Some("tap-1")).unwrap_err(), KEY_USED);
+        assert_ne!(after.start(WALMART_ID, "", Some("tap-2")).unwrap()["runId"], run);
+        until_up(&after); // its launch is over
+    }
+
+    #[test]
+    fn two_taps_at_the_same_moment_start_one_machine() {
+        let dir = scratch("race");
+        let clones = pretend(&dir);
+        let runs: Vec<String> = std::thread::scope(|all| {
+            let taps: Vec<_> = (0..6).map(|_| all.spawn(|| clones.start(WALMART_ID, "", Some("tap")).unwrap()["runId"].as_str().unwrap().to_string())).collect();
+            taps.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(runs.iter().all(|r| *r == runs[0]), "{runs:?}");
+        until_up(&clones);
+        assert_eq!(launches(&dir), 1);
+    }
+
+    #[test]
+    fn a_machine_asked_for_twice_with_one_key_is_made_once() {
+        let dir = scratch("machine-key");
+        let clones = pretend(&dir);
+        will_start(&dir, "castle-scraper");
+        let body = || MachineBody { target: "container-debian".into(), mode: "new".into(), name: "Scraper".into(), ..Default::default() };
+        let first = clones.start_machine(body(), Some("m-1")).unwrap();
+        let again = clones.start_machine(body(), Some("m-1")).unwrap();
+        assert_eq!((&first["runId"], &again["replayed"]), (&again["runId"], &json!(true)));
+        until("it is up", || {
+            clones.forget_scan();
+            clones.state_of(&clones.machine_unit("scraper").unwrap()) == "running"
+        });
+        clones.stop_machine("scraper").unwrap();
+        assert_eq!(clones.start_machine(body(), Some("m-1")).unwrap()["runId"], first["runId"], "after it was stopped");
+        assert_eq!((launches(&dir), clones.registry().len()), (1, 1));
+        assert_eq!(clones.start_machine(MachineBody { mode: "temporary".into(), target: "debian-x11".into(), ..Default::default() }, Some("m-1")).unwrap_err(), KEY_USED);
+    }
+
+    #[test]
+    fn a_start_that_started_nothing_gives_its_key_back() {
+        let dir = scratch("key-back");
+        let mut clones = pretend(&dir);
+        let pwsh = std::mem::replace(&mut clones.programs.pwsh, dir.join("not-there").into());
+        assert!(clones.start(WALMART_ID, "", Some("k")).unwrap_err().contains("PowerShell 7"));
+        clones.programs.pwsh = pwsh;
+        assert_eq!(clones.start(WALMART_ID, "", Some("k")).unwrap()["replayed"], false);
+        until_up(&clones); // its launch is over
+    }
+
+    #[test]
+    fn a_report_sent_again_is_not_kept_again() {
+        let dir = scratch("reports");
+        let clones = pretend(&dir);
+        let run = clones.start(WALMART_ID, "", None).unwrap()["runId"].as_str().unwrap().to_string();
+        let secret = secret_of(&clones, WALMART_ID);
+        let say = |body: Value| clones.report(&secret, &body).unwrap();
+        let rows = json!({ "kind": "rows", "seq": 5, "dataset": "oil", "rows": [{ "name": "a" }, { "name": "b" }] });
+        assert_eq!(say(rows.clone()), json!({ "ok": true, "kept": 2 }));
+        assert_eq!(say(rows), json!({ "ok": true, "duplicate": true }));
+        let metric = json!({ "kind": "metric", "seq": 6, "name": "price", "value": 21.5, "better": "lower" });
+        say(metric.clone());
+        assert_eq!(say(metric)["duplicate"], true);
+        assert!(say(json!({ "kind": "waiting", "seq": 7, "message": "a check" }))["notify"].is_string());
+        assert!(say(json!({ "kind": "waiting", "seq": 7, "message": "a check" }))["notify"].is_null(), "the phone rings once");
+        // A library from before reports had numbers: each is taken as it comes.
+        say(json!({ "kind": "log", "text": "x" }));
+        say(json!({ "kind": "log", "text": "x" }));
+        assert_eq!(say(json!({ "kind": "finish", "seq": 8 })), json!({ "ok": true }));
+        assert_eq!(say(json!({ "kind": "finish", "seq": 8 })), json!({ "ok": false, "ended": true }));
+        let found = clones.results_of(WALMART_ID).unwrap();
+        let text = found.to_string();
+        assert_eq!(text.matches(r#""name":"a""#).count(), 1, "{text}");
+        assert_eq!(status_of(&clones, WALMART_ID, &run), "done");
+        until_up(&clones); // its launch is over
+    }
+
+    /// d11-workspace-audit: the Stable's own check job. It opens no website and asks nothing of
+    /// the network: it reads the Castle files its machine was given and posts each one's size
+    /// and checksum, so the same files always give the same rows.
+    const AUDIT: &str = r#"castle 1
+# d11-workspace-audit: what is in this run's own folder?
+python:
+    import hashlib
+    from pathlib import Path
+    here = Path(__file__).resolve().parent
+    found = []
+    for path in sorted([here / "automation.castle", *(here / "castle").glob("*.py")], key=lambda p: p.relative_to(here).as_posix()):
+        data = path.read_bytes()
+        found.append({"file": path.relative_to(here).as_posix(), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    v["found"] = found
+python:
+    run.fail_if_empty(v["found"], "this run's folder is empty")
+    run.say(f"{len(v['found'])} files checked")
+python:
+    run.post("workspace", v["found"])
+    run.track("files", len(v["found"]), "lower")
+    run.track("bytes", castle.sum(v["found"], "bytes"), "lower")
+say "the audit is done"
+"#;
+
+    /// Takes reports as Castle does, over a line that fails: the first one that says something
+    /// and the three sends after it are turned away, and the first answer to every list of
+    /// rows, tracked value and finish is lost after Castle has kept what it said.
+    struct BadLine {
+        away: u32,
+        cut: bool,
+        lost: HashSet<i64>,
+        sends: usize,
+        again: usize,
+    }
+
+    impl BadLine {
+        fn take(&mut self, clones: &Clones, mut to: std::net::TcpStream) {
+            use std::io::{BufRead, BufReader, Read, Write};
+            let mut from = BufReader::new(to.try_clone().unwrap());
+            let (mut secret, mut long, mut line) = (String::new(), 0, String::new());
+            while from.read_line(&mut line).is_ok_and(|n| n > 2) {
+                if let Some((name, value)) = line.split_once(':') {
+                    match name.to_ascii_lowercase().as_str() {
+                        "authorization" => secret = value.trim().trim_start_matches("Run ").to_string(),
+                        "content-length" => long = value.trim().parse().unwrap(),
+                        _ => {}
+                    }
+                }
+                line.clear();
+            }
+            let mut body = vec![0; long];
+            from.read_exact(&mut body).unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            let (kind, seq) = (body["kind"].as_str().unwrap().to_string(), body["seq"].as_i64().unwrap());
+            self.sends += 1;
+            if kind == "log" && self.cut {
+                (self.cut, self.away) = (false, 4);
+            }
+            if self.away > 0 {
+                self.away -= 1;
+                let _ = to.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            let answer = clones.report(&secret, &body).unwrap();
+            self.again += usize::from(answer["duplicate"] == true || answer["ended"] == true);
+            if ["rows", "metric", "finish"].contains(&kind.as_str()) && self.lost.insert(seq) {
+                return;
+            }
+            let answer = answer.to_string();
+            let _ = to.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).as_bytes());
+        }
+    }
+
+    #[test]
+    fn the_workspace_audit_compiles_and_needs_nothing_from_outside() {
+        let made = script::compile(AUDIT).unwrap();
+        assert!(!made.web && made.fields.is_empty(), "no browser and nothing to fill in");
+        assert!(made.python.contains("run.post(\"workspace\", v[\"found\"])"));
+        assert!(made.python.trim_end().ends_with("run.finish()"));
+        assert_eq!(made.python, script::compile(AUDIT).unwrap().python, "the same script is the same program");
+    }
+
+    /// The whole way of a script run but its container: Castle writes the project, the real
+    /// library runs it with a real Python, and what it reports is kept once however bad the line.
+    #[test]
+    fn the_workspace_audit_gives_the_same_results_over_a_line_that_fails() {
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        if !Command::new(python).arg("--version").output().is_ok_and(|o| o.status.success()) {
+            eprintln!("skipped: there is no {python} on this computer");
+            return;
+        }
+        let dir = scratch("audit");
+        let clones = pretend(&dir);
+        let library = Path::new(env!("CARGO_MANIFEST_DIR")).join("../app/clonewars").join(LIBRARY_DIR);
+        copy_library(&library, &dir.join(LIBRARY_DIR)).unwrap();
+        let id = "d11-workspace-audit";
+        let audit = AutomationDef { id: id.into(), name: "Workspace audit".into(), target: "container-debian".into(), script: AUDIT.into(), bots: vec![Bot { id: MAIN_BOT.into(), name: "Main".into(), ..Default::default() }], ..Default::default() };
+        clones.change_automations(|all| { all.push(audit); Ok(()) }).unwrap();
+        let home = dir.join("machine-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let project = clones.data().join("automations").join(format!("{id}-{MAIN_BOT}"));
+
+        // One run, as its machine does it. Answers how often it sent, and how often again.
+        let run = |cut: bool, key: &str| {
+            let unit = clones.bot_unit(&clones.automation(id).unwrap(), &clones.automation(id).unwrap().bots[0]);
+            will_start(&dir, &format!("castle-{id}-{MAIN_BOT}"));
+            let run = clones.start(id, "", Some(key)).unwrap()["runId"].as_str().unwrap().to_string();
+            until("the machine is up", || {
+                clones.forget_scan();
+                clones.state_of(&unit) == "running"
+            });
+            let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = door.local_addr().unwrap().port();
+            let mut ticket: Value = load(&project.join(RUN_FILE)).unwrap();
+            ticket["urls"] = json!([format!("http://127.0.0.1:{port}")]);
+            std::fs::write(project.join(RUN_FILE), ticket.to_string()).unwrap();
+            door.set_nonblocking(true).unwrap();
+            let mut line = BadLine { away: 0, cut, lost: HashSet::new(), sends: 0, again: 0 };
+            let mut program = Command::new(python);
+            program.arg("-B").arg("main.py").current_dir(&project).env("HOME", &home).env("USERPROFILE", &home).env("NO_PROXY", "127.0.0.1");
+            let mut program = program.stdout(std::process::Stdio::null()).spawn().unwrap();
+            let end = Instant::now() + Duration::from_secs(90);
+            let ended = loop {
+                match door.accept() {
+                    Ok((to, _)) => {
+                        to.set_nonblocking(false).unwrap();
+                        line.take(&clones, to);
+                    }
+                    Err(_) => match program.try_wait().unwrap() {
+                        Some(status) => break status,
+                        None => std::thread::sleep(Duration::from_millis(5)),
+                    },
+                }
+                if Instant::now() > end {
+                    let _ = program.kill();
+                    panic!("the audit did not end");
+                }
+            };
+            assert!(ended.success());
+            assert_eq!(status_of(&clones, id, &run), "done");
+            assert_eq!(clones.start(id, "", Some(key)).unwrap()["runId"], run, "asked for again, it is this run");
+            let found = clones.results_of(id).unwrap();
+            assert_eq!(found["datasets"][0]["run"], run);
+            clones.stop(id, "").unwrap();
+            assert_eq!(status_of(&clones, id, &run), "done", "stopping its machine later changes nothing");
+            (line, found)
+        };
+
+        let (bad, first) = run(true, "audit-1");
+        assert!(bad.again >= 4, "rows, two values and the finish came twice: {}", bad.again);
+        assert!(bad.away == 0 && !bad.cut, "the line was away for a while");
+        assert_eq!(std::fs::read_to_string(home.join("castle-results.ndjson")).unwrap_or_default(), "", "nothing waits any more");
+        let rows = first["datasets"][0]["rows"].as_array().unwrap().clone();
+        let names: Vec<&str> = rows.iter().map(|r| r["file"].as_str().unwrap()).collect();
+        assert!(names.contains(&"automation.castle") && names.contains(&"castle/__init__.py"), "{names:?}");
+        assert_eq!(names.iter().collect::<HashSet<_>>().len(), names.len(), "no file is there twice");
+        assert_eq!(first["runs"][0]["rows"], rows.len());
+        let said: Vec<&str> = first["log"].as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap()).collect();
+        assert_eq!(said, [format!("{} files checked", rows.len()).as_str(), "the audit is done"], "what waited came in its place, once");
+
+        let (_, second) = run(false, "audit-2");
+        assert_eq!(second["datasets"][0]["rows"], json!(rows), "the same files give the same rows");
+        assert_eq!(second["runs"].as_array().unwrap().len(), 2);
+        for metric in second["metrics"].as_array().unwrap() {
+            let points = metric["points"].as_array().unwrap();
+            assert_eq!(points.len(), 2, "one value a run: {metric}");
+            assert_eq!(points[0]["value"], points[1]["value"]);
+        }
+        assert_eq!(second["metrics"].as_array().unwrap().len(), 2);
+        assert_eq!(launches(&dir), 2);
+    }
+
+    #[test]
+    fn a_project_or_a_file_outside_the_allowed_folders_is_refused() {
+        let dir = scratch("policy");
+        let near = dir.parent().unwrap().to_path_buf();
+        let (vault, media, secret) = (near.join("vault"), near.join("media"), near.join("secret"));
+        for folder in [vault.join(".castle"), vault.join("People"), vault.join("work"), media.join("deep"), secret.clone()] {
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("file.txt"), "x").unwrap();
+        }
+        let policy = Policy { stable: true, roots: Some(vec![vault.clone(), media.clone()]), closed: vec![vault.join(".castle"), vault.join("People")] };
+        assert!(policy.allows(&vault.join("work")).is_ok() && policy.allows(&media.join("deep").join("file.txt")).is_ok());
+        for (path, why) in [
+            (secret.clone(), KEPT_CLOSED),
+            (media.join("..").join("secret"), KEPT_CLOSED),
+            (vault.join(".castle").join("file.txt"), PRIVATE_FOLDER),
+            (vault.join("work").join("..").join("People"), PRIVATE_FOLDER),
+            (vault.clone(), PRIVATE_FOLDER),
+        ] {
+            assert_eq!(policy.allows(&path).unwrap_err(), why, "{}", path.display());
+        }
+        assert!(policy.allows(&near.join("nothing")).unwrap_err().contains("not on the box"));
+        // With the whole computer open, Castle's private folders are still closed.
+        let open = Policy { roots: None, ..policy.clone() };
+        assert!(open.allows(&secret).is_ok() && open.allows(&vault).is_err());
+        // A link inside an allowed folder that leads out of it.
+        #[cfg(windows)]
+        let linked = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(media.join("deep").join("out")).arg(&secret).output().is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&secret, media.join("deep").join("out")).is_ok();
+        assert!(linked);
+        assert_eq!(policy.allows(&media.join("deep")).unwrap_err(), KEPT_CLOSED, "what it holds counts");
+        assert_eq!(policy.allows(&media.join("deep").join("out")).unwrap_err(), KEPT_CLOSED);
+
+        // The same at the three places a path comes in: saving, starting, and a machine's files.
+        let clones = pretend(&dir).with_policy(open);
+        let project = |source: &Path| AutomationDef { name: "Mine".into(), target: "debian-x11".into(), source: source.to_string_lossy().into(), ..Default::default() };
+        let saved = clones.save_automation(project(&secret)).unwrap();
+        clones.told_now(policy);
+        assert_eq!(clones.save_automation(project(&secret)).unwrap_err(), KEPT_CLOSED);
+        assert!(clones.save_automation(project(&vault.join("work"))).is_ok());
+        assert_eq!(clones.start(saved["id"].as_str().unwrap(), "", None).unwrap_err(), KEPT_CLOSED, "saved while it was allowed");
+        let body = MachineBody { target: "debian-x11".into(), mode: "temporary".into(), paths: vec![secret.to_string_lossy().into()], ..Default::default() };
+        assert_eq!(clones.start_machine(body, None).unwrap_err(), KEPT_CLOSED);
+        assert_eq!(launches(&dir), 0);
+        // Castle's own example and the project it writes for a script are not "the computer".
+        assert!(clones.check_source(&penguin()).is_ok());
+        let climbs = clones.data().join("automations").join("..").join("..").join("..").join("secret");
+        std::fs::create_dir_all(clones.data().join("automations")).unwrap();
+        assert_eq!(clones.check_source(&project(&climbs)).unwrap_err(), KEPT_CLOSED);
+    }
+
+    #[test]
+    fn nothing_starts_while_the_stable_is_off_or_the_castle_has_not_said() {
+        let dir = scratch("off");
+        let clones = pretend(&dir).with_policy(Policy { stable: false, ..Policy::everything() });
+        assert!(clones.start(WALMART_ID, "", None).unwrap_err().contains("off in Castle setup"));
+        assert!(clones.start_machine(MachineBody::default(), None).unwrap_err().contains("off in Castle setup"));
+        let waiting = Arc::new(pretend(&dir).told_by_the_castle());
+        assert!(waiting.start(WALMART_ID, "", None).unwrap_err().contains("has not said yet"));
+        waiting.told(Policy::everything());
+        assert!(waiting.start(WALMART_ID, "", None).is_ok());
+        // What it was told is kept for its next start, and turning the Stable off stops what runs.
+        assert_eq!(pretend(&dir).told_by_the_castle().allowed_now(), Some(Policy::everything()));
+        until_up(&waiting);
+        waiting.told(Policy { stable: false, ..Policy::everything() });
+        until("it is stopped", || dir.join("stops.txt").is_file());
+    }
+
+    #[test]
+    fn memory_cores_and_run_time_are_held_to_what_the_computer_can_spare() {
+        assert_eq!(room_in(16, 8), Room { memory_gb: 12, cores: 7 });
+        assert_eq!(room_in(4, 2), Room { memory_gb: 2, cores: 2 });
+        assert_eq!(room_in(2, 1), Room { memory_gb: 1, cores: 1 });
+        assert_eq!((stop_minutes(0), stop_minutes(30), stop_minutes(u32::MAX)), (480, 30, 1440));
+        let dir = scratch("bounds");
+        let clones = pretend(&dir);
+        let saved = clones.save_automation(AutomationDef { name: "Big".into(), target: "container-debian".into(), memory_gb: 100_000, cores: 5000, ..Default::default() }).unwrap();
+        assert_eq!(saved["memoryGb"], room().memory_gb);
+        assert_eq!(saved["cores"], room().cores);
+        assert_eq!(saved["stopAfterMinutes"], 480, "nothing runs for ever by accident");
+        // One saved by an earlier Castle is held to the same.
+        save(&clones.automations_file(), &vec![AutomationDef { id: "old".into(), name: "Old".into(), cores: 5000, ..Default::default() }]).unwrap();
+        let old = clones.automation("old").unwrap();
+        assert_eq!((old.cores, old.stop_after_minutes), (room().cores, 480));
+    }
+
+    #[test]
+    fn the_emergency_stop_ends_what_runs_and_what_is_starting() {
+        let dir = scratch("stop-all");
+        let clones = pretend(&dir);
+        let run = clones.start(WALMART_ID, "", None).unwrap()["runId"].as_str().unwrap().to_string();
+        until_up(&clones);
+        // A second one that is still setting up.
+        std::fs::write(dir.join("slow.txt"), "").unwrap();
+        let slow = clones.start(COLLIN_ID, "", None).unwrap()["runId"].as_str().unwrap().to_string();
+        let said = clones.stop_everything().unwrap();
+        assert_eq!(said["ok"], true, "{said}");
+        let stopped = said["stopped"].to_string();
+        assert!(stopped.contains("a:walmart-motor-oil:main") && stopped.contains("a:collin-county-divorce-filings:main"), "{stopped}");
+        assert_eq!((status_of(&clones, WALMART_ID, &run), status_of(&clones, COLLIN_ID, &slow)), ("stopped".into(), "stopped".into()));
+        assert_eq!(walmart_state(&clones), "stopped");
+        assert!(clones.launches.lock().unwrap().is_empty());
+        // A start that was under way when everything was stopped starts nothing afterwards.
+        let a = clones.automation(WALMART_ID).unwrap();
+        let before = launches(&dir);
+        let unit = clones.bot_unit(&a, &a.bots[0]);
+        assert_eq!(clones.start_unit(&a, &a.bots[0], unit, 0).unwrap_err(), STOPPED_MEANWHILE);
+        assert_eq!(launches(&dir), before);
+        assert_eq!(clones.stop_everything().unwrap()["stopped"], json!([]), "again, with nothing to stop");
+    }
+
+    #[test]
+    fn a_run_left_open_by_a_crash_is_interrupted_unless_its_machine_is_still_up() {
+        let dir = scratch("reconcile");
+        let clones = pretend(&dir);
+        let run = clones.start(WALMART_ID, "", None).unwrap()["runId"].as_str().unwrap().to_string();
+        let secret = secret_of(&clones, WALMART_ID);
+        until_up(&clones);
+        drop(clones);
+        // Castle starts again and the container is still up: the run goes on.
+        let clones = pretend(&dir);
+        assert!(clones.reconcile().is_empty());
+        assert_eq!(status_of(&clones, WALMART_ID, &run), "starting");
+        assert_eq!(clones.report(&secret, &json!({ "kind": "hello", "seq": 1 })).unwrap(), json!({ "ok": true }));
+        drop(clones);
+        // Again, and this time the machine is gone.
+        std::fs::remove_file(dir.join("up.txt")).unwrap();
+        let clones = pretend(&dir);
+        assert_eq!(clones.reconcile(), vec![run.clone()]);
+        assert_eq!(status_of(&clones, WALMART_ID, &run), "interrupted");
+        assert!(clones.reconcile().is_empty(), "once");
+        // Its script was running after all: how it really ended replaces the guess.
+        clones.report(&secret, &json!({ "kind": "finish", "seq": 2 })).unwrap();
+        assert_eq!(status_of(&clones, WALMART_ID, &run), "done");
+        // Looking at the list before the first look settles it the same way.
+        let next = clones.start(WALMART_ID, "", None).unwrap()["runId"].as_str().unwrap().to_string();
+        until_up(&clones);
+        drop(clones);
+        std::fs::remove_file(dir.join("up.txt")).unwrap();
+        let clones = pretend(&dir);
+        clones.list();
+        assert_eq!(status_of(&clones, WALMART_ID, &next), "interrupted");
+    }
+
+    #[test]
+    fn a_machine_up_long_past_its_stop_time_is_stopped() {
+        let dir = scratch("overdue");
+        let clones = pretend(&dir);
+        let run = clones.start(WALMART_ID, "", None).unwrap()["runId"].as_str().unwrap().to_string();
+        until_up(&clones);
+        let minutes = |n: u64| now_ms() + n * 60_000;
+        clones.stop_overdue(minutes(80));
+        assert!(!dir.join("stops.txt").exists(), "30 minutes, and an hour to set up and shut down");
+        clones.stop_overdue(minutes(91));
+        assert!(dir.join("stops.txt").exists());
+        assert_eq!(status_of(&clones, WALMART_ID, &run), "stopped");
+    }
+
+    /// Cancelling ends what the launcher started, not only the launcher; and what a launcher
+    /// that finished left running (the machine) stays.
+    #[cfg(windows)]
+    #[test]
+    fn cancelling_a_launch_leaves_no_program_behind() {
+        assert_eq!(std::mem::size_of::<job::Extended>(), if cfg!(target_pointer_width = "64") { 144 } else { 112 });
+        let dir = scratch("job");
+        let alive = |pid: u32| {
+            let mut sys = sysinfo::System::new().unwrap();
+            let pid = sysinfo::Pid::from_u32(pid);
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+            sys.process(pid).is_some()
+        };
+        // pwsh starts a program of its own, says which, then waits for it or ends.
+        let launch = |name: &str, waits: bool| {
+            let file = dir.join(name);
+            let script = format!("$p = Start-Process ping -ArgumentList '-n 120 127.0.0.1' -PassThru -WindowStyle Hidden; Set-Content '{}' $p.Id; {}", file.display(), if waits { "Wait-Process $p.Id" } else { "exit 0" });
+            let child = hidden(Command::new("powershell")).args(["-NoProfile", "-NonInteractive", "-Command", &script]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            let job = job::Job::around(&child);
+            assert!(job.is_some());
+            let launch = Launch { serial: 1, child, job, exit: None };
+            until("it started its program", || std::fs::read_to_string(&file).is_ok_and(|t| t.trim().parse::<u32>().is_ok()));
+            (launch, std::fs::read_to_string(&file).unwrap().trim().parse::<u32>().unwrap())
+        };
+        let (cancelled, pid) = launch("cancelled.txt", true);
+        assert!(alive(pid));
+        assert!(cancelled.cancel(false));
+        until("its program ended too", || !alive(pid));
+        let (mut finished, machine) = launch("finished.txt", false);
+        while finished.look().is_none() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!finished.cancel(false), "there is nothing left to cancel");
+        let (provisioning, up) = launch("provisioning.txt", true);
+        assert!(provisioning.cancel(true));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(alive(machine), "the machine goes on without its launcher");
+        assert!(alive(up), "a VM that is up is asked to shut down, not cut off");
+        for pid in [machine, up] {
+            let _ = Command::new("taskkill").args(["/f", "/pid", &pid.to_string()]).output();
+        }
+    }
 
     #[test]
     fn env_lines_round_trip_and_keep_their_neighbours() {
@@ -2482,16 +3710,15 @@ mod tests {
         assert!(env_name("API_KEY") && !env_name("api key") && !env_name("1X"));
     }
 
+    fn catalogue() -> Arc<Vec<Target>> {
+        let target = |id: &str, family: &str, runtime: &str| Target { id: id.into(), name: id.into(), family: family.into(), runtime: runtime.into(), inject: family == "linux", ..Default::default() };
+        Arc::new(vec![target("debian-x11", "linux", ""), target("container-debian", "linux", "container"), target("container-android", "android", "container"), target("android-avd", "android", "avd")])
+    }
+
     /// A Clones with a fixed catalogue, so no test asks PowerShell for the target list.
     fn test_clones() -> Clones {
         let clones = Clones::new(std::env::temp_dir().join("castle-clones-test"), std::env::temp_dir().join("castle-clones-test-log"), true);
-        let target = |id: &str, family: &str, runtime: &str| Target { id: id.into(), name: id.into(), family: family.into(), runtime: runtime.into(), ..Default::default() };
-        *clones.targets.lock().unwrap() = Some(Arc::new(vec![
-            target("debian-x11", "linux", ""),
-            target("container-debian", "linux", "container"),
-            target("container-android", "android", "container"),
-            target("android-avd", "android", "avd"),
-        ]));
+        *clones.targets.lock().unwrap() = Some(catalogue());
         clones
     }
 

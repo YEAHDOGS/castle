@@ -1605,6 +1605,11 @@ impl Lock {
         self.live().tickets.get(ticket).map(|t| t.opened.clone()).ok_or(LockError::NotFound)
     }
 
+    /// The session that asked for this ticket, so the door can check its device is still allowed.
+    pub fn ticket_owner(&self, ticket: &str) -> Option<String> {
+        self.live().tickets.get(ticket).map(|t| t.opened.session().to_string())
+    }
+
     /// Bytes `start..end` of it, a chunk at a time, for as long as Lock stays open.
     pub fn read_opened(&self, opened: &Opened, start: u64, end: u64, sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         self.read_blob(&opened.pass, &opened.blob_id, opened.size, start, end, sink)

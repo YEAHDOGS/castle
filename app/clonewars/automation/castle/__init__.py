@@ -5,11 +5,16 @@ does every step inside ``with run.step(line, said):``. The run reports to the Ca
 goes: which line it is on, what it says, the rows it posts, the values it tracks, pictures of
 the screen, and how it ended. The box keeps all of it in its database and shows it in Clones.
 
+Every report carries a number (``seq``) that only goes up in its run. The box takes each number
+once, so a report is simply sent again when its answer was lost. Reports the box could not be
+given wait in a file, in order, and go first as soon as it answers again.
+
 Only the standard library is needed here. The browser (Playwright) is loaded by ``website``,
 so a script that never opens a website runs on a bare Python.
 """
 
 import base64
+import http.client
 import json
 import os
 import re
@@ -33,6 +38,8 @@ SPOOL = os.path.expanduser("~/castle-results.ndjson")
 # "save page as" and "open each ... and save": the most one page may be, and one run may keep.
 MAX_PAGE_BYTES = 5 * 1024 * 1024
 MAX_PAGES = 500
+# At the end of a run, how long the machine keeps trying to hand over what still waits.
+HAND_OVER_S = 600
 # A run waiting for a person rings the phone at most this often.
 CALL_EVERY_S = 60
 
@@ -93,19 +100,42 @@ class Run:
         self.pages = 0
         self.last_said = ""
         self.last_call = 0.0
+        self.seq = 0
+        # Whether reports may be waiting in SPOOL: an earlier run on this machine can leave some.
+        self.waits = os.path.exists(SPOOL)
 
     # ---- talking to the box ----
 
+    def _next(self):
+        """The next report's number. It follows the clock, so a second process of the same run
+        (setup_failed) goes on above the first one's."""
+        now = _now()
+        self.seq = now if now > self.seq else self.seq + 1
+        return self.seq
+
     def _send(self, body):
         """Sends one report. When the box cannot be reached it is kept in a file, so nothing
-        the run found is lost, and the run goes on."""
-        body = dict(body, at=_now())
-        data = json.dumps(_clean(body)).encode("utf-8")
-        for base in ([self.base] if self.base else self.info.get("urls", [])):
-            for attempt in range(REPORT_TRIES):
-                req = urllib.request.Request(base + REPORT_PATH, data=data, method="POST", headers={
+        the run found is lost, and the run goes on. True when the box took it."""
+        body = dict(body, at=_now(), seq=self._next())
+        data = json.dumps(_clean(body))
+        urls = self.info.get("urls", [])
+        # What waits goes first: the box reads a run's reports in the order they happened.
+        if self.waits and not self._replay():
+            self._keep(data, urls)
+            return False
+        taken = self._post(data, self.token, urls, REPORT_TRIES)
+        if taken is None:
+            self._keep(data, urls)
+        return bool(taken)
+
+    def _post(self, data, token, urls, tries):
+        """Hands one report to the box. True: taken (now or before). False: refused, and sending
+        it again would change nothing. None: the box did not answer."""
+        for base in ([self.base] if self.base else urls):
+            for attempt in range(tries):
+                req = urllib.request.Request(base + REPORT_PATH, data=data.encode("utf-8"), method="POST", headers={
                     "Content-Type": "application/json",
-                    "Authorization": "Run " + self.token,
+                    "Authorization": "Run " + token,
                 })
                 try:
                     with urllib.request.urlopen(req, timeout=REPORT_TIMEOUT) as res:
@@ -113,19 +143,68 @@ class Run:
                     self.base = base
                     return True
                 except urllib.error.HTTPError as err:
-                    if err.code < 500:
+                    # 408 and 429 say "not now", like a 5xx; any other 4xx says "never".
+                    if err.code < 500 and err.code not in (408, 429):
                         print(f"[castle] the box refused a report ({err.code}): {err.read()[:200].decode('utf-8', 'replace')}", flush=True)
                         return False
-                except (urllib.error.URLError, OSError):
+                except (OSError, http.client.HTTPException):  # URLError is an OSError
                     if self.base is None:
                         break  # try the next address
-                time.sleep(1 + attempt)
+                if attempt + 1 < tries:
+                    time.sleep(1 + attempt)
+        return None
+
+    def _keep(self, data, urls):
         try:
             with open(SPOOL, "a", encoding="utf-8") as f:
-                f.write(data.decode("utf-8") + "\n")
+                f.write(json.dumps({"run": self.info.get("run", ""), "token": self.token, "urls": urls, "report": data}) + "\n")
+            os.chmod(SPOOL, 0o600)  # the run's secret is in it
+            self.waits = True
         except OSError:
             pass
-        return False
+
+    def _replay(self):
+        """Sends what waits in SPOOL, oldest first, each with its own run's secret. False when
+        the box still does not answer. A line that is not one of these is left as it is."""
+        left = SPOOL + ".left"
+        away, sent = False, 0
+        try:
+            with open(SPOOL, encoding="utf-8") as kept, open(left, "w", encoding="utf-8") as rest:
+                os.chmod(left, 0o600)
+                for line in kept:
+                    if not away:
+                        try:
+                            waiting = json.loads(line)
+                            data, token, urls = waiting["report"], waiting["token"], waiting["urls"]
+                        except (ValueError, KeyError, TypeError):
+                            rest.write(line)
+                            continue
+                        if self._post(data, token, urls, 1) is not None:
+                            sent += 1
+                            continue
+                        away = True
+                        if sent == 0:
+                            break
+                    rest.write(line)
+            if sent:
+                os.replace(left, SPOOL)
+                print(f"[castle] the box answers again: sent {sent} report(s) that waited", flush=True)
+            else:
+                os.remove(left)
+        except OSError:
+            # The file is gone, or cannot be read: nothing waits that could be sent.
+            self.waits = False
+            return True
+        self.waits = away
+        return not away
+
+    def _hand_over(self):
+        """The run is over. The machine may be stopped or thrown away next, so what still waits
+        is tried for a while before the script ends."""
+        until, pause = time.time() + HAND_OVER_S, 2
+        while self.waits and self.info.get("urls") and not self._replay() and time.time() + pause < until:
+            time.sleep(pause)
+            pause = 30 if pause >= 15 else pause * 2
 
     def say(self, text):
         text = str(text)[:MAX_LOG_LINE]
@@ -166,6 +245,7 @@ class Run:
             self._send({"kind": "fail", "line": line, "said": said, "message": message})
             self.finished = True
             self._close()
+            self._hand_over()
             raise SystemExit(1)
 
     def _fail_picture(self):
@@ -288,6 +368,7 @@ class Run:
         self.finished = True
         self._close()
         self._send({"kind": "finish", "said": self.last_said})
+        self._hand_over()
         print("[castle] finished", flush=True)
 
 

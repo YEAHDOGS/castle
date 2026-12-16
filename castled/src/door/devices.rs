@@ -802,7 +802,7 @@ fn category(path: &str) -> &'static str {
     let part = path.strip_prefix("api/v1/").unwrap_or(path).split('/').next().unwrap_or("");
     match part {
         "enter" | "prove" | "me" | "session" | "signout" | "handoff" => "Sign-in",
-        "door" | "security" | "people" | "sessions" | "master" => "Security",
+        "door" | "security" | "people" | "sessions" | "master" | "lock" => "Security",
         "apps" => "Apps",
         "media" | "theater" | "music" => "Media",
         "list" | "file" | "thumb" | "download" | "upload" | "stat" | "folder" | "search" | "trash" | "move" | "rename" | "mkdir" | "star" | "spaces" | "share" => "Files",
@@ -829,6 +829,8 @@ pub(super) async fn audit(State(st): State<Shared>, mut req: Request, next: Next
         st.theater.ticket_owner(rest.split('/').next().unwrap_or(""))
     } else if let Some(ticket) = path.strip_prefix("api/v1/download/") {
         st.downloads.get(ticket).map(|d| d.owner)
+    } else if let Some(ticket) = path.strip_prefix("api/v1/lock/open/") {
+        st.lock.ticket_owner(ticket)
     } else {
         None
     };
@@ -1339,7 +1341,7 @@ pub(crate) mod tests {
         assert_eq!((all[3]["category"].as_str(), all[3]["count"].as_i64()), (Some("Media"), Some(50)));
         let sam = Who { person: "sam".into(), admin: false, ..admin.clone() };
         assert_eq!(access.recent(&sam).unwrap().len(), 3);
-        for (path, kind) in [("api/v1/file", "Files"), ("api/v1/media/abc123/sub/1", "Media"), ("api/v1/door/devices", "Security"), ("api/v1/enter", "Sign-in"), ("apps/money24/desk", "Apps"), ("", "Page"), ("unknown", "Other")] {
+        for (path, kind) in [("api/v1/file", "Files"), ("api/v1/media/abc123/sub/1", "Media"), ("api/v1/door/devices", "Security"), ("api/v1/lock/open/tkt1", "Security"), ("api/v1/enter", "Sign-in"), ("apps/money24/desk", "Apps"), ("", "Page"), ("unknown", "Other")] {
             assert_eq!(category(path), kind, "{path}");
         }
         // A number is good once, and still used after the box starts again.

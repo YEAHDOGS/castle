@@ -13,6 +13,7 @@ import { appTarget } from './apppath.js';
 import { boxCaller, mintTicket } from './box.js';
 import { checkPage, coverOf, readPage, readPageForBox, savePage } from './basepage.js';
 import { clerkConfig, clerkPerson, inviteToClerk, verifySessionToken } from './clerk.js';
+import { deleteCastle } from './db.js';
 import {
   askToJoin,
   castleByName,
@@ -537,6 +538,36 @@ async function pairCall(env, request, caller) {
 }
 
 /**
+ * POST /api/door/castle/delete { castle, confirm }: the castle's owner deletes it at
+ * castle.dogs.red. `confirm` is the castle's name again, typed by the person. Only the
+ * approved owner, signed in on the site's own page (never an app's token): everyone else is
+ * refused (403). Its rows go from D1 in one batch (db.js) and the name is free at once. The
+ * box and its files are not touched; it forgets its pairing itself (`castled unpair`).
+ */
+async function castleDeleteCall(env, request, caller) {
+  const db = env.DB;
+  if (!(await allow(db, 'auth', clientIp(request)))) return slow();
+  if (!caller.person) return json({ error: 'Sign in first.' }, 401);
+  if (caller.kind !== 'browser') return json({ error: 'browser session required' }, 403);
+  const body = await readBody(request, 2048);
+  if (!body?.json) return json({ error: 'bad body' }, 400);
+  const name = typeof body.fields.castle === 'string' ? body.fields.castle : '';
+  if (!validCastleName(name)) return json({ error: 'no such castle' }, 404);
+  if (body.fields.confirm !== name) return json({ error: 'To delete this castle, send its name again as confirm.' }, 400);
+  const done = await deleteCastle(env, db, name, caller.person.id);
+  if (done.error === 'missing') return json({ error: 'no such castle' }, 404);
+  if (done.error === 'forbidden') {
+    await note(db, name, caller.person.id, 'castle.delete.refused');
+    return json({ error: 'Only the owner of this castle can delete it.' }, 403);
+  }
+  if (done.error === 'fixed') return json({ error: 'This castle was linked by hand, so it cannot be deleted here.' }, 409);
+  if (done.error) return json({ error: 'This castle changed while it was being deleted. Nothing was removed. Try again.' }, 409);
+  // The box hears at its next call (its secret is no longer known here); a nudge makes that now.
+  await nudgeBox(env, name);
+  return json({ ok: true, castle: done.castle, removed: done.removed });
+}
+
+/**
  * GET /api/door/uplink (WebSocket), signed by a box like its other calls: the box's one
  * connection that castle.dogs.red/<castle>/... is carried over (accounts/edge/uplink.js).
  */
@@ -627,6 +658,7 @@ export async function doorApi({ request, env, params }) {
       'POST device/cancel',
       'POST claim',
       'POST pair',
+      'POST castle/delete',
       'POST name',
       'POST sync',
       'POST join',
@@ -650,6 +682,7 @@ export async function doorApi({ request, env, params }) {
     if (route === 'POST device/cancel') return answer(await deviceAnswer(env, request, caller, false), caller);
     if (route === 'POST claim') return answer(await claimCall(env, request, caller), caller);
     if (route === 'POST pair') return answer(await pairCall(env, request, caller), caller);
+    if (route === 'POST castle/delete') return answer(await castleDeleteCall(env, request, caller), caller);
     if (route === 'POST name') return answer(await nameCall(env, request, caller), caller);
     if (route === 'POST sync') return answer(await syncCall(env, request, caller), caller);
     if (route === 'POST join') return answer(await joinCall(env, request, caller), caller);

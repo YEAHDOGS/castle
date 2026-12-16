@@ -31,6 +31,8 @@
 //! chaining: each needs its own press. A failed step can be retried or skipped with a reason,
 //! and a run can be stopped (a step already running finishes, bounded by its time limit).
 //! Runs survive a restart of the daemon: a step that was running is marked interrupted.
+//! A start may carry a key of the caller's (`Idempotency-Key`): asking again with it within a
+//! day gives back the run it started, so a lost answer never starts a second one.
 //!
 //! What this does not protect against:
 //!   * an admin who removes apps the phone needs. Removals are "for this user only", so
@@ -60,7 +62,7 @@ use std::{
 use axum::{
     Extension, Json,
     extract::{Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -539,6 +541,9 @@ pub struct Run {
     pub started: u64,
     pub ended: u64,
     pub steps: Vec<StepRun>,
+    /// The key it was started with, good for a day (results.rs KEY_HOLDS_MS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -758,13 +763,33 @@ impl Deployments {
         Ok(())
     }
 
-    /// Starts a run of a deployment against a target the caller has already checked.
-    pub fn start(&self, id: &str, target: Target, by: &str) -> ApiResult<Run> {
+    /// The run this key started in the last day, running or ended. A key that started another
+    /// deployment, or the same one on another machine, is refused.
+    fn keyed(runs: &[Run], key: Option<&str>, id: &str, machine: &str) -> ApiResult<Option<Run>> {
+        let Some(key) = key else { return Ok(None) };
+        let fresh = now().saturating_sub(crate::results::KEY_HOLDS_MS as u64);
+        match runs.iter().find(|r| r.idempotency_key.as_deref() == Some(key) && r.started > fresh) {
+            Some(r) if r.deployment.id != id || r.target.id != machine => Err(conflict("That idempotency key already started something else.")),
+            found => Ok(found.cloned()),
+        }
+    }
+
+    /// The run a start's key already made, if it made one.
+    pub fn replay(&self, id: &str, machine: &str, key: Option<&str>) -> ApiResult<Option<Run>> {
+        Self::keyed(&lock(&self.runs), key, id, machine)
+    }
+
+    /// Starts a run of a deployment against a target the caller has already checked. With a
+    /// `key` that already started it, that run comes back and nothing is started.
+    pub fn start(&self, id: &str, target: Target, by: &str, key: Option<&str>) -> ApiResult<Run> {
         let d = self.find(id).ok_or_else(ApiError::not_found)?;
         if d.target != target.kind {
             return Err(ApiError::bad("That is not what this deployment runs against"));
         }
         let mut runs = lock(&self.runs);
+        if let Some(run) = Self::keyed(&runs, key, id, &target.id)? {
+            return Ok(run);
+        }
         if !d.requires.is_empty() && !runs.iter().any(|r| r.deployment.id == d.requires && r.state == DONE && r.target.id == target.id) {
             let first = self.find(&d.requires).map(|r| r.name).unwrap_or_else(|| d.requires.clone());
             return Err(conflict(&format!("Finish “{first}” on this {} first.", if target.kind == "android" { "phone" } else { "machine" })));
@@ -778,6 +803,7 @@ impl Deployments {
             by: by.to_string(),
             started: now(),
             ended: 0,
+            idempotency_key: key.map(str::to_string),
         };
         runs.push(run.clone());
         prune(&mut runs);
@@ -1603,6 +1629,9 @@ pub struct StartBody {
     deployment: String,
     #[serde(default)]
     phone: String,
+    /// The same as the Idempotency-Key header, for a caller that cannot set one.
+    #[serde(default, rename = "idempotencyKey")]
+    idempotency_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1647,9 +1676,23 @@ pub async fn delete(State(d): State<Shared>, Json(body): Json<IdQuery>) -> ApiRe
     blocking(move || d.delete(&body.id)).await.map(|_| Json(json!({ "ok": true })))
 }
 
+fn started(run: &Run, replayed: bool) -> Value {
+    let mut answer = serde_json::to_value(run).unwrap_or_default();
+    answer["runId"] = json!(run.id);
+    answer["replayed"] = json!(replayed);
+    answer
+}
+
 /// POST /deployments/start: for a phone, it has to be plugged into the box now.
-pub async fn start(State(d): State<Shared>, Extension(who): Extension<Who>, Json(body): Json<StartBody>) -> ApiResult<Json<Run>> {
+/// The answer is the run, with `runId`, and `replayed` when its key had already started it.
+pub async fn start(State(d): State<Shared>, Extension(who): Extension<Who>, headers: HeaderMap, Json(body): Json<StartBody>) -> ApiResult<Json<Value>> {
+    let key = crate::start_key(&headers, body.idempotency_key.as_deref())?;
     blocking(move || {
+        // Looked up before the phone is: by now it may be unplugged, and the run is the same.
+        let machine = if d.find(&body.deployment).is_some_and(|dep| dep.target == "android") { body.phone.as_str() } else { "" };
+        if let Some(run) = d.replay(&body.deployment, machine, key.as_deref())? {
+            return Ok(started(&run, true));
+        }
         let dep = d.find(&body.deployment).ok_or_else(ApiError::not_found)?;
         let target = match dep.target.as_str() {
             "android" => {
@@ -1670,7 +1713,7 @@ pub async fn start(State(d): State<Shared>, Extension(who): Extension<Who>, Json
             "pc" => Target { kind: "pc".into(), id: String::new(), name: "A PC".into() },
             _ => Target::default(),
         };
-        d.start(&dep.id, target, &who.person)
+        d.start(&dep.id, target, &who.person, key.as_deref()).map(|run| started(&run, false))
     })
     .await
     .map(Json)
@@ -1931,7 +1974,7 @@ mod tests {
     #[test]
     fn steps_go_in_order_and_people_confirm_theirs() {
         let (d, dep, dir) = opened(vec![person("one"), action("two", "android.seen", json!({}))]);
-        let run = d.start(&dep.id, phone(), "tester").unwrap();
+        let run = d.start(&dep.id, phone(), "tester", None).unwrap();
         assert!(d.act(&run.id, "two", "run", "", "", "tester").is_err(), "not the step it is on");
         assert!(d.act(&run.id, "one", "run", "", "", "tester").is_err(), "a person step is not run");
         let (after, work) = d.act(&run.id, "one", "confirm", "it said yes", "", "tester").unwrap();
@@ -1961,7 +2004,7 @@ mod tests {
             action("a5", "android.info", json!({})),
         ];
         let (d, dep, dir) = opened(steps);
-        let run = d.start(&dep.id, phone(), "tester").unwrap();
+        let run = d.start(&dep.id, phone(), "tester", None).unwrap();
         let log = Arc::new(Mutex::new(Vec::new()));
         let exec = ok_exec(log.clone());
 
@@ -2005,7 +2048,7 @@ mod tests {
     #[test]
     fn a_stopped_run_starts_nothing_more() {
         let (d, dep, dir) = opened(vec![action("a1", "android.seen", json!({})), action("a2", "android.info", json!({}))]);
-        let run = d.start(&dep.id, phone(), "tester").unwrap();
+        let run = d.start(&dep.id, phone(), "tester", None).unwrap();
         let (_, w) = d.act(&run.id, "a1", "run-through", "", "", "tester").unwrap();
         d.stop(&run.id).unwrap();
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -2020,7 +2063,7 @@ mod tests {
     #[test]
     fn a_step_running_when_the_box_stopped_is_interrupted_after_a_restart() {
         let (d, dep, dir) = opened(vec![action("a1", "android.seen", json!({})), person("p")]);
-        let run = d.start(&dep.id, phone(), "tester").unwrap();
+        let run = d.start(&dep.id, phone(), "tester", None).unwrap();
         d.act(&run.id, "a1", "run", "", "", "tester").unwrap();
         drop(d); // the box stops with the step running
         let again = Deployments::open(dir.clone());
@@ -2046,17 +2089,38 @@ mod tests {
         let saved = d.save(copy).unwrap();
         assert!(saved.id.starts_with("c-") && !saved.builtin);
         // Putting another system on needs the unlock check finished on the same phone.
-        let err = d.start("android-new-system", phone(), "tester").unwrap_err();
+        let err = d.start("android-new-system", phone(), "tester", None).unwrap_err();
         assert_eq!(err.0, StatusCode::CONFLICT);
-        let check = d.start("android-unlock-check", phone(), "tester").unwrap();
+        let check = d.start("android-unlock-check", phone(), "tester", None).unwrap();
         for i in 0..check.steps.len() {
             let id = check.deployment.steps[i].id.clone();
             d.act(&check.id, &id, "skip", "", "test", "tester").unwrap();
         }
         assert_eq!(d.run(&check.id).unwrap().state, DONE);
-        assert!(d.start("android-new-system", Target { id: "OTHER".into(), ..phone() }, "tester").is_err(), "another phone");
-        assert!(d.start("android-new-system", phone(), "tester").is_ok());
-        assert!(d.start("windows-phoenix", phone(), "tester").is_err(), "a PC deployment is not run on a phone");
+        assert!(d.start("android-new-system", Target { id: "OTHER".into(), ..phone() }, "tester", None).is_err(), "another phone");
+        assert!(d.start("android-new-system", phone(), "tester", None).is_ok());
+        assert!(d.start("windows-phoenix", phone(), "tester", None).is_err(), "a PC deployment is not run on a phone");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_start_asked_for_twice_with_one_key_makes_one_run() {
+        let (d, dep, dir) = opened(vec![person("one")]);
+        let first = d.start(&dep.id, phone(), "tester", Some("key-1")).unwrap();
+        assert_eq!(d.start(&dep.id, phone(), "tester", Some("key-1")).unwrap().id, first.id, "while it runs");
+        d.act(&first.id, "one", "confirm", "", "", "tester").unwrap();
+        assert_eq!(d.start(&dep.id, phone(), "tester", Some("key-1")).unwrap().id, first.id, "after it is done");
+        assert_eq!(d.runs("").len(), 1);
+        // The key is kept with the run, so a restart of the box changes nothing.
+        let d = Deployments::open(dir.clone());
+        assert_eq!(d.replay(&dep.id, "FAKE123", Some("key-1")).unwrap().unwrap().id, first.id);
+        // It is for that deployment on that phone; another key, or none, is another run.
+        assert_eq!(d.start(&dep.id, Target { id: "OTHER".into(), ..phone() }, "tester", Some("key-1")).unwrap_err().0, StatusCode::CONFLICT);
+        assert_ne!(d.start(&dep.id, phone(), "tester", Some("key-2")).unwrap().id, first.id);
+        assert_ne!(d.start(&dep.id, phone(), "tester", None).unwrap().id, first.id);
+        // After a day the key is forgotten.
+        lock(&d.runs)[0].started -= crate::results::KEY_HOLDS_MS as u64 + 1000;
+        assert_ne!(d.start(&dep.id, phone(), "tester", Some("key-1")).unwrap().id, first.id);
         let _ = std::fs::remove_dir_all(dir);
     }
 

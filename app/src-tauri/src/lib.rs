@@ -36,6 +36,7 @@ mod host_here;
 mod host_service;
 mod backups;
 mod server;
+mod stable_worker;
 mod tailnet;
 mod tray;
 mod update;
@@ -499,6 +500,8 @@ fn start_box(app: &tauri::AppHandle) -> Result<LocalBox, String> {
     }
   }
   if !is_listening(port) {
+    // No service any more: this box runs the Stable itself.
+    stable_worker::look_again(app);
     let exe = daemon_path().ok_or("This build of Castle has no box inside it")?;
     std::fs::create_dir_all(&data).map_err(|e| format!("Can't create {}: {e}", data.display()))?;
     let clonewars = clonewars_folder(app, &config);
@@ -512,6 +515,10 @@ fn start_box(app: &tauri::AppHandle) -> Result<LocalBox, String> {
     }
   }
 
+  if running.is_none() {
+    // A box this app does not run may be the Castle service, which needs the Stable worker.
+    stable_worker::look_again(app);
+  }
   let token_file = TOKEN_PATH.iter().fold(data.clone(), |path, part| path.join(part));
   let token = std::fs::read_to_string(&token_file)
     .map_err(|_| format!("A box is running on port {port}, but its token is not in {}", data.display()))?;
@@ -658,14 +665,14 @@ fn sync_checks(app: &tauri::AppHandle) {
   tray::settings_changed(app);
 }
 
-/// Asks the box on `port` to stop (POST /api/v1/box/stop). It answers at once and then stops
-/// what it started; `stop_box` waits for that.
-fn ask_box_to_stop(port: u16, token: &str) -> bool {
+/// Asks the box on `port` to stop (POST /api/v1/box/stop), or the Stable worker at its own
+/// path. It answers at once and then stops what it started; the caller waits for that.
+fn ask_to_stop(port: u16, token: &str, path: &str) -> bool {
   let addr = SocketAddr::from(([127, 0, 0, 1], port));
   let Ok(mut stream) = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) else { return false };
   let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
   let request = format!(
-    "POST /api/v1/box/stop HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
   );
   if stream.write_all(request.as_bytes()).is_err() {
     return false;
@@ -688,7 +695,7 @@ fn stop_box(app: &tauri::AppHandle) {
   let connected = daemon.connected.lock().ok().and_then(|c| c.clone());
   let deadline = Instant::now() + STOP_TIMEOUT;
   let asked = connected.is_some_and(|(port, token)| {
-    let asked = ask_box_to_stop(port, &token);
+    let asked = ask_to_stop(port, &token, "/api/v1/box/stop");
     while asked && is_listening(port) && Instant::now() < deadline {
       std::thread::sleep(PROBE_PAUSE);
     }
@@ -710,6 +717,7 @@ fn stop_everything(app: &tauri::AppHandle) {
   // Backups being sent stop where they are and carry on next time.
   backups::stop_all(app);
   stop_box(app);
+  stable_worker::stop(app);
   host_here::release(app);
   if let Ok(mut child) = app.state::<Tunnel>().child.lock() {
     stop_child(&mut child);
@@ -922,6 +930,7 @@ pub fn run() {
     .manage(Tunnel::default())
     .manage(MonitorState::default())
     .manage(ServerState::default())
+    .manage(stable_worker::Worker::default())
     .manage(host_here::Awake::default())
     .manage(way_in::Job::default())
     .manage(backups::Senders::default())
@@ -969,6 +978,9 @@ pub fn run() {
       let _ = background;
       let watcher = app.handle().clone();
       std::thread::spawn(move || watch_box(watcher));
+      // On a Windows host, Automation Stable runs as the person signed in (stable_worker.rs).
+      let stable = app.handle().clone();
+      std::thread::spawn(move || stable_worker::keep_running(stable));
       // This computer reports its installs and changes to a box, when it was set up to (watch.rs).
       let reporter = app.handle().clone();
       std::thread::spawn(move || watch::keep_reporting(reporter));

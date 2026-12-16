@@ -15,6 +15,11 @@
 //!     the same in the background and answers the code at once; the app approves it with its
 //!     own Castle account straight away. When the box hears, it restarts itself (exit code
 //!     RESTART_CODE, which both systemd and the desktop app start again).
+//!
+//! And one way out: `unpair` forgets the pairing (`castled unpair` on the box, or
+//! `POST /api/v1/door/pair/forget` from the app on this computer). Only `door-pair.json` goes: the
+//! box's files, its people and its door secret stay as they are, and it can be paired again.
+//! The castle's name at castle.dogs.red is its owner's to delete there (accounts/lib/db.js).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -84,6 +89,32 @@ fn write(dir: &Path, paired: &Paired) -> Result<(), String> {
     let raw = serde_json::to_vec_pretty(paired).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!("{PAIR_FILE}.tmp"));
     std::fs::write(&tmp, raw).and_then(|_| std::fs::rename(&tmp, dir.join(PAIR_FILE))).map_err(|e| format!("{} could not be written: {e}", dir.join(PAIR_FILE).display()))
+}
+
+/// Forgets the pairing kept in `meta`: `door-pair.json` goes (and one left half written), and
+/// nothing else in the folder or anywhere else is touched. True when there was one to forget.
+/// From the next start the box is no castle at castle.dogs.red, and can be paired again.
+pub fn unpair(meta: &Path) -> Result<bool, String> {
+    let file = meta.join(PAIR_FILE);
+    let said = |e: std::io::Error| format!("{} could not be removed: {e}", file.display());
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    if let Err(e) = std::fs::remove_file(meta.join(format!("{PAIR_FILE}.tmp"))) {
+        if !gone(&e) {
+            return Err(format!("{}.tmp could not be removed: {e}", file.display()));
+        }
+    }
+    // Looked at without following a link: a link is removed itself, never what it names.
+    match std::fs::symlink_metadata(&file) {
+        Err(e) if gone(&e) => Ok(false),
+        Err(e) => Err(said(e)),
+        // Never a folder and what is in it: that is not a pairing this box wrote.
+        Ok(found) if found.is_dir() => Err(format!("{} is a folder, so it was left alone", file.display())),
+        Ok(_) => match std::fs::remove_file(&file) {
+            Ok(()) => Ok(true),
+            Err(e) if gone(&e) => Ok(false),
+            Err(e) => Err(said(e)),
+        },
+    }
 }
 
 /// The box's newest door secret as hex, made (and kept, readable by this account only) when
@@ -284,6 +315,44 @@ pub async fn run_cli(mut args: impl Iterator<Item = String>) -> i32 {
     }
 }
 
+/// `castled unpair [--state DIR]`: the box forgets its pairing. Exit 0 when it is no castle
+/// (it was not one, or is not one any more), 1 when the pairing could not be removed.
+pub fn run_unpair_cli(mut args: impl Iterator<Item = String>) -> i32 {
+    let mut dir = std::env::var("CASTLE_STATE_DIR").ok().map(PathBuf::from);
+    while let Some(flag) = args.next() {
+        match (flag.as_str(), args.next()) {
+            ("--state", Some(value)) => dir = Some(value.into()),
+            _ => {
+                eprintln!("usage: castled unpair [--state DIR]");
+                return 2;
+            }
+        }
+    }
+    let Some(dir) = dir else {
+        eprintln!("castled unpair: needs --state DIR (or CASTLE_STATE_DIR): where the box keeps its pairing");
+        return 2;
+    };
+    let was = read(&dir);
+    match unpair(&dir) {
+        Ok(true) => {
+            match was {
+                Some(paired) => println!("This box is no longer the castle {}. Its files are as they were.", paired.castle),
+                None => println!("The pairing was removed. The box's files are as they were."),
+            }
+            println!("Start the box again for its door to close. To take the castle's name away too, its owner deletes it at castle.dogs.red.");
+            0
+        }
+        Ok(false) => {
+            println!("This box was not paired: nothing to forget.");
+            0
+        }
+        Err(why) => {
+            eprintln!("castled unpair: {why}");
+            1
+        }
+    }
+}
+
 // ---- The app on this computer: "Use this as a Castle" ----
 
 /// `GET /api/v1/door/pair`: { state: idle | waiting | paired | expired, code, url, castle }.
@@ -351,6 +420,42 @@ pub async fn begin(State(st): State<Shared>, Extension(who): Extension<crate::Wh
     Ok(Json(serde_json::to_value(WAITING.lock().ok().and_then(|w| w.clone())).unwrap_or_default()))
 }
 
+/// `POST /api/v1/door/pair/forget`: the Owner, on this computer, has the box forget its pairing
+/// (`unpair`). A box that is a castle right now then restarts itself with its door closed.
+/// Nobody's files are touched. A castle named in the box's own settings (not paired here) is
+/// not this call's to undo.
+pub async fn forget(State(st): State<Shared>, Extension(who): Extension<crate::Who>) -> ApiResult<Json<serde_json::Value>> {
+    super::owner_only(&who)?;
+    if who.person != crate::people::OWNER {
+        return Err(ApiError(StatusCode::FORBIDDEN, "Only the Owner can make this computer stop being a castle".into()));
+    }
+    let dir = key_dir().ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "this box has nowhere it keeps a pairing".into()))?.to_path_buf();
+    let was = read(&dir);
+    if was.is_none() && st.door.is_some() {
+        return Err(ApiError(StatusCode::CONFLICT, "this castle was set up in the box's own settings, not paired here".into()));
+    }
+    let at = dir.clone();
+    let removed = tokio::task::spawn_blocking(move || unpair(&at)).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if let Ok(mut slot) = WAITING.lock() {
+        *slot = None;
+    }
+    let castle = was.map(|p| p.castle).unwrap_or_default();
+    // The door stays open until the box starts again: it does so itself.
+    let restart = removed && st.door.is_some();
+    if removed {
+        st.global.note("door.unpaired", &format!("{} made this computer stop being the castle {castle}; its files are as they were", who.person));
+    }
+    if restart {
+        let st2 = st.clone();
+        tokio::spawn(async move {
+            // A moment for the app to hear the answer before the box goes.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            restart_box(&st2);
+        });
+    }
+    Ok(Json(serde_json::json!({ "state": "idle", "removed": removed, "castle": castle, "restart": restart })))
+}
+
 /// Stops the box asking to be started again (RESTART_CODE): systemd and the desktop app do.
 pub fn restart_box(st: &crate::AppState) {
     RESTART.store(true, Ordering::Relaxed);
@@ -395,6 +500,101 @@ mod tests {
         let paired = Paired { castle: "alex-home".into(), title: "Alex".into(), owner: "p_2".into(), owner_name: String::new() };
         write(&dir, &paired).unwrap();
         assert_eq!(read(&dir), Some(paired));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every file under `dir`, with what is in it.
+    fn everything(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut found = Vec::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(folder) = todo.pop() {
+            for entry in std::fs::read_dir(&folder).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() { todo.push(path) } else { found.push((path.clone(), std::fs::read(&path).unwrap())) }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn unpairing_forgets_the_pairing_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("castle-unpair-{}", super::super::random_hex(6)));
+        // Not paired, and no folder at all: nothing to forget, and nothing made.
+        assert_eq!(unpair(&dir), Ok(false));
+        assert!(!dir.exists());
+
+        let key = ensure_key(&dir).unwrap();
+        let paired = Paired { castle: "alex-home".into(), title: "Alex".into(), owner: "p_2".into(), owner_name: "Alex".into() };
+        write(&dir, &paired).unwrap();
+        // What a box keeps beside its pairing, and people's files (a vault whose private folder
+        // is where a desktop keeps its secret).
+        std::fs::create_dir_all(dir.join("Photos").join("2026")).unwrap();
+        std::fs::write(dir.join("Photos").join("2026").join("beach.jpg"), [0xff, 0xd8, 0xff, 0x00, 0x01]).unwrap();
+        std::fs::write(dir.join("notes.txt"), "mine").unwrap();
+        std::fs::write(dir.join("door-devices.json"), "{}").unwrap();
+        std::fs::write(dir.join("door-pair.json.bak"), "a file of the same sort of name").unwrap();
+        std::fs::write(dir.join(format!("{PAIR_FILE}.tmp")), "{").unwrap();
+        let before: Vec<_> = everything(&dir).into_iter().filter(|(p, _)| !p.ends_with(PAIR_FILE) && !p.ends_with(format!("{PAIR_FILE}.tmp"))).collect();
+        assert_eq!(before.len(), 5);
+
+        assert_eq!(unpair(&dir), Ok(true));
+        assert!(read(&dir).is_none());
+        assert!(!dir.join(PAIR_FILE).exists() && !dir.join(format!("{PAIR_FILE}.tmp")).exists());
+        assert_eq!(everything(&dir), before, "every other file is there, byte for byte");
+        assert_eq!(ensure_key(&dir).unwrap(), key, "the box keeps its secret");
+        // Again: it is not paired, which is not an error.
+        assert_eq!(unpair(&dir), Ok(false));
+        assert_eq!(everything(&dir), before);
+
+        // It can be paired again, as another castle.
+        let again = Paired { castle: "new-name".into(), title: String::new(), owner: "p_9".into(), owner_name: String::new() };
+        write(&dir, &again).unwrap();
+        assert_eq!(read(&dir), Some(again));
+        assert_eq!(unpair(&dir), Ok(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpairing_never_removes_a_folder_or_what_a_link_names() {
+        let dir = std::env::temp_dir().join(format!("castle-unpair-odd-{}", super::super::random_hex(6)));
+        // A folder where the pairing would be, with someone's file in it: refused, left whole.
+        std::fs::create_dir_all(dir.join(PAIR_FILE)).unwrap();
+        std::fs::write(dir.join(PAIR_FILE).join("keep.txt"), "kept").unwrap();
+        assert!(unpair(&dir).unwrap_err().contains("is a folder"));
+        assert_eq!(std::fs::read_to_string(dir.join(PAIR_FILE).join("keep.txt")).unwrap(), "kept");
+        std::fs::remove_dir_all(dir.join(PAIR_FILE)).unwrap();
+
+        // A pairing that cannot be read (not a castle name) is still forgotten.
+        std::fs::write(dir.join(PAIR_FILE), r#"{"castle":"x","owner":"p"}"#).unwrap();
+        assert!(read(&dir).is_none());
+        assert_eq!(unpair(&dir), Ok(true));
+        assert!(!dir.join(PAIR_FILE).exists());
+
+        // A link in its place: the link goes, the file it names stays.
+        #[cfg(unix)]
+        {
+            let real = dir.join("somewhere-else.json");
+            std::fs::write(&real, r#"{"castle":"alex-home","owner":"p_2"}"#).unwrap();
+            std::os::unix::fs::symlink(&real, dir.join(PAIR_FILE)).unwrap();
+            assert_eq!(unpair(&dir), Ok(true));
+            assert!(real.is_file() && !dir.join(PAIR_FILE).exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_unpair_command_reads_its_flags() {
+        let dir = std::env::temp_dir().join(format!("castle-unpair-cli-{}", super::super::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter();
+        assert_eq!(run_unpair_cli(args(&["--what"])), 2);
+        assert_eq!(run_unpair_cli(args(&["--state"])), 2);
+        let state = dir.to_string_lossy().into_owned();
+        assert_eq!(run_unpair_cli(args(&["--state", &state])), 0, "not paired: nothing to do, and that is fine");
+        write(&dir, &Paired { castle: "alex-home".into(), title: "Alex".into(), owner: "p_2".into(), owner_name: String::new() }).unwrap();
+        assert_eq!(run_unpair_cli(args(&["--state", &state])), 0);
+        assert!(read(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

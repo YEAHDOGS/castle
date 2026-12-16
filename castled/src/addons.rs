@@ -11,16 +11,19 @@
 //!
 //! Checking reads only: the package database (`pacman -Q`), systemd (`systemctl is-active`)
 //! and, for the ones you sign in to, their own status (Tailscale, Mullvad through castle-net).
+//! On a computer with no pacman (another Linux, Windows, a Mac) an add-on is there when its
+//! program is: on the PATH, or where it installs itself.
 
 use std::{
     io::{BufRead, BufReader, Write},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use serde::Serialize;
 
-use crate::{access, downloads, global::Global};
+use crate::{access, clones, downloads, global::Global, service_paths};
 
 const DEFAULT_SOCKET: &str = "/run/castle/addons.sock";
 const KEEP_LINES: usize = 300;
@@ -105,6 +108,93 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
     access::run_bounded(cmd).ok().map(|(out, _)| out)
 }
 
+/// How to tell an add-on is here without a package database.
+struct Program {
+    id: &'static str,
+    /// The programs that are it: all of them, or it is only partly here.
+    names: &'static [&'static str],
+    /// Where its Windows installer puts the first of them, under Program Files or, when it
+    /// begins with a drive, there.
+    windows: &'static str,
+    /// What it is asked to say its version. Empty for one with a window: asking would open it.
+    version: &'static str,
+    /// Only a Linux box has a use for it.
+    linux: bool,
+}
+
+const PROGRAMS: [Program; 11] = [
+    Program { id: "tailscale", names: &["tailscale"], windows: r"Tailscale\tailscale.exe", version: "version", linux: false },
+    Program { id: "qbittorrent", names: &["qbittorrent-nox"], windows: r"qBittorrent\qbittorrent.exe", version: "", linux: false },
+    Program { id: "docker", names: &["docker"], windows: r"Docker\Docker\resources\bin\docker.exe", version: "--version", linux: false },
+    Program { id: "qemu", names: &["qemu-system-x86_64"], windows: r"qemu\qemu-system-x86_64.exe", version: "--version", linux: false },
+    Program { id: "ffmpeg", names: &["ffmpeg"], windows: r"ffmpeg\bin\ffmpeg.exe", version: "-version", linux: false },
+    Program { id: "retroarch", names: &["retroarch"], windows: r"C:\RetroArch-Win64\retroarch.exe", version: "", linux: false },
+    Program { id: "ollama", names: &["ollama"], windows: r"Ollama\ollama.exe", version: "--version", linux: false },
+    Program { id: "screen", names: &["labwc", "wayvnc", "swaylock"], windows: "", version: "", linux: true },
+    Program { id: "adb", names: &["adb"], windows: "", version: "version", linux: false },
+    Program { id: "ntfs", names: &["ntfs-3g"], windows: "", version: "", linux: true },
+    Program { id: "node", names: &["node"], windows: r"nodejs\node.exe", version: "--version", linux: false },
+];
+
+impl Program {
+    /// Its state and, when it is here, what to run to ask its version.
+    fn found(&self, on_path: impl Fn(&str) -> bool, is_file: impl Fn(&PathBuf) -> bool) -> (&'static str, Option<PathBuf>) {
+        if self.linux && !cfg!(target_os = "linux") {
+            return ("elsewhere", None);
+        }
+        match self.names.iter().filter(|n| on_path(n)).count() {
+            n if n == self.names.len() => return ("installed", Some(self.names[0].into())),
+            0 => {}
+            _ => return ("partial", None),
+        }
+        if cfg!(windows) && !self.windows.is_empty() {
+            let own = |base: &str| std::env::var_os(base).map(|dir| PathBuf::from(dir).join(self.windows));
+            let per_person = std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Programs").join(self.windows));
+            if let Some(at) = [own("ProgramFiles"), own("ProgramFiles(x86)"), per_person].into_iter().flatten().find(is_file) {
+                return ("installed", Some(at));
+            }
+        }
+        ("missing", None)
+    }
+}
+
+/// The first thing in `text` that looks like a version: "1.2", "v20.1.0", "29.1.3,".
+fn version_in(text: &str) -> String {
+    text.split_whitespace()
+        .map(|word| word.trim_start_matches('v').trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+        .find(|word| word.starts_with(|c: char| c.is_ascii_digit()) && word.contains('.'))
+        .unwrap_or("")
+        .chars()
+        .take(40)
+        .collect()
+}
+
+/// An add-on on a computer with no pacman.
+fn by_program(a: &mut Addon) {
+    let Some(program) = PROGRAMS.iter().find(|p| p.id == a.id) else {
+        // Mullvad is Castle's own castle-net, on a Linux box alone.
+        if cfg!(target_os = "linux") { mullvad(a) } else { a.state = "elsewhere".into() }
+        return;
+    };
+    let (state, at) = program.found(clones::on_path, |file| file.is_file());
+    a.state = state.into();
+    // Castle's Windows service starts none of these, not even to ask their version.
+    let Some(at) = at.filter(|_| !service_paths::as_service()) else { return };
+    if program.id == "docker" {
+        // It being there is not enough for the Stable: its engine has to answer.
+        let docker = clones::docker_state();
+        a.running = if docker.is_ready() { "active" } else { "inactive" }.into();
+        a.version = docker.version;
+        a.detail = docker.detail;
+    }
+    if a.version.is_empty() && !program.version.is_empty() {
+        a.version = run(&at.to_string_lossy(), &[program.version]).map(|said| version_in(&said)).unwrap_or_default();
+    }
+    if program.id == "tailscale" {
+        tailscale(a);
+    }
+}
+
 impl Addons {
     pub fn new(global: Arc<Global>) -> Self {
         Self { job: Mutex::new(None), global }
@@ -117,6 +207,7 @@ impl Addons {
     /// Every add-on and how it stands on this box. Blocking (it asks pacman and systemd).
     pub fn list(&self) -> Vec<Addon> {
         let linux = cfg!(target_os = "linux");
+        let pacman = linux && clones::on_path("pacman");
         CATALOG
             .iter()
             .map(|s| {
@@ -126,7 +217,7 @@ impl Addons {
                     what: s.what.into(),
                     used_by: s.used_by.iter().map(|u| u.to_string()).collect(),
                     place: s.place.into(),
-                    installable: s.installable && linux,
+                    installable: s.installable && pacman,
                     link: s.link.into(),
                     note: s.note.into(),
                     ..Addon::default()
@@ -135,9 +226,11 @@ impl Addons {
                     a.state = "elsewhere".into();
                     return a;
                 }
-                if !linux {
-                    a.state = "unknown".into();
-                    a.detail = "Add-ons are checked on a Linux box.".into();
+                if !pacman {
+                    by_program(&mut a);
+                    if let Some(service) = s.service.filter(|_| linux && a.state == "installed" && a.running.is_empty()) {
+                        a.running = run("systemctl", &["is-active", service]).map(|o| o.trim().to_string()).unwrap_or_default();
+                    }
                     return a;
                 }
                 let versions: Vec<String> = s.packages.iter().filter_map(|p| run("pacman", &["-Q", p]).map(|o| o.trim().to_string()).filter(|o| !o.is_empty())).collect();
@@ -267,4 +360,36 @@ fn mullvad(a: &mut Addon) {
     } else {
         "Not signed in: sign in with your account number.".into()
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn without_pacman_an_add_on_is_here_when_its_program_is() {
+        let of = |id: &str| PROGRAMS.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(of("ffmpeg").found(|n| n == "ffmpeg", |_| false), ("installed", Some("ffmpeg".into())));
+        assert_eq!(of("ffmpeg").found(|_| false, |_| false), ("missing", None));
+        // Found where its installer put it, on Windows only.
+        assert_eq!(of("docker").found(|_| false, |_| true).0, if cfg!(windows) { "installed" } else { "missing" });
+        // Some of its programs; or no use for it on this kind of computer.
+        assert_eq!(of("screen").found(|n| n == "labwc", |_| false).0, if cfg!(target_os = "linux") { "partial" } else { "elsewhere" });
+    }
+
+    #[test]
+    fn every_add_on_of_the_box_can_be_told_without_pacman() {
+        for spec in CATALOG.iter().filter(|s| s.place == "box" && s.id != "mullvad") {
+            assert!(PROGRAMS.iter().any(|p| p.id == spec.id), "{}", spec.id);
+        }
+    }
+
+    #[test]
+    fn versions_are_read_from_what_programs_say() {
+        assert_eq!(version_in("ffmpeg version 7.1-essentials Copyright"), "7.1-essentials");
+        assert_eq!(version_in("v22.11.0\n"), "22.11.0");
+        assert_eq!(version_in("Docker version 29.1.3, build f52814d"), "29.1.3");
+        assert_eq!(version_in("Android Debug Bridge version 1.0.41"), "1.0.41");
+        assert_eq!(version_in("no version here"), "");
+    }
 }

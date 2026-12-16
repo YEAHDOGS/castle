@@ -13,15 +13,19 @@
 //! phone across the internet as from the box's own keyboard. What is typed is never
 //! recorded (`recorded`).
 //!
-//! `host` says what this computer has for running clones (Docker, QEMU, PowerShell 7), for
-//! the app's choice of where machines run.
+//! `host` says what this computer has for running clones (Docker, QEMU, PowerShell 7, git), for
+//! the app's choice of where machines run. Each tool is asked, not only looked for: Docker is
+//! there only when its engine answers. An answer is kept for PROBE_HOLDS, or until `recheck`.
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    ffi::OsStr,
+    io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{hidden, Clones, ClonesResult, Engine, QMP_TIMEOUT};
@@ -304,32 +308,284 @@ pub fn png_size(png: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// True when a program of this name is in a folder on the PATH.
-fn on_path(name: &str) -> bool {
+pub fn on_path(name: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else { return false };
     let names: Vec<String> = if cfg!(windows) { ["exe", "cmd", "bat"].iter().map(|ext| format!("{name}.{ext}")).collect() } else { vec![name.to_string()] };
     std::env::split_paths(&path).any(|dir| names.iter().any(|n| dir.join(n).is_file()))
 }
 
-fn qemu_found() -> bool {
-    #[cfg(windows)]
-    if std::path::Path::new(QEMU_WINDOWS).is_file() {
-        return true;
+// ---- what is ready here ----
+
+/// How long an answer about a tool is used before the tool is asked again.
+const PROBE_HOLDS: Duration = Duration::from_secs(8);
+/// How long a tool gets to answer: Docker's command can hang while its engine starts.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(6);
+/// The oldest PowerShell the launcher scripts run on.
+const PWSH_OLDEST: (u32, u32) = (7, 2);
+
+pub const READY: &str = "ready";
+pub const MISSING: &str = "missing";
+pub const DAEMON_STOPPED: &str = "daemon_stopped";
+pub const PERMISSION_DENIED: &str = "permission_denied";
+const TOO_OLD: &str = "too_old";
+/// Castle's Windows service never starts these programs, not even to ask their version.
+const NOT_ASKED: &str = "unknown";
+
+/// One tool, as it answered.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Tool {
+    /// ready, missing, daemon_stopped, permission_denied, too_old or unknown
+    pub state: &'static str,
+    pub version: String,
+    /// What is wrong and what to do about it, for a person. Empty when nothing is.
+    pub detail: String,
+    /// QEMU only: what runs its machines fast (kvm, whpx), or tcg when nothing does.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub accel: &'static str,
+}
+
+impl Tool {
+    fn ready(version: String) -> Self {
+        Self { state: READY, version, detail: String::new(), accel: "" }
     }
-    on_path("qemu-system-x86_64")
+
+    fn not(state: &'static str, detail: &str) -> Self {
+        Self { state, version: String::new(), detail: detail.into(), accel: "" }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.state == READY
+    }
+
+    pub fn is_here(&self) -> bool {
+        !matches!(self.state, MISSING | NOT_ASKED)
+    }
+}
+
+/// What a program said when it was asked something.
+enum Said {
+    NotHere,
+    Nothing,
+    This { ok: bool, out: String, err: String },
+}
+
+/// Runs a program that only answers a question, for PROBE_TIMEOUT at most.
+fn ask(program: &OsStr, args: &[&str]) -> Said {
+    use std::process::Stdio;
+    let mut cmd = hidden(crate::service_paths::command(program));
+    let Ok(mut child) = cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() else { return Said::NotHere };
+    fn reader(from: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<String> {
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut raw = Vec::new();
+            if let Some(mut from) = from {
+                let _ = from.read_to_end(&mut raw);
+            }
+            let _ = tell.send(String::from_utf8_lossy(&raw).into_owned());
+        });
+        told
+    }
+    let (out, err) = (reader(child.stdout.take()), reader(child.stderr.take()));
+    let until = Instant::now() + PROBE_TIMEOUT;
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Said::Nothing;
+            }
+        }
+    };
+    // A helper the program left behind can hold its pipes open: what was said by then counts.
+    let text = |from: std::sync::mpsc::Receiver<String>| from.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
+    Said::This { ok, out: text(out), err: text(err) }
+}
+
+/// The last answer, when it is younger than PROBE_HOLDS; otherwise the tool is asked now, by
+/// one caller while the others wait for that answer.
+fn kept<T: Clone>(slot: &Mutex<Option<(Instant, T)>>, probe: impl FnOnce() -> T) -> T {
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, known)) = slot.as_ref() {
+        if at.elapsed() < PROBE_HOLDS {
+            return known.clone();
+        }
+    }
+    let now = probe();
+    *slot = Some((Instant::now(), now.clone()));
+    now
+}
+
+static DOCKER: Mutex<Option<(Instant, Tool)>> = Mutex::new(None);
+static PWSH: Mutex<Option<(Instant, Tool)>> = Mutex::new(None);
+static QEMU: Mutex<Option<(Instant, Tool)>> = Mutex::new(None);
+static GIT: Mutex<Option<(Instant, Tool)>> = Mutex::new(None);
+
+/// Forgets every answer, so the next question asks the tools themselves.
+pub fn recheck() {
+    for slot in [&DOCKER, &PWSH, &QEMU, &GIT] {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// `docker info` as a state: its engine answers, is stopped, or is not for this person.
+fn docker_from(said: Said) -> Tool {
+    const STOPPED: &str = "Docker is installed, but its engine is not running. Start Docker Desktop (or the docker service).";
+    match said {
+        Said::NotHere => Tool::not(MISSING, "Docker is not installed."),
+        Said::Nothing => Tool::not(DAEMON_STOPPED, "Docker did not answer in time. Its engine may still be starting."),
+        Said::This { ok, out, err } => {
+            let version = out.trim().lines().next().unwrap_or_default().trim().to_string();
+            let err = err.to_lowercase();
+            if err.contains("permission denied") || err.contains("access is denied") {
+                Tool::not(PERMISSION_DENIED, "This account may not use Docker. Add it to the docker group (docker-users on Windows), then sign in again.")
+            } else if ok && version.starts_with(|c: char| c.is_ascii_digit()) {
+                Tool::ready(version)
+            } else {
+                Tool::not(DAEMON_STOPPED, STOPPED)
+            }
+        }
+    }
+}
+
+pub(super) fn ask_docker(program: &OsStr) -> Tool {
+    if crate::service_paths::as_service() {
+        return Tool::not(NOT_ASKED, "");
+    }
+    docker_from(ask(program, &["info", "--format", "{{.ServerVersion}}"]))
+}
+
+pub fn docker() -> Tool {
+    kept(&DOCKER, || ask_docker("docker".as_ref()))
+}
+
+/// The first "1.2.3" in what a program said about its version.
+fn version_in(text: &str) -> Option<String> {
+    text.split(|c: char| !(c.is_ascii_digit() || c == '.')).map(|part| part.trim_matches('.')).find(|part| part.contains('.') && part.starts_with(|c: char| c.is_ascii_digit())).map(str::to_string)
+}
+
+fn pwsh_from(said: Said) -> Tool {
+    let found = match said {
+        Said::This { ok: true, out, .. } => version_in(&out),
+        Said::NotHere => return Tool::not(MISSING, "PowerShell 7 is not installed."),
+        _ => None,
+    };
+    let Some(version) = found else { return Tool::not(MISSING, "PowerShell 7 did not answer.") };
+    let mut parts = version.split('.').map(|n| n.parse::<u32>().unwrap_or(0));
+    if (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) < PWSH_OLDEST {
+        return Tool { version: version.clone(), ..Tool::not(TOO_OLD, &format!("PowerShell {version} is too old: {}.{} or newer is needed.", PWSH_OLDEST.0, PWSH_OLDEST.1)) };
+    }
+    Tool::ready(version)
+}
+
+pub fn pwsh() -> Tool {
+    if crate::service_paths::as_service() {
+        return Tool::not(NOT_ASKED, "");
+    }
+    kept(&PWSH, || pwsh_from(ask("pwsh".as_ref(), &["--version"])))
+}
+
+fn git() -> Tool {
+    if crate::service_paths::as_service() {
+        return Tool::not(NOT_ASKED, "");
+    }
+    kept(&GIT, || match ask("git".as_ref(), &["--version"]) {
+        Said::This { ok: true, out, .. } => Tool::ready(version_in(&out).unwrap_or_default()),
+        _ => Tool::not(MISSING, "git is not installed: projects cannot be fetched from an address."),
+    })
+}
+
+fn qemu_from(version: String, accel: &'static str) -> Tool {
+    let detail = match accel {
+        "tcg" if cfg!(windows) => "Machines will run very slowly: Windows Hypervisor Platform is off. Turn it on in Windows Features, then restart.",
+        "tcg" => "Machines will run very slowly: this account cannot use /dev/kvm.",
+        _ => "",
+    };
+    Tool { accel, detail: detail.into(), ..Tool::ready(version) }
+}
+
+fn qemu() -> Tool {
+    if crate::service_paths::as_service() {
+        return Tool::not(NOT_ASKED, "");
+    }
+    kept(&QEMU, || {
+        #[cfg(windows)]
+        let program = if std::path::Path::new(QEMU_WINDOWS).is_file() { QEMU_WINDOWS } else { "qemu-system-x86_64" };
+        #[cfg(not(windows))]
+        let program = "qemu-system-x86_64";
+        match ask(program.as_ref(), &["--version"]) {
+            Said::This { ok: true, out, .. } => qemu_from(version_in(&out).unwrap_or_default(), accel()),
+            _ => Tool::not(MISSING, "QEMU is not installed: virtual machines need it, containers do not."),
+        }
+    })
+}
+
+/// What QEMU's machines can run on here, as launch.ps1 asks for it: KVM, or Windows'
+/// hypervisor platform. "tcg" is neither: every instruction is imitated.
+#[cfg(not(windows))]
+fn accel() -> &'static str {
+    if std::fs::OpenOptions::new().read(true).write(true).open("/dev/kvm").is_ok() { "kvm" } else { "tcg" }
+}
+
+#[cfg(windows)]
+fn accel() -> &'static str {
+    use std::ffi::c_void;
+    type GetCapability = unsafe extern "system" fn(code: u32, buffer: *mut c_void, size: u32, written: *mut u32) -> i32;
+    const ONLY_SYSTEM32: u32 = 0x800;
+    const HYPERVISOR_PRESENT: u32 = 0;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(library: *mut c_void, name: *const u8) -> *mut c_void;
+    }
+    let name: Vec<u16> = "WinHvPlatform.dll".encode_utf16().chain(Some(0)).collect();
+    // SAFETY: the names are terminated; the function is called as winhvplatform.h declares it,
+    // with a buffer of the size given. The library stays loaded, as it is asked again later.
+    let present = unsafe {
+        let library = LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), ONLY_SYSTEM32);
+        let get = if library.is_null() { std::ptr::null_mut() } else { GetProcAddress(library, c"WHvGetCapability".as_ptr().cast()) };
+        if get.is_null() {
+            false
+        } else {
+            let get: GetCapability = std::mem::transmute::<*mut c_void, GetCapability>(get);
+            let (mut value, mut written) = ([0u8; 8], 0u32);
+            get(HYPERVISOR_PRESENT, value.as_mut_ptr().cast(), value.len() as u32, &mut written) == 0 && value[..4] != [0; 4]
+        }
+    };
+    if present { "whpx" } else { "tcg" }
+}
+
+/// What keeps the Stable from running anything here, in words; empty when it can run.
+pub fn stable_problem(docker: &Tool, pwsh: &Tool) -> String {
+    [pwsh, docker].into_iter().find(|tool| !tool.is_ready()).map(|tool| tool.detail.clone()).unwrap_or_default()
 }
 
 /// What this computer has for running clones. `on`: the box has its clonewars folder now.
 /// `loopback`: it listens on this computer alone, which starting machines needs.
 /// `folder`: a clonewars folder is near it, so Automation Stable can be turned on.
 pub fn host(on: bool, loopback: bool, folder: bool) -> Value {
+    // Asked together: each may take a moment to answer.
+    let (docker, pwsh, qemu, git) = std::thread::scope(|all| {
+        let (d, p, q) = (all.spawn(docker), all.spawn(pwsh), all.spawn(qemu));
+        let git = git();
+        let or = |_| Tool::not(NOT_ASKED, "");
+        (d.join().unwrap_or_else(or), p.join().unwrap_or_else(or), q.join().unwrap_or_else(or), git)
+    });
+    let room = super::room();
     json!({
         "on": on,
         "loopback": loopback,
         "folder": folder,
         "os": std::env::consts::OS,
-        "docker": on_path("docker"),
-        "qemu": qemu_found(),
-        "pwsh": on_path("pwsh"),
+        // Whether each is here at all; `tools` says how each one is.
+        "docker": docker.is_here(),
+        "qemu": qemu.is_here(),
+        "pwsh": pwsh.is_ready(),
+        "git": git.is_ready(),
+        "tools": { "docker": docker, "qemu": qemu, "pwsh": pwsh, "git": git },
+        "most": { "memoryGb": room.memory_gb, "cores": room.cores },
     })
 }
 
@@ -537,8 +793,64 @@ mod tests {
         let report = host(true, false, true);
         assert_eq!(report["on"], true);
         assert_eq!(report["loopback"], false);
-        for key in ["docker", "qemu", "pwsh"] {
+        for key in ["docker", "qemu", "pwsh", "git"] {
             assert!(report[key].is_boolean(), "{key}");
+            assert!(report["tools"][key]["state"].is_string(), "{key}");
         }
+        assert!(report["most"]["cores"].as_u64().unwrap() >= 1);
+    }
+
+    fn said(ok: bool, out: &str, err: &str) -> Said {
+        Said::This { ok, out: out.into(), err: err.into() }
+    }
+
+    #[test]
+    fn docker_is_ready_only_when_its_engine_answers() {
+        let ready = docker_from(said(true, "29.10.2\n", ""));
+        assert_eq!((ready.state, ready.version.as_str()), (READY, "29.10.2"));
+        assert_eq!(docker_from(Said::NotHere).state, MISSING);
+        assert_eq!(docker_from(Said::Nothing).state, DAEMON_STOPPED, "one that hangs is not ready");
+        for err in ["Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?", "error during connect: open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified."] {
+            assert_eq!(docker_from(said(false, "", err)).state, DAEMON_STOPPED, "{err}");
+        }
+        // Older versions answer with nothing and still say it went well.
+        assert_eq!(docker_from(said(true, "\n", "ERROR: Cannot connect to the Docker daemon")).state, DAEMON_STOPPED);
+        for err in ["permission denied while trying to connect to the Docker daemon socket", "open //./pipe/docker_engine: Access is denied."] {
+            let denied = docker_from(said(false, "", err));
+            assert!(denied.state == PERMISSION_DENIED && denied.is_here() && !denied.is_ready(), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_old_powershell_is_not_enough() {
+        assert_eq!(pwsh_from(said(true, "PowerShell 7.4.6\n", "")).state, READY);
+        assert_eq!(pwsh_from(said(true, "PowerShell 7.2.0\n", "")).state, READY);
+        assert_eq!(pwsh_from(said(true, "PowerShell 10.0.1\n", "")).state, READY);
+        let old = pwsh_from(said(true, "PowerShell 7.1.7\n", ""));
+        assert_eq!((old.state, old.version.as_str()), (TOO_OLD, "7.1.7"));
+        assert!(old.detail.contains("7.2"));
+        assert_eq!(pwsh_from(Said::NotHere).state, MISSING);
+    }
+
+    #[test]
+    fn a_vm_with_no_hypervisor_is_called_slow() {
+        assert!(qemu_from("9.1.0".into(), "tcg").detail.contains("very slowly"));
+        assert!(qemu_from("9.1.0".into(), "kvm").detail.is_empty() && qemu_from("9.1.0".into(), "whpx").is_ready());
+        assert_eq!(version_in("QEMU emulator version 9.1.0 (v9.1.0-12064)").as_deref(), Some("9.1.0"));
+        assert!(["kvm", "whpx", "tcg"].contains(&accel()));
+    }
+
+    #[test]
+    fn an_answer_is_kept_a_moment_then_asked_for_again() {
+        let slot = Mutex::new(None);
+        assert_eq!(kept(&slot, || 1), 1);
+        assert_eq!(kept(&slot, || 2), 1, "still fresh");
+        *slot.lock().unwrap() = Instant::now().checked_sub(PROBE_HOLDS).map(|old| (old, 1));
+        assert_eq!(kept(&slot, || 3), 3, "asked again");
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_is_missing() {
+        assert!(matches!(ask("castle-no-such-program".as_ref(), &["--version"]), Said::NotHere));
     }
 }

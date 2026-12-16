@@ -14,10 +14,11 @@
 //!   and Health names what it left out), and the owner's profile folder reaches the box only as
 //!   CASTLE_OWNER_PROFILE, which no program it starts is handed.
 //!
-//! - what runs scripts, phones or emulators (Phoenix, the Automation Stable, docked phones, a
-//!   deployment's adb and fastboot, the Arcade) is off altogether (`off_as_service`,
-//!   `NOT_HOSTED`): each turned up another way for a person to plant something SYSTEM runs. The plan is to run them
-//!   as the signed-in person instead (notes/self-host.md);
+//! - what runs scripts, phones or emulators is off altogether in this process: each turned up
+//!   another way for a person to plant something SYSTEM runs. Phoenix, the Arcade and a
+//!   deployment's adb and fastboot are refused (`off_as_service`, `NOT_HOSTED`). The Automation
+//!   Stable and the docked phones run as the signed-in person instead, in a process of theirs
+//!   that this one only talks to (stable_proxy.rs);
 //! - docker runs only while %ProgramData%\Docker (where it looks for plugins) is the
 //!   administrators' alone (`docker_folder`).
 //!
@@ -47,10 +48,11 @@ pub fn as_service() -> bool {
 /// What the app says where a feature that is off as the service would be.
 pub const NOT_HOSTED: &str = "Not on a hosted Windows castle yet.";
 
-/// The calls that run scripts, phones or emulators: Phoenix, the Automation Stable, docked
-/// phones, the Arcade (its emulators come from a games folder, often a USB drive, and as
-/// SYSTEM in session 0 they would show nobody a window anyway).
-const OFF_AS_SERVICE: [&str; 4] = ["/phoenix", "/clones", "/docked", "/arcade"];
+/// The calls that run scripts or emulators and have nobody else to run them: Phoenix, the
+/// Arcade (its emulators come from a games folder, often a USB drive, and as SYSTEM in session
+/// 0 they would show nobody a window anyway). The Automation Stable and docked phones are the
+/// signed-in person's worker's to answer (stable_proxy.rs), never this process's.
+const OFF_AS_SERVICE: [&str; 2] = ["/phoenix", "/arcade"];
 
 /// Why a call (its path under /api/v1) is refused as the service, if it is.
 pub fn off_as_service(path: &str, service: bool) -> Option<&'static str> {
@@ -548,7 +550,12 @@ mod tests {
 
     #[test]
     fn scripts_and_phones_are_off_as_the_service() {
-        for path in ["/phoenix", "/phoenix/clean", "/clones", "/clones/enable", "/clones/machine/start", "/docked", "/docked/tasks/start", "/arcade", "/arcade/enable", "/arcade/play", "/arcade/saves/restore"] {
+        // Every call that needs pwsh, docker, qemu or adb is either refused or the worker's.
+        for path in ["/clones", "/clones/enable", "/clones/machine/start", "/clones/stop-all", "/docked", "/docked/tasks/start"] {
+            assert!(crate::stable_proxy::takes(path), "{path}");
+        }
+        for path in ["/phoenix", "/phoenix/clean", "/arcade", "/arcade/enable", "/arcade/play", "/arcade/saves/restore"] {
+            assert!(!crate::stable_proxy::takes(path), "{path}");
             assert_eq!(off_as_service(path, true), Some(NOT_HOSTED), "{path}");
             assert_eq!(off_as_service(path, false), None, "{path}: the desktop app and a Linux box as before");
         }

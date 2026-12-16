@@ -27,8 +27,7 @@
 //      goes down or comes back. Only the torrents this person started.
 //      Sign-ins (SSH, the box's lock screen, desktop or console, sudo, su, polkit, and refused tries)
 //      ring one by one on their own Sign-ins channel. Settings > Notifications (owner only)
-//      sends which kinds ring through window.CastleWatch.setNotify; Money24 writing its own
-//      files is off there by default.
+//      sends which kinds ring through window.CastleWatch.setNotify.
 //      Every other global log entry (commands people ran on the box, files changed,
 //      Castle's setup) goes to one Global log notification that lists the newest few and
 //      rings at most every 15 seconds; update-window results and network changes get their own.
@@ -455,10 +454,6 @@ class ${SERVICE} : Service() {
           }
           action.startsWith("update.") -> post(UPDATES, UPDATE_ID, updateTitle(action), detail, android.R.drawable.stat_sys_download_done)
           action.startsWith("network.") -> post(NETWORK, 7310, networkTitle(action), detail, if (action == "network.lost") android.R.drawable.stat_sys_warning else android.R.drawable.stat_notify_sync)
-          // Money24 writing its own files (m24d under /var and its home) is routine; the log keeps
-          // it, the phone stays quiet unless Settings > Notifications turns it on. A refused
-          // write (person.wrote.refused) is not routine and goes on as usual.
-          action == "person.wrote" && detail.startsWith("money24 ") -> if (notifyOn("notify.money24", false)) globalLog(action, detail)
           // Someone got in (SSH, the box's lock screen, desktop or console, sudo, su, polkit), or was
           // refused: each one rings, never folded into the Global log's every-15-seconds ring.
           action.startsWith("signin.") && action != "signin.session" -> signIn(action, detail)
