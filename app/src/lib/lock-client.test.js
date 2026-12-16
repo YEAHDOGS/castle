@@ -48,6 +48,7 @@ test('every call the box has for Lock, each as the box reads it', async () => {
     'POST /lock/verify': { files: 2, bytes: 30, damaged: [], strays: 0 },
     'POST /lock/ticket': { ticket: 'tkt_1', expiresInSecs: 120 },
     'PUT /lock/upload': { entryId: 'e9', size: 5, sha256: 'ab'.repeat(32) },
+    'POST /lock/move-in': OPEN,
   });
   const lock = createLockClient({ box });
 
@@ -65,6 +66,8 @@ test('every call the box has for Lock, each as the box reads it', async () => {
   assert.deepEqual(await lock.ticket('Papers/will.pdf'), { ticket: 'tkt_1', expiresInSecs: 120, url: 'https://castle.dogs.red/home/api/v1/lock/open/tkt_1' });
   assert.equal(await lock.close(), undefined);
   await lock.close({ all: true });
+  assert.equal(await lock.change('4821', '7035'), undefined);
+  assert.deepEqual(await lock.moveIn(), OPEN);
 
   const shape = box.calls.map((c) => `${c.method} ${c.path}`);
   assert.deepEqual(shape, [
@@ -82,8 +85,10 @@ test('every call the box has for Lock, each as the box reads it', async () => {
     'POST /lock/ticket',
     'POST /lock/close',
     'POST /lock/close',
+    'POST /lock/change',
+    'POST /lock/move-in',
   ]);
-  const [, begin, confirm, unlock, recover, list, mkdir, , rename, del, verify, ticket, close, closeAll] = box.calls;
+  const [, begin, confirm, unlock, recover, list, mkdir, , rename, del, verify, ticket, close, closeAll, change, moveIn] = box.calls;
   assert.deepEqual(sent(begin), { passphrase: PASSPHRASE });
   assert.deepEqual(sent(confirm), { pendingId: 'pend1', recoveryKey: RECOVERY });
   assert.deepEqual(sent(unlock), { passphrase: PASSPHRASE });
@@ -96,9 +101,11 @@ test('every call the box has for Lock, each as the box reads it', async () => {
   assert.deepEqual(sent(ticket), { path: 'Papers/will.pdf' });
   assert.deepEqual(sent(close), { all: false });
   assert.deepEqual(sent(closeAll), { all: true });
+  assert.deepEqual(sent(change), { passphrase: '4821', next: '7035' });
+  assert.deepEqual(sent(moveIn), {});
   for (const call of box.calls.filter((c) => c.method === 'POST')) assert.equal(call.init.headers['Content-Type'], 'application/json');
   // No name, passphrase or key is ever in an address.
-  for (const call of box.calls) assert.match(call.path, /^\/lock(\/(setup\/begin|setup\/confirm|unlock|recover|close|list|mkdir|rename|delete|verify|ticket|upload))?$/);
+  for (const call of box.calls) assert.match(call.path, /^\/lock(\/(setup\/begin|setup\/confirm|unlock|recover|close|list|mkdir|rename|delete|verify|ticket|upload|change|move-in))?$/);
   assert.equal(lock.remove, lock.delete);
 });
 
@@ -214,7 +221,7 @@ test('each refusal is told apart: 403, 423, 429 and the rest', async () => {
   assert.equal(toLockError(null).kind, 'failed');
   const same = new LockError('locked');
   assert.equal(toLockError(same), same);
-  assert.equal(same.message, 'Locked is shut. Open it with your passphrase.');
+  assert.equal(same.message, 'Locked is shut. Open it with your PIN.');
   // Words from the box are bounded.
   assert.equal(toLockError(refusal(409, 'x'.repeat(5000))).message.length, 300);
 });

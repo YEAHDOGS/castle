@@ -8270,7 +8270,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         people,
         spaces,
         master: master::Master::default(),
-        lock: Arc::new(lock::Lock::open(&root)),
+        lock: Arc::new(lock::Lock::open(&root, places.as_ref().map(|p| p.places.as_path()), &key_dir)),
         fscrypt: fscrypt::Keeper::new(kernel_encryption, root.join(PEOPLE_DIR)),
         layout: box_layout.clone(),
         home_root: cfg.homes.clone(),

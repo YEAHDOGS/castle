@@ -825,6 +825,27 @@ impl Theater {
         self.thumb_of(&file_item(path))
     }
 
+    /// Files that are gone from the box for good: their small pictures go too, and what was
+    /// worked out about them.
+    pub fn forget(&self, gone: &[PathBuf]) {
+        let ids: HashSet<String> = gone.iter().map(|path| short_hash(&path.to_string_lossy())).collect();
+        if ids.is_empty() {
+            return;
+        }
+        for entry in std::fs::read_dir(self.dir.join("thumbs")).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().split_once('-').is_some_and(|(id, _)| ids.contains(id)) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        if let Ok(mut index) = self.index.lock() {
+            let before = index.items.len();
+            index.items.retain(|item| !ids.contains(&item.id));
+            if index.items.len() != before {
+                self.save_index(&index);
+            }
+        }
+    }
+
     fn thumb_of(&self, item: &Item) -> TheaterResult<(PathBuf, String)> {
         let dir = self.dir.join("thumbs");
         let _ = std::fs::create_dir_all(&dir);

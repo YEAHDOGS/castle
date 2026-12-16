@@ -234,6 +234,12 @@ fn drive_of(path: &Path) -> PathBuf {
     }
 }
 
+/// Whether this is in a hidden folder of Castle's own, on whatever drive: the vault's, or the
+/// one Lock has on a big drive (lock.rs).
+fn is_castles_own(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str().eq_ignore_ascii_case(crate::META_DIR))
+}
+
 /// Reads every name on a drive, staying on it (another drive mounted inside is its own
 /// search) and out of `keep_out`. Links are listed and not followed.
 fn walk_names(top: &Path, keep_out: &Path) -> Vec<Named> {
@@ -253,7 +259,7 @@ fn walk_names(top: &Path, keep_out: &Path) -> Vec<Named> {
             let Some(name) = entry.file_name().to_str().map(str::to_lowercase) else { continue };
             let path = entry.path();
             let Ok(kind) = entry.file_type() else { continue };
-            if is_within(&path, keep_out) {
+            if is_within(&path, keep_out) || name == crate::META_DIR {
                 continue;
             }
             let folder = kind.is_dir();
@@ -416,7 +422,7 @@ impl Host {
                 return Err(refused("USB drives are off in Castle setup."));
             }
         }
-        if is_within(path, &self.keep_out) || is_within(&Self::real(path), &self.keep_out) {
+        if is_within(path, &self.keep_out) || is_within(&Self::real(path), &self.keep_out) || is_castles_own(path) || is_castles_own(&Self::real(path)) {
             return Err(refused("Castle's own private folder cannot be opened from here."));
         }
         if is_within(path, &self.people) || is_within(&Self::real(path), &self.people) {
@@ -445,7 +451,8 @@ impl Host {
             closed.push(root.join(crate::storage::USER_DIR));
             closed.push(root.join(crate::storage::TRASH_DIR));
         }
-        closed.iter().any(|c| is_within(c, path) || is_within(c, &real) || is_within(&Self::real(c), &real)) || self.layout.as_ref().is_some_and(|l| l.holds_private(path))
+        // Lock on a big drive (lock.rs): at its top, so only the drive itself holds it.
+        path.join(crate::META_DIR).join("lock").is_dir() || closed.iter().any(|c| is_within(c, path) || is_within(c, &real) || is_within(&Self::real(c), &real)) || self.layout.as_ref().is_some_and(|l| l.holds_private(path))
     }
 
     /// A destructive operation must not cross or remove an actual mount, including
@@ -561,6 +568,18 @@ impl Host {
         Ok(())
     }
 
+    /// Whether a file or folder may leave its place for good (into Lock): where it really is.
+    pub fn may_leave(&self, path: &Path) -> ApiResult<PathBuf> {
+        self.guard_structure(path, false)?;
+        if self.holds_closed(path) {
+            return Err(refused("That holds a private folder of Castle's, so it stays where it is."));
+        }
+        if std::fs::symlink_metadata(path)?.is_symlink() {
+            return Err(refused("That is a link, not the folder itself."));
+        }
+        Ok(crate::plain_path(&Self::real(path)))
+    }
+
     /// What is in a folder. An entry the system will not describe is left out, not fatal.
     pub fn list(&self, path: &Path) -> ApiResult<Vec<HostNode>> {
         self.guard(path)?;
@@ -571,7 +590,7 @@ impl Host {
                 break;
             }
             let child = entry.path();
-            if entry.file_name().to_str().is_none() || is_within(&child, &self.keep_out) || is_within(&Self::real(&child), &self.keep_out) {
+            if entry.file_name().to_str().is_none() || is_castles_own(&child) || is_within(&child, &self.keep_out) || is_within(&Self::real(&child), &self.keep_out) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else { continue };

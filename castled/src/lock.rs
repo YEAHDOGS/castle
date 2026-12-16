@@ -1,7 +1,11 @@
 //! Lock: the Owner's own encrypted folder, shut again by itself.
 //!
-//! Where it lives. `<vault>/.castle/lock/`, in the box's hidden folder, which no vault route,
-//! search, library, tool, share or pin reaches:
+//! Where it lives. On the box's big drive when it has one (`LOCK_PLACE` among its storage
+//! places), in `<drive>/.castle/lock/`; anywhere else in `<vault>/.castle/lock/`. Both are
+//! hidden folders that no vault route, search, library, tool, share or pin reaches, and the
+//! host browser neither (host.rs). Once set up on the big drive, `lock-home.json` in the
+//! castle's own state folder says so: with that drive unplugged Lock says it is missing, and
+//! is never taken for one that was not set up.
 //!
 //! ```text
 //! header.json          what opens it, sealed twice; what Argon2id costs; wrong tries
@@ -14,8 +18,9 @@
 //! and the manifest's size to the nearest 4 KiB.
 //!
 //! The keys. A random 32-byte master key is made at set-up and kept only sealed
-//! (XChaCha20-Poly1305): once under a key made from the passphrase (Argon2id), once under one
-//! made from a recovery key shown once. Every other key is made from the master key with
+//! (XChaCha20-Poly1305): once under a key made from the PIN or passphrase and the castle
+//! computer's own secret (Argon2id, with `lock.key` from the state folder as its secret input),
+//! once under one made from a recovery key shown once. Every other key is made from the master key with
 //! HKDF-SHA256: one for the manifest, one per file. A file is a random 16-byte nonce, then
 //! 64 KiB chunks, each sealed under the file's nonce and the chunk's number, with the file's
 //! own random id and whether the chunk is the last one as associated data. So a chunk that was
@@ -34,12 +39,18 @@
 //! a file before its contents are removed, so a crash leaves at worst a blob nothing names
 //! (`verify_all` counts those), never a name without its contents.
 //!
+//! The PIN. Four to eight digits are few enough to try them all, so a PIN is worth something
+//! only together with `lock.key`: 32 random bytes that stay on the computer's own disk and are
+//! never on the drive Lock is on. Whoever has that drive alone has nothing to guess at. On the
+//! box, ten wrong PINs in a row turn the PIN off until the recovery key sets a new one.
+//!
 //! What this does not protect against, honestly: root on the box while Lock is open can read
 //! the key from memory, and names and contents that passed through memory are not all wiped
-//! (keys, chunk buffers and the manifest's plain bytes are). Someone holding the disk can guess
-//! at the passphrase as fast as Argon2id lets them, whatever `failed_tries` says, and could put
+//! (keys, chunk buffers and the manifest's plain bytes are). Someone holding the whole
+//! computer, `lock.key` and the drive both, can try every PIN, and guess at a passphrase as fast
+//! as Argon2id lets them, whatever `failed_tries` says; someone holding the drive could put
 //! back an older copy of this folder, which would open as it was then. A deleted blob is an
-//! ordinary delete. Losing both the passphrase and the recovery key, or `header.json`, loses
+//! ordinary delete. Losing both the PIN and the recovery key, or `header.json`, loses
 //! everything in it: there is no other way in.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -70,6 +81,11 @@ use crate::fscrypt::wipe;
 use crate::people::OWNER;
 use crate::{ApiError, ApiResult, Caller, META_DIR, Shared, Who, random_hex};
 
+#[path = "lock_move.rs"]
+mod moving;
+pub(crate) use moving::GOING;
+use moving::{Asked, MovingNow, Mover, WaitingNow};
+
 const DIR: &str = "lock";
 const HEADER_FILE: &str = "header.json";
 const MANIFEST_FILE: &str = "manifest.cstl";
@@ -78,6 +94,14 @@ const BLOB_SUFFIX: &str = ".blob";
 /// Half-written files are called this and some random letters, until they are renamed.
 const TMP_PREFIX: &str = ".tmp-";
 const VERSION: u32 = 1;
+/// The header's own: 2 has the PIN and the computer's secret. A Castle that knows only 1 says
+/// it cannot read it, rather than open it wrongly.
+const HEADER_VERSION: u32 = 2;
+/// The storage place (`<places>/<name>`) Lock is kept on, when the box has it.
+const LOCK_PLACE: &str = "bigship";
+/// In the castle's state folder: the computer's secret, and where Lock was set up.
+const DEVICE_FILE: &str = "lock.key";
+const HOME_FILE: &str = "lock-home.json";
 
 const AAD_PASS: &[u8] = b"castle-lock-v1:wrap:pass";
 const AAD_RECOVERY: &[u8] = b"castle-lock-v1:wrap:recovery";
@@ -87,6 +111,7 @@ const MANIFEST: &[u8] = b"castle-lock-v1:manifest";
 const INFO_FILE: &[u8] = b"castle-lock-v1:file:";
 const AAD_CHUNK: &[u8] = b"castle-lock-v1:chunk:";
 const FINGERPRINT: &[u8] = b"castle-lock-v1:recovery-fingerprint:";
+const DEVICE_PRINT: &[u8] = b"castle-lock-v2:device-fingerprint:";
 
 const KEY: usize = 32;
 const TAG: usize = 16;
@@ -112,6 +137,9 @@ const MIN_PASSPHRASE: usize = 8;
 /// Longer than anything typed: refused before it is hashed.
 const MAX_PASSPHRASE: usize = 256;
 const MAX_TICKETS: usize = 10_000;
+const PIN: std::ops::RangeInclusive<usize> = 4..=8;
+/// Wrong PINs in a row before it is turned off.
+const PIN_TRIES: u32 = 10;
 
 /// Wrong passphrases in a row before waiting starts, as for an account (people.rs).
 const FREE_TRIES: u32 = 5;
@@ -133,6 +161,8 @@ pub enum LockError {
     AlreadySetUp,
     WrongPassphrase,
     WrongRecoveryKey,
+    /// Too many wrong PINs: only the recovery key helps now.
+    PinOff,
     /// Too many wrong passphrases: try again after this long.
     Wait(Duration),
     /// The set-up was not confirmed in time, or another one was started.
@@ -155,13 +185,14 @@ pub type Result<T> = std::result::Result<T, LockError>;
 impl std::fmt::Display for LockError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = match self {
-            Self::Forbidden => "Lock is the Owner's alone, on a device signed in to this castle",
-            Self::Locked => "Lock is locked: open it with your passphrase",
-            Self::NotSetUp => "Lock is not set up yet",
-            Self::AlreadySetUp => "Lock is already set up",
-            Self::WrongPassphrase => "that is not the passphrase",
+            Self::Forbidden => "Locked is the Owner's alone, on a device signed in to this castle",
+            Self::Locked => "Locked is shut: open it with your PIN",
+            Self::NotSetUp => "Locked is not set up yet",
+            Self::AlreadySetUp => "Locked is already set up",
+            Self::WrongPassphrase => "wrong PIN or passphrase",
             Self::WrongRecoveryKey => "that is not the recovery key",
-            Self::Wait(wait) => return write!(f, "too many wrong passphrases: try again in {} min", wait.as_secs().div_ceil(60).max(1)),
+            Self::PinOff => "that PIN is turned off after too many wrong tries: use your recovery key to set a new one",
+            Self::Wait(wait) => return write!(f, "too many wrong tries: try again in {} min", wait.as_secs().div_ceil(60).max(1)),
             Self::SetupExpired => "that set-up ran out: start again, and write down the new recovery key",
             Self::BadInput(why) | Self::Damaged(why) => why,
             Self::NotFound => "not found",
@@ -395,6 +426,12 @@ fn fingerprint(recovery: &ZeroizingKey) -> String {
 // The header
 // ---------------------------------------------------------------------------------------
 
+/// Which computer's secret this is, without saying anything of it (256 random bits again).
+fn device_print(device: &ZeroizingKey) -> String {
+    let hash = Sha256::new().chain_update(DEVICE_PRINT).chain_update(device.bytes()).finalize();
+    to_hex(&hash[..8])
+}
+
 /// What Argon2id costs, kept in the header so a later Castle may ask for more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Cost {
@@ -426,25 +463,38 @@ struct Header {
     recovery_fingerprint: String,
     failed_tries: u32,
     locked_until_unix: u64,
+    /// How many digits the PIN has; 0 for a passphrase.
+    #[serde(default)]
+    pin_digits: u32,
+    /// Which computer's secret (`device_print`) the PIN or passphrase needs; empty for none.
+    #[serde(default)]
+    device: String,
 }
 
 const KDF: &str = "argon2id";
-const HEADER_DAMAGED: &str = "Lock's header could not be read: restore header.json";
-const HEADER_MISSING: &str = "Lock's header.json is missing, and there are encrypted files: restore it";
-const MANIFEST_DAMAGED: &str = "Lock's list of files does not open: restore manifest.cstl";
+const HEADER_DAMAGED: &str = "Locked's header could not be read: restore header.json";
+const HEADER_MISSING: &str = "Locked's header.json is missing, and there are encrypted files: restore it";
+const MANIFEST_DAMAGED: &str = "Locked's list of files does not open: restore manifest.cstl";
 const FILE_DAMAGED: &str = "that file is damaged and does not open";
 const BROKE_OFF: &str = "the upload broke off";
+const UNPLUGGED: &str = "the drive Locked is on is not there: plug it in, then look again";
+const DEVICE_GONE: &str = "this computer no longer has its part of the key: use your recovery key to set a new PIN";
 
-/// The key made from a passphrase: Argon2id, version 0x13. Its working memory is wiped, since
+/// The key made from a PIN or passphrase: Argon2id, version 0x13, with the computer's secret
+/// when it needs one. Its working memory is wiped, since
 /// the key can be worked out from it.
-fn passphrase_key(passphrase: &str, salt: &[u8], cost: &Cost) -> Result<ZeroizingKey> {
+fn passphrase_key(passphrase: &str, salt: &[u8], cost: &Cost, device: Option<&ZeroizingKey>) -> Result<ZeroizingKey> {
     let params = argon2::Params::new(cost.m_cost, cost.t_cost, cost.p_cost, Some(KEY)).map_err(|_| LockError::Damaged(HEADER_DAMAGED))?;
     let blocks = params.block_count();
     let mut memory: Vec<argon2::Block> = Vec::new();
     memory.try_reserve_exact(blocks).map_err(|_| LockError::Storage)?;
     memory.resize(blocks, argon2::Block::new());
     let mut key = ZeroizingKey::zero();
-    let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let (id, version) = (argon2::Algorithm::Argon2id, argon2::Version::V0x13);
+    let argon = match device {
+        Some(device) => argon2::Argon2::new_with_secret(device.bytes(), id, version, params).map_err(|_| LockError::Storage)?,
+        None => argon2::Argon2::new(id, version, params),
+    };
     let made = argon.hash_password_into_with_memory(passphrase.as_bytes(), salt, &mut key.0[..], &mut memory[..]);
     for block in &mut memory {
         for word in AsMut::<[u64]>::as_mut(block) {
@@ -457,10 +507,15 @@ fn passphrase_key(passphrase: &str, salt: &[u8], cost: &Cost) -> Result<Zeroizin
     Ok(key)
 }
 
+/// How many digits a PIN has; 0 for anything that is not one.
+fn pin_digits(passphrase: &str) -> u32 {
+    if PIN.contains(&passphrase.len()) && passphrase.bytes().all(|b| b.is_ascii_digit()) { passphrase.len() as u32 } else { 0 }
+}
+
 fn check_passphrase(passphrase: &str) -> Result<()> {
     let long = passphrase.chars().count();
-    if long < MIN_PASSPHRASE {
-        return Err(LockError::BadInput("a passphrase needs at least 8 characters"));
+    if pin_digits(passphrase) == 0 && long < MIN_PASSPHRASE {
+        return Err(LockError::BadInput("use a PIN of 4 to 8 digits, or a passphrase of at least 8 characters"));
     }
     if long > MAX_PASSPHRASE {
         return Err(LockError::BadInput("a passphrase can have at most 256 characters"));
@@ -469,40 +524,50 @@ fn check_passphrase(passphrase: &str) -> Result<()> {
 }
 
 impl Header {
-    /// `master` sealed under `passphrase` with a new salt: (the salt, the sealed key). Opened
-    /// again before it is answered, so a header that cannot open is never written.
-    fn wrap(passphrase: &str, master: &ZeroizingKey, cost: &Cost) -> Result<(String, String)> {
+    /// `master` sealed under `passphrase` and the computer's secret, with a new salt. Opened
+    /// again before it is kept, so a header that cannot open is never written.
+    fn wrap(&mut self, passphrase: &str, master: &ZeroizingKey, cost: Cost, device: &ZeroizingKey) -> Result<()> {
         let mut salt = [0u8; SALT];
         fill_random(&mut salt)?;
-        let key = passphrase_key(passphrase, &salt, cost)?;
+        let key = passphrase_key(passphrase, &salt, &cost, Some(device))?;
         let sealed = seal(&key, AAD_PASS, master.bytes())?;
         if !open(&key, AAD_PASS, &sealed).is_some_and(|back| bool::from(back.0.ct_eq(&master.bytes()[..]))) {
             return Err(LockError::Storage);
         }
-        Ok((to_hex(&salt), to_hex(&sealed)))
+        self.version = HEADER_VERSION;
+        self.cost = cost;
+        self.salt = to_hex(&salt);
+        self.master_by_passphrase = to_hex(&sealed);
+        self.pin_digits = pin_digits(passphrase);
+        self.device = device_print(device);
+        self.failed_tries = 0;
+        self.locked_until_unix = 0;
+        Ok(())
     }
 
-    fn new(passphrase: &str, master: &ZeroizingKey, recovery: &ZeroizingKey, cost: Cost) -> Result<Self> {
-        let (salt, master_by_passphrase) = Self::wrap(passphrase, master, &cost)?;
-        let header = Self {
-            version: VERSION,
+    fn new(passphrase: &str, master: &ZeroizingKey, recovery: &ZeroizingKey, cost: Cost, device: &ZeroizingKey) -> Result<Self> {
+        let mut header = Self {
+            version: HEADER_VERSION,
             kdf: KDF.into(),
             cost,
-            salt,
-            master_by_passphrase,
+            salt: String::new(),
+            master_by_passphrase: String::new(),
             master_by_recovery: to_hex(&seal(&derive(recovery, &[INFO_RECOVERY]), AAD_RECOVERY, master.bytes())?),
             recovery_fingerprint: fingerprint(recovery),
             failed_tries: 0,
             locked_until_unix: 0,
+            pin_digits: 0,
+            device: String::new(),
         };
+        header.wrap(passphrase, master, cost, device)?;
         if !header.by_recovery(recovery)?.is_some_and(|back| back.same(master)) {
             return Err(LockError::Storage);
         }
         Ok(header)
     }
 
-    fn by_passphrase(&self, passphrase: &str) -> Result<Option<ZeroizingKey>> {
-        let key = passphrase_key(passphrase, &Self::bytes(&self.salt)?.0, &self.cost)?;
+    fn by_passphrase(&self, passphrase: &str, device: Option<&ZeroizingKey>) -> Result<Option<ZeroizingKey>> {
+        let key = passphrase_key(passphrase, &Self::bytes(&self.salt)?.0, &self.cost, device)?;
         Ok(open(&key, AAD_PASS, &Self::bytes(&self.master_by_passphrase)?.0).and_then(|p| ZeroizingKey::from_slice(&p.0)))
     }
 
@@ -605,7 +670,7 @@ fn split(path: &str) -> Result<Vec<&str>> {
     let parts: Vec<&str> = path.split('/').collect();
     let ok = |name: &&str| !name.is_empty() && *name != "." && *name != ".." && name.len() <= MAX_NAME && !name.chars().any(|c| c.is_control() || c == '\\');
     if parts.len() > MAX_DEPTH || !parts.iter().all(ok) {
-        return Err(LockError::BadInput("that is not a name Lock can keep"));
+        return Err(LockError::BadInput("that is not a name Locked can keep"));
     }
     Ok(parts)
 }
@@ -613,7 +678,7 @@ fn split(path: &str) -> Result<Vec<&str>> {
 /// (the folder it is in, its name). The top has neither.
 fn split_last(path: &str) -> Result<(Vec<&str>, &str)> {
     let mut parts = split(path)?;
-    let name = parts.pop().ok_or(LockError::BadInput("the top of Lock stays as it is"))?;
+    let name = parts.pop().ok_or(LockError::BadInput("the top of Locked stays as it is"))?;
     Ok((parts, name))
 }
 
@@ -631,7 +696,7 @@ fn seal_manifest(manifest: &Manifest, key: &ZeroizingKey) -> Result<Vec<u8>> {
     plain.0[..8].copy_from_slice(&json.to_le_bytes());
     let padded = plain.0.len().next_multiple_of(PAD);
     if padded > MAX_MANIFEST {
-        return Err(LockError::BadInput("Lock is full: it cannot keep more names"));
+        return Err(LockError::BadInput("Locked is full: it cannot keep more names"));
     }
     plain.0.resize(padded, 0);
     seal(key, MANIFEST, &plain.0)
@@ -691,6 +756,18 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     if cfg!(unix) { File::open(dir)?.sync_all() } else { Ok(()) }
 }
 
+/// Whether a drive is mounted at `path`: an empty folder waiting for one is not it.
+fn is_mounted(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dev = |path: &Path| std::fs::metadata(path).map(|m| m.dev()).ok();
+        dev(path).is_some() && dev(path) != path.parent().and_then(dev)
+    }
+    #[cfg(not(unix))]
+    path.is_dir()
+}
+
 /// Renames the synced `tmp` to `path`, over whatever is there, and has the drive keep it.
 /// `Storage`: nothing changed (and `tmp` is gone). `Unsure`: it is in place.
 fn place(tmp: &Path, path: &Path) -> Result<()> {
@@ -732,7 +809,7 @@ fn read_whole(path: &Path, max: u64) -> Result<Option<Vec<u8>>> {
     };
     let mut out = Vec::new();
     file.take(max + 1).read_to_end(&mut out).map_err(storage)?;
-    if out.len() as u64 > max { Err(LockError::Damaged("a file of Lock's own is larger than it can be")) } else { Ok(Some(out)) }
+    if out.len() as u64 > max { Err(LockError::Damaged("a file of Locked's own is larger than it can be")) } else { Ok(Some(out)) }
 }
 
 /// Removes what a crash left half-written. Nothing under such a name is ever read.
@@ -789,6 +866,8 @@ struct Pending {
     session: String,
     recovery: ZeroizingKey,
     header: Header,
+    /// The computer's secret the header needs, not yet on its disk the first time.
+    device: ZeroizingKey,
     /// The first manifest, already sealed, so the master key need not be kept meanwhile.
     manifest: Vec<u8>,
     made: Moment,
@@ -843,6 +922,8 @@ struct Settings {
     ticket: Duration,
     pending: Duration,
     first_wait: Duration,
+    /// The big drive must be a mounted one (off in tests, where it is a folder).
+    mounted: bool,
 }
 
 impl Default for Settings {
@@ -854,6 +935,7 @@ impl Default for Settings {
             ticket: Duration::from_secs(5 * 60),
             pending: Duration::from_secs(10 * 60),
             first_wait: Duration::from_secs(60),
+            mounted: true,
         }
     }
 }
@@ -892,14 +974,24 @@ pub struct Status {
     pub set_up: bool,
     /// Open on the asking device. Another device's is not said.
     pub unlocked: bool,
-    /// How long until a passphrase is looked at again; 0 when one is.
+    /// How long until a PIN or passphrase is looked at again; 0 when one is.
     pub retry_after_secs: u64,
+    /// How many digits the PIN has; 0 for a passphrase, or before it is set up. The app knows
+    /// a box with PINs by this being here at all.
+    pub pin_digits: u32,
+    /// Only the recovery key opens it now: too many wrong PINs, or this computer lost its secret.
+    pub recovery_only: bool,
+    /// It is kept on the big drive.
+    pub on_big_drive: bool,
     pub recovery_fingerprint: Option<String>,
     /// When it shuts by itself: without use, and whatever happens.
     pub idle_left_secs: Option<u64>,
     pub longest_left_secs: Option<u64>,
     /// Only while open here.
     pub holds: Option<Holds>,
+    /// What is to be moved in from the box's drives (lock_move.rs), and how that is going.
+    pub waiting: Option<WaitingNow>,
+    pub moving: Option<MovingNow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -976,7 +1068,13 @@ impl Opened {
 
 /// Lock, on one box. Its locks are always taken in the order `gate`, `tree`, `memory`.
 pub struct Lock {
-    dir: PathBuf,
+    vault: PathBuf,
+    /// The big drive, when the box has storage places.
+    big: Option<PathBuf>,
+    /// The castle's state folder, on the computer's own disk: `lock.key`, `lock-home.json` and
+    /// the list of what waits to be moved in.
+    keys: PathBuf,
+    mover: Mover,
     set: Settings,
     memory: Mutex<Memory>,
     /// Held over the whole of every change to `header.json`, Argon2 included: one passphrase is
@@ -993,16 +1091,100 @@ impl Drop for Lock {
 }
 
 impl Lock {
-    /// Lock in this vault. Nothing is made until someone sets it up.
-    pub fn open(vault: &Path) -> Self {
-        Self::open_with(vault, Settings::default())
+    /// Lock for this castle. Nothing is made until someone sets it up. `places`: the folder its
+    /// drives are in, when it has one. `keys`: its state folder.
+    pub fn open(vault: &Path, places: Option<&Path>, keys: &Path) -> Self {
+        Self::open_at(vault, places, keys, Settings::default())
     }
 
+    #[cfg(test)]
     fn open_with(vault: &Path, set: Settings) -> Self {
-        let dir = vault.join(META_DIR).join(DIR);
-        sweep_tmp(&dir);
-        sweep_tmp(&dir.join(BLOBS));
-        Self { dir, set, memory: Mutex::default(), gate: Mutex::default(), tree: RwLock::default() }
+        Self::open_at(vault, None, &vault.join(META_DIR), set)
+    }
+
+    fn open_at(vault: &Path, places: Option<&Path>, keys: &Path, set: Settings) -> Self {
+        let lock = Self {
+            vault: vault.to_path_buf(),
+            big: places.map(|places| places.join(LOCK_PLACE)),
+            keys: keys.to_path_buf(),
+            mover: Mover::open(keys),
+            set,
+            memory: Mutex::default(),
+            gate: Mutex::default(),
+            tree: RwLock::default(),
+        };
+        if let Ok(dir) = lock.dir() {
+            sweep_tmp(&dir);
+            sweep_tmp(&dir.join(BLOBS));
+            // Set up, and the note of it was not kept.
+            if matches!(lock.header(), Ok(Some(_))) {
+                let _ = lock.keep_home(&dir);
+            }
+        }
+        sweep_tmp(keys);
+        lock
+    }
+
+    // ---- where it is ----
+
+    /// The folder Lock was set up in, when that is on the big drive.
+    fn home(&self) -> Result<Option<PathBuf>> {
+        let Some(raw) = read_whole(&self.keys.join(HOME_FILE), MAX_HEADER)? else { return Ok(None) };
+        serde_json::from_slice(&raw).map(Some).map_err(|_| LockError::Damaged("Castle's note of which drive Locked is on could not be read"))
+    }
+
+    /// Where Lock is, or would be set up. Asked each time: a drive comes and goes.
+    fn dir(&self) -> Result<PathBuf> {
+        if let Some(home) = self.home()? {
+            return Ok(home);
+        }
+        let here = self.vault.join(META_DIR).join(DIR);
+        match &self.big {
+            // One set up in the vault, by an earlier Castle, stays there.
+            Some(big) if big.is_dir() && !here.is_dir() => {
+                // Set up in the empty folder the drive is mounted on, it would be on the wrong disk.
+                if self.set.mounted && !is_mounted(big) { Err(LockError::Damaged(UNPLUGGED)) } else { Ok(big.join(META_DIR).join(DIR)) }
+            }
+            _ => Ok(here),
+        }
+    }
+
+    fn on_big_drive(&self, dir: &Path) -> bool {
+        self.big.as_ref().is_some_and(|big| dir.starts_with(big))
+    }
+
+    // ---- the computer's secret ----
+
+    fn device(&self) -> Result<Option<ZeroizingKey>> {
+        let Some(raw) = read_whole(&self.keys.join(DEVICE_FILE), MAX_HEADER)? else { return Ok(None) };
+        let raw = Plain(raw);
+        Ok(std::str::from_utf8(&raw.0).ok().and_then(|text| from_hex(text.trim())).and_then(|key| ZeroizingKey::from_slice(&key.0)))
+    }
+
+    /// The one this header needs. None when it needs none.
+    fn device_of(&self, header: &Header) -> Result<Option<ZeroizingKey>> {
+        if header.device.is_empty() {
+            return Ok(None);
+        }
+        match self.device()? {
+            Some(device) if device_print(&device) == header.device => Ok(Some(device)),
+            _ => Err(LockError::Damaged(DEVICE_GONE)),
+        }
+    }
+
+    fn device_or_new(&self) -> Result<ZeroizingKey> {
+        self.device()?.map_or_else(ZeroizingKey::random, Ok)
+    }
+
+    /// Puts it on the computer's own disk, and reads it back: without it no PIN opens anything.
+    fn keep_device(&self, device: &ZeroizingKey) -> Result<()> {
+        if self.device()?.is_some_and(|kept| kept.same(device)) {
+            return Ok(());
+        }
+        let text = Plain(to_hex(device.bytes()).into_bytes());
+        make_dir(&self.keys).map_err(storage)?;
+        write_atomic(&self.keys.join(DEVICE_FILE), &text.0)?;
+        if self.device()?.is_some_and(|kept| kept.same(device)) { Ok(()) } else { Err(LockError::Storage) }
     }
 
     fn memory(&self) -> MutexGuard<'_, Memory> {
@@ -1058,25 +1240,29 @@ impl Lock {
     // ---- the files ----
 
     fn header(&self) -> Result<Option<Header>> {
-        let Some(raw) = read_whole(&self.dir.join(HEADER_FILE), MAX_HEADER)? else {
+        let Some(raw) = read_whole(&self.dir()?.join(HEADER_FILE), MAX_HEADER)? else {
             // Without its header nothing in here opens. That is never taken for a Lock that
             // was not set up: a new one would write over the list of what is there.
-            return if self.blobs()?.is_empty() { Ok(None) } else { Err(LockError::Damaged(HEADER_MISSING)) };
+            if !self.blobs()?.is_empty() {
+                return Err(LockError::Damaged(HEADER_MISSING));
+            }
+            // Set up, and not there: the drive is out.
+            return if self.home()?.is_some() { Err(LockError::Damaged(UNPLUGGED)) } else { Ok(None) };
         };
         let header: Header = serde_json::from_slice(&raw).map_err(|_| LockError::Damaged(HEADER_DAMAGED))?;
-        if header.version != VERSION || header.kdf != KDF || !header.cost.is_sane() {
+        if !(1..=HEADER_VERSION).contains(&header.version) || header.kdf != KDF || !header.cost.is_sane() {
             return Err(LockError::Damaged(HEADER_DAMAGED));
         }
         Ok(Some(header))
     }
 
     fn save_header(&self, header: &Header) -> Result<()> {
-        write_atomic(&self.dir.join(HEADER_FILE), &serde_json::to_vec_pretty(header).map_err(|_| LockError::Storage)?)
+        write_atomic(&self.dir()?.join(HEADER_FILE), &serde_json::to_vec_pretty(header).map_err(|_| LockError::Storage)?)
     }
 
     /// The ids of the blobs on disk.
     fn blobs(&self) -> Result<Vec<String>> {
-        let entries = match std::fs::read_dir(self.dir.join(BLOBS)) {
+        let entries = match std::fs::read_dir(self.dir()?.join(BLOBS)) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(storage(e)),
@@ -1089,8 +1275,8 @@ impl Lock {
         Ok(out)
     }
 
-    fn blob(&self, id: &str) -> PathBuf {
-        self.dir.join(BLOBS).join(format!("{id}{BLOB_SUFFIX}"))
+    fn blob(&self, id: &str) -> Result<PathBuf> {
+        Ok(self.dir()?.join(BLOBS).join(format!("{id}{BLOB_SUFFIX}")))
     }
 
     // ---- set-up and recovery ----
@@ -1106,7 +1292,8 @@ impl Lock {
         }
         let master = ZeroizingKey::random()?;
         let recovery = ZeroizingKey::random()?;
-        let header = Header::new(passphrase, &master, &recovery, self.set.cost)?;
+        let device = self.device_or_new()?;
+        let header = Header::new(passphrase, &master, &recovery, self.set.cost, &device)?;
         let manifest = seal_manifest(&Manifest { version: VERSION, root: Folder::new() }, &manifest_key(&master))?;
         let shown = PendingSetup {
             pending_id: random_hex(16),
@@ -1115,7 +1302,7 @@ impl Lock {
             expires_in_secs: self.set.pending.as_secs(),
         };
         // One at a time: a set-up begun again makes the recovery key shown before worthless.
-        self.memory().pending = Some(Pending { id: shown.pending_id.clone(), session: session_id.to_string(), recovery, header, manifest, made: Moment::now() });
+        self.memory().pending = Some(Pending { id: shown.pending_id.clone(), session: session_id.to_string(), recovery, header, device, manifest, made: Moment::now() });
         Ok(shown)
     }
 
@@ -1147,10 +1334,22 @@ impl Lock {
         if self.header()?.is_some() {
             return Err(LockError::AlreadySetUp);
         }
-        make_dir(&self.dir).and_then(|()| make_dir(&self.dir.join(BLOBS))).map_err(storage)?;
+        let dir = self.dir()?;
+        self.keep_device(&pending.device).map_err(|_| LockError::Storage)?;
+        make_dir(&dir).and_then(|()| make_dir(&dir.join(BLOBS))).map_err(storage)?;
         // The header last: without one, Lock is not set up, whatever else is there.
-        write_atomic(&self.dir.join(MANIFEST_FILE), &pending.manifest).map_err(|_| LockError::Storage)?;
-        self.save_header(&pending.header)
+        write_atomic(&dir.join(MANIFEST_FILE), &pending.manifest).map_err(|_| LockError::Storage)?;
+        self.save_header(&pending.header)?;
+        self.keep_home(&dir)
+    }
+
+    /// Notes which drive Lock is on, when it is on the big one. Until that is kept, the header
+    /// on the drive says the same for as long as the drive is in.
+    fn keep_home(&self, dir: &Path) -> Result<()> {
+        if !self.on_big_drive(dir) || self.home()?.is_some() {
+            return Ok(());
+        }
+        write_atomic(&self.keys.join(HOME_FILE), &serde_json::to_vec(dir).map_err(|_| LockError::Unsure)?).map_err(|_| LockError::Unsure)
     }
 
     /// A forgotten passphrase: the recovery key sets a new one. Every device is locked, and the
@@ -1164,14 +1363,35 @@ impl Lock {
         let mut header = self.header()?.ok_or(LockError::NotSetUp)?;
         let recovery = read_recovery(recovery_key).ok_or(LockError::WrongRecoveryKey)?;
         let master = header.by_recovery(&recovery)?.ok_or(LockError::WrongRecoveryKey)?;
-        (header.salt, header.master_by_passphrase) = Header::wrap(new_passphrase, &master, &self.set.cost)?;
-        header.cost = self.set.cost;
-        header.failed_tries = 0;
-        header.locked_until_unix = 0;
-        let saved = self.save_header(&header);
+        let saved = self.rewrap(&mut header, new_passphrase, &master);
         if saved != Err(LockError::Storage) {
             self.memory().tries = Tries::default();
             self.lock_all();
+        }
+        saved
+    }
+
+    /// A new PIN or passphrase over the same keys. With `gate` held.
+    fn rewrap(&self, header: &mut Header, passphrase: &str, master: &ZeroizingKey) -> Result<()> {
+        let device = self.device_or_new()?;
+        // On the disk before any header needs it.
+        self.keep_device(&device).map_err(|_| LockError::Storage)?;
+        header.wrap(passphrase, master, self.set.cost, &device)?;
+        self.save_header(header)
+    }
+
+    /// Another PIN or passphrase, for someone who knows the one there is. A wrong one counts as
+    /// it does for opening. Every other device is shut; this one stays as it is.
+    pub fn change(&self, person_id: &str, session_id: &str, passphrase: &str, next: &str) -> Result<()> {
+        Self::owner(person_id, session_id)?;
+        check_passphrase(next)?;
+        let _gate = self.gate();
+        let master = self.try_held(passphrase)?;
+        let mut header = self.header()?.ok_or(LockError::NotSetUp)?;
+        let saved = self.rewrap(&mut header, next, &master);
+        if saved != Err(LockError::Storage) {
+            self.memory().tries = Tries::default();
+            self.memory().shut_now(|session| session != session_id);
         }
         saved
     }
@@ -1183,8 +1403,13 @@ impl Lock {
     fn tries(&self, header: &Header) -> Tries {
         let kept = self.memory().tries;
         let tries = Tries { failed: header.failed_tries.max(kept.failed), until_unix: header.locked_until_unix.max(kept.until_unix) };
-        let old = tries.until_unix > 0 && now_ms() / 1000 > tries.until_unix.saturating_add(FORGET_AFTER.as_secs());
+        // Never for a PIN: a few tries a day, forgotten each night, would get through them all.
+        let old = header.pin_digits == 0 && tries.until_unix > 0 && now_ms() / 1000 > tries.until_unix.saturating_add(FORGET_AFTER.as_secs());
         if old { Tries::default() } else { tries }
+    }
+
+    fn pin_off(header: &Header, tries: Tries) -> bool {
+        header.pin_digits > 0 && tries.failed >= PIN_TRIES
     }
 
     fn waiting(tries: Tries) -> Option<Duration> {
@@ -1218,13 +1443,22 @@ impl Lock {
 
     fn try_passphrase(&self, passphrase: &str) -> Result<ZeroizingKey> {
         let _gate = self.gate();
+        self.try_held(passphrase)
+    }
+
+    /// With `gate` held.
+    fn try_held(&self, passphrase: &str) -> Result<ZeroizingKey> {
         let mut header = self.header()?.ok_or(LockError::NotSetUp)?;
         let mut tries = self.tries(&header);
+        if Self::pin_off(&header, tries) {
+            return Err(LockError::PinOff);
+        }
         if let Some(wait) = Self::waiting(tries) {
             return Err(LockError::Wait(wait));
         }
+        let device = self.device_of(&header)?;
         // One too long to be it is a wrong one, without the work.
-        let master = if passphrase.chars().count() > MAX_PASSPHRASE { None } else { header.by_passphrase(passphrase)? };
+        let master = if passphrase.chars().count() > MAX_PASSPHRASE { None } else { header.by_passphrase(passphrase, device.as_ref())? };
         if master.is_some() {
             tries = Tries::default();
         } else {
@@ -1240,7 +1474,11 @@ impl Lock {
             (header.failed_tries, header.locked_until_unix) = (tries.failed, tries.until_unix);
             let _ = self.save_header(&header);
         }
-        master.ok_or(LockError::WrongPassphrase)
+        match master {
+            Some(master) => Ok(master),
+            None if Self::pin_off(&header, tries) => Err(LockError::PinOff),
+            None => Err(LockError::WrongPassphrase),
+        }
     }
 
     /// Shuts Lock on one device, now: its key is wiped and its links open nothing. True when
@@ -1276,6 +1514,8 @@ impl Lock {
     pub fn status(&self, person_id: &str, session_id: &str) -> Result<Status> {
         Self::owner(person_id, session_id)?;
         let header = self.header()?;
+        let tries = header.as_ref().map(|h| self.tries(h)).unwrap_or_default();
+        let recovery_only = header.as_ref().is_some_and(|h| Self::pin_off(h, tries) || self.device_of(h).is_err());
         let (left, key) = {
             let memory = self.live();
             let open = memory.open.get(session_id);
@@ -1287,14 +1527,20 @@ impl Lock {
             let files = manifest.root.every_file();
             Holds { files: files.len() as u64, folders: manifest.root.count_folders(), bytes: files.iter().map(|(_, e)| e.size).sum() }
         });
+        let open = left.is_some();
         Ok(Status {
             set_up: header.is_some(),
-            unlocked: left.is_some(),
-            retry_after_secs: header.as_ref().and_then(|h| Self::waiting(self.tries(h))).map_or(0, |w| w.as_millis().div_ceil(1000) as u64),
+            unlocked: open,
+            retry_after_secs: Self::waiting(tries).map_or(0, |w| w.as_millis().div_ceil(1000) as u64),
+            pin_digits: header.as_ref().map_or(0, |h| h.pin_digits),
+            recovery_only,
+            on_big_drive: self.on_big_drive(&self.dir()?),
             recovery_fingerprint: header.map(|h| h.recovery_fingerprint),
             idle_left_secs: left.map(|(idle, _)| idle.as_secs()),
             longest_left_secs: left.map(|(_, longest)| longest.as_secs()),
             holds,
+            waiting: self.mover.waiting(open),
+            moving: self.mover.moving(open),
         })
     }
 
@@ -1303,7 +1549,7 @@ impl Lock {
     fn load(&self, key: &ZeroizingKey) -> Result<Manifest> {
         let max = (MAX_MANIFEST + NONCE + TAG) as u64;
         // Missing is never empty: the next change would write over what could be restored.
-        let sealed = read_whole(&self.dir.join(MANIFEST_FILE), max)?.ok_or(LockError::Damaged(MANIFEST_DAMAGED))?;
+        let sealed = read_whole(&self.dir()?.join(MANIFEST_FILE), max)?.ok_or(LockError::Damaged(MANIFEST_DAMAGED))?;
         open_manifest(&sealed, key)
     }
 
@@ -1317,12 +1563,12 @@ impl Lock {
     }
 
     /// Changes the manifest: all of `edit` is kept, or, on any error but `Unsure`, none of it.
-    fn change<T>(&self, pass: &Pass, edit: impl FnOnce(&mut Folder) -> Result<T>) -> Result<T> {
+    fn edit<T>(&self, pass: &Pass, edit: impl FnOnce(&mut Folder) -> Result<T>) -> Result<T> {
         let _writing = self.tree.write().unwrap_or_else(|broken| broken.into_inner());
         let key = self.with_master(pass, manifest_key)?;
         let mut manifest = self.load(&key)?;
         let out = edit(&mut manifest.root)?;
-        write_atomic(&self.dir.join(MANIFEST_FILE), &seal_manifest(&manifest, &key)?)?;
+        write_atomic(&self.dir()?.join(MANIFEST_FILE), &seal_manifest(&manifest, &key)?)?;
         Ok(out)
     }
 
@@ -1343,7 +1589,7 @@ impl Lock {
     pub fn mkdir(&self, person_id: &str, session_id: &str, dir_path: &str) -> Result<()> {
         let pass = self.enter(person_id, session_id)?;
         let (parents, name) = split_last(dir_path)?;
-        self.change(&pass, |root| {
+        self.edit(&pass, |root| {
             let mut at = root;
             for parent in parents {
                 if at.files.contains_key(parent) {
@@ -1366,7 +1612,7 @@ impl Lock {
         if to_dir.starts_with(&split(from)?) {
             return Err(LockError::BadInput("a folder cannot go into itself"));
         }
-        self.change(&pass, |root| {
+        self.edit(&pass, |root| {
             root.free_slot(&to_dir, to_name)?;
             let source = root.folder_mut(&from_dir).ok_or(LockError::NotFound)?;
             let (folder, file) = (source.folders.remove(from_name), source.files.remove(from_name));
@@ -1390,7 +1636,7 @@ impl Lock {
     pub fn delete(&self, person_id: &str, session_id: &str, virtual_path: &str) -> Result<u64> {
         let pass = self.enter(person_id, session_id)?;
         let (parents, name) = split_last(virtual_path)?;
-        let gone: HashSet<String> = self.change(&pass, |root| {
+        let gone: HashSet<String> = self.edit(&pass, |root| {
             let folder = root.folder_mut(&parents).ok_or(LockError::NotFound)?;
             folder.modified = now_ms();
             if let Some(file) = folder.files.remove(name) {
@@ -1401,7 +1647,9 @@ impl Lock {
         })?;
         self.memory().tickets.retain(|_, t| !gone.contains(&t.opened.blob_id));
         for id in &gone {
-            if let Err(e) = patiently(|| std::fs::remove_file(self.blob(id))) {
+            if let Ok(blob) = self.blob(id)
+                && let Err(e) = patiently(|| std::fs::remove_file(&blob))
+            {
                 storage(e);
             }
         }
@@ -1415,18 +1663,24 @@ impl Lock {
     /// both on the drive, so an original whose SHA-256 is the one answered may go.
     pub fn put_file(&self, person_id: &str, session_id: &str, virtual_path: &str, reader: impl Read, mime: &str) -> Result<Stored> {
         let pass = self.enter(person_id, session_id)?;
+        self.put(&pass, virtual_path, reader, mime, now_ms())
+    }
+
+    /// The same, for a file last changed at `modified`.
+    fn put(&self, pass: &Pass, virtual_path: &str, reader: impl Read, mime: &str, modified: u64) -> Result<Stored> {
         let (parents, name) = split_last(virtual_path)?;
         // Looked at now so a name that is taken is said before the upload, and again at the end.
-        self.manifest(&pass)?.root.free_slot(&parents, name)?;
+        self.manifest(pass)?.root.free_slot(&parents, name)?;
         let blob_id = random_hex(16);
-        let tmp = self.dir.join(BLOBS).join(format!("{TMP_PREFIX}{}", random_hex(8)));
-        let (size, sha256) = self.write_blob(&pass, &tmp, &blob_id, reader).inspect_err(|_| {
+        let blob = self.blob(&blob_id)?;
+        let tmp = blob.with_file_name(format!("{TMP_PREFIX}{}", random_hex(8)));
+        let (size, sha256) = self.write_blob(pass, &tmp, &blob_id, reader).inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
         })?;
         let now = now_ms();
-        let entry = Entry { blob_id: blob_id.clone(), mime: plain_mime(mime), size, sha256: sha256.clone(), created: now, modified: now };
-        let kept = place(&tmp, &self.blob(&blob_id)).map_err(|_| LockError::Storage).and_then(|()| {
-            self.change(&pass, |root| {
+        let entry = Entry { blob_id: blob_id.clone(), mime: plain_mime(mime), size, sha256: sha256.clone(), created: now, modified };
+        let kept = place(&tmp, &blob).map_err(|_| LockError::Storage).and_then(|()| {
+            self.edit(pass, |root| {
                 let folder = root.free_slot(&parents, name)?;
                 folder.files.insert(name.to_string(), entry);
                 folder.modified = now;
@@ -1435,7 +1689,7 @@ impl Lock {
         });
         // On `Unsure` the manifest may name it, so it must stay; on anything else it does not.
         if kept.as_ref().is_err_and(|e| *e != LockError::Unsure) {
-            let _ = std::fs::remove_file(self.blob(&blob_id));
+            let _ = std::fs::remove_file(&blob);
         }
         kept.map(|()| Stored { entry_id: blob_id, size, sha256 })
     }
@@ -1483,7 +1737,8 @@ impl Lock {
         }
         let damaged = || LockError::Damaged(FILE_DAMAGED);
         let cipher = Cipher::new(&self.with_master(pass, |master| file_key(master, blob_id))?);
-        let mut file = match patiently(|| File::open(self.blob(blob_id))) {
+        let blob = self.blob(blob_id)?;
+        let mut file = match patiently(|| File::open(&blob)) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(damaged()),
             Err(e) => return Err(storage(e)),
@@ -1640,7 +1895,7 @@ impl From<LockError> for ApiError {
     fn from(e: LockError) -> Self {
         let status = match &e {
             // Never 401, which the app takes for being signed out.
-            LockError::Forbidden | LockError::WrongPassphrase | LockError::WrongRecoveryKey => StatusCode::FORBIDDEN,
+            LockError::Forbidden | LockError::WrongPassphrase | LockError::WrongRecoveryKey | LockError::PinOff => StatusCode::FORBIDDEN,
             LockError::Locked => StatusCode::LOCKED,
             LockError::NotSetUp | LockError::AlreadySetUp | LockError::Exists | LockError::Damaged(_) => StatusCode::CONFLICT,
             LockError::Wait(_) => StatusCode::TOO_MANY_REQUESTS,
@@ -1664,6 +1919,9 @@ pub fn routes(lock: &Arc<Lock>) -> crate::Calls {
         .route("/lock/setup/confirm", with(post(setup_confirm)))
         .route("/lock/unlock", with(post(unlock)))
         .route("/lock/recover", with(post(recover)))
+        .route("/lock/change", with(post(change)))
+        .route("/lock/waiting", with(post(waiting)))
+        .route("/lock/move-in", with(post(move_in)))
         .route("/lock/close", with(post(close)))
         .route("/lock/list", with(post(list)))
         .route("/lock/mkdir", with(post(mkdir)))
@@ -1712,6 +1970,25 @@ struct RecoverBody {
 }
 
 #[derive(Deserialize)]
+struct ChangeBody {
+    passphrase: Secret,
+    next: Secret,
+}
+
+#[derive(Deserialize)]
+struct WaitingItem {
+    path: String,
+    /// What it is called in Lock; its own name when this is empty.
+    #[serde(default)]
+    to: String,
+}
+
+#[derive(Deserialize)]
+struct WaitingBody {
+    items: Vec<WaitingItem>,
+}
+
+#[derive(Deserialize)]
 struct CloseBody {
     /// Every device, not only the one asking.
     #[serde(default)]
@@ -1752,6 +2029,39 @@ async fn unlock(lock: Engine, who: Person, device: Device, Json(b): Json<Passphr
 
 async fn recover(lock: Engine, who: Person, device: Device, Json(b): Json<RecoverBody>) -> ApiResult<StatusCode> {
     run(lock, who, device, move |lock, person, session| lock.recover(person, session, &b.recovery_key.0, &b.passphrase.0)).await.map(|()| DONE)
+}
+
+async fn change(lock: Engine, who: Person, device: Device, Json(b): Json<ChangeBody>) -> ApiResult<StatusCode> {
+    run(lock, who, device, move |lock, person, session| lock.change(person, session, &b.passphrase.0, &b.next.0)).await.map(|()| DONE)
+}
+
+/// Says what is to be moved in from the box's drives, in place of what was said before: only
+/// what the host browser would let the Owner delete. Nothing moves until `move_in`.
+async fn waiting(State(st): State<Shared>, lock: Engine, who: Person, device: Device, Json(b): Json<WaitingBody>) -> ApiResult<Json<Status>> {
+    Lock::owner(&who.0.person, device.0.session())?;
+    let asked = tokio::task::spawn_blocking(move || -> ApiResult<Vec<Asked>> {
+        let host = st.host.as_ref().ok_or_else(|| ApiError(StatusCode::FORBIDDEN, "this castle does not show the files of the computer it is on".into()))?;
+        b.items.into_iter().map(|item| Ok(Asked { from: host.may_leave(&crate::host::parse(&item.path)?)?, to: item.to })).collect()
+    })
+    .await
+    .map_err(|_| LockError::Storage)??;
+    run(lock, who, device, move |lock, person, session| {
+        lock.set_waiting(person, session, asked)?;
+        lock.status(person, session)
+    })
+    .await
+    .map(Json)
+}
+
+/// Starts moving it in. Answers at once; `/lock` says how it goes.
+async fn move_in(State(st): State<Shared>, lock: Engine, who: Person, device: Device) -> ApiResult<Json<Status>> {
+    let engine = lock.0.clone();
+    run(lock, who, device, move |lock, person, session| {
+        engine.move_in(person, session, move |gone| st.theater.forget(gone))?;
+        lock.status(person, session)
+    })
+    .await
+    .map(Json)
 }
 
 async fn close(lock: Engine, who: Person, device: Device, Json(b): Json<CloseBody>) -> ApiResult<StatusCode> {

@@ -285,11 +285,13 @@ fn gate1_the_format_is_the_one_written_down() {
     let header: serde_json::Value = serde_json::from_slice(&std::fs::read(vault.file("header.json")).unwrap()).unwrap();
     let field = |name: &str| hex(header[name].as_str().unwrap());
     let cost = |name: &str| header[name].as_u64().unwrap() as u32;
-    assert_eq!((header["version"].as_u64(), header["kdf"].as_str(), field("salt").len()), (Some(1), Some("argon2id"), 16));
+    assert_eq!((header["version"].as_u64(), header["kdf"].as_str(), field("salt").len()), (Some(2), Some("argon2id"), 16));
+    let device = hex(std::fs::read_to_string(vault.0.join(".castle/lock.key")).unwrap().trim());
+    assert_eq!(device.len(), 32);
 
     let mut by_pass = [0u8; 32];
     let params = argon2::Params::new(cost("m_cost"), cost("t_cost"), cost("p_cost"), Some(32)).unwrap();
-    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params).hash_password_into(PASS.as_bytes(), &field("salt"), &mut by_pass).unwrap();
+    argon2::Argon2::new_with_secret(&device, argon2::Algorithm::Argon2id, argon2::Version::V0x13, params).unwrap().hash_password_into(PASS.as_bytes(), &field("salt"), &mut by_pass).unwrap();
     let sealed = field("master_by_passphrase");
     let master = open_with(&by_pass, sealed[..24].try_into().unwrap(), b"castle-lock-v1:wrap:pass", &sealed[24..]);
 
@@ -320,7 +322,7 @@ fn gate1_the_format_is_the_one_written_down() {
 #[test]
 fn gate1_a_real_set_up_costs_what_it_should() {
     let vault = Vault::new();
-    let lock = Lock::open(&vault.0);
+    let lock = Lock::open(&vault.0, None, &vault.0.join(".castle"));
     let pending = lock.begin_setup(OWNER, A, PASS).unwrap();
     lock.confirm_setup(OWNER, A, &pending.pending_id, &pending.recovery_key).unwrap();
     let header = lock.header().unwrap().unwrap();
@@ -484,7 +486,7 @@ fn gate3_each_device_opens_it_for_itself() {
     let (a, b) = (lock.status(OWNER, A).unwrap(), lock.status(OWNER, B).unwrap());
     assert!(a.unlocked && a.holds == Some(Holds { files: 1, folders: 0, bytes: 9 }));
     // Shut, it says it is there and which recovery key is its own, and nothing of what is in it.
-    assert_eq!(b, Status { set_up: true, unlocked: false, retry_after_secs: 0, recovery_fingerprint: a.recovery_fingerprint, idle_left_secs: None, longest_left_secs: None, holds: None });
+    assert_eq!(b, Status { set_up: true, unlocked: false, retry_after_secs: 0, pin_digits: 0, recovery_only: false, on_big_drive: false, recovery_fingerprint: a.recovery_fingerprint, idle_left_secs: None, longest_left_secs: None, holds: None, waiting: None, moving: None });
 
     lock.unlock(OWNER, B, PASS).unwrap();
     assert!(lock.lock_session(A) && !lock.lock_session(A));
@@ -1140,4 +1142,372 @@ async fn wired_end_to_end() {
         }
     });
     assert!(files > 3, "{files}");
+}
+
+// ---------------------------------------------------------------------------------------
+// The PIN, and the computer's part of the key
+// ---------------------------------------------------------------------------------------
+
+fn set_up_with(lock: &Lock, pass: &str) -> String {
+    let pending = lock.begin_setup(OWNER, A, pass).unwrap();
+    let recovery = pending.recovery_key.clone();
+    lock.confirm_setup(OWNER, A, &pending.pending_id, &recovery).unwrap();
+    recovery
+}
+
+#[test]
+fn a_pin_is_four_to_eight_digits() {
+    for (pass, digits) in [("0042", 4), ("12345678", 8), ("123", 0), ("123456789", 0), ("12a4", 0), ("\u{0661}\u{0662}\u{0663}\u{0664}", 0), ("", 0)] {
+        assert_eq!(pin_digits(pass), digits, "{pass}");
+    }
+    for (pass, good) in [("0042", true), ("123", false), ("12a4", false), ("seven77", false), ("eight888", true), ("", false)] {
+        assert_eq!(check_passphrase(pass).is_ok(), good, "{pass}");
+    }
+}
+
+#[test]
+fn a_pin_opens_it_and_is_changed_in_the_app() {
+    let vault = Vault::new();
+    let lock = Lock::open_with(&vault.0, quick());
+    set_up_with(&lock, "4821");
+    let status = lock.status(OWNER, A).unwrap();
+    assert!(status.set_up && status.pin_digits == 4 && !status.recovery_only);
+    lock.unlock(OWNER, A, "4821").unwrap();
+    lock.unlock(OWNER, B, "4821").unwrap();
+    lock.put_file(OWNER, A, "a", &b"synthetic"[..], "").unwrap();
+
+    assert_eq!(lock.change("mom", A, "4821", "7777"), Err(LockError::Forbidden));
+    assert_eq!(lock.change(OWNER, A, "0000", "7777"), Err(LockError::WrongPassphrase));
+    assert_eq!(lock.header().unwrap().unwrap().failed_tries, 1, "a wrong one counts here too");
+    assert!(matches!(lock.change(OWNER, A, "4821", "77"), Err(LockError::BadInput(_))));
+    lock.change(OWNER, A, "4821", "7777").unwrap();
+    assert_eq!(read(&lock, "a").unwrap(), b"synthetic", "this device stays open");
+    assert_eq!(lock.list(OWNER, B, ""), Err(LockError::Locked), "every other one is shut");
+    assert_eq!(lock.unlock(OWNER, B, "4821"), Err(LockError::WrongPassphrase));
+    lock.unlock(OWNER, B, "7777").unwrap();
+    lock.change(OWNER, B, "7777", PASS).unwrap();
+    assert_eq!(lock.status(OWNER, B).unwrap().pin_digits, 0, "a passphrase will do as well");
+    drop(lock);
+    let lock = Lock::open_with(&vault.0, quick());
+    lock.unlock(OWNER, A, PASS).unwrap();
+    assert_eq!(read(&lock, "a").unwrap(), b"synthetic");
+}
+
+#[test]
+fn ten_wrong_pins_turn_it_off_until_the_recovery_key() {
+    let vault = Vault::new();
+    let lock = Lock::open_with(&vault.0, quick());
+    let recovery = set_up_with(&lock, "4821");
+    let wait_over = |lock: &Lock, ago: u64| {
+        let mut header = lock.header().unwrap().unwrap();
+        if header.locked_until_unix > 0 {
+            header.locked_until_unix = now_ms() / 1000 - ago;
+        }
+        lock.memory().tries = Tries::default();
+        lock.save_header(&header).unwrap();
+    };
+    for n in 1..=10 {
+        // Days pass between them: a PIN's wrong tries are never forgotten.
+        wait_over(&lock, 3 * 24 * 60 * 60);
+        let said = lock.unlock(OWNER, A, &format!("{n:04}")).unwrap_err();
+        assert_eq!(said, if n < 10 { LockError::WrongPassphrase } else { LockError::PinOff }, "{n}");
+    }
+    wait_over(&lock, 3 * 24 * 60 * 60);
+    assert_eq!(lock.unlock(OWNER, A, "4821"), Err(LockError::PinOff), "the right one too");
+    assert_eq!(lock.change(OWNER, A, "4821", "1111"), Err(LockError::PinOff));
+    assert!(lock.status(OWNER, A).unwrap().recovery_only);
+    drop(lock);
+    let lock = Lock::open_with(&vault.0, quick());
+    assert_eq!(lock.unlock(OWNER, A, "4821"), Err(LockError::PinOff), "after a restart too");
+    lock.recover(OWNER, A, &recovery, "9035").unwrap();
+    assert!(!lock.status(OWNER, A).unwrap().recovery_only);
+    lock.unlock(OWNER, A, "9035").unwrap();
+}
+
+#[test]
+fn the_pin_is_nothing_without_the_computers_own_secret() {
+    let vault = Vault::new();
+    let keys = Vault::new();
+    let lock = Lock::open_at(&vault.0, None, &keys.0, quick());
+    let recovery = set_up_with(&lock, "4821");
+    lock.unlock(OWNER, A, "4821").unwrap();
+    lock.put_file(OWNER, A, "a", &b"synthetic"[..], "").unwrap();
+    let secret = std::fs::read_to_string(keys.0.join(DEVICE_FILE)).unwrap();
+    assert!(!vault.everything().iter().any(|(_, bytes)| bytes.windows(64).any(|w| w == secret.as_bytes())), "it is never on Lock's drive");
+    drop(lock);
+
+    // The drive in another computer: every PIN there is says nothing, and is not even a try.
+    let other = Vault::new();
+    let thief = Lock::open_at(&vault.0, None, &other.0, quick());
+    assert_eq!(thief.unlock(OWNER, A, "4821"), Err(LockError::Damaged(DEVICE_GONE)));
+    assert!(thief.status(OWNER, A).unwrap().recovery_only);
+    let mut header = thief.header().unwrap().unwrap();
+    assert_eq!(header.failed_tries, 0);
+    header.device.clear();
+    for pin in 4815..4825 {
+        assert!(header.by_passphrase(&pin.to_string(), None).unwrap().is_none());
+    }
+    // The recovery key alone is enough, and gives the new computer a secret of its own.
+    thief.recover(OWNER, A, &recovery, "9035").unwrap();
+    thief.unlock(OWNER, A, "9035").unwrap();
+    assert_eq!(read(&thief, "a").unwrap(), b"synthetic");
+    assert_ne!(std::fs::read_to_string(other.0.join(DEVICE_FILE)).unwrap(), secret);
+}
+
+/// One set up by a Castle from before the PIN opens with its passphrase as before, and gets
+/// the computer's secret when that is changed.
+#[test]
+fn an_older_header_still_opens() {
+    let vault = Vault::new();
+    let (lock, recovery) = set_up(&vault, quick());
+    let mut header = lock.header().unwrap().unwrap();
+    let master = header.by_recovery(&read_recovery(&recovery).unwrap()).unwrap().unwrap();
+    let key = passphrase_key(PASS, &Header::bytes(&header.salt).unwrap().0, &header.cost, None).unwrap();
+    header.master_by_passphrase = to_hex(&seal(&key, AAD_PASS, master.bytes()).unwrap());
+    let mut old = serde_json::to_value(&header).unwrap();
+    old["version"] = 1.into();
+    for new in ["pin_digits", "device"] {
+        old.as_object_mut().unwrap().remove(new);
+    }
+    std::fs::write(vault.file("header.json"), old.to_string()).unwrap();
+    std::fs::remove_file(vault.0.join(".castle").join(DEVICE_FILE)).unwrap();
+    let lock = Lock::open_with(&vault.0, quick());
+    assert!(!lock.status(OWNER, A).unwrap().recovery_only);
+    lock.unlock(OWNER, A, PASS).unwrap();
+    lock.change(OWNER, A, PASS, "4821").unwrap();
+    let header = lock.header().unwrap().unwrap();
+    assert!(header.version == 2 && !header.device.is_empty() && header.pin_digits == 4);
+    lock.unlock(OWNER, B, "4821").unwrap();
+}
+
+// ---------------------------------------------------------------------------------------
+// On the big drive
+// ---------------------------------------------------------------------------------------
+
+/// A vault, a state folder and a drive called bigship.
+struct Box3 {
+    vault: Vault,
+    keys: Vault,
+    places: Vault,
+}
+
+impl Box3 {
+    fn new() -> Self {
+        let it = Self { vault: Vault::new(), keys: Vault::new(), places: Vault::new() };
+        std::fs::create_dir(it.big()).unwrap();
+        it
+    }
+
+    fn big(&self) -> PathBuf {
+        self.places.0.join(LOCK_PLACE)
+    }
+
+    fn lock(&self) -> Arc<Lock> {
+        Arc::new(Lock::open_at(&self.vault.0, Some(&self.places.0), &self.keys.0, Settings { mounted: false, ..quick() }))
+    }
+}
+
+#[test]
+fn it_lives_on_the_big_drive_and_waits_for_it() {
+    let it = Box3::new();
+    let lock = it.lock();
+    set_up_with(&lock, "4821");
+    let dir = it.big().join(".castle").join("lock");
+    assert!(dir.join(HEADER_FILE).is_file() && !it.vault.0.join(".castle").exists() && lock.status(OWNER, A).unwrap().on_big_drive);
+    lock.unlock(OWNER, A, "4821").unwrap();
+    lock.put_file(OWNER, A, "a", &b"synthetic"[..], "").unwrap();
+    drop(lock);
+
+    // Unplugged, with or without the empty folder it is mounted on: missing, never new.
+    let away = it.places.0.join("away");
+    std::fs::rename(it.big(), &away).unwrap();
+    for empty in [false, true] {
+        if empty {
+            std::fs::create_dir(it.big()).unwrap();
+        }
+        let lock = it.lock();
+        assert_eq!(lock.status(OWNER, A), Err(LockError::Damaged(UNPLUGGED)));
+        assert!(matches!(lock.begin_setup(OWNER, A, "1111"), Err(LockError::Damaged(UNPLUGGED))));
+        assert_eq!(lock.unlock(OWNER, A, "4821"), Err(LockError::Damaged(UNPLUGGED)));
+    }
+    std::fs::remove_dir(it.big()).unwrap();
+    std::fs::rename(&away, it.big()).unwrap();
+    // The note of it lost: the drive itself says so, and the note is made again.
+    std::fs::remove_file(it.keys.0.join(HOME_FILE)).unwrap();
+    let lock = it.lock();
+    assert!(it.keys.0.join(HOME_FILE).is_file());
+    lock.unlock(OWNER, A, "4821").unwrap();
+    assert_eq!(read(&lock, "a").unwrap(), b"synthetic");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unmounted_drive_is_not_set_up_on() {
+    let it = Box3::new();
+    let lock = Lock::open_at(&it.vault.0, Some(&it.places.0), &it.keys.0, quick());
+    assert!(matches!(lock.begin_setup(OWNER, A, "1111"), Err(LockError::Damaged(UNPLUGGED))));
+    // No such drive at all: the vault.
+    std::fs::remove_dir(it.big()).unwrap();
+    set_up_with(&lock, "1111");
+    assert!(it.vault.file("header.json").is_file());
+}
+
+// ---------------------------------------------------------------------------------------
+// Moving in
+// ---------------------------------------------------------------------------------------
+
+fn write(path: &Path, bytes: &[u8]) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn asked(from: &Path, to: &str) -> Asked {
+    Asked { from: from.to_path_buf(), to: to.into() }
+}
+
+fn moved(lock: &Arc<Lock>) -> MovingNow {
+    for _ in 0..2000 {
+        let now = lock.status(OWNER, A).unwrap().moving.unwrap();
+        if !now.running {
+            return now;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("it never ended")
+}
+
+/// Every name and every byte under a folder.
+fn holds_text(dir: &Path, text: &str) -> bool {
+    std::fs::read_dir(dir).unwrap().flatten().any(|e| {
+        let path = e.path();
+        e.file_name().to_string_lossy().contains(text) || if path.is_dir() { holds_text(&path, text) } else { std::fs::read(&path).unwrap().windows(text.len()).any(|w| w == text.as_bytes()) }
+    })
+}
+
+#[test]
+fn folders_move_in_whole_and_nothing_stays_behind() {
+    let it = Box3::new();
+    let lock = it.lock();
+    let (one, two) = (it.big().join("Stuff/2024/zq"), it.big().join("Old/Snaps"));
+    let big = synthetic(3 * CHUNK + 777, 5);
+    write(&one.join("zebra one.jpg"), b"zebra contents");
+    write(&one.join("deep/er/film.mp4"), &big);
+    write(&one.join("deep/none.txt"), b"");
+    std::fs::create_dir_all(one.join("deep/empty")).unwrap();
+    write(&two.join("zebra one.jpg"), b"other zebra");
+    write(&it.big().join("Old/stays.txt"), b"not asked for");
+    let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+    File::options().write(true).open(one.join("zebra one.jpg")).unwrap().set_modified(long_ago).unwrap();
+
+    // Named before it is even set up; nobody else may, and nothing moves.
+    let all = || vec![asked(&one, ""), asked(&two, "Holiday/Snaps")];
+    assert_eq!(lock.set_waiting("mom", A, all()), Err(LockError::Forbidden));
+    lock.set_waiting(OWNER, B, all()).unwrap();
+    let waiting = lock.status(OWNER, A).unwrap().waiting.unwrap();
+    assert_eq!((waiting.things, waiting.files, waiting.bytes, waiting.names.len()), (2, 4, (14 + 11 + big.len()) as u64, 0), "shut, it names nothing");
+    assert_eq!(lock.move_in(OWNER, A, |_| ()), Err(LockError::Locked));
+    drop(lock);
+    let lock = it.lock();
+    set_up_with(&lock, "4821");
+    lock.unlock(OWNER, A, "4821").unwrap();
+    assert_eq!(lock.status(OWNER, A).unwrap().waiting.unwrap().names, ["zq", "Holiday/Snaps"], "kept over a restart");
+
+    let gone = Arc::new(Mutex::new(Vec::new()));
+    let told = gone.clone();
+    lock.move_in(OWNER, A, move |paths| told.lock().unwrap().extend_from_slice(paths)).unwrap();
+    let now = moved(&lock);
+    assert_eq!((now.files, now.files_done, now.bytes_done, now.left_count, now.stopped.as_str()), (4, 4, (25 + big.len()) as u64, 0, ""), "{now:?}");
+    assert_eq!(gone.lock().unwrap().len(), 4);
+
+    assert!(!one.exists() && !two.exists() && it.big().join("Stuff/2024").is_dir(), "the folders themselves went, what they were in stayed");
+    assert_eq!(std::fs::read(it.big().join("Old/stays.txt")).unwrap(), b"not asked for");
+    for trace in ["zebra", "film", "Snaps", GOING] {
+        assert!(!holds_text(&it.big(), trace), "{trace}");
+    }
+    assert_eq!(read(&lock, "zq/zebra one.jpg").unwrap(), b"zebra contents");
+    assert_eq!(read(&lock, "Holiday/Snaps/zebra one.jpg").unwrap(), b"other zebra");
+    assert_eq!(read(&lock, "zq/deep/er/film.mp4").unwrap(), big);
+    assert_eq!(read(&lock, "zq/deep/none.txt").unwrap(), b"");
+    assert_eq!(lock.list(OWNER, A, "zq/deep/empty").unwrap(), []);
+    let item = lock.list(OWNER, A, "zq").unwrap().into_iter().find(|i| i.kind == "file").unwrap();
+    assert_eq!((item.modified, item.mime.as_str()), (1_500_000_000_000, "image/jpeg"));
+    assert!(lock.status(OWNER, A).unwrap().waiting.is_none());
+    assert!(matches!(lock.move_in(OWNER, A, |_| ()), Err(LockError::BadInput(_))));
+    for _ in 0..200 {
+        if !it.keys.0.join("lock-waiting.json").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!holds_text(&it.keys.0, "Snaps"), "and the list of them is gone");
+}
+
+#[test]
+fn a_move_that_stopped_goes_on_where_it_was() {
+    let it = Box3::new();
+    let lock = it.lock();
+    set_up_with(&lock, "4821");
+    lock.unlock(OWNER, A, "4821").unwrap();
+    let from = it.big().join("things");
+    write(&from.join("a.jpg"), b"in already");
+    write(&from.join("b.jpg"), b"a different one");
+    write(&from.join("c.jpg"), b"not yet");
+    write(&from.join(format!("{GOING}00ff")), b"half wiped");
+    // It stopped after a's copy was in and before its original went; b is someone else's name.
+    lock.mkdir(OWNER, A, "things").unwrap();
+    lock.put_file(OWNER, A, "things/a.jpg", &b"in already"[..], "").unwrap();
+    lock.put_file(OWNER, A, "things/b.jpg", &b"the first b"[..], "").unwrap();
+    lock.set_waiting(OWNER, A, vec![asked(&from, "")]).unwrap();
+
+    // Shut before it begins on anything: nothing is lost.
+    let pass = lock.enter(OWNER, A).unwrap();
+    lock.lock_all();
+    let list = vec![];
+    assert_eq!(lock.move_all(&pass, &list, &|_| ()), Ok(()));
+    assert!(matches!(lock.move_one(&pass, &from.join("c.jpg"), "things/c.jpg", 7), Err(moving::Stays::End(LockError::Locked))));
+    assert_eq!(std::fs::read(from.join("c.jpg")).unwrap(), b"not yet");
+
+    lock.unlock(OWNER, A, "4821").unwrap();
+    lock.move_in(OWNER, A, |_| ()).unwrap();
+    let now = moved(&lock);
+    assert!(now.files_done == 3 && now.left.is_empty(), "{now:?}");
+    assert!(!from.exists());
+    let names: Vec<String> = lock.list(OWNER, A, "things").unwrap().into_iter().map(|i| i.name).collect();
+    assert_eq!(names, ["a.jpg", "b (2).jpg", "b.jpg", "c.jpg"]);
+    assert_eq!(read(&lock, "things/b.jpg").unwrap(), b"the first b");
+    assert_eq!(read(&lock, "things/b (2).jpg").unwrap(), b"a different one");
+    assert_eq!(lock.verify_all(OWNER, A).unwrap().files, 4);
+}
+
+#[test]
+fn what_cannot_be_moved_stays_and_is_named() {
+    let it = Box3::new();
+    let lock = it.lock();
+    set_up_with(&lock, "4821");
+    lock.unlock(OWNER, A, "4821").unwrap();
+    let from = it.big().join("things");
+    write(&from.join("fine.txt"), b"fine");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc/hostname", from.join("link")).unwrap();
+        write(&it.big().join("elsewhere.txt"), b"two names");
+        std::fs::hard_link(it.big().join("elsewhere.txt"), from.join("second.txt")).unwrap();
+    }
+    for wrong in [it.big(), it.big().join(".castle"), it.big().join("no such"), PathBuf::from("things")] {
+        assert!(matches!(lock.set_waiting(OWNER, A, vec![asked(&wrong, "")]), Err(LockError::BadInput(_))), "{wrong:?}");
+    }
+    assert!(matches!(lock.set_waiting(OWNER, A, vec![asked(&from, ""), asked(&from.join("fine.txt"), "")]), Err(LockError::BadInput(_))));
+    lock.set_waiting(OWNER, A, vec![asked(&from, "")]).unwrap();
+    lock.move_in(OWNER, A, |_| ()).unwrap();
+    let now = moved(&lock);
+    assert_eq!((now.files_done, now.stopped.as_str()), (1, ""));
+    #[cfg(unix)]
+    {
+        assert_eq!(now.left.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["things/link", "things/second.txt"]);
+        assert!(std::fs::read(it.big().join("elsewhere.txt")).unwrap() == b"two names" && from.join("second.txt").exists());
+        lock.lock_all();
+        assert!(lock.status(OWNER, A).unwrap().moving.unwrap().left.is_empty(), "shut, it names nothing");
+    }
+    #[cfg(not(unix))]
+    assert!(now.left.is_empty() && !from.exists());
 }

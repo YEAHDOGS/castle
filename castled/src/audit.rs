@@ -87,6 +87,23 @@ const SIGN_IN_HELPERS: [&str; 10] = [
 /// PAM's password check, run by sudo and su each time: part of the sign-in, not a command.
 pub(crate) const PASSWORD_CHECKS: [&str; 2] = ["/usr/bin/unix_chkpwd", "/usr/sbin/unix_chkpwd"];
 
+/// Folders being moved into Lock (lock_move.rs): what Castle does in them is not written in
+/// its log, by name or at all. What anyone else does there still is.
+static QUIET: std::sync::RwLock<Vec<std::path::PathBuf>> = std::sync::RwLock::new(Vec::new());
+
+pub(crate) fn keep_quiet(folders: impl Iterator<Item = std::path::PathBuf>) {
+    let mut quiet = QUIET.write().unwrap_or_else(|broken| broken.into_inner());
+    for folder in folders {
+        if !quiet.contains(&folder) {
+            quiet.push(folder);
+        }
+    }
+}
+
+fn is_quiet(file: &str) -> bool {
+    file.contains(&format!("/{}", crate::lock::GOING)) || QUIET.read().unwrap_or_else(|broken| broken.into_inner()).iter().any(|folder| Path::new(file).starts_with(folder))
+}
+
 /// Where the audit log was read up to.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 pub struct Place {
@@ -454,7 +471,7 @@ fn file_changes(events: &[&Event], name: &dyn Fn(u32) -> String, apps: &[String]
         // .castle/lock/ must never emit private member filenames into global.log or /alerts.
         if castle_did_it {
             let had_files = !files.is_empty();
-            files.retain(|f| private_scope(f, on_drives).is_none() && !f.contains("/.castle/"));
+            files.retain(|f| private_scope(f, on_drives).is_none() && !f.contains("/.castle/") && !is_quiet(f));
             if had_files && files.is_empty() {
                 continue;
             }
@@ -786,6 +803,26 @@ type=PATH msg=audit(1796400000.400:1103): item=1 name="/srv/castle/drives/data/.
                 assert!(!row.detail.contains(forbidden), "{forbidden} leaked: {}", row.detail);
             }
         }
+    }
+
+    #[test]
+    fn what_castle_moves_into_lock_is_not_named() {
+        let dir = "/srv/castle/drives/bigship/quiet-test-folder";
+        keep_quiet([std::path::PathBuf::from(dir)].into_iter());
+        let log = |uid: u32, exe: &str| {
+            format!(
+                "type=SYSCALL msg=audit(1796400200.100:1300): arch=c000003e syscall=82 success=yes exit=0 auid=4294967295 uid={uid} euid={uid} comm=\"x\" exe=\"{exe}\" key=\"castle-drives\"\n\
+                 type=PATH msg=audit(1796400200.100:1300): item=0 name=\"{dir}/\" nametype=PARENT\n\
+                 type=PATH msg=audit(1796400200.100:1300): item=1 name=\"{dir}/zebra.jpg\" nametype=DELETE\n\
+                 type=PATH msg=audit(1796400200.100:1300): item=2 name=\"{dir}/{}00ff\" nametype=CREATE\n\
+                 type=SYSCALL msg=audit(1796400200.200:1301): arch=c000003e syscall=84 success=yes exit=0 auid=4294967295 uid={uid} euid={uid} comm=\"x\" exe=\"{exe}\" key=\"castle-drives\"\n\
+                 type=PATH msg=audit(1796400200.200:1301): item=1 name=\"/srv/castle/drives/bigship/{}aa11\" nametype=DELETE\n",
+                crate::lock::GOING,
+                crate::lock::GOING
+            )
+        };
+        assert!(changes(&parse(&log(956, CASTLED)), &names, &[]).is_empty());
+        assert!(!changes(&parse(&log(0, "/usr/bin/rm")), &names, &[]).is_empty(), "anyone else doing it is still said");
     }
 
     #[test]

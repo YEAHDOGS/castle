@@ -33,7 +33,7 @@ export const LOCK_ERRORS = Object.freeze({
 
 const FALLBACK_WORDS = {
   forbidden: 'That is not right, or Locked is not yours to open.',
-  locked: 'Locked is shut. Open it with your passphrase.',
+  locked: 'Locked is shut. Open it with your PIN.',
   wait: 'Too many wrong tries. Wait a little and try again.',
   conflict: 'Locked could not do that as things are.',
   'setup-expired': 'That set-up ran out. Start again.',
@@ -185,7 +185,10 @@ export function createLockClient({ box, onLocked = null } = {}) {
     }
   };
 
-  /** How Lock is: { setUp, unlocked, retryAfterSecs, recoveryFingerprint, idleLeftSecs, longestLeftSecs, holds }. */
+  /**
+   * How Lock is: { setUp, unlocked, retryAfterSecs, pinDigits (0 for a passphrase), recoveryOnly,
+   * onBigDrive, recoveryFingerprint, idleLeftSecs, longestLeftSecs, holds, waiting, moving }.
+   */
   async function status() {
     const said = await read(await ask('/lock', {}));
     memory.status = said;
@@ -224,8 +227,21 @@ export function createLockClient({ box, onLocked = null } = {}) {
 
   /** Sets a new passphrase with the recovery key. Lock stays shut: it is opened with the new one. */
   async function recover(recoveryKey, passphrase) {
+    // A PIN is sent the same way: the box tells them apart.
     await post('/lock/recover', { recoveryKey: needText(recoveryKey, 'The recovery key'), passphrase: needText(passphrase, 'A new passphrase') });
     wipeMemory();
+  }
+
+  /** Another PIN or passphrase, by the one there is. This device stays as it is; every other one is shut. */
+  async function change(passphrase, next) {
+    await post('/lock/change', { passphrase: needText(passphrase, 'Your PIN'), next: needText(next, 'A new PIN') });
+  }
+
+  /** Starts moving in what waits on the castle's own drives. Answers the status; `moving` in it says how it goes. */
+  async function moveIn() {
+    const said = await read(await post('/lock/move-in', {}));
+    memory.status = said;
+    return said;
   }
 
   /**
@@ -348,6 +364,8 @@ export function createLockClient({ box, onLocked = null } = {}) {
     confirmSetup,
     unlock,
     recover,
+    change,
+    moveIn,
     close,
     list,
     mkdir,

@@ -1,7 +1,7 @@
 // node --test src/lib/locked.test.js
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { freeName, joinPath, passphraseProblem, viewerOf } from './locked.js';
+import { freeName, joinPath, movedPercent, movedWords, passphraseProblem, pinOnly, pinProblem, viewerOf } from './locked.js';
 
 test('a passphrase is long enough and typed the same twice', () => {
   assert.ok(passphraseProblem('short', 'short'));
@@ -25,4 +25,23 @@ test('only what is safe and small enough is shown in place', () => {
   assert.equal(viewerOf({ mime: 'image/svg+xml', size: 10 }), '');
   assert.equal(viewerOf({ mime: 'application/pdf', size: 10 }), '');
   assert.equal(viewerOf({ mime: 'video/mp4', size: 4 * 1024 ** 3 }), '');
+});
+
+test('a PIN is four to eight digits, typed the same twice', () => {
+  assert.equal(pinProblem('0042', '0042'), '');
+  assert.equal(pinProblem('12345678', '12345678'), '');
+  for (const wrong of ['', '123', '123456789', '12a4']) assert.ok(pinProblem(wrong, wrong), wrong);
+  assert.ok(pinProblem('0042', '0043'));
+  assert.equal(pinOnly('12 34-a5'), '12345');
+  assert.equal(pinOnly('1234567890'), '12345678');
+});
+
+test('a move says how far it is and how it went', () => {
+  assert.equal(movedPercent({ bytes: 200, bytesDone: 50 }), 25);
+  assert.equal(movedPercent({ files: 4, filesDone: 1 }), 25);
+  assert.equal(movedPercent(), 0);
+  assert.match(movedWords({ filesDone: 445 }), /^445 files moved into Locked\. The originals are wiped and gone\.$/);
+  assert.match(movedWords({ filesDone: 1, leftCount: 1 }), /1 file moved.*1 thing stayed where it was:$/);
+  assert.match(movedWords({ stopped: 'storage error: nothing was changed' }), /^Storage error: nothing was changed\.$/);
+  assert.ok(movedWords({}));
 });
