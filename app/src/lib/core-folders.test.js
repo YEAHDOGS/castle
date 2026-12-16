@@ -27,7 +27,7 @@ test('duplicate names are labelled without exposing filesystem paths', () => {
 });
 
 test('new member invitations get their own files and existing Shared presets stay limited', () => {
-  assert.deepEqual(presetGrants(DEFAULT_PRESET), { storage: { home: 'write', shared: 'write', folders: [] }, apps: ['storage', 'comms', 'contacts', 'calendar'] });
+  assert.deepEqual(presetGrants(DEFAULT_PRESET), { storage: { home: 'write', shared: 'write', folders: [] }, apps: ['storage', 'theater', 'comms', 'contacts', 'calendar'] });
   assert.equal(presetGrants('shared').storage.home, 'none');
   assert.equal(presetGrants('look').storage.shared, 'read');
 });

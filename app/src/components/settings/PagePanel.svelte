@@ -122,7 +122,7 @@
         </label>
         <label class="grid gap-1">
           <span class="micro flex justify-between text-text-faint"><span>TAGLINE</span><span>{count(page.tagline, PAGE_LIMITS.tagline)}</span></span>
-          <input bind:value={page.tagline} maxlength={PAGE_LIMITS.tagline} placeholder="Photos and films for the whole family" class="h-10 border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
+          <input bind:value={page.tagline} maxlength={PAGE_LIMITS.tagline} placeholder="A private home for our files and projects" class="h-10 border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
         </label>
         <label class="grid gap-1">
           <span class="micro flex justify-between text-text-faint"><span>THE PAGE</span><span>{count(page.body, PAGE_LIMITS.body)}</span></span>

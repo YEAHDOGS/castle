@@ -391,7 +391,7 @@ export function namePage({ then = '/account', name = '', wrong = false }) {
     title: 'What should we call you?',
     status: wrong ? 400 : 200,
     body: `<h1>What should we call you?</h1>
-<p>${wrong ? 'That did not read as a name. Use the name your family knows you by.' : "The name a castle's owner sees when you ask to join. Castle keeps nothing else about you."}</p>
+<p>${wrong ? 'That did not read as a name. Use a name the Castle owner will recognize.' : "The name a castle's owner sees when you ask to join. Castle keeps nothing else about you."}</p>
 <form method="post" action="/api/door/name" class="actions">
 <input type="hidden" name="then" value="${e(then)}">
 <input class="field" type="text" name="name" value="${e(name)}" maxlength="60" required autocomplete="name" autocapitalize="words" autofocus aria-label="Your name" placeholder="Your name">
@@ -628,7 +628,7 @@ export function castlePage({ castle, page: doc, state, person = null, role = 'me
   const invited = state === 'invite' || state === 'join' || state === 'ended';
   const heading = invited && state !== 'ended' ? `You've been invited to ${title} on Castle` : title;
   const tagline = invited
-    ? (published && doc.tagline) || "Castle keeps a family's photos, videos and files at home, on its own box."
+    ? (published && doc.tagline) || "Castle keeps your files, photos and videos on a box you control."
     : published
       ? doc.tagline
       : 'A private castle';

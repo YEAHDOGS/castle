@@ -88,21 +88,19 @@ const MAX_APP_CHARS: usize = 40;
 
 impl Grants {
     /// What someone let in through the public door has unless the Owner says otherwise:
-    /// Shared, a folder of their own, and the sections that hold only their own things.
-    /// Nothing of anyone else's: Theater (the castle's libraries) is the Owner's to add.
+    /// Shared, a personal folder, personal apps and audience-filtered Theater.
     pub fn door_default() -> Self {
         Self {
             storage: StorageGrant { shared: Level::Write, home: Level::Write, folders: Vec::new() },
-            apps: [STORAGE, "comms", "contacts", "calendar"].into_iter().map(String::from).collect(),
+            apps: [STORAGE, "theater", "comms", "contacts", "calendar"].into_iter().map(String::from).collect(),
         }
     }
 
-    /// What a member an admin added at home has unless the Owner says otherwise: what a
-    /// member could do before grants existed.
+    /// What a member an admin added at home has unless the Owner says otherwise.
     pub fn home_default() -> Self {
         Self {
             storage: StorageGrant { shared: Level::Write, home: Level::Write, folders: Vec::new() },
-            apps: ["home", STORAGE, "calendar", "wallet", "transfers"].into_iter().map(String::from).collect(),
+            apps: ["home", STORAGE, "theater", "calendar", "wallet", "transfers"].into_iter().map(String::from).collect(),
         }
     }
 
@@ -551,8 +549,9 @@ mod tests {
 
     #[test]
     fn the_wire_shape_is_the_contracts() {
+        assert!(Grants::home_default().has_app("theater"));
         let text = serde_json::to_value(Grants::door_default()).unwrap();
-        assert_eq!(text, serde_json::json!({ "storage": { "shared": "write", "home": "write", "folders": [] }, "apps": ["storage", "comms", "contacts", "calendar"] }));
+        assert_eq!(text, serde_json::json!({ "storage": { "shared": "write", "home": "write", "folders": [] }, "apps": ["storage", "theater", "comms", "contacts", "calendar"] }));
         let read: Grants = serde_json::from_value(serde_json::json!({ "storage": { "shared": "read", "folders": [{ "path": "Shared/Photos", "mode": "write" }] }, "apps": ["app:money24"] })).unwrap();
         assert_eq!(read.storage.home, Level::None);
         assert_eq!(read.storage.folders[0].mode, Level::Write);
@@ -695,7 +694,7 @@ mod tests {
         preset.apps.push("app:money24".into());
         assert_eq!(
             summarize(&preset, &registry),
-            vec!["Shared folder: add files", "Your own folder: add files", "Comms", "Contacts", "Calendar", "Money24 (needs approval of each device)"]
+            vec!["Shared folder: add files", "Your own folder: add files", "Theater", "Comms", "Contacts", "Calendar", "Money24 (needs approval of each device)"]
         );
     }
 

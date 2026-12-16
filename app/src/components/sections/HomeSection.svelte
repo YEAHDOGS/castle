@@ -1,11 +1,3 @@
-<!-- HomeSection: the box at a glance. A running uptime clock, one card of live meters for
-     the machine it runs on, and a square tile for every other section with a few words on
-     its state right now. A tile opens its section. Two tiles are not sections: Specs opens the
-     machine itself (below), and TV remote switches TV remote mode on and off
-     (lib/tv.svelte.js), big enough to hit with a TV's cursor.
-     For an admin, the rail also has Specs: the machine Castle runs on, all of it (vitals,
-     activity, its screen, a terminal and every report; components/home/SpecsView.svelte).
-     It was the Box section, and old links to Box (?section=box&view=...) open it here. -->
 <script>
   import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
@@ -17,11 +9,11 @@
   import { SECTIONS } from '../../lib/sections.js';
   import { fmtSize } from '../../lib/format.js';
   import { today, addDays, weekday, WEEKDAYS, whenOn } from '../../lib/calendar.js';
-  import { itemIn, reducedMotion } from '../../lib/motion.js';
+  import { itemIn } from '../../lib/motion.js';
   import SectionFrame from '../SectionFrame.svelte';
-  import BoxDoors from '../BoxDoors.svelte';
+  import HomeBanner from '../home/HomeBanner.svelte';
   import ConnectPanel from '../ConnectPanel.svelte';
-  import AppTiles from '../AppTiles.svelte';
+
   import SpecsView, { specViews, SPEC_SUBTITLES } from '../home/SpecsView.svelte';
   import UpdatesCard from '../UpdatesCard.svelte';
   import OutageView from '../home/OutageView.svelte';
@@ -47,7 +39,7 @@
   // more than this (the box slept, or restarted) resets it; smaller differences are only
   // the time the reading took to arrive, and following them would make the digits jitter.
   const CLOCK_DRIFT_MS = 750;
-  const STILL_TICK_MS = 1000; // with motion reduced the clock steps once a second
+
   const DOWN_AFTER_MISSES = 3; // readings in a row without an answer before Home shows the outage
   const LOG_KEPT = 20; // global log entries kept on this device for the outage page (lib/outage.js)
 
@@ -124,7 +116,7 @@
   const two = (n) => String(n).padStart(2, '0');
   const uptimeOf = (reading) => reading.uptimeMillis ?? reading.uptimeSeconds * SECOND_MS;
 
-  /** The clock's digits: days apart, then hours, minutes, seconds and thousandths. */
+  /** The clock's digits: days apart, then hours, minutes, seconds. */
   const up = $derived.by(() => {
     if (upMs == null) return null;
     const ms = Math.max(0, Math.floor(upMs));
@@ -133,7 +125,7 @@
       hours: two(Math.floor((ms % DAY_MS) / HOUR_MS)),
       minutes: two(Math.floor((ms % HOUR_MS) / MINUTE_MS)),
       seconds: two(Math.floor((ms % MINUTE_MS) / SECOND_MS)),
-      millis: String(ms % SECOND_MS).padStart(3, '0'),
+
     };
   });
   /** The same in words, for a screen reader. It changes each reading, not each frame. */
@@ -178,21 +170,16 @@
     }
   }
 
-  /** Runs the uptime clock: every frame, or once a second when motion is reduced. */
-  function runClock() {
+  let showStats = $state(false);
+  $effect(() => {
+    if (!showStats || !shell.isAdmin || !glance || !source) return;
     const tick = () => {
       if (clock) upMs = clock.base + (performance.now() - clock.at);
     };
-    if (reducedMotion()) {
-      const timer = setInterval(tick, STILL_TICK_MS);
-      return () => clearInterval(timer);
-    }
-    let frame = requestAnimationFrame(function loop() {
-      tick();
-      frame = requestAnimationFrame(loop);
-    });
-    return () => cancelAnimationFrame(frame);
-  }
+    tick();
+    const timer = setInterval(tick, SECOND_MS);
+    return () => clearInterval(timer);
+  });
 
   /** One short line per section. A section that is off or unreachable keeps its tagline. */
   async function readStatuses() {
@@ -327,16 +314,25 @@
       readStatuses();
       keepLog(from);
     }, STATUS_MS);
-    const stopClock = runClock();
+
     return () => {
       fast();
       slow();
-      stopClock();
+
     };
   });
 </script>
 
 <SectionFrame title={glance ? 'Home' : 'Specs'} {subtitle} tag={store.isDemo ? 'SAMPLE DATA' : ''} {items} active={view} onselect={pick}>
+  {#snippet actions()}
+    {#if glance}
+      <button class="inline-flex h-9 items-center gap-2 rounded-full border px-3 text-xs font-semibold {tv.on ? 'border-chiral bg-chiral/10 text-chiral' : 'border-hairline text-white hover:border-chiral'}"
+        aria-label="TV mode" title="TV mode" aria-pressed={tv.on}
+        onclick={() => setTv(!tv.on, tv.on ? 'TV remote off' : 'TV remote on: nudge the cursor to move')}>
+        <Tv size={16} /> {tv.on ? 'TV on' : 'TV'}
+      </button>
+    {/if}
+  {/snippet}
   {#if source && !glance}
     {#key source}
       <SpecsView {source} {view} onview={pick} bind:reports />
@@ -355,20 +351,16 @@
       <p class="micro mb-3 border border-chiral/40 bg-chiral-dim px-4 py-3 text-chiral" role="alert">THE BOX THIS DEVICE IS CONNECTED TO IS NOT ANSWERING</p>
       <div class="mb-4"><ConnectPanel down /></div>
     {/if}
-    <!-- first thing on Home for an admin: the box's own screen and terminal, one tap away -->
-    <div class="mb-3"><BoxDoors wide /></div>
-    {#if shell.appTiles.length}<div class="mb-3"><AppTiles /></div>{/if}
-    <!-- The box's uptime and meters are an admin's to read: a member's Home is their tiles. -->
-    {#if shell.isAdmin}
-    <div class="mb-3 grid gap-3 md:grid-cols-2">
+    <HomeBanner admin={shell.isAdmin} handle={shell.access?.person?.handle} bind:showStats>
+    <div class="grid gap-3 md:grid-cols-2">
       {#if up}
         <div class="uptime hud-corners glass flex flex-wrap items-end justify-between gap-x-6 gap-y-2 px-5 py-4">
           <div class="min-w-0">
             <p class="micro flex items-center gap-2 text-text-faint"><span class="pulse"></span> UPTIME</p>
-            <!-- The digits change every frame, so screen readers get the line in words instead. -->
+
             <p class="clock mt-1" aria-hidden="true">
               {#if up.days}<span class="days">{up.days}<span class="unit">D</span></span>{/if}
-              <span>{up.hours}</span><span class="colon">:</span><span>{up.minutes}</span><span class="colon">:</span><span>{up.seconds}</span><span class="millis">.{up.millis}</span>
+              <span>{up.hours}</span><span class="colon">:</span><span>{up.minutes}</span><span class="colon">:</span><span>{up.seconds}</span>
             </p>
             <p class="sr-only" role="timer">{upSpoken}</p>
           </div>
@@ -402,7 +394,7 @@
         {/each}
       </div>
     </div>
-    {/if}
+    </HomeBanner>
 
     {#if upcoming.length}
       <!-- What is on next, from the calendar: the coming week, three at most. -->
@@ -449,63 +441,15 @@
           </button>
         </li>
       {/if}
-      <!-- Not a section either: the pointer becomes arrow keys, for a TV's remote. -->
-      <li in:fly={itemIn(tiles.length + 1)}>
-        <button
-          class="expo t-ui group flex aspect-square w-full flex-col justify-between border p-3 text-left active:scale-[0.97] {tv.on ? 'border-chiral bg-chiral/[0.12]' : 'border-hairline bg-white/[0.02] hover:border-chiral/60 hover:bg-white/[0.04]'}"
-          aria-pressed={tv.on}
-          onclick={() => setTv(!tv.on, tv.on ? 'TV remote off' : 'TV remote on: nudge the cursor to move')}
-        >
-          <Tv class="h-7 w-7 transition-colors {tv.on ? 'text-chiral' : 'text-text-faint group-hover:text-chiral'}" strokeWidth={1.25} />
-          <span class="min-w-0">
-            <span class="block truncate text-[14px] font-bold text-white">TV remote</span>
-            <span class="mt-0.5 block truncate text-[11px] {tv.on ? 'text-chiral' : 'text-text-dim'}">{tv.on ? 'On' : 'Off'}</span>
-          </span>
-        </button>
-      </li>
     </ul>
   {/if}
 </SectionFrame>
 
 <style>
-  /* The uptime clock: fixed-width digits so nothing shifts as they run. Hours, minutes and
-     seconds are the reading; the thousandths are the motion, smaller and in the accent. */
-  .clock {
-    display: flex;
-    align-items: baseline;
-    font-family: ui-monospace, 'Cascadia Mono', 'SF Mono', Menlo, Consolas, monospace;
-    font-variant-numeric: tabular-nums;
-    font-size: clamp(34px, 7.2vw, 68px);
-    font-weight: 800;
-    line-height: 1;
-    letter-spacing: 0.02em;
-    color: #fff;
-    text-shadow: 0 0 28px color-mix(in srgb, var(--color-bridge) 30%, transparent);
-  }
-  .clock .days {
-    margin-right: 0.35em;
-    color: var(--color-bridge);
-  }
-  .clock .unit {
-    margin-left: 0.08em;
-    font-size: 0.42em;
-    font-weight: 700;
-    letter-spacing: 0.12em;
-    color: var(--color-text-faint);
-  }
-  .clock .colon {
-    padding: 0 0.04em;
-    color: var(--color-text-faint);
-    animation: colon-beat 1s steps(2, jump-none) infinite;
-  }
-  .clock .millis {
-    margin-left: 0.06em;
-    font-size: 0.5em;
-    font-weight: 700;
-    color: var(--color-chiral);
-    text-shadow: 0 0 18px color-mix(in srgb, var(--color-chiral) 55%, transparent);
-  }
-  @keyframes colon-beat { 50% { opacity: 0.35; } }
+  .clock { font-size: clamp(1.5rem, 3vw, 3rem); font-variant-numeric: tabular-nums; font-weight: 600; }
+  .days { margin-right: .35em; }
+  .unit { font-size: .55em; }
+  .colon { opacity: .45; }
   .pulse {
     width: 6px;
     height: 6px;
@@ -516,11 +460,6 @@
   .uptime {
     background-image: linear-gradient(90deg, color-mix(in srgb, var(--color-bridge) 7%, transparent), transparent 55%);
   }
-  :global([data-motion='reduced']) .clock .colon { animation: none; }
-  @media (prefers-reduced-motion: reduce) {
-    .clock .colon { animation: none; }
-  }
-
   /* A meter glides to each new reading instead of jumping. */
   .meter {
     transition:

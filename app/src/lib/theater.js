@@ -15,7 +15,7 @@ export const kindById = (id) => KINDS.find((k) => k.id === id) || KINDS[0];
 /** Who a library is for, in the order they widen. */
 export const AUDIENCES = [
   { id: 'everyone', label: 'Everyone', help: 'Every person on the box, guests and children too.' },
-  { id: 'family', label: 'Family', help: 'Everyone but guests.' },
+  { id: 'family', label: 'All members', help: 'All members of this Castle, excluding guests.' },
   { id: 'adults', label: 'Adults', help: 'Not children, not guests.' },
   { id: 'admins', label: 'Admins only', help: 'Only the people who run the box.' },
 ];

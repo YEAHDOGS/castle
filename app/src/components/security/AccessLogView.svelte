@@ -257,7 +257,7 @@
   <div class="mt-3 grid gap-3 lg:grid-cols-2">
     <div class="glass min-w-0 p-4">
       <p class="micro text-text-faint">WHERE CALLS CAME FROM</p>
-      <ul class="mt-2">
+      <ul data-selectable class="mt-2">
         {#each summary.addresses as a (a.address)}
           <li class="flex items-center gap-3 border-b border-hairline-faint py-1.5 text-[13px] last:border-0">
             <button class="min-w-0 flex-1 truncate text-left text-white hover:text-chiral" title="Show only this address" onclick={() => (addr = a.address)}>
@@ -272,7 +272,7 @@
     </div>
     <div class="glass min-w-0 p-4">
       <p class="micro text-text-faint">WHO CALLED</p>
-      <ul class="mt-2">
+      <ul data-selectable class="mt-2">
         {#each summary.people as p (`${p.person}|${p.session}|${p.device}`)}
           <li class="flex items-center gap-3 border-b border-hairline-faint py-1.5 text-[13px] last:border-0">
             <button class="min-w-0 flex-1 truncate text-left text-white hover:text-chiral" title="Show only this device" onclick={() => (who = `${p.person}|${p.session}`)}>
@@ -446,7 +446,7 @@
   {:else if !logins.available}
     <p class="mt-3 border border-hairline p-3 text-[13px] leading-relaxed text-text-dim">{logins.reason}</p>
   {:else}
-    <ul class="mt-3 border border-hairline">
+    <ul data-selectable class="mt-3 border border-hairline">
       {#each signins as l, i (`${l.at}:${i}`)}
         <li class="flex items-start gap-3 border-b border-hairline-faint px-3 py-2 last:border-0" title={l.what}>
           {#if l.ok}

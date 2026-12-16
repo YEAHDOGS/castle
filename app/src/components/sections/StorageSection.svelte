@@ -18,7 +18,6 @@
   import DriveControls from '../DriveControls.svelte';
   import SelectionBar from '../SelectionBar.svelte';
   import FolderPicker from '../FolderPicker.svelte';
-  import AppTiles from '../AppTiles.svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { backStep } from '../../lib/back.js';
   import { hostId } from '../../lib/computer.js';
@@ -228,7 +227,6 @@
         {/each}
       </nav>
     {/if}
-    {#if held && shell.appTiles.length}<div class="shrink-0 border-b border-hairline-faint px-4 py-3 md:px-6"><AppTiles /></div>{/if}
     {/if}
     <Breadcrumbs />
     {#if held && !store.places.length}

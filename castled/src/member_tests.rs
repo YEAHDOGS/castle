@@ -398,6 +398,7 @@ async fn everything_that_is_the_boxs_is_refused_to_a_member() {
         "/convert", "/copy", "/delete", "/download", "/download-progress", "/file", "/find/text", "/handoff", "/jobs", "/jobs/stop",
         "/link/down", "/link/up", "/list", "/master", "/me", "/mkdir", "/move", "/people", "/people/password", "/people/rename", "/play", "/rename", "/restore", "/rules",
         "/session", "/session/end", "/share", "/share/end", "/shares", "/signout", "/spaces", "/spaces/add", "/spaces/members", "/spaces/remove", "/star", "/starred", "/stat", "/stats",
+        "/theater", "/theater/art", "/theater/cards", "/theater/details", "/theater/download", "/theater/items", "/theater/play", "/theater/search",
         "/thumb", "/trash", "/tree", "/upload", "/upload/parts/start", "/upload/parts/{id}",
     ];
     assert_eq!(open, expected, "what an invited member may call changed: check each new call keeps to the person asking, then write it down here");
@@ -414,7 +415,7 @@ async fn everything_that_is_the_boxs_is_refused_to_a_member() {
         ("GET", "/wallet/items"), ("POST", "/wallet/reveal"), ("GET", "/transfers/verify"),
         ("GET", "/door"), ("POST", "/door/invites"), ("POST", "/door/decide"), ("PUT", "/door/page"), ("GET", "/door/apps"),
         ("POST", "/people/add"), ("POST", "/people/remove"), ("POST", "/people/master"), ("GET", "/people/owner/grants"), ("PUT", "/people/sam/grants"), ("POST", "/session/start"),
-        ("POST", "/theater/library/add"), ("POST", "/theater/scan"), ("POST", "/theater/edit"), ("GET", "/theater"),
+        ("POST", "/theater/library/add"), ("POST", "/theater/scan"), ("POST", "/theater/edit"),
         ("GET", "/arcade"), ("GET", "/ai"), ("GET", "/phoenix"), ("GET", "/steam"), ("GET", "/presence"), ("GET", "/sites"), ("GET", "/changes"),
     ] {
         let a = ask(&st, &key, method, path, &sam, Some(json!({}))).await;
@@ -453,10 +454,10 @@ async fn theater_shows_a_member_only_the_libraries_for_them() {
     let id_of = |library: &str| items.iter().find(|i| i.library == library).map(|i| i.id.clone()).unwrap();
     let (picnic, taxes) = (id_of(&family.id), id_of(&private.id));
 
-    let mut with_theater = grants::Grants::door_default();
-    with_theater.apps.push("theater".into());
-    approve(&st, "cloud-sam", "Sam", with_theater);
-    approve(&st, "cloud-jo", "Jo", grants::Grants::door_default());
+    approve(&st, "cloud-sam", "Sam", grants::Grants::door_default());
+    let mut restricted = grants::Grants::door_default();
+    restricted.apps.retain(|app| app != "theater");
+    approve(&st, "cloud-jo", "Jo", restricted);
     let sam = enter(&st, &key, "cloud-sam").await;
     let jo = enter(&st, &key, "cloud-jo").await;
 

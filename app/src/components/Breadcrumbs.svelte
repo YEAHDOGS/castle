@@ -1,7 +1,32 @@
 <!-- Breadcrumbs: drill path. Backspace goes up; so does clicking. -->
 <script>
-  import { ChevronRight, LoaderCircle, Lock, FilePlus2, ShieldCheck } from '@lucide/svelte';
+  import { Copy, ChevronRight, LoaderCircle, Lock, FilePlus2, ShieldCheck } from '@lucide/svelte';
   import { store } from '../lib/store.svelte.js';
+  import { hostPath } from '../lib/computer.js';
+  import { bucketKey } from '../lib/bucket.js';
+
+  const physical = $derived(store.view === 'computer' || (store.view === 'drive' && !store.inFolders &&
+    store.adminStorage && !!store.adapter.diskPath));
+  const label = $derived(physical ? 'Copy absolute path' : store.view === 'bucket' ? 'Copy bucket URI' : 'Copy Castle path');
+
+  async function copyPath() {
+    const { id } = store.cwd;
+    const adapter = store.adapter;
+    try {
+      let path;
+      if (store.view === 'computer') path = hostPath(id);
+      else if (store.view === 'bucket') path = `s3://${store.bucket.bucket}/${bucketKey(id)}`;
+      else if (physical) path = await adapter.diskPath(id);
+      // Merged categories and member views have a user-visible root, not a single exposed disk root.
+      else path = '/' + store.path.map(crumb => crumb.name).join('/');
+      if (store.cwd.id !== id || adapter !== store.adapter) return;
+      if (!path) throw new Error();
+      await navigator.clipboard.writeText(path);
+      store.toast('Path copied');
+    } catch {
+      store.toast('Could not copy the path. Check clipboard access.');
+    }
+  }
 </script>
 
 {#if store.browsing && !store.query}
@@ -20,6 +45,12 @@
         {crumb.name}
       </button>
     {/each}
+    {#if (store.view !== 'computer' || hostPath(store.cwd.id)) && (store.view !== 'bucket' || store.bucket?.bucket)}
+      <button class="ml-1 grid h-7 w-7 shrink-0 place-items-center rounded-full border border-hairline text-text-dim hover:border-chiral hover:text-chiral"
+        aria-label={label} title={label} onclick={copyPath}>
+        <Copy size={13} />
+      </button>
+    {/if}
   </nav>
 {:else if store.query}
   <div class="micro shrink-0 border-b border-hairline-faint px-4 py-2.5 text-text-dim md:px-6">

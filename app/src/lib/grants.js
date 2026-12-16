@@ -33,17 +33,15 @@ export const OWN_SECTIONS = Object.freeze(['home', 'settings']);
 
 /**
  * What someone approved through the public door gets when nothing else is chosen (castled
- * `Grants::door_default`): Shared, a folder of their own, and the sections that hold only
- * their own things. Theater shows the castle's libraries, so it is chosen, not assumed.
+ * `Grants::door_default`): Theater still filters each library by audience.
  */
-export const DEFAULT_GRANTS = Object.freeze({ storage: { shared: 'write', home: 'write', folders: [] }, apps: ['storage', 'comms', 'contacts', 'calendar'] });
+export const DEFAULT_GRANTS = Object.freeze({ storage: { shared: 'write', home: 'write', folders: [] }, apps: ['storage', 'theater', 'comms', 'contacts', 'calendar'] });
 
 /** Ready-made permissions for an invite, most careful first. */
 export const PRESETS = [
   { id: 'look', label: 'Look only', about: 'See what is in Shared. Cannot add or change anything.', grants: { storage: { shared: 'read', home: 'none', folders: [] }, apps: ['storage'] } },
   { id: 'shared', label: 'Shared files', about: 'See Shared and add to it: photos, videos, files.', grants: { storage: { shared: 'write', home: 'none', folders: [] }, apps: ['storage'] } },
-  { id: 'member', label: 'Member', about: 'Shared, a folder of their own, and their own Comms, Contacts and Calendar.', grants: DEFAULT_GRANTS },
-  { id: 'family', label: 'Family', about: 'Everything a member has, and Theater: the libraries not kept for admins.', grants: { storage: { shared: 'write', home: 'write', folders: [] }, apps: ['storage', 'theater', 'comms', 'contacts', 'calendar'] } },
+  { id: 'member', label: 'Member', about: 'Shared files, a personal folder, Theater, Comms, Contacts and Calendar.', grants: DEFAULT_GRANTS },
 ];
 export const DEFAULT_PRESET = 'member';
 

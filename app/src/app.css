@@ -55,6 +55,19 @@ html.showcase { --strip: calc(3rem + env(safe-area-inset-bottom)); }
 @media (min-width: 768px) { html.showcase { --strip: calc(2.25rem + env(safe-area-inset-bottom)); } }
 
 #app { height: calc(100dvh - var(--strip)); }
+
+/* Keep navigation and controls from highlighting during drags and long presses. */
+@layer base {
+  #app, button, nav, [role="button"] {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  input, textarea, [contenteditable]:not([contenteditable="false"]), pre, code, article,
+  .terminal, [role="log"], [role="document"], [data-selectable] {
+    -webkit-user-select: text;
+    user-select: text;
+  }
+}
 .h-app { height: calc(100dvh - var(--strip)); }
 
 /* ---- motion utilities ---- */

@@ -28,9 +28,9 @@ test('grants are made whole, and anything not understood gives less', () => {
 test('presets: named, compared regardless of order, copied fresh', () => {
   assert.equal(presetOf(DEFAULT_GRANTS), 'member');
   assert.equal(presetOf({ storage: { shared: 'write' }, apps: ['storage'] }), 'shared');
-  assert.equal(presetOf({ storage: { shared: 'write', home: 'write' }, apps: ['calendar', 'theater', 'contacts', 'comms', 'storage'] }), 'family');
-  // What an invite gives by default never includes Theater: that shows the castle's libraries.
-  assert.ok(!DEFAULT_GRANTS.apps.includes('theater'));
+  assert.equal(presetOf({ storage: { shared: 'write', home: 'write' }, apps: ['calendar', 'theater', 'contacts', 'comms', 'storage'] }), 'member');
+  assert.ok(DEFAULT_GRANTS.apps.includes('theater'));
+  assert.ok(!presetGrants('shared').apps.includes('theater'));
   assert.equal(presetOf({ storage: { shared: 'write' }, apps: ['storage', 'ai'] }), 'custom');
   assert.ok(sameGrants({ apps: ['a', 'b'] }, { apps: ['b', 'a'] }));
   const copy = presetGrants('look');
@@ -60,7 +60,7 @@ test('sections: only those granted, the same wherever they are opened from', () 
   assert.equal(mayOpen(SECTIONS, invited, 'security'), false);
   assert.equal(mayOpen(SECTIONS, invited, 'settings'), true);
   // The invite's default: a place of their own, and nothing of the box's.
-  assert.deepEqual(ids(visibleSections(SECTIONS, { admin: false, door: true, grants: DEFAULT_GRANTS })), ['home', 'storage', 'comms', 'contacts', 'calendar', 'settings']);
+  assert.deepEqual(ids(visibleSections(SECTIONS, { admin: false, door: true, grants: DEFAULT_GRANTS })), ['home', 'storage', 'theater', 'comms', 'contacts', 'calendar', 'settings']);
   // Nothing shows until the box has said what is theirs.
   assert.deepEqual(ids(visibleSections(SECTIONS, { admin: false, door: true, grants: null })), []);
   assert.deepEqual(ids(visibleSections(SECTIONS, { admin: false, door: true, grants: cleanGrants(null), unknown: true })), []);
@@ -99,7 +99,7 @@ test('apps on the box: switched on and off, and named in a line', () => {
   assert.equal(grantsLine(g, SECTIONS, [{ id: 'money24', title: 'Money24' }]), 'Shared: add · Theater · Money24');
   // A section that is the Owner's is not named as something a person has.
   assert.equal(grantsLine(withApp(g, 'security', true), SECTIONS, [{ id: 'money24', title: 'Money24' }]), 'Shared: add · Theater · Money24');
-  assert.equal(grantsLine(DEFAULT_GRANTS, SECTIONS), 'Shared: add · own folder · Comms, Contacts, Calendar');
+  assert.equal(grantsLine(DEFAULT_GRANTS, SECTIONS), 'Shared: add · own folder · Theater, Comms, Contacts, Calendar');
   g = withApp(g, appKey('money24'), false);
   assert.deepEqual(grantedApps(g), []);
   assert.equal(grantsLine(null), 'Nothing yet');

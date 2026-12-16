@@ -455,10 +455,10 @@
         </section>
       {/if}
       {#if !invited}
-      <section class="glass mb-4 p-5" aria-label="Shared spaces">
-        <h2 class="text-[15px] font-bold text-white">Shared spaces</h2>
+      <section class="glass mb-4 p-5" aria-label="Private spaces">
+        <h2 class="text-[15px] font-bold text-white">Private spaces</h2>
         <p class="mt-1 text-[13px] leading-relaxed text-text-dim">
-          A folder for the people you choose, in My Drive under Spaces. Only its members can open it; an admin who is not one cannot.
+          Create a folder in My Drive under Spaces and choose who can open it. Only space members have access, even if someone else is a Castle admin. Members can add or remove people.
         </p>
         {#if spaces.length}
           <ul class="mt-3 border border-hairline">
@@ -487,7 +487,7 @@
           </ul>
         {/if}
         <form class="mt-3 space-y-2" onsubmit={makeSpace}>
-          <input bind:value={spaceName} placeholder="A name, such as Mom and me" class="expo h-10 w-full border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
+          <input bind:value={spaceName} aria-label="Space name" placeholder="Space name, e.g. Design Team, Book Club or Family" class="expo h-10 w-full border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none" />
           <div class="flex flex-wrap gap-1.5">
             {#each shell.people.filter((p) => p.id !== shell.me?.id) as person (person.id)}
               <label class="micro flex h-8 cursor-pointer items-center gap-1.5 border px-2 {spaceMembers[person.id] ? 'border-chiral/60 text-chiral' : 'border-hairline text-text-dim'}">
@@ -495,7 +495,7 @@
               </label>
             {/each}
           </div>
-          <button type="submit" disabled={makingSpace || !spaceName.trim()} class="micro expo t-hover h-10 border border-chiral/60 px-4 font-bold text-chiral hover:bg-chiral hover:text-black disabled:opacity-40">{makingSpace ? 'MAKING' : 'MAKE A SHARED SPACE'}</button>
+          <button type="submit" disabled={makingSpace || !spaceName.trim()} class="micro expo t-hover h-10 border border-chiral/60 px-4 font-bold text-chiral hover:bg-chiral hover:text-black disabled:opacity-40">{makingSpace ? 'MAKING' : 'CREATE PRIVATE SPACE'}</button>
         </form>
       </section>
       <section class="glass mb-4 p-5" aria-label="Your share links">

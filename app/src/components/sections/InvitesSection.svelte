@@ -361,7 +361,7 @@
                 <input
                   bind:value={label}
                   maxlength={INVITE_LABEL_MAX}
-                  placeholder="Mum, family group, …"
+                  placeholder="Alex, design team, …"
                   class="h-10 border border-hairline bg-white/[0.03] px-3 text-[14px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none"
                 />
               </label>
@@ -451,7 +451,7 @@
                 bind:value={note}
                 rows="2"
                 maxlength={INVITE_NOTE_MAX}
-                placeholder="Hi! Here is your invite to our family photos."
+                placeholder="Hi! Here’s your invitation to join our Castle."
                 class="border border-hairline bg-white/[0.03] px-3 py-2 text-[13px] text-white placeholder:text-text-faint focus:border-chiral/60 focus:outline-none"
               ></textarea>
             </label>

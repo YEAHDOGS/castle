@@ -252,7 +252,7 @@
 {:else if !entries.length}
   <p class="glass mt-3 p-4 text-[13px] text-text-dim">Nothing yet. The box reads its journal a few seconds after Castle starts, then every minute.</p>
 {:else}
-  <ol class="glass mt-3 p-2 sm:p-4" in:fly={viewIn()}>
+  <ol data-selectable class="glass mt-3 p-2 sm:p-4" in:fly={viewIn()}>
     {#each rows as row (row.key)}
       {#if row.kind === 'day'}
         <li class="micro px-2 pb-1 pt-4 text-text-faint first:pt-1">{row.text.toUpperCase()}</li>
