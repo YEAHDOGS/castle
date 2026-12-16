@@ -54,6 +54,7 @@ mod jobs;
 mod landing;
 mod layout;
 mod links;
+mod lock;
 mod lookup;
 mod master;
 #[cfg(test)]
@@ -63,6 +64,7 @@ mod member_tests;
 #[cfg(test)]
 mod storage_tests;
 mod mcp;
+mod my_activity;
 mod media_tags;
 mod network;
 mod notices;
