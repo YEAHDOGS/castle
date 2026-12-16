@@ -17,14 +17,14 @@ use crate::{Shared, door, grants, people};
 
 const ALEX_PASSWORD: &str = "alex-password-1";
 
-struct Answer {
-    status: StatusCode,
-    body: Value,
-    text: String,
+pub(crate) struct Answer {
+    pub(crate) status: StatusCode,
+    pub(crate) body: Value,
+    pub(crate) text: String,
 }
 
 impl Answer {
-    fn names(&self) -> Vec<String> {
+    pub(crate) fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.body.as_array().map(|a| a.iter().filter_map(|n| n["name"].as_str().map(str::to_string)).collect()).unwrap_or_default();
         names.sort();
         names
@@ -43,7 +43,7 @@ fn proof(st: &Shared, bearer: &str, method: &str, uri: &str, body: &str) -> Stri
 }
 
 /// One call at the door, as castle.dogs.red forwards it, with a door session.
-async fn ask(st: &Shared, key: &[u8], method: &str, path: &str, bearer: &str, body: Option<Value>) -> Answer {
+pub(crate) async fn ask(st: &Shared, key: &[u8], method: &str, path: &str, bearer: &str, body: Option<Value>) -> Answer {
     let uri = format!("/home/api/v1{path}");
     let sent = body.as_ref().map(|b| b.to_string()).unwrap_or_default();
     let mut req = edge_req(key, method, &uri).header(header::AUTHORIZATION, format!("Bearer {bearer}")).header("castle-proof", proof(st, bearer, method, &uri, &sent));
@@ -60,15 +60,15 @@ async fn ask(st: &Shared, key: &[u8], method: &str, path: &str, bearer: &str, bo
     Answer { status, body: serde_json::from_slice(&bytes).unwrap_or(Value::Null), text: String::from_utf8_lossy(&bytes).to_string() }
 }
 
-async fn get(st: &Shared, key: &[u8], path: &str, bearer: &str) -> Answer {
+pub(crate) async fn get(st: &Shared, key: &[u8], path: &str, bearer: &str) -> Answer {
     ask(st, key, "GET", path, bearer, None).await
 }
 
-async fn post(st: &Shared, key: &[u8], path: &str, bearer: &str, body: Value) -> Answer {
+pub(crate) async fn post(st: &Shared, key: &[u8], path: &str, bearer: &str, body: Value) -> Answer {
     ask(st, key, "POST", path, bearer, Some(body)).await
 }
 
-async fn put_file(st: &Shared, key: &[u8], path: &str, bearer: &str, bytes: &'static str) -> Answer {
+pub(crate) async fn put_file(st: &Shared, key: &[u8], path: &str, bearer: &str, bytes: &'static str) -> Answer {
     let uri = format!("/home/api/v1{path}");
     let req = edge_req(key, "PUT", &uri)
         .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
@@ -84,7 +84,7 @@ async fn put_file(st: &Shared, key: &[u8], path: &str, bearer: &str, bytes: &'st
 
 /// Signs a castle.dogs.red person in at the door, as the Castle app does on a device the
 /// Owner allowed; answers the session.
-async fn enter(st: &Shared, key: &[u8], cloud: &str) -> String {
+pub(crate) async fn enter(st: &Shared, key: &[u8], cloud: &str) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let ticket = door::mint_test_ticket(key, "home", cloud, &crate::random_hex(8), now + 60, true);
     let device = std::sync::Arc::new(Client::new());
@@ -98,7 +98,7 @@ async fn enter(st: &Shared, key: &[u8], cloud: &str) -> String {
 
 /// The door lets `name` in, as `POST /door/decide` does on Approve: a person, their folder,
 /// their grants, and the castle.dogs.red account that is them. Answers their id here.
-fn approve(st: &Shared, cloud: &str, name: &str, grants: grants::Grants) -> String {
+pub(crate) fn approve(st: &Shared, cloud: &str, name: &str, grants: grants::Grants) -> String {
     let id = door::add_member(st, name).unwrap();
     st.grants.set(&id, grants).unwrap();
     st.door.as_ref().unwrap().remember(cloud, Some(&id)).unwrap();
@@ -151,10 +151,18 @@ async fn a_new_member_lands_in_a_folder_of_their_own_with_nothing_asked_first() 
     assert_eq!(me.body["grants"]["storage"]["home"], "write");
     let listed = get(&st, &key, "/people", &sam).await;
     assert_eq!(listed.body["me"]["firstPassword"], false, "nothing asks them to choose a password: {}", listed.text);
-    // Of the others: names and roles, nothing more.
-    for other in listed.body["people"].as_array().unwrap().iter().filter(|p| p["id"] != "sam") {
-        assert_eq!((other["hasPassword"].as_bool(), other["sealed"].as_bool(), other["master"].as_bool(), other["created"].as_u64()), (Some(false), Some(false), Some(false), Some(0)), "{other}");
-    }
+    // Of the others: nobody they share nothing with; of someone in a shared space with them,
+    // the name and role and nothing more.
+    let ids = |a: &Answer| a.body["people"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(ids(&listed), ["sam"], "{}", listed.text);
+    let known = |p: &str| st.people.get(p).is_some();
+    st.spaces.add("Family", people::OWNER, &["sam".to_string()], &known).unwrap();
+    let listed = get(&st, &key, "/people", &sam).await;
+    assert_eq!(ids(&listed), ["owner", "sam"], "{}", listed.text);
+    let other = listed.body["people"].as_array().unwrap().iter().find(|p| p["id"] == "owner").unwrap();
+    assert_eq!((other["hasPassword"].as_bool(), other["sealed"].as_bool(), other["master"].as_bool(), other["created"].as_u64()), (Some(false), Some(false), Some(false), Some(0)), "{other}");
+    assert!(other.get("door").is_none(), "{other}");
+    st.spaces.remove_member_everywhere("sam").unwrap();
 
     // Storage: the top shows the way to what is theirs and to Shared, nothing else.
     assert_eq!(get(&st, &key, "/list?path=", &sam).await.names(), ["People", "Shared"]);
@@ -166,7 +174,16 @@ async fn a_new_member_lands_in_a_folder_of_their_own_with_nothing_asked_first() 
     assert_eq!(up.status, StatusCode::OK, "{}", up.text);
     assert_eq!(get(&st, &key, "/file?path=People%2Fsam%2FPictures%2Fcat.jpg", &sam).await.text, "a cat");
     assert_eq!(std::fs::read(st.root.join("People/sam/Pictures/cat.jpg")).unwrap(), b"a cat");
-    // And into Shared, where everyone finds it.
+    // Shared (Community) is theirs to look in and save from; adding to it is the Owner's to give.
+    assert_eq!(me.body["grants"]["storage"]["shared"], "read");
+    assert_eq!(get(&st, &key, "/file?path=Shared%2Flist.txt", &sam).await.text, "harbour shopping");
+    assert_eq!(put_file(&st, &key, "/upload?parent=Shared&name=hello.txt", &sam, "hello").await.status, StatusCode::FORBIDDEN);
+    assert_eq!(post(&st, &key, "/trash", &sam, json!({ "id": "Shared/list.txt" })).await.status, StatusCode::FORBIDDEN);
+    let kept = post(&st, &key, "/copy", &sam, json!({ "ids": ["Shared/list.txt"], "target": "People/sam/Documents" })).await;
+    assert_eq!(kept.status, StatusCode::OK, "a copy for themselves only looks at it: {}", kept.text);
+    let mut adding = grants::Grants::door_default();
+    adding.storage.shared = grants::Level::Write;
+    st.grants.set("sam", adding).unwrap();
     assert_eq!(put_file(&st, &key, "/upload?parent=Shared&name=hello.txt", &sam, "hello").await.status, StatusCode::OK);
     assert_eq!(post(&st, &key, "/mkdir", &sam, json!({ "parent": "People/sam", "name": "Recipes" })).await.status, StatusCode::OK);
     assert_eq!(post(&st, &key, "/rename", &sam, json!({ "id": "People/sam/Recipes", "name": "Cooking" })).await.status, StatusCode::OK);
@@ -417,7 +434,7 @@ async fn everything_that_is_the_boxs_is_refused_to_a_member() {
         "/comms", "/comms/delete", "/comms/file", "/comms/import", "/comms/search", "/comms/thread",
         "/contacts", "/contacts/delete", "/contacts/duplicates", "/contacts/export", "/contacts/history", "/contacts/import", "/contacts/merge", "/contacts/photo", "/contacts/restore", "/contacts/save",
         "/convert", "/copy", "/delete", "/door/devices", "/door/devices/enroll", "/download", "/download-progress", "/file", "/find/text", "/handoff", "/jobs", "/jobs/stop",
-        "/link/down", "/link/up", "/list", "/master", "/me", "/me/folders", "/me/notices", "/mkdir", "/move", "/people", "/people/password", "/people/rename", "/play", "/rename", "/restore", "/rules",
+        "/link/down", "/link/up", "/list", "/master", "/me", "/me/folders", "/me/notices", "/mkdir", "/move", "/my-activity", "/people", "/people/password", "/people/rename", "/play", "/rename", "/restore", "/rules",
         "/session", "/session/end", "/share", "/share/end", "/shares", "/signout", "/spaces", "/spaces/add", "/spaces/members", "/spaces/remove", "/star", "/starred", "/stat", "/stats",
         "/theater", "/theater/art", "/theater/cards", "/theater/details", "/theater/download", "/theater/items", "/theater/play", "/theater/search",
         "/thumb", "/trash", "/tree", "/upload", "/upload/parts/start", "/upload/parts/{id}",
@@ -437,7 +454,7 @@ async fn everything_that_is_the_boxs_is_refused_to_a_member() {
         ("GET", "/door"), ("POST", "/door/invites"), ("POST", "/door/decide"), ("PUT", "/door/page"), ("GET", "/door/apps"),
         ("POST", "/people/add"), ("POST", "/people/remove"), ("POST", "/people/master"), ("GET", "/people/owner/grants"), ("PUT", "/people/sam/grants"), ("POST", "/session/start"),
         ("POST", "/theater/library/add"), ("POST", "/theater/scan"), ("POST", "/theater/edit"),
-        ("GET", "/arcade"), ("GET", "/ai"), ("GET", "/phoenix"), ("GET", "/steam"), ("GET", "/presence"), ("GET", "/sites"), ("GET", "/changes"),
+        ("GET", "/lock"), ("POST", "/lock/unlock"), ("POST", "/lock/list"), ("PUT", "/lock/upload"), ("GET", "/arcade"), ("GET", "/ai"), ("GET", "/phoenix"), ("GET", "/steam"), ("GET", "/presence"), ("GET", "/sites"), ("GET", "/changes"),
     ] {
         let a = ask(&st, &key, method, path, &sam, Some(json!({}))).await;
         assert_eq!(a.status, StatusCode::FORBIDDEN, "{method} {path}: {}", a.text);

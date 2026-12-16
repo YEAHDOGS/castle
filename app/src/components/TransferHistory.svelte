@@ -8,7 +8,7 @@
      everyone but the owner). Asked again every few seconds while it is shown. -->
 <script>
   import { every } from '../lib/poll.svelte.js';
-  import { Upload, Download, Globe, ChevronDown, ChevronRight, ShieldCheck, LoaderCircle, Lock } from '@lucide/svelte';
+  import { Upload, Download, Globe, ChevronDown, ChevronRight, ShieldCheck, LoaderCircle } from '@lucide/svelte';
   import { shell } from '../lib/shell.svelte.js';
   import { store } from '../lib/store.svelte.js';
   import { fmtSize, fmtDate } from '../lib/format.js';
@@ -19,13 +19,12 @@
   const EVERY_MS = 2500;
   const PAGE = $derived(compact ? 40 : 100);
 
-  let view = $state(null); // { running, history, more, private, everyone }
+  let view = $state(null); // { running, history, more }
   // Every history row read since this opened, newest first: each look adds the newest page
   // to it, and "Older" the page before the oldest, so nothing read goes missing.
   let kept = $state([]);
   let more = $state(false);
   let problem = $state('');
-  let person = $state('');
   let opened = $state(new Set());
   let verdict = $state(null);
   let checking = $state(false);
@@ -34,14 +33,12 @@
   const history = $derived(kept);
   const running = $derived(groupRows(view?.running || []));
   const past = $derived(groupRows(history));
-  const nameOf = (id) => shell.users.find((u) => u.id === id)?.name || id;
-  const isOwner = $derived(shell.user?.id === 'owner');
   const KIND_ICON = { upload: Upload, download: Download, fetch: Globe };
   const when = (ts) => (Date.now() - ts < 864e5 ? new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : `${fmtDate(ts)} ${new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}`);
 
   async function load() {
     try {
-      const next = await source.transfers({ person, limit: PAGE });
+      const next = await source.transfers({ limit: PAGE });
       if (next === null) {
         problem = 'This box is older than the transfer history. Update Castle on the box to see it.';
         return;
@@ -59,7 +56,7 @@
     const last = history[history.length - 1];
     if (!last) return;
     try {
-      const next = await source.transfers({ person, before: last.seq, limit: PAGE });
+      const next = await source.transfers({ before: last.seq, limit: PAGE });
       kept = mergeRows(kept, next?.history || []);
       more = !!next?.more;
     } catch (err) {
@@ -69,7 +66,6 @@
 
   $effect(() => {
     if (!canAsk) return;
-    void person;
     kept = [];
     view = null;
     load();
@@ -81,16 +77,6 @@
     if (next.has(key)) next.delete(key);
     else next.add(key);
     opened = next;
-  }
-
-  async function setPrivate(hidden) {
-    try {
-      await source.transfersPrivate(hidden);
-      await load();
-      store.toast(hidden ? 'The owner no longer sees your transfers' : 'The owner sees your transfers again');
-    } catch (err) {
-      store.toast(err?.message || 'That did not work');
-    }
   }
 
   async function check() {
@@ -134,7 +120,7 @@
           <p class="break-all font-mono text-[11px] text-text-faint" title="Where on the box's disk">{g.rows[0].disk}</p>
         {/if}
         <p class="micro mt-0.5 text-text-faint">
-          {kindWord(g.kind).toUpperCase()}{#if view?.everyone} · {nameOf(g.person).toUpperCase()}{/if}
+          {kindWord(g.kind).toUpperCase()}
           · {live ? fmtSize(g.bytes) + (g.sized && g.size ? ` OF ${fmtSize(g.size)}` : '') : fmtSize(g.bytes)}
           · {when(live ? g.started : g.at)}
         </p>
@@ -176,20 +162,6 @@
   <p class="text-[13px] text-text-dim">{store.isDemo ? 'The demo has no box to keep a history.' : 'Connect a Castle box in Settings to see its uploads and downloads.'}</p>
 {:else}
   <div class="flex flex-col gap-5">
-    {#if view?.everyone}
-      <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Whose transfers">
-        {#each [{ id: '', name: 'Everyone' }, ...shell.users] as u (u.id)}
-          <button class="micro expo t-hover border px-2.5 py-1.5 {person === u.id ? 'border-chiral text-chiral' : 'border-hairline text-text-dim hover:text-white'}" onclick={() => (person = u.id)}>{u.name.toUpperCase()}</button>
-        {/each}
-      </div>
-    {:else if view && !isOwner}
-      <label class="flex items-center gap-2 text-[13px] text-text-dim">
-        <input type="checkbox" checked={!view.private} onchange={(e) => setPrivate(!e.currentTarget.checked)} />
-        Let the owner of the box see my uploads and downloads
-        {#if view.private}<Lock class="h-3.5 w-3.5 text-text-faint" />{/if}
-      </label>
-    {/if}
-
     <section>
       <p class="micro text-text-faint">MOVING NOW ON THE BOX</p>
       {#if !view && !problem}

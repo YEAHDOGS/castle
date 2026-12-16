@@ -253,6 +253,41 @@ fn absolute(name: &str, cwd: &str) -> String {
     if name.starts_with('/') || cwd.is_empty() { name.to_string() } else { format!("{}/{}", cwd.trim_end_matches('/'), name.trim_start_matches("./")) }
 }
 
+/// If `path` is inside a private member space (`People/<id>/`, `Castle/user/<id>/`,
+/// `user/<id>/` on Castle drives) or Castle Lock (`.castle/lock/`), returns its top-level
+/// folder scope (`People/<id>`, `Castle/user/<id>`, `user/<id>`, or `.castle/lock`) with
+/// zero nested folders or filenames.
+fn private_scope(path: &str, on_drives: bool) -> Option<String> {
+    let norm = path.replace('\\', "/");
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    for (i, seg) in segs.iter().enumerate() {
+        if seg.eq_ignore_ascii_case(".castle")
+            && segs.get(i + 1).is_some_and(|s| s.eq_ignore_ascii_case("lock"))
+        {
+            return Some(".castle/lock".to_string());
+        }
+        if seg.eq_ignore_ascii_case("people")
+            && let Some(id) = segs.get(i + 1)
+        {
+            return Some(format!("People/{id}"));
+        }
+        if seg.eq_ignore_ascii_case("castle")
+            && segs.get(i + 1).is_some_and(|s| s.eq_ignore_ascii_case("user"))
+            && let Some(id) = segs.get(i + 2)
+        {
+            return Some(format!("Castle/user/{id}"));
+        }
+        if on_drives
+            && seg.eq_ignore_ascii_case("user")
+            && (i == 0 || !segs[i - 1].eq_ignore_ascii_case("run"))
+            && let Some(id) = segs.get(i + 1)
+        {
+            return Some(format!("user/{id}"));
+        }
+    }
+    None
+}
+
 /// The folder a change is reported under: BIGSHIP/<top folder>, or the file's own folder.
 fn area(path: &str) -> String {
     if let Some(inside) = path.strip_prefix(BIGSHIP) {
@@ -408,15 +443,6 @@ fn file_changes(events: &[&Event], name: &dyn Fn(u32) -> String, apps: &[String]
         }
         // A change through a file it already had open (fchmod, say) names no file.
         let on_drives = matches!(e.key.as_str(), "castle-drives" | "castle-bigship");
-        let place = match files.first() {
-            // A name the program gave relative to a folder it had opened (install into a folder,
-            // say) comes without that folder, and the working folder is not it. The drive watch
-            // matched, so it was on Castle's drives; the command line (person.ran) names the rest.
-            Some(f) if on_drives && !f.starts_with(DRIVES) => "in a folder it had open on Castle's drives".to_string(),
-            Some(f) => format!("in {}", area(f)),
-            None if !e.exe.is_empty() => "it had open".to_string(),
-            None => continue,
-        };
         let castle_did_it = by_castle(e, name);
         // Castle writing its own bookkeeping (the global log among it): writing that down would
         // be another write to write down, without end. The box's rules leave it out already;
@@ -424,6 +450,32 @@ fn file_changes(events: &[&Event], name: &dyn Fn(u32) -> String, apps: &[String]
         if castle_did_it && files.iter().all(|f| f.contains("/.castle/")) {
             continue;
         }
+        // Normal Castle operations inside People/<id>/, Castle/user/<id>/, user/<id>/, or
+        // .castle/lock/ must never emit private member filenames into global.log or /alerts.
+        if castle_did_it {
+            let had_files = !files.is_empty();
+            files.retain(|f| private_scope(f, on_drives).is_none() && !f.contains("/.castle/"));
+            if had_files && files.is_empty() {
+                continue;
+            }
+        }
+        // Non-Castle tampering inside a private space or Lock keeps the security alert at the
+        // top-level folder (count only), with zero private filenames or nested paths.
+        let private_hit = if castle_did_it { None } else { files.iter().find_map(|f| private_scope(f, on_drives)) };
+        let place = if let Some(scope) = private_hit {
+            files.clear();
+            format!("in {scope}")
+        } else {
+            match files.first() {
+                // A name the program gave relative to a folder it had opened (install into a folder,
+                // say) comes without that folder, and the working folder is not it. The drive watch
+                // matched, so it was on Castle's drives; the command line (person.ran) names the rest.
+                Some(f) if on_drives && !f.starts_with(DRIVES) => "in a folder it had open on Castle's drives".to_string(),
+                Some(f) => format!("in {}", area(f)),
+                None if !e.exe.is_empty() => "it had open".to_string(),
+                None => continue,
+            }
+        };
         // Only what an app writes outside Castle's drives and setup (the person-wrote watch;
         // the narrower watches match first) is its own work.
         let action = if e.key == "castle-person-wrote" && by_app(e, name, apps) { "app.wrote" } else { action_for(&e.key, castle_did_it) };
@@ -615,7 +667,7 @@ type=PATH msg=audit(1796290477.960:911): item=1 name="b.apk" nametype=CREATE
             vec![
                 ("person.ran", "sam ran: sudo -S -p '' bash '-c install' (in /home/sam)."),
                 ("person.ran", "root, signed in as sam, ran: install -m 644 /tmp/app.apk (2 times)."),
-                ("files.changed", "root, signed in as sam, made 1 item in /srv/castle/drives/data/People/owner/Downloads, with install (/usr/bin/install): app.apk."),
+                ("files.changed", "root, signed in as sam, made 1 item in People/owner, with install (/usr/bin/install)."),
                 ("person.wrote", "sam made 1 item in /tmp, with scp (/usr/bin/scp): app.apk."),
                 ("files.by-castle", "a service running as castle-torrent made 1 item in /srv/castle/drives/data/Open/Torrents, with qbittorrent (/usr/bin/qbittorrent): a.mkv."),
                 ("files.changed", "root, signed in as sam, changed the permissions of 1 item it had open, with install (/usr/bin/install)."),
@@ -659,7 +711,7 @@ type=PATH msg=audit(1796300000.800:957): item=1 name="/var/tmp/backupd/state" na
             vec![
                 ("app.wrote", "money24 made 2 items in /home/money24/money24/.run, with m24d (/home/money24/money24/.run/m24d): state.json.tmp, prices.json."),
                 ("app.ran", "money24 ran: git fetch."),
-                ("files.changed", "money24 made 1 item in /srv/castle/drives/data/People/owner, with node (/usr/bin/node): report.csv."),
+                ("files.changed", "money24 made 1 item in People/owner, with node (/usr/bin/node)."),
                 ("person.wrote", "root, signed in as money24, wrote to 1 item in /etc, with tee (/usr/bin/tee): hosts."),
                 ("person.wrote", "money24 wrote to 1 item in /home/money24, with nano (/usr/bin/nano): .bashrc."),
                 ("person.wrote", "sam made 1 item in /tmp, with scp (/usr/bin/scp): notes.txt."),
@@ -713,6 +765,56 @@ type=PATH msg=audit(1796300000.800:957): item=1 name="/var/tmp/backupd/state" na
         assert_eq!(said.len(), 2);
         assert!(said[0].detail.starts_with("sam removed 11 items in BIGSHIP/Videos, with rm (/usr/bin/rm): 0.mkv, 1.mkv, 2.mkv, 3.mkv, 4.mkv and 6 more."), "{}", said[0].detail);
         assert!(said[1].detail.starts_with("sam tried, and was refused: removed 1 item"), "{}", said[1].detail);
+    }
+
+    #[test]
+    fn castle_writes_to_private_spaces_and_lock_are_excluded_from_global_log() {
+        let log = r#"type=SYSCALL msg=audit(1796400000.100:1100): arch=c000003e syscall=257 success=yes exit=3 auid=4294967295 uid=956 euid=956 comm="castled" exe="/opt/castle/bin/castled" key="castle-drives"
+type=PATH msg=audit(1796400000.100:1100): item=0 name="/srv/castle/drives/data/People/mom/Taxes/" nametype=PARENT
+type=PATH msg=audit(1796400000.100:1100): item=1 name="/srv/castle/drives/data/People/mom/Taxes/w2.pdf" nametype=CREATE
+type=SYSCALL msg=audit(1796400000.200:1101): arch=c000003e syscall=257 success=yes exit=3 auid=4294967295 uid=956 euid=956 comm="castled" exe="/opt/castle/bin/castled" key="castle-drives"
+type=PATH msg=audit(1796400000.200:1101): item=1 name="/srv/castle/drives/data/Castle/user/mom/Taxes/1099.pdf" nametype=CREATE
+type=SYSCALL msg=audit(1796400000.300:1102): arch=c000003e syscall=257 success=yes exit=3 auid=4294967295 uid=956 euid=956 comm="castled" exe="/opt/castle/bin/castled" key="castle-drives"
+type=PATH msg=audit(1796400000.300:1102): item=1 name="/srv/castle/drives/data/user/third/Medical/rx.pdf" nametype=CREATE
+type=SYSCALL msg=audit(1796400000.400:1103): arch=c000003e syscall=257 success=yes exit=3 auid=4294967295 uid=956 euid=956 comm="castled" exe="/opt/castle/bin/castled" key="castle-drives"
+type=PATH msg=audit(1796400000.400:1103): item=1 name="/srv/castle/drives/data/.castle/lock/secret-blob" nametype=CREATE
+"#;
+        let said = changes(&parse(log), &names, &[]);
+        assert!(said.is_empty(), "castled private/lock writes must emit zero rows: {said:?}");
+        for row in &said {
+            for forbidden in ["mom", "third", "Taxes", "w2.pdf", "1099.pdf", "rx.pdf", "secret-blob"] {
+                assert!(!row.detail.contains(forbidden), "{forbidden} leaked: {}", row.detail);
+            }
+        }
+    }
+
+    #[test]
+    fn non_castle_tampering_in_private_spaces_emits_count_only_without_filenames() {
+        let log = r#"type=SYSCALL msg=audit(1796400100.100:1200): arch=c000003e syscall=263 success=yes exit=0 auid=1000 uid=0 euid=0 comm="rm" exe="/usr/bin/rm" key="castle-drives"
+type=PATH msg=audit(1796400100.100:1200): item=0 name="/srv/castle/drives/data/People/mom/Taxes/" nametype=PARENT
+type=PATH msg=audit(1796400100.100:1200): item=1 name="/srv/castle/drives/data/People/mom/Taxes/w2.pdf" nametype=DELETE
+type=SYSCALL msg=audit(1796400100.200:1201): arch=c000003e syscall=263 success=yes exit=0 auid=1000 uid=0 euid=0 comm="rm" exe="/usr/bin/rm" key="castle-drives"
+type=PATH msg=audit(1796400100.200:1201): item=1 name="/srv/castle/drives/data/People/mom/Medical/lab.pdf" nametype=DELETE
+type=SYSCALL msg=audit(1796400100.300:1202): arch=c000003e syscall=257 success=yes exit=3 auid=1000 uid=0 euid=0 comm="cp" exe="/usr/bin/cp" key="castle-drives"
+type=PATH msg=audit(1796400100.300:1202): item=1 name="/srv/castle/drives/data/user/third/Legal/will.pdf" nametype=CREATE
+type=SYSCALL msg=audit(1796400100.400:1203): arch=c000003e syscall=263 success=yes exit=0 auid=1000 uid=0 euid=0 comm="rm" exe="/usr/bin/rm" key="castle-drives"
+type=PATH msg=audit(1796400100.400:1203): item=1 name="/srv/castle/drives/data/.castle/lock/blob-99" nametype=DELETE
+"#;
+        let said = changes(&parse(log), &names, &[]);
+        let lines: Vec<(&str, &str)> = said.iter().map(|c| (c.action, c.detail.as_str())).collect();
+        assert_eq!(
+            lines,
+            vec![
+                ("files.changed", "root, signed in as sam, removed 2 items in People/mom, with rm (/usr/bin/rm)."),
+                ("files.changed", "root, signed in as sam, made 1 item in user/third, with cp (/usr/bin/cp)."),
+                ("files.changed", "root, signed in as sam, removed 1 item in .castle/lock, with rm (/usr/bin/rm)."),
+            ]
+        );
+        for (_, detail) in &lines {
+            for forbidden in ["Taxes", "w2.pdf", "Medical", "lab.pdf", "Legal", "will.pdf", "blob-99"] {
+                assert!(!detail.contains(forbidden), "{forbidden} leaked in tampering alert: {detail}");
+            }
+        }
     }
 
     #[test]

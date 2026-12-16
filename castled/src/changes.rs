@@ -79,23 +79,75 @@ fn millis(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
+/// Whether a relative path under a watched folder falls inside a private member space
+/// (`People/`, `Castle/user/`, `user/` under storage root) or Castle Lock (`.castle/lock/`),
+/// or the vault's metadata folder (`meta_dir`).
+fn is_excluded_rel(rel: &str, meta_dir: &str) -> bool {
+    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return false;
+    }
+    if !meta_dir.is_empty() && segs.iter().any(|s| *s == meta_dir) {
+        return true;
+    }
+    if segs[0].eq_ignore_ascii_case("people") || segs[0].eq_ignore_ascii_case("user") {
+        return true;
+    }
+    for (i, seg) in segs.iter().enumerate() {
+        if seg.eq_ignore_ascii_case("castle")
+            && segs.get(i + 1).is_some_and(|s| s.eq_ignore_ascii_case("user") || s.eq_ignore_ascii_case("people"))
+        {
+            return true;
+        }
+        if seg.eq_ignore_ascii_case(".castle")
+            && segs.get(i + 1).is_some_and(|s| s.eq_ignore_ascii_case("lock"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `root` itself sits inside `.castle/lock`.
+fn root_is_lock(root: &Path) -> bool {
+    let segs: Vec<String> = root.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+    segs.windows(2).any(|w| w[0].eq_ignore_ascii_case(".castle") && w[1].eq_ignore_ascii_case("lock"))
+}
+
 /// Every file under `root`: path below it -> (size, last change). Links are not followed;
-/// the vault's own folder is left out.
+/// the vault's own folder, private member spaces (`People/`, `Castle/user/`, `user/`),
+/// and Castle Lock (`.castle/lock/`) are left out.
 pub fn list(root: &Path, meta_dir: &str) -> HashMap<String, (u64, u64)> {
     let mut out = HashMap::new();
+    if root_is_lock(root) {
+        return out;
+    }
+    let root_is_dot_castle = root.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".castle"));
     let mut stack = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
+        let is_vault_dir = prefix.is_empty()
+            || dir.join(".castle").is_dir()
+            || (!meta_dir.is_empty() && dir.join(meta_dir).is_dir());
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name == meta_dir {
+            if !meta_dir.is_empty() && name == meta_dir {
+                continue;
+            }
+            if root_is_dot_castle && prefix.is_empty() && name.eq_ignore_ascii_case("lock") {
                 continue;
             }
             let Ok(kind) = entry.file_type() else { continue };
             let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+            if is_excluded_rel(&rel, meta_dir) {
+                continue;
+            }
             if kind.is_symlink() {
                 continue;
             } else if kind.is_dir() {
+                if is_vault_dir && (name.eq_ignore_ascii_case("people") || name.eq_ignore_ascii_case("user")) {
+                    continue;
+                }
                 stack.push((entry.path(), rel));
             } else if let Ok(meta) = entry.metadata() {
                 out.insert(rel, (meta.len(), meta.modified().map(millis).unwrap_or(0)));
@@ -173,7 +225,8 @@ impl Changes {
     fn check(&self, folder: &Path, meta_dir: &str) -> Option<Report> {
         let file = self.manifest_file(folder);
         let first = !file.is_file();
-        let before = if first { HashMap::new() } else { read_manifest(&file) };
+        let mut before = if first { HashMap::new() } else { read_manifest(&file) };
+        before.retain(|path, _| !is_excluded_rel(path, meta_dir));
         let now = list(folder, meta_dir);
         let (mut items, added, removed, changed) = compare(&before, &now);
         if !first && added + removed + changed == 0 {
@@ -270,6 +323,76 @@ mod tests {
         assert!(kinds.contains(&("added", "Photos/c.jpg")) && kinds.contains(&("removed", "Photos/a.jpg")) && kinds.contains(&("changed", "Photos/b.jpg")));
         // Kept across a restart.
         assert_eq!(Changes::open(root.join("state")).overview(&[]).reports.len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn private_member_spaces_and_lock_are_excluded_from_reports() {
+        let root = scratch();
+        let watched = root.join("drive");
+        std::fs::create_dir_all(watched.join("Photos")).unwrap();
+        std::fs::create_dir_all(watched.join("People/mom")).unwrap();
+        std::fs::create_dir_all(watched.join("Castle/user/mom")).unwrap();
+        std::fs::create_dir_all(watched.join("user/third")).unwrap();
+        std::fs::create_dir_all(watched.join(".castle/lock")).unwrap();
+        std::fs::write(watched.join("Photos/public.jpg"), b"pub").unwrap();
+        std::fs::write(watched.join("People/mom/secret.pdf"), b"tax").unwrap();
+        std::fs::write(watched.join("Castle/user/mom/private.docx"), b"priv").unwrap();
+        std::fs::write(watched.join("user/third/notes.txt"), b"notes").unwrap();
+        std::fs::write(watched.join(".castle/lock/blob"), b"cipher").unwrap();
+
+        // Even with an empty meta_dir, .castle/lock and private member directories are excluded.
+        let listed_no_meta = list(&watched, "");
+        assert_eq!(listed_no_meta.keys().cloned().collect::<Vec<_>>(), vec!["Photos/public.jpg"]);
+
+        let changes = Changes::open(root.join("state"));
+        assert!(changes.run(&[watched.clone()], ".castle"));
+        let reports = changes.overview(&[]).reports;
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].files, 1, "only Photos/public.jpg should be counted");
+
+        // Adding, changing, and deleting files inside People/, Castle/user/, user/, and .castle/lock/
+        // must produce zero change reports.
+        std::fs::write(watched.join("People/mom/another.pdf"), b"new").unwrap();
+        std::fs::write(watched.join("Castle/user/mom/private.docx"), b"updated").unwrap();
+        std::fs::remove_file(watched.join("user/third/notes.txt")).unwrap();
+        std::fs::write(watched.join(".castle/lock/blob2"), b"more-cipher").unwrap();
+        assert!(changes.run(&[watched.clone()], ".castle"));
+        assert_eq!(changes.overview(&[]).reports.len(), 1, "private/lock mutations must not create reports");
+
+        // A shared/public change still reports normally, with zero private/lock entries.
+        std::fs::write(watched.join("Photos/second.jpg"), b"pub2").unwrap();
+        assert!(changes.run(&[watched.clone()], ".castle"));
+        let reports = changes.overview(&[]).reports;
+        assert_eq!(reports.len(), 2);
+        let latest = &reports[0];
+        assert_eq!((latest.added, latest.removed, latest.changed), (1, 0, 0));
+        assert_eq!(latest.items.len(), 1);
+        assert_eq!(latest.items[0].path, "Photos/second.jpg");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_manifest_private_entries_do_not_emit_removed_leaks() {
+        let root = scratch();
+        let watched = root.join("drive");
+        std::fs::create_dir_all(watched.join("Photos")).unwrap();
+        std::fs::create_dir_all(watched.join("People/mom")).unwrap();
+        std::fs::write(watched.join("Photos/public.jpg"), b"pub").unwrap();
+        std::fs::write(watched.join("People/mom/secret.pdf"), b"tax").unwrap();
+
+        let state_dir = root.join("state");
+        let changes = Changes::open(state_dir.clone());
+        let manifest = changes.manifest_file(&watched);
+        let meta = std::fs::metadata(watched.join("Photos/public.jpg")).unwrap();
+        let mut old = HashMap::new();
+        old.insert("Photos/public.jpg".to_string(), (meta.len(), meta.modified().map(millis).unwrap_or(0)));
+        old.insert("People/mom/secret.pdf".to_string(), (3, 12345));
+        old.insert(".castle/lock/blob".to_string(), (6, 12345));
+        write_manifest(&manifest, &old);
+
+        assert!(changes.run(&[watched.clone()], ".castle"));
+        assert!(changes.overview(&[]).reports.is_empty(), "stale private/lock manifest entries must not be reported as removed");
         std::fs::remove_dir_all(root).unwrap();
     }
 

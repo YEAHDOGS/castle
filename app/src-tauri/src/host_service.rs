@@ -46,6 +46,37 @@ pub fn service_from(installed: bool, out: &str) -> Service {
   }
 }
 
+/// What hosting turned on or off does to the service, from how it is now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Change {
+  /// It is already as asked (or on its way there).
+  Nothing,
+  /// Installed but stopped: started, which signed-in people may do with no permission prompt.
+  Start,
+  /// Through Windows' permission prompt.
+  Install,
+  Remove,
+}
+
+/// Hosting on with the service there but stopped starts it (Health's "Stopped" FIX): being
+/// installed is not the same as running.
+pub fn change(on: bool, now: Service) -> Change {
+  match (on, now) {
+    (true, Service::Missing) => Change::Install,
+    (true, Service::Stopped) => Change::Start,
+    (true, Service::Running | Service::Changing) => Change::Nothing,
+    (false, Service::Missing) => Change::Nothing,
+    (false, _) => Change::Remove,
+  }
+}
+
+/// Whether `sc start` did what was asked: 0, or 1056 (Windows' "already running": something
+/// else started it between the look and the start).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn started(code: Option<i32>) -> bool {
+  matches!(code, Some(0 | 1056))
+}
+
 /// One argument on a Windows command line, quoted the way programs read them back.
 pub fn quote_arg(arg: &str) -> String {
   if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
@@ -117,7 +148,7 @@ pub fn installed() -> bool {
 pub fn start() -> Result<(), String> {
   if state() == Service::Stopped {
     let out = sc(&["start", NAME]).ok_or("Windows would not start Castle")?;
-    if !out.status.success() {
+    if !started(out.status.code()) {
       return Err("Windows would not start the Castle service".into());
     }
   }
@@ -252,6 +283,22 @@ mod tests {
     assert_eq!(service_from(true, "        STATE              : 4  RUNNING \r\n"), Service::Running);
     assert_eq!(service_from(true, "        STATE              : 1  STOPPED \r\n"), Service::Stopped);
     assert_eq!(service_from(true, "        STATE              : 2  START_PENDING \r\n"), Service::Changing);
+  }
+
+  #[test]
+  fn hosting_on_starts_a_service_that_is_there_but_stopped() {
+    // Health says "Stopped" and its FIX turns hosting on: the service is started, not left.
+    assert_eq!(change(true, Service::Stopped), Change::Start);
+    assert_eq!(change(true, Service::Missing), Change::Install);
+    assert_eq!(change(true, Service::Running), Change::Nothing);
+    assert_eq!(change(true, Service::Changing), Change::Nothing, "already starting");
+    // Off removes it however it is; nothing to remove is nothing to ask Windows for.
+    for now in [Service::Running, Service::Stopped, Service::Changing] {
+      assert_eq!(change(false, now), Change::Remove);
+    }
+    assert_eq!(change(false, Service::Missing), Change::Nothing);
+    assert!(started(Some(0)) && started(Some(1056)), "already running is started");
+    assert!(!started(Some(5)) && !started(Some(1058)) && !started(None), "refused, turned off, or ended some other way");
   }
 
   #[test]

@@ -7,7 +7,22 @@ use std::fs;
 mod tests;
 
 pub const PREFIX: &str = "core:";
-const KINDS: [&str; 4] = ["Documents", "Games", "Music", "Pictures"];
+/// The 9 canonical personal roots shown in Storage.
+/// `Photos` aliases physical `Pictures` on disk so existing files, stars, and trash never
+/// break or duplicate. `App Data` is personal-only (never merged with Shared).
+pub const KINDS: [&str; 9] = ["Documents", "Music", "Photos", "Videos", "Projects", "Games", "Devices", "Downloads", "App Data"];
+
+fn is_valid_kind(kind: &str) -> bool {
+    KINDS.contains(&kind) || kind == "Pictures"
+}
+
+fn physical_kind(kind: &str) -> &str {
+    if kind == "Photos" { "Pictures" } else { kind }
+}
+
+fn is_personal_only(kind: &str) -> bool {
+    kind == "App Data"
+}
 
 struct Source {
     tag: String,
@@ -15,18 +30,52 @@ struct Source {
     relative: String,
     shared: bool,
     private_vault: bool,
+    storage_root: bool,
 }
 
-// Default destination first. The owner's existing BIGSHIP directory can have a different
-// name from their account. Only box configuration can bind it, never an editable home pin.
+// Default destination first. When PR #13's storage root (`st.files.root()`) is active,
+// Storage tiles resolve directly into `<root>/user/<folder>` and `<root>/shared` with no
+// hardcoded drive/mount assumptions. When no storage root is set, legacy places + vault
+// sources are used as a graceful fallback.
 fn sources(st: &AppState, who: &Who) -> Vec<Source> {
+    if let Some(storage_root) = st.files.root() {
+        let mut out = Vec::new();
+        if let Some(folder) = who.folder.clone().or_else(|| st.files.folder_of(&who.person)).filter(|f| valid_name(f)) {
+            out.push(Source {
+                tag: "mine".into(),
+                base: storage_root.clone(),
+                relative: format!("{}/{folder}", storage::USER_DIR),
+                shared: false,
+                private_vault: false,
+                storage_root: true,
+            });
+        }
+        out.push(Source {
+            tag: "shared".into(),
+            base: storage_root,
+            relative: storage::SHARED_DIR.into(),
+            shared: true,
+            private_vault: false,
+            storage_root: true,
+        });
+        return out;
+    }
     sources_for(st, &who.person)
 }
 
-/// Every folder of its own a person called `id` would open as theirs: in the vault, on each
-/// drive, and on BIGSHIP. A newcomer at the door must not be given an id any of these already
-/// belongs to (door.rs `add_member`).
+/// Every folder of its own a person called `id` would open as theirs: under the storage root
+/// (when active), in the vault, on each drive, and on legacy places. A newcomer at the door
+/// must not be given an id any of these already belongs to (door.rs `add_member`).
 pub(crate) fn own_folders(st: &AppState, id: &str) -> Vec<PathBuf> {
+    if let Some(storage_root) = st.files.root() {
+        let mut out = Vec::new();
+        let folder = st.files.folder_of(id).or_else(|| valid_name(id).then(|| id.to_string()));
+        if let Some(folder) = folder {
+            out.push(storage_root.join(storage::USER_DIR).join(folder));
+        }
+        out.push(st.root.join(PEOPLE_DIR).join(id));
+        return out;
+    }
     sources_for(st, id).into_iter().filter(|s| !s.shared).map(|s| s.base.join(s.relative)).collect()
 }
 
@@ -63,14 +112,14 @@ fn sources_for(st: &AppState, person: &str) -> Vec<Source> {
                     (tag, format!("{name}/People/{person}"))
                 }
             };
-            out.push(Source { tag, base: root.clone(), relative, shared: false, private_vault: false });
+            out.push(Source { tag, base: root.clone(), relative, shared: false, private_vault: false, storage_root: false });
         }
         if root.join("bigship").is_dir() {
-            out.push(Source { tag: "shared".into(), base: root.clone(), relative: "bigship/Castle/shared".into(), shared: true, private_vault: false });
+            out.push(Source { tag: "shared".into(), base: root.clone(), relative: "bigship/Castle/shared".into(), shared: true, private_vault: false, storage_root: false });
         }
     }
-    out.push(Source { tag: "private".into(), base: st.root.clone(), relative: format!("People/{person}"), shared: false, private_vault: true });
-    out.push(Source { tag: "common".into(), base: st.root.clone(), relative: "Shared".into(), shared: true, private_vault: false });
+    out.push(Source { tag: "private".into(), base: st.root.clone(), relative: format!("People/{person}"), shared: false, private_vault: true, storage_root: false });
+    out.push(Source { tag: "common".into(), base: st.root.clone(), relative: "Shared".into(), shared: true, private_vault: false, storage_root: false });
     out
 }
 
@@ -79,7 +128,7 @@ fn parse(id: &str) -> ApiResult<(&str, Option<&str>, &str)> {
     split_id(raw)?;
     let mut parts = raw.splitn(3, '/');
     let kind = parts.next().unwrap_or("");
-    if !KINDS.contains(&kind) {
+    if !is_valid_kind(kind) {
         return Err(ApiError::bad("invalid folder"));
     }
     Ok((kind, parts.next(), parts.next().unwrap_or("")))
@@ -99,6 +148,12 @@ fn refused() -> ApiError {
 
 impl Source {
     fn locate(&self, st: &AppState, who: &Who, kind: &str, tail: &str) -> ApiResult<Location> {
+        if self.shared && is_personal_only(kind) {
+            return Err(refused());
+        }
+        if self.storage_root {
+            root_ready(st)?;
+        }
         // A grant for one *vault* subfolder never opens an identically named drive folder.
         let level = who.grants.as_ref().map_or(grants::Level::Write, |g| if self.shared { g.storage.shared } else { g.storage.home });
         let writable = level == grants::Level::Write;
@@ -107,7 +162,7 @@ impl Source {
         }
         let key = if self.private_vault { space_key_for(who, &self.relative)? } else { None };
         let mut id = format!("{PREFIX}{kind}/{}", self.tag);
-        let mut relative = join_id(&self.relative, kind);
+        let mut relative = join_id(&self.relative, physical_kind(kind));
         if !tail.is_empty() {
             id = join_id(&id, tail);
             relative = join_id(&relative, tail);
@@ -167,10 +222,16 @@ impl Location {
 
 pub fn list(st: &AppState, who: &Who, id: &str) -> ApiResult<Vec<Node>> {
     let (kind, tag, tail) = parse(id)?;
+    if st.files.root().is_some() {
+        root_ready(st)?;
+    }
     let mut nodes = Vec::new();
     let mut found = false;
     for source in sources(st, who) {
         if tag.is_some_and(|t| t != source.tag) {
+            continue;
+        }
+        if tag.is_none() && source.shared && is_personal_only(kind) {
             continue;
         }
         let dir = match source.locate(st, who, kind, tail) {

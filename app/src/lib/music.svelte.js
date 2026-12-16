@@ -328,13 +328,25 @@ class Music {
     this.audio?.removeAttribute('src');
     this.audio?.load();
     this.queue = [];
+    this.at = 0;
+    this.order = [];
+    this.source = null;
+    this.dead = 0;
+    this.loading = false;
     this.link = null;
     this.cover = null;
     this.playing = false;
     this.expanded = false;
     this.time = 0;
     this.duration = 0;
-    if ('mediaSession' in navigator) navigator.mediaSession.metadata = null;
+    if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+      navigator.mediaSession.metadata = null;
+      try {
+        navigator.mediaSession.playbackState = 'none';
+      } catch {
+        /* ignore browsers that reject playbackState */
+      }
+    }
     this.phone.stop();
   }
 

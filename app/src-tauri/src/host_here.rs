@@ -10,6 +10,8 @@
 //! On Windows "on" also installs the Castle service (host_service.rs, castled winservice.rs),
 //! through one Windows permission prompt: the box then runs before anyone signs in and after
 //! every restart, and the app at sign-in is only the tray icon and the window. "Off" removes it.
+//! "On" with the service there but stopped (Health says "Stopped", and its FIX is this) starts
+//! it, with no prompt; only if Windows will not is it set up again through the prompt.
 //!
 //! Keeping awake: on Windows the power plan's "sleep after", "hibernate after" and "when I close
 //! the lid" while on power are set to never (powercfg, no administrator needed, no window). What
@@ -89,16 +91,18 @@ pub(crate) fn host_here(app: tauri::AppHandle, on: bool) -> Result<HostState, St
   host_state(app)
 }
 
-/// The Castle service on (installed with this vault and port) or off (removed). On, the box the
-/// app was running stops first, so the service can take its port.
+/// The Castle service on (installed with this vault and port, or started when it is there but
+/// stopped) or off (removed). On, the box the app was running stops first, so the service can
+/// take its port.
 fn set_service(app: &tauri::AppHandle, on: bool) -> Result<(), String> {
-  let installed = crate::host_service::installed();
-  if on == installed {
+  use crate::host_service::Change;
+  let change = crate::host_service::change(on, crate::host_service::state());
+  if change == Change::Nothing {
     return Ok(());
   }
   let castled = crate::daemon_path().ok_or("This build of Castle has no box inside it")?;
   let (dir, config) = crate::read_config(app)?;
-  if !on {
+  if change == Change::Remove {
     crate::host_service::remove(&castled, &dir)?;
     let again = app.clone();
     std::thread::spawn(move || crate::start_box(&again));
@@ -106,6 +110,13 @@ fn set_service(app: &tauri::AppHandle, on: bool) -> Result<(), String> {
   }
   if config.tunnel.is_some() {
     return Err("This Castle connects to a box elsewhere".into());
+  }
+  // Health's "Stopped" FIX: the service is there but not running. Windows starts it with no
+  // permission prompt, and the app connects once its box answers. If Windows will not (the
+  // service was set up before signed-in people were let start it, or is turned off), it is
+  // set up again through the prompt, which also starts it.
+  if change == Change::Start && crate::host_service::start().is_ok() {
+    return crate::start_box(app).map(|_| ());
   }
   install_service(app, &castled, &dir, &config)
 }

@@ -221,6 +221,96 @@ fn box_note(note: String) -> Entry {
 // Redaction
 // ---------------------------------------------------------------------------------------
 
+/// Strips `/api/v1` or a door prefix `/{castle}/api/v1` from a request URI path.
+/// Returns `None` for non-API paths (pages, app proxies, static assets).
+pub fn strip_api_prefix(raw: &str) -> Option<&str> {
+    if let Some(rest) = raw.strip_prefix(API_PREFIX).filter(|p| p.is_empty() || p.starts_with('/')) {
+        return Some(rest);
+    }
+    let after_slash = raw.strip_prefix('/')?;
+    let (castle, _) = after_slash.split_once('/')?;
+    if castle.is_empty() {
+        return None;
+    }
+    let tail = &after_slash[castle.len()..];
+    tail.strip_prefix(API_PREFIX).filter(|p| p.is_empty() || p.starts_with('/'))
+}
+
+/// Whether a call (its path without `/api/v1` or `/{castle}/api/v1`, or with the prefix
+/// still attached) targets Castle Lock: its query values and response byte count are never
+/// recorded.
+pub fn is_lock(path: &str) -> bool {
+    let p = strip_api_prefix(path).unwrap_or(path);
+    p.eq_ignore_ascii_case("/lock") || (p.len() > 6 && p[..6].eq_ignore_ascii_case("/lock/"))
+}
+
+/// Whether `path` (stripped of its API prefix) is a file-read endpoint whose response byte
+/// count must be suppressed for member/private reads.
+fn is_file_read_route(path: &str) -> bool {
+    path == "/file"
+        || path.starts_with("/file/")
+        || path == "/thumb"
+        || path.starts_with("/thumb/")
+        || path == "/download"
+        || path.starts_with("/download/")
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether a query string references a private space (`People/<id>`, `user/<id>`,
+/// `Castle/user/<id>`) or Castle Lock (`.castle/lock`), raw or percent-encoded.
+pub fn targets_private_space(query: &str) -> bool {
+    for field in query.split('&').filter(|f| !f.is_empty()) {
+        let Some((_, raw_val)) = field.split_once('=') else { continue };
+        if raw_val.is_empty() {
+            continue;
+        }
+        let decoded = percent_decode_lossy(raw_val).replace('\\', "/");
+        let segs: Vec<&str> = decoded.split('/').filter(|s| !s.is_empty()).collect();
+        for (i, seg) in segs.iter().enumerate() {
+            if seg.eq_ignore_ascii_case("people") && segs.get(i + 1).is_some() {
+                return true;
+            }
+            if seg.eq_ignore_ascii_case("user")
+                && (i == 0 || !segs[i - 1].eq_ignore_ascii_case("run"))
+                && segs.get(i + 1).is_some()
+            {
+                return true;
+            }
+            if seg.eq_ignore_ascii_case(".castle") && segs.get(i + 1).is_some_and(|s| s.eq_ignore_ascii_case("lock")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// "~" and the first characters of the value's SHA-256: the same value gives the same mark.
 pub fn fingerprint(value: &str) -> String {
     format!("~{}", &sha256_hex(value)[..FINGERPRINT_CHARS])
@@ -235,8 +325,10 @@ pub fn redact_path(path: &str) -> String {
     clip(&parts.join("/"), MAX_PATH_CHARS)
 }
 
-/// The query with secrets hidden. For a member, only the names of the fields are kept.
+/// The query with secrets hidden. For a member, Lock/Wallet calls, or any request targeting
+/// `People/<id>` or `user/<id>` (regardless of caller role), only the names of the fields are kept.
 pub fn redact_query(query: &str, member: bool) -> String {
+    let hide_all = member || targets_private_space(query);
     let fields: Vec<String> = query
         .split('&')
         .filter(|field| !field.is_empty())
@@ -245,7 +337,7 @@ pub fn redact_query(query: &str, member: bool) -> String {
             let lower = key.to_ascii_lowercase();
             if value.is_empty() {
                 key.to_string()
-            } else if member {
+            } else if hide_all {
                 format!("{key}=…")
             } else if HIDDEN_KEYS.iter().any(|k| lower.contains(k)) {
                 format!("{key}=[hidden]")
@@ -318,9 +410,10 @@ fn origin(peer: Option<IpAddr>, headers: &HeaderMap) -> (String, String, String,
     (peer.to_string(), client, header_text(headers, "tailscale-user-login", MAX_FIELD_CHARS), header_text(headers, "tailscale-user-name", MAX_FIELD_CHARS))
 }
 
-/// The middleware: around every request, so it sees the final status, and only /api/v1 is written.
+/// The middleware: around every request, so it sees the final status, and only `/api/v1`
+/// and door `/{castle}/api/v1` calls are written.
 pub async fn watch(State(log): State<Arc<Access>>, mut req: Request, next: Next) -> Response {
-    let Some(path) = req.uri().path().strip_prefix(API_PREFIX).filter(|p| p.is_empty() || p.starts_with('/')).map(str::to_string) else {
+    let Some(path) = strip_api_prefix(req.uri().path()).map(str::to_string) else {
         return next.run(req).await;
     };
     let started = Instant::now();
@@ -333,18 +426,24 @@ pub async fn watch(State(log): State<Arc<Access>>, mut req: Request, next: Next)
     let (peer, client, tailnet_login, tailnet_name) = origin(peer, req.headers());
     let agent = header_text(req.headers(), header::USER_AGENT.as_str(), MAX_AGENT_CHARS);
     let res = next.run(req).await;
-    let bytes = res.body().size_hint().exact().or_else(|| res.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()));
+    let raw_bytes = res.body().size_hint().exact().or_else(|| res.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()));
     let seen = note.take();
+    let lock = is_lock(&path);
+    let private_target = targets_private_space(&query);
+    let suppress_bytes = lock || ((seen.member || private_target || path.starts_with("/download/")) && is_file_read_route(&path));
+    let bytes = if suppress_bytes { None } else { raw_bytes };
     log.record(Entry {
         at,
         count: 1,
-        // A wallet call's query keeps only its field names, whoever made it.
-        query: redact_query(&query, seen.member || crate::wallet::is_wallet(&path)),
+        // Wallet, Lock, member calls, and any call targeting People/<id> or user/<id>
+        // keep only their query field names, whoever made them.
+        query: redact_query(&query, seen.member || crate::wallet::is_wallet(&path) || lock || private_target),
         status: res.status().as_u16(),
         ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
         bytes,
         caller: if seen.caller.is_empty() { caller_by_path(&path).to_string() } else { seen.caller.to_string() },
-        path: redact_path(&path),
+        // Which of Lock's calls it was is not for the log, nor is the ticket in a link of its.
+        path: if lock { "/lock".into() } else { redact_path(&path) },
         method,
         peer,
         client,
@@ -1740,6 +1839,108 @@ mod tests {
         let written = day_files(&dir).iter().map(|(_, f)| std::fs::read_to_string(f).unwrap()).collect::<String>();
         for secret in ["s3cret", "f00dfeedf00dfeed", "zzsecret", "People/mom", "0123456789abcdef"] {
             assert!(!written.contains(secret), "{secret} reached the disk");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lock_private_paths_and_door_prefixes_are_redacted_for_all_callers() {
+        assert!(is_lock("/lock"));
+        assert!(is_lock("/lock/items"));
+        assert!(is_lock("/api/v1/lock/blob"));
+        assert!(is_lock("/homebox/api/v1/lock/blob"));
+        assert!(!is_lock("/locked"));
+        assert!(!is_lock("/list"));
+
+        assert_eq!(strip_api_prefix("/api/v1/list"), Some("/list"));
+        assert_eq!(strip_api_prefix("/homebox/api/v1/list"), Some("/list"));
+        assert_eq!(strip_api_prefix("/homebox/api/v1/lock/items"), Some("/lock/items"));
+        assert_eq!(strip_api_prefix("/homebox/api/v1"), Some(""));
+        assert_eq!(strip_api_prefix("/homebox/apps/notes/api/v1/x"), None);
+        assert_eq!(strip_api_prefix("/index.html"), None);
+
+        // Even when member == false (admin / multi-admin), queries targeting People/<id> or user/<id>
+        // (plain or percent-encoded) have every value stripped.
+        assert_eq!(redact_query("parent=People/mom/Taxes&limit=20", false), "parent=…&limit=…");
+        assert_eq!(redact_query("id=People%2Fmom%2FTaxes%2Fw2.pdf", false), "id=…");
+        assert_eq!(redact_query("id=user/third/Docs/secret.pdf&dl=1", false), "id=…&dl=…");
+        assert_eq!(redact_query("path=Castle%2Fuser%2Fmom%2Fprivate.txt", false), "path=…");
+        assert_eq!(redact_query("id=.castle/lock/blob-1", false), "id=…");
+        // Shared paths for an admin still keep non-secret query values.
+        assert_eq!(redact_query("id=Shared/Photos/beach.jpg&limit=5", false), "id=Shared/Photos/beach.jpg&limit=5");
+    }
+
+    #[tokio::test]
+    async fn middleware_redacts_lock_private_reads_and_door_routes() {
+        use axum::{Router, routing::{get, post}};
+        use tower::ServiceExt;
+        let dir = temp_dir("watch-privacy");
+        let log = Arc::new(Access::open(dir.clone()).unwrap());
+
+        async fn auth_middleware(req: Request, next: Next) -> Response {
+            if let Some(note) = req.extensions().get::<Note>() {
+                let role = req.headers().get("x-test-role").and_then(|v| v.to_str().ok()).unwrap_or("admin");
+                if role == "member" {
+                    note.set("session", "aaaaaaaa11111111", "Pixel", "mom", true);
+                } else {
+                    note.set("session", "bbbbbbbb22222222", "Desktop", "owner", false);
+                }
+            }
+            next.run(req).await
+        }
+
+        let api = Router::new()
+            .route("/lock/items", get(|| async { "encrypted-lock-payload" }))
+            .route("/file", get(|| async { "0123456789abcdef" }))
+            .route("/thumb", get(|| async { "thumb-bytes-here" }))
+            .route("/download", post(|| async { "download-link-json" }))
+            .route("/download/{ticket}", get(|| async { "zip-file-contents" }))
+            .layer(axum::middleware::from_fn(auth_middleware));
+
+        let app = Router::new()
+            .nest("/api/v1", api.clone())
+            .nest("/mycastle/api/v1", api)
+            .layer(axum::middleware::from_fn_with_state(log.clone(), watch));
+
+        let send = |method: &str, uri: &str, role: &str| {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("x-test-role", role)
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+
+        // 1. Admin Lock call over direct /api/v1: query redacted and bytes suppressed.
+        assert_eq!(send("GET", "/api/v1/lock/items?folder=vault-secret&id=k1", "admin").await.unwrap().status(), StatusCode::OK);
+        // 2. Admin Lock call over door /{castle}/api/v1: prefix stripped, query redacted, bytes suppressed.
+        assert_eq!(send("GET", "/mycastle/api/v1/lock/items?item=secret-key", "admin").await.unwrap().status(), StatusCode::OK);
+        // 3. Member private file/thumb/download reads over door route: query redacted and bytes suppressed.
+        assert_eq!(send("GET", "/mycastle/api/v1/file?id=People%2Fmom%2FTaxes%2Fw2.pdf", "member").await.unwrap().status(), StatusCode::OK);
+        assert_eq!(send("GET", "/mycastle/api/v1/thumb?id=user%2Fmom%2Fphoto.jpg", "member").await.unwrap().status(), StatusCode::OK);
+        assert_eq!(send("POST", "/mycastle/api/v1/download", "member").await.unwrap().status(), StatusCode::OK);
+        // 4. Ticket download over door route: ticket fingerprinted and bytes suppressed.
+        assert_eq!(send("GET", "/mycastle/api/v1/download/deadbeefdeadbeef", "member").await.unwrap().status(), StatusCode::OK);
+        // 5. Admin targeting People/mom over /file: query redacted and bytes suppressed even for admin!
+        assert_eq!(send("GET", "/api/v1/file?id=People/mom/Taxes/w2.pdf", "admin").await.unwrap().status(), StatusCode::OK);
+        // 6. Admin reading Shared file: keeps query and bytes.
+        assert_eq!(send("GET", "/api/v1/file?id=Shared/beach.jpg", "admin").await.unwrap().status(), StatusCode::OK);
+
+        let page = log.page(&Filter::default());
+        assert_eq!(page.entries.len(), 8);
+
+        let shared = page.entries.iter().find(|e| e.query == "id=Shared/beach.jpg").expect("shared entry");
+        assert_eq!(shared.bytes, Some(16));
+
+        for entry in page.entries.iter().filter(|e| e.query != "id=Shared/beach.jpg") {
+            assert_eq!(entry.bytes, None, "bytes must be suppressed for {entry:?}");
+            assert!(!entry.path.starts_with("/mycastle"), "door prefix must be stripped: {}", entry.path);
+        }
+
+        let written = day_files(&dir).iter().map(|(_, f)| std::fs::read_to_string(f).unwrap()).collect::<String>();
+        for secret in ["vault-secret", "secret-key", "w2.pdf", "Taxes", "photo.jpg", "deadbeefdeadbeef"] {
+            assert!(!written.contains(secret), "{secret} leaked to access log");
         }
         let _ = std::fs::remove_dir_all(dir);
     }

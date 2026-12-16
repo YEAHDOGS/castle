@@ -18,7 +18,7 @@ import { heardEntry, heardLog } from './outage.js';
 import { door } from './door.svelte.js';
 import { stableWaiting } from './stable-waiting.svelte.js';
 import { prefs } from './prefs.svelte.js';
-import { SETTINGS } from './settings.js';
+import { SETTINGS, ringsPhone } from './settings.js';
 import { liveOff } from './live.js';
 
 const API_BASE = '/api/v1';
@@ -128,7 +128,7 @@ class Alerts {
     const watcher = native();
     if (!watcher?.setNotify) return; // not the phone app, or one from before the switches
     const chosen = {};
-    for (const s of SETTINGS) if (s.group === 'notify') chosen[s.id] = !!prefs.get(s.id);
+    for (const s of SETTINGS) if (ringsPhone(s)) chosen[s.id] = !!prefs.get(s.id);
     try {
       watcher.setNotify(JSON.stringify(chosen));
     } catch {

@@ -7,7 +7,10 @@ import { torrentNotices } from './torrents.svelte.js';
 import { startingAdapter, fixedDemoAdapter, connectBox, signInPerson, signInByTailnet, takeConnectLink, isDesktopApp, localBox, onTunnel, whenSignedOut, dropSession, upgradeKnownBoxes, doorAdapter } from './box.js';
 import { endAccount, markReenter } from './account-store.js';
 import { ruleInPlace } from './grants.js';
-import { distinguishNames } from './core-folders.js';
+import { categoryFolder, distinguishNames } from './core-folders.js';
+import { clearOutageCache } from './outage.js';
+import { door } from './door.svelte.js';
+import { music } from './music.svelte.js';
 import { SvelteSet } from 'svelte/reactivity';
 import { uid } from './format.js';
 import { ask } from './ask.svelte.js';
@@ -95,6 +98,8 @@ class DriveStore {
   adapter = startingAdapter();
   /** Set while the page drops everything and starts again (see wipe). */
   wiping = false;
+  /** Goes up with every other adapter, so the app asks again who this is, even at the same address. */
+  accountRun = $state(0);
   /**
    * The app has finished starting: it has tried the box it remembers and the one on this
    * computer. Until then "not connected" is not known, and the Welcome screen waits.
@@ -133,6 +138,8 @@ class DriveStore {
   view = $state('drive');
   path = $state([{ id: 'root', name: 'My Drive' }]);
   items = $state([]);
+  /** The storage meter, as the box last said it ({ used, quota }): quota is null for someone not an admin. */
+  stats = $state(null);
   selected = new SvelteSet(); // reactive: add/delete/clear update the UI
   focusId = $state(null);
   selAnchor = null;
@@ -218,8 +225,7 @@ class DriveStore {
   async openCategory(name) {
     let id = 'core:' + name;
     if (!this.adapter.isBox) {
-      const roots = await this.adapter.listChildren('root');
-      const folder = roots.find((n) => n.kind === 'folder' && (n.name === name || (name === 'Pictures' && n.name === 'Photos')));
+      const folder = categoryFolder(await this.adapter.listChildren('root'), name);
       if (folder) id = folder.id;
       else if (!SHOWCASE) id = (await this.adapter.createFolder(name, 'root')).id;
     }
@@ -286,7 +292,7 @@ class DriveStore {
   }
 
   async start() {
-    whenSignedOut((message) => this.lostSession(message));
+    whenSignedOut((message, why) => this.lostSession(message, why));
     this.sayNotice();
     if (!this.isDemo) upgradeKnownBoxes();
     const prefs = readPrefs();
@@ -472,10 +478,11 @@ class DriveStore {
    * castle's box ends this device's session, and the Welcome screen shows the castles again.
    */
   async leaveCastle() {
-    if (!this.adapter.door) return;
+    const { door: throughDoor, cookie } = this.adapter;
+    if (!throughDoor) return;
     await this.adapter.signOut();
     this.stayAtWelcome();
-    this.wipe(LEFT_CASTLE);
+    this.wipe(LEFT_CASTLE, { leaving: !!cookie });
   }
 
   /** The app stays on the Welcome screen at its next start (see WELCOME_KEY). */
@@ -523,6 +530,9 @@ class DriveStore {
     if (!this.adapter.isBox) return;
     const url = this.adapter.url;
     const throughDoor = !!this.adapter.door;
+    // In a browser the adapter is already on its way to castle.dogs.red/account?out, where the
+    // Castle account itself is signed out: nothing here may send the page anywhere else.
+    const leaving = !!this.adapter.cookie;
     const heard = await this.adapter.signOut({ account: throughDoor });
     if (throughDoor) {
       // Came in with a Castle account: the account is signed out on this device too, so the
@@ -532,7 +542,7 @@ class DriveStore {
     } else {
       this.stayOut(url);
     }
-    this.wipe(heard ? SIGNED_OUT_HERE : SIGNED_OUT_UNHEARD);
+    this.wipe(heard ? SIGNED_OUT_HERE : SIGNED_OUT_UNHEARD, { leaving });
   }
 
   /** The desktop app does not sign in to its own box by itself after this (see STAY_OUT_KEY). */
@@ -547,15 +557,20 @@ class DriveStore {
   /**
    * The box has ended this device's session (signed out from another device, a new box
    * token, unused too long), or this device no longer holds it. Everything shown goes.
+   *
+   * `expired`: the box said time alone ended it. Only then does a castle's door take this
+   * device straight back in. Anything else (signed out from another device, the device or the
+   * way in taken back, a box that does not say) is someone's decision, or may be, and the
+   * person signs in again themselves.
    */
-  lostSession(message) {
+  lostSession(message, { expired = false } = {}) {
     if (this.wiping) return;
     if (this.adapter.isBox) {
       dropSession(this.adapter.url);
       if (this.adapter.door) {
         this.stayAtWelcome();
         // Still signed in to the Castle account: straight back in, with nothing to read.
-        if (markReenter(this.adapter.castle)) message = '';
+        if (expired && markReenter(this.adapter.castle)) message = '';
       } else this.stayOut(this.adapter.url); // signed out from elsewhere stays signed out
     }
     this.wipe(message);
@@ -565,23 +580,28 @@ class DriveStore {
    * Drops everything the page holds from the box and starts it again from nothing. A page
    * started again has nothing in memory to show; the one left behind is emptied first, so
    * even a browser that keeps it for Back or Forward has nothing in it.
+   *
+   * `leaving`: the browser is already on its way to another page (signing out of the Castle
+   * account). Starting this one again would cancel that and leave the account signed in, so
+   * the page is emptied and left alone, and nothing is kept to say to whoever comes next.
    */
-  wipe(message) {
+  wipe(message, { leaving = false } = {}) {
     if (this.wiping) return;
     this.wiping = true;
     try {
-      sessionStorage.setItem(NOTICE_KEY, message);
+      if (leaving) sessionStorage.removeItem(NOTICE_KEY);
+      else sessionStorage.setItem(NOTICE_KEY, message);
     } catch {
       /* storage blocked: the page starts again without saying why */
     }
     alerts.stop();
     torrentNotices.stop();
     this.adapter.dispose?.();
-    this.items = [];
+    this.forget();
     this.path = [{ id: 'root', name: 'My Drive' }];
     this.previewId = null;
     if (typeof document !== 'undefined') document.body.replaceChildren();
-    if (typeof location !== 'undefined') location.replace(location.pathname);
+    if (!leaving && typeof location !== 'undefined') location.replace(location.pathname);
   }
 
   /**
@@ -622,9 +642,40 @@ class DriveStore {
     await this.refresh();
   }
 
+  /**
+   * Nothing of one account is left for the next: what was listed, moved, measured, playing, or
+   * kept to say about the box while it does not answer. Anything still on its way for the old
+   * account is not taken in either (refresh counts its runs; the rest look at the adapter).
+   */
+  forget() {
+    this.refreshRun++;
+    this.previewsStop?.abort();
+    this.previewsStop = null;
+    clearTimeout(this.loadingTimer);
+    this.loading = false;
+    this.loadingSlow = false;
+    clearTimeout(this.jobsTimer);
+    this.jobsTimer = null;
+    clearTimeout(this.searchAgain);
+    this.searchNote = '';
+    this.shown = null;
+    this.picker = null;
+    this.transfers = [];
+    this.jobs = [];
+    this.items = [];
+    this.stats = null;
+    this.myFolder = null;
+    this.files = null;
+    clearOutageCache();
+    door.reset();
+    music.stop();
+  }
+
   useAdapter(adapter) {
     this.adapter.dispose?.();
     this.adapter = adapter;
+    this.accountRun++;
+    this.forget();
     this.isDemo = !!adapter.isDemo;
     this.view = 'drive';
     this.path = [{ id: 'root', name: 'My Drive' }];
@@ -1578,13 +1629,15 @@ class DriveStore {
   /** Asks the box about its copies and conversions once a second, only while one runs. */
   followJobs() {
     clearTimeout(this.jobsTimer);
+    const adapter = this.adapter;
     this.jobsTimer = setTimeout(async () => {
       let jobs;
       try {
-        jobs = await this.adapter.jobs();
+        jobs = await adapter.jobs();
       } catch {
         return; // the box went away: its copies are its own business now
       }
+      if (adapter !== this.adapter) return; // another account now: not theirs to see
       const wasRunning = new Set(this.jobs.filter((j) => j.state === 'running').map((j) => j.id));
       this.jobs = jobs;
       for (const job of jobs) {
@@ -1601,8 +1654,21 @@ class DriveStore {
 
   /** Asks the box for its copies and conversions now (the Transfers section asks on its own beat). */
   async loadJobs() {
-    if (typeof this.adapter.jobs !== 'function') return;
-    this.jobs = await this.adapter.jobs();
+    const adapter = this.adapter;
+    if (typeof adapter.jobs !== 'function') return;
+    const jobs = await adapter.jobs();
+    if (adapter === this.adapter) this.jobs = jobs;
+  }
+
+  /** Reads the storage meter. A box that does not answer leaves the last reading. */
+  async loadStats() {
+    const adapter = this.adapter;
+    try {
+      const stats = await adapter.stats();
+      if (adapter === this.adapter) this.stats = stats;
+    } catch {
+      /* not answering now */
+    }
   }
 
   /** Writes down transfers this device starts; answers their ids, in the same order. */
@@ -1693,6 +1759,7 @@ class DriveStore {
     if (this.atComputerTop) return this.toast('Open a drive first');
     if (this.atBucketDoor) return this.toast(NO_BUCKET);
     if (!this.canAdd) return this.toast(SEALED_SAYS);
+    const adapter = this.adapter; // the rest of a batch never goes on into another account
     const base = this.cwd.id;
     const where = this.path.map((p) => p.name).join(' / ');
     const batch = items.length > 1 || items.some((i) => i.path.includes('/')) ? uid() : '';
@@ -1703,12 +1770,13 @@ class DriveStore {
     for (const dir of planFolders(items)) {
       const parent = folderOf(dir);
       try {
-        const made = await this.adapter.createFolder(dir.slice(parent ? parent.length + 1 : 0), folderIds.get(parent));
+        const made = await adapter.createFolder(dir.slice(parent ? parent.length + 1 : 0), folderIds.get(parent));
         folderIds.set(dir, made.id);
         folderNames.set(dir, `${folderNames.get(parent)} / ${made.name}`);
       } catch (err) {
         throw new Error(`The folder ${dir} could not be made: ${err?.message || GENERIC_ERROR}`);
       }
+      if (adapter !== this.adapter) return;
     }
     const files = items.filter((i) => i.file);
     // One call per folder; the transfer list hears about every file.
@@ -1726,8 +1794,9 @@ class DriveStore {
         const to = folderNames.get(dir) || 'Storage';
         const ids = this.trackTransfers(group.map((f) => ({ kind: 'upload', name: f.name || 'untitled', size: f.size || 0, to, batch, batchName: name })));
         try {
-          const sent = await this.adapter.upload(group, folderIds.get(dir), { batch, batchName: name, onEach: (i, state, err) => this.setTransfer(ids[i], state, err) });
+          const sent = await adapter.upload(group, folderIds.get(dir), { batch, batchName: name, onEach: (i, state, err) => this.setTransfer(ids[i], state, err) });
           made = made.concat(sent);
+          if (adapter !== this.adapter) return;
           for (const id of ids) if (this.transfers.find((t) => t.id === id)?.state === 'waiting') this.setTransfer(id, 'done'); // a backend that does not report each file
         } catch (err) {
           // What was not reached is not sent; the one that failed says why on the Transfers page.
@@ -1741,7 +1810,7 @@ class DriveStore {
       }
     } finally {
       if (toBucket) this.uploading = Math.max(0, this.uploading - files.length);
-      if (this.cwd.id === base) await this.refresh().catch(() => {});
+      if (adapter === this.adapter && this.cwd.id === base) await this.refresh().catch(() => {});
     }
     const folders = planFolders(items).filter((d) => !d.includes('/')).length;
     this.toast(folders ? `${name} uploaded (${made.length} ${made.length === 1 ? 'file' : 'files'})` : made.length > 1 ? `${made.length} uploaded` : 'Uploaded');

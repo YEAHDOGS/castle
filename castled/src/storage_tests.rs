@@ -128,8 +128,8 @@ fn folder_grants_on_the_vaults_shared_move_to_the_roots_shared() {
     let paths: Vec<&str> = moved.storage.folders.iter().map(|f| f.path.as_str()).collect();
     assert_eq!(paths, ["shared/Photos", "Spaces/trip", "SharedX"]);
     assert!(grants::moved_to_shared(&moved).is_none(), "once is enough");
-    assert!(grants::allows_for(&moved, "sam", true, Some("sam"), "shared/Photos/a.jpg", grants::Mode::Read, true));
-    assert!(grants::on_the_way_for(&moved, "sam", true, Some("sam"), "shared"));
+    assert!(grants::allows_for(&moved, "sam", true, Some("sam"), &[], "shared/Photos/a.jpg", grants::Mode::Read, true));
+    assert!(grants::on_the_way_for(&moved, "sam", true, Some("sam"), &[], "shared"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

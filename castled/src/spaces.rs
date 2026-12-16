@@ -2,14 +2,14 @@
 //!
 //! A shared space is a folder, `Spaces/<id>/`, that opens for its members and nobody else:
 //! the person who makes it picks who is in it (you and Mom, and not someone else), and an
-//! admin who is not a member is refused like anyone (main.rs, `may_open`). Members may add
-//! and remove members; whoever made it may delete it once it is empty.
+//! admin who is not a member is refused like anyone (main.rs, `may_open`). Only a space's
+//! managers may add or remove members; whoever made it may delete it once it is empty.
 //!
 //! A share link opens one file for anyone who has the link and can reach the box, without
 //! signing in. It names a random token; the box keeps only the token's SHA-256, what it
 //! opens and who made it. Links end when their maker ends them, when they run out (if they
 //! were given an end), or when the file is moved or gone. A file in an encrypted private
-//! space cannot be shared: the link would have to carry the key.
+//! space or a Tier 3 Shared Space (`Spaces/<id>`) cannot be shared by external link.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -26,8 +26,43 @@ pub struct Space {
     pub id: String,
     pub name: String,
     pub members: Vec<String>,
+    #[serde(default)]
+    pub managers: Vec<String>,
     pub made_by: String,
     pub created: u64,
+}
+
+impl Space {
+    /// Whether `person` manages this space. For legacy `spaces.json` entries without an
+    /// explicit `managers` list, the creator (`made_by`) is the manager while still a member.
+    pub fn is_manager(&self, person: &str) -> bool {
+        if !self.members.iter().any(|m| m == person) {
+            return false;
+        }
+        if self.managers.is_empty() {
+            self.made_by == person
+        } else {
+            self.managers.iter().any(|m| m == person)
+        }
+    }
+
+    fn normalize_managers(&mut self) {
+        if self.managers.is_empty() && !self.made_by.is_empty() && self.members.iter().any(|m| m == &self.made_by) {
+            self.managers.push(self.made_by.clone());
+        }
+    }
+}
+
+/// Whether `path` points to or inside a Tier 3 Shared Space (`Spaces/<id>` / `spaces/<id>`).
+/// Used to hard-block external share links on Shared Spaces.
+pub fn is_space_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches('/');
+    let mut parts = trimmed.split('/');
+    matches!(
+        (parts.next(), parts.next()),
+        (Some(top), Some(id)) if top.eq_ignore_ascii_case("Spaces") && !id.is_empty()
+    )
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -77,7 +112,10 @@ fn sha256_hex(text: &str) -> String {
 
 impl Spaces {
     pub fn open(file: PathBuf) -> Result<Self, String> {
-        let kept = crate::read_optional_json(&file)?.unwrap_or_default();
+        let mut kept: Kept = crate::read_optional_json(&file)?.unwrap_or_default();
+        for space in &mut kept.spaces {
+            space.normalize_managers();
+        }
         Ok(Self { file, kept: Mutex::new(kept) })
     }
 
@@ -101,12 +139,17 @@ impl Spaces {
         self.get(id).is_some_and(|s| s.members.iter().any(|m| m == person))
     }
 
+    /// Whether `person` manages the space `id` (may add or remove members).
+    pub fn is_manager(&self, space_id: &str, person: &str) -> bool {
+        self.get(space_id).is_some_and(|s| s.is_manager(person))
+    }
+
     /// The spaces `person` is in.
     pub fn of(&self, person: &str) -> Vec<Space> {
         self.kept.lock().map(|k| k.spaces.iter().filter(|s| s.members.iter().any(|m| m == person)).cloned().collect()).unwrap_or_default()
     }
 
-    /// Makes a space; its maker is always a member. `known` says whether a person exists.
+    /// Makes a space; its maker is always a member and its initial manager. `known` says whether a person exists.
     pub fn add(&self, name: &str, maker: &str, members: &[String], known: &dyn Fn(&str) -> bool) -> Result<Space, String> {
         let name = name.trim();
         let id = crate::people::slug(name);
@@ -126,20 +169,37 @@ impl Spaces {
         if kept.spaces.iter().any(|s| s.id == id) {
             return Err(format!("there is already a space called {name}"));
         }
-        let space = Space { id, name: name.to_string(), members: all, made_by: maker.to_string(), created: now_ms() };
+        let space = Space {
+            id,
+            name: name.to_string(),
+            members: all,
+            managers: vec![maker.to_string()],
+            made_by: maker.to_string(),
+            created: now_ms(),
+        };
         kept.spaces.push(space.clone());
         self.save(&kept)?;
         Ok(space)
     }
 
-    /// A member changes who is in the space. Its maker stays in it.
+    /// A manager changes who is in the space. Managers stay in it; ordinary members cannot
+    /// add or remove anyone.
     pub fn set_members(&self, id: &str, asker: &str, members: &[String], known: &dyn Fn(&str) -> bool) -> Result<Space, String> {
         let mut kept = self.lock()?;
         let space = kept.spaces.iter_mut().find(|s| s.id == id).ok_or("no such space")?;
-        if !space.members.iter().any(|m| m == asker) {
-            return Err("only its members change a space".into());
+        space.normalize_managers();
+        if !space.is_manager(asker) {
+            return Err("only a space manager can change its members".into());
         }
-        let mut all = vec![space.made_by.clone()];
+        let mut all = Vec::new();
+        for m in &space.managers {
+            if !all.contains(m) {
+                all.push(m.clone());
+            }
+        }
+        if !all.iter().any(|m| m == asker) {
+            all.push(asker.to_string());
+        }
         for m in members {
             if !known(m) {
                 return Err(format!("there is nobody called {m} on this box"));
@@ -154,6 +214,27 @@ impl Spaces {
         Ok(shown)
     }
 
+    /// Purges a removed person from every space's `members` and `managers` lists.
+    /// Returns `Ok(true)` if any space was updated.
+    pub fn remove_member_everywhere(&self, person_id: &str) -> Result<bool, String> {
+        let mut kept = self.lock()?;
+        let mut changed = false;
+        for space in &mut kept.spaces {
+            space.normalize_managers();
+            let before_members = space.members.len();
+            space.members.retain(|m| m != person_id);
+            let before_managers = space.managers.len();
+            space.managers.retain(|m| m != person_id);
+            if space.members.len() != before_members || space.managers.len() != before_managers {
+                changed = true;
+            }
+        }
+        if changed {
+            self.save(&kept)?;
+        }
+        Ok(changed)
+    }
+
     /// Takes a space off the list, when its folder is empty (checked by the caller).
     pub fn remove(&self, id: &str, asker: &str) -> Result<(), String> {
         let mut kept = self.lock()?;
@@ -166,7 +247,11 @@ impl Spaces {
     }
 
     /// A new share link for the vault item `id`. Returns the token, shown once.
+    /// Files inside Tier 3 Shared Spaces (`Spaces/<id>`) cannot be shared externally.
     pub fn share(&self, id: &str, maker: &str, days: u64) -> Result<String, String> {
+        if is_space_path(id) {
+            return Err("files in a shared space cannot be shared by external link".into());
+        }
         let mut bytes = [0u8; TOKEN_BYTES];
         getrandom::fill(&mut bytes).map_err(|_| "no randomness".to_string())?;
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
@@ -183,6 +268,7 @@ impl Spaces {
     }
 
     /// What a token opens, if it is a good link: (vault id, who made it).
+    /// Any legacy link pointing inside a Tier 3 Shared Space is refused.
     pub fn opens(&self, token: &str) -> Option<(String, String)> {
         if token.len() != TOKEN_BYTES * 2 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
             return None;
@@ -190,7 +276,10 @@ impl Spaces {
         let hash = sha256_hex(token);
         let now = now_ms();
         let kept = self.kept.lock().ok()?;
-        kept.links.iter().find(|l| l.hash == hash && (l.ends == 0 || l.ends > now)).map(|l| (l.id.clone(), l.made_by.clone()))
+        kept.links
+            .iter()
+            .find(|l| l.hash == hash && (l.ends == 0 || l.ends > now) && !is_space_path(&l.id))
+            .map(|l| (l.id.clone(), l.made_by.clone()))
     }
 
     /// The links `person` made, newest first.
@@ -242,11 +331,10 @@ impl Spaces {
     }
 
     /// Ends every link someone made (their account was removed).
-    pub fn unshare_all_of(&self, person: &str) {
-        if let Ok(mut kept) = self.lock() {
-            kept.links.retain(|l| l.made_by != person);
-            let _ = self.save(&kept);
-        }
+    pub fn unshare_all_of(&self, person: &str) -> Result<(), String> {
+        let mut kept = self.lock()?;
+        kept.links.retain(|l| l.made_by != person);
+        self.save(&kept)
     }
 }
 
@@ -259,34 +347,131 @@ mod tests {
     }
 
     #[test]
-    fn a_space_is_its_members_and_nobody_else() {
+    fn a_space_is_its_members_and_only_managers_change_membership() {
         let file = scratch();
         let spaces = Spaces::open(file.clone()).unwrap();
-        let known = |p: &str| ["owner", "mom", "wife"].contains(&p);
-        let space = spaces.add("Mom and me", "owner", &["mom".to_string()], &known).unwrap();
-        assert_eq!(space.id, "mom-and-me");
-        assert!(spaces.is_member("mom-and-me", "owner") && spaces.is_member("mom-and-me", "mom"));
-        assert!(!spaces.is_member("mom-and-me", "wife"));
+        let known = |p: &str| ["owner", "mom", "wife", "guest"].contains(&p);
+        let space = spaces.add("Family", "owner", &["mom".to_string()], &known).unwrap();
+        assert_eq!(space.id, "family");
+        assert_eq!(space.managers, vec!["owner".to_string()]);
+        assert!(spaces.is_member("family", "owner") && spaces.is_member("family", "mom"));
+        assert!(!spaces.is_member("family", "wife"));
+        assert!(spaces.is_manager("family", "owner"));
+        assert!(!spaces.is_manager("family", "mom"));
+        assert!(!spaces.is_manager("family", "wife"));
         assert!(spaces.add("Bad", "owner", &["stranger".to_string()], &known).is_err());
-        // The wife cannot change it; a member can; the maker stays in it.
-        assert!(spaces.set_members("mom-and-me", "wife", &["wife".to_string()], &known).is_err());
-        let changed = spaces.set_members("mom-and-me", "mom", &["mom".to_string()], &known).unwrap();
-        assert_eq!(changed.members, vec!["owner".to_string(), "mom".to_string()]);
+
+        // Non-member (wife) and ordinary member (mom) CANNOT add a third member or remove the manager.
+        assert!(spaces.set_members("family", "wife", &["wife".to_string()], &known).is_err());
+        assert!(spaces.set_members("family", "mom", &["mom".to_string(), "guest".to_string()], &known).is_err());
+        assert!(spaces.set_members("family", "mom", &["mom".to_string()], &known).is_err());
+        assert_eq!(spaces.get("family").unwrap().members, vec!["owner".to_string(), "mom".to_string()]);
+
+        // The manager (owner) can update members, and managers always stay in the space.
+        let changed = spaces.set_members("family", "owner", &["mom".to_string(), "wife".to_string()], &known).unwrap();
+        assert_eq!(changed.members, vec!["owner".to_string(), "mom".to_string(), "wife".to_string()]);
         assert_eq!(spaces.of("mom").len(), 1);
-        assert!(spaces.of("wife").is_empty());
+        assert_eq!(spaces.of("wife").len(), 1);
+
         // Kept across a restart; only the maker deletes it.
-        assert!(Spaces::open(file.clone()).unwrap().is_member("mom-and-me", "mom"));
-        assert!(spaces.remove("mom-and-me", "mom").is_err());
-        spaces.remove("mom-and-me", "owner").unwrap();
+        let reopened = Spaces::open(file.clone()).unwrap();
+        assert!(reopened.is_member("family", "mom"));
+        assert!(reopened.is_manager("family", "owner"));
+        assert!(!reopened.is_manager("family", "mom"));
+        assert!(spaces.remove("family", "mom").is_err());
+        spaces.remove("family", "owner").unwrap();
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn legacy_spaces_json_without_managers_defaults_to_made_by() {
+        let file = scratch();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            r#"{"spaces":[{"id":"family","name":"Family","members":["owner","mom"],"madeBy":"owner","created":1}],"links":[]}"#,
+        )
+        .unwrap();
+        let spaces = Spaces::open(file.clone()).unwrap();
+        let known = |p: &str| ["owner", "mom", "third"].contains(&p);
+        assert!(spaces.is_manager("family", "owner"));
+        assert!(!spaces.is_manager("family", "mom"));
+        assert_eq!(spaces.get("family").unwrap().managers, vec!["owner".to_string()]);
+        // Mom still cannot add a third member on a legacy entry.
+        assert!(spaces.set_members("family", "mom", &["mom".to_string(), "third".to_string()], &known).is_err());
+        // Owner can manage it.
+        let updated = spaces.set_members("family", "owner", &["mom".to_string(), "third".to_string()], &known).unwrap();
+        assert_eq!(updated.members, vec!["owner".to_string(), "mom".to_string(), "third".to_string()]);
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn remove_member_everywhere_purges_members_and_managers() {
+        let file = scratch();
+        let spaces = Spaces::open(file.clone()).unwrap();
+        let known = |p: &str| ["owner", "mom", "dad"].contains(&p);
+        spaces.add("Family", "owner", &["mom".to_string(), "dad".to_string()], &known).unwrap();
+        spaces.add("Mom Recipes", "mom", &["dad".to_string()], &known).unwrap();
+
+        assert!(!spaces.remove_member_everywhere("nobody").unwrap());
+        assert!(spaces.remove_member_everywhere("mom").unwrap());
+
+        assert!(!spaces.is_member("family", "mom"));
+        assert!(spaces.is_member("family", "dad"));
+        assert!(!spaces.is_member("mom-recipes", "mom"));
+        assert!(!spaces.is_manager("mom-recipes", "mom"));
+        assert!(spaces.of("mom").is_empty());
+
+        // Persisted across restart.
+        let reopened = Spaces::open(file.clone()).unwrap();
+        assert!(!reopened.is_member("family", "mom"));
+        assert!(!reopened.is_manager("mom-recipes", "mom"));
+        assert!(reopened.get("mom-recipes").unwrap().managers.is_empty());
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn is_space_path_detects_tier3_spaces_and_blocks_external_share_links() {
+        assert!(is_space_path("Spaces/family/photo.jpg"));
+        assert!(is_space_path("spaces/family/photo.jpg"));
+        assert!(is_space_path("SPACES/family"));
+        assert!(is_space_path("/Spaces/family/nested/doc.pdf"));
+        assert!(is_space_path("Spaces\\family\\doc.pdf"));
+        assert!(!is_space_path("Spaces"));
+        assert!(!is_space_path("Spaces/"));
+        assert!(!is_space_path("Shared/trip/beach.jpg"));
+        assert!(!is_space_path("shared/trip/beach.jpg"));
+        assert!(!is_space_path("People/mom/Spaces/photo.jpg"));
+        assert!(!is_space_path("Spaceship/photo.jpg"));
+
+        let file = scratch();
+        let spaces = Spaces::open(file.clone()).unwrap();
+        assert!(spaces.share("Spaces/family/secret.jpg", "mom", 0).is_err());
+        assert!(spaces.share("spaces/family/secret.jpg", "owner", 7).is_err());
+
+        // Even a legacy stored link pointing into Spaces/<id> is refused by opens().
+        let token = "a".repeat(TOKEN_BYTES * 2);
+        {
+            let mut kept = spaces.lock().unwrap();
+            kept.links.push(StoredLink {
+                hash: sha256_hex(&token),
+                hint: token[..6].to_string(),
+                id: "Spaces/family/legacy.jpg".to_string(),
+                made_by: "owner".to_string(),
+                created: now_ms(),
+                ends: 0,
+            });
+        }
+        assert!(spaces.opens(&token).is_none());
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
     #[test]
     fn a_share_link_opens_one_thing_until_it_is_ended_and_its_token_is_not_kept() {
         let file = scratch();
         let spaces = Spaces::open(file.clone()).unwrap();
-        let token = spaces.share("Spaces/trip/beach.jpg", "mom", 0).unwrap();
-        assert_eq!(spaces.opens(&token), Some(("Spaces/trip/beach.jpg".to_string(), "mom".to_string())));
+        let token = spaces.share("Shared/trip/beach.jpg", "mom", 0).unwrap();
+        assert_eq!(spaces.opens(&token), Some(("Shared/trip/beach.jpg".to_string(), "mom".to_string())));
         assert!(spaces.opens("00").is_none() && spaces.opens(&"0".repeat(48)).is_none());
         assert!(!std::fs::read_to_string(&file).unwrap().contains(&token));
         let mine = spaces.links_of("mom");
@@ -295,6 +480,6 @@ mod tests {
         assert_eq!(spaces.unshare(&mine[0].hint, "owner").unwrap(), 0, "only its maker ends it");
         assert_eq!(spaces.unshare(&mine[0].hint, "mom").unwrap(), 1);
         assert!(spaces.opens(&token).is_none());
-        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 }

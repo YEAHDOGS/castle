@@ -199,6 +199,7 @@ pub(crate) fn test_box(root: &Path) -> Shared {
         people: people::People::open(meta.join("people.json")),
         spaces: crate::spaces::Spaces::open(meta.join("spaces.json")).unwrap(),
         master: crate::master::Master::default(),
+        lock: Arc::new(crate::lock::Lock::open(&root)),
         fscrypt: crate::fscrypt::Keeper::off(),
         layout: None,
         home_root: None,

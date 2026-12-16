@@ -320,8 +320,8 @@ async fn verify_again_finds_a_file_that_changed_on_the_disk() {
 }
 
 // Jobs are their starter's alone: the owner does not see a member's, the member does not see
-// the owner's, not in the list, not by id, not to act on; the job's uploads are kept out of
-// the owner's Transfers, and the security record keeps no names from them.
+// the owner's, not in the list, not by id, not to act on; nothing she uploads, for the job or
+// not, is in the owner's Transfers, and the security record keeps no names from them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_is_its_starters_alone_the_owner_included() {
     let root = scratch();
@@ -342,18 +342,19 @@ async fn a_job_is_its_starters_alone_the_owner_included() {
         assert_eq!(file.status, StatusCode::NOT_FOUND);
     }
 
-    // Her job's upload: hers in Transfers, not the owner's, while an ordinary upload of hers still shows.
+    // Her job's upload and an ordinary one: both hers in Transfers, neither the owner's.
     let data = bytes(10, 1);
     assert_eq!(upload(&st, &mom, &hers, "People/mom/SecretTrip", "diary.bin", &data, &sha_of(&data)).await.body["done"], true);
     let start = call(&st, "POST", "/upload/parts/start", &mom, Some(json!({ "parent": "Shared", "name": "ordinary.bin", "size": 10 }))).await;
     assert_eq!(put_piece(&st, &mom, start.body["id"].as_str().unwrap(), 0, data.clone()).await.body["done"], true);
     let names = |a: &Answer| a.body["history"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-    assert_eq!(names(&call(&st, "GET", "/transfers", OWNER, None).await), ["ordinary.bin"]);
+    assert!(names(&call(&st, "GET", "/transfers", OWNER, None).await).is_empty());
     assert_eq!(names(&call(&st, "GET", "/transfers", &mom, None).await), ["ordinary.bin", "diary.bin"]);
-    // Naming a job that is not hers does not hide an ordinary upload from the owner.
+    // Nor one that names a job that is not hers.
     let start = call(&st, "POST", "/upload/parts/start", &mom, Some(json!({ "parent": "Shared", "name": "not-a-job.bin", "size": 10, "job": owners }))).await;
     assert_eq!(put_piece(&st, &mom, start.body["id"].as_str().unwrap(), 0, data.clone()).await.body["done"], true);
-    assert_eq!(names(&call(&st, "GET", "/transfers", OWNER, None).await), ["not-a-job.bin", "ordinary.bin"]);
+    assert!(names(&call(&st, "GET", "/transfers", OWNER, None).await).is_empty());
+    assert_eq!(names(&call(&st, "GET", "/transfers", &mom, None).await), ["not-a-job.bin", "ordinary.bin", "diary.bin"]);
 
     // The owner's own job calls (an admin's are recorded with detail) leave no names behind.
     assert_eq!(upload(&st, OWNER, &owners, "Shared/OwnerSecret", "plans.bin", &data, &sha_of(&data)).await.body["done"], true);

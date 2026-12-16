@@ -38,13 +38,43 @@ function writeAll(all) {
   }
 }
 
+/** Clears all cached outage memory from this device (e.g. on sign-out or account switch). */
+export function clearOutageCache() {
+  savedAt = 0;
+  try {
+    localStorage.removeItem(KEY);
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+/** Strips admin-only diagnostics (logs, Tailscale spare, host vitals) for non-admin readers. */
+function publicRecord(record) {
+  if (!record) return null;
+  return {
+    url: record.url,
+    name: record.name || boxName(record.url, ''),
+    host: '',
+    at: record.at || 0,
+    upSince: 0,
+    cpu: 0,
+    memory: 0,
+    boot: '',
+    entries: [],
+    ...(record.unknown ? { unknown: true } : {}),
+  };
+}
+
 /**
  * What this device last knew of the box at `url`, or null.
+ * Admin-only fields (`entries`, `spare`, `cpu`, `memory`, `host`) are returned only when `admin` is true.
  * @returns {{ url: string, name: string, host: string, at: number, upSince: number, cpu: number, memory: number, boot: string, entries: { at: number, action: string, detail: string }[] } | null}
  */
-export function lastContact(url) {
+export function lastContact(url, { admin = false } = {}) {
   if (!url) return null;
-  return readAll()[url] || null;
+  const found = readAll()[url] || null;
+  if (!found) return null;
+  return admin ? found : publicRecord(found);
 }
 
 function update(url, change) {
@@ -87,8 +117,12 @@ export function spanWords(ms) {
   return `${s} s`;
 }
 
-/** The box answered with its vitals. Kept every SAVE_EVERY_MS, or at once when `now` is set. */
-export function heardVitals(url, vitals, now = false) {
+/** The box answered with its vitals. Kept every SAVE_EVERY_MS, or at once when `now` is set. Admin-only. */
+export function heardVitals(url, vitals, now = false, admin = true) {
+  if (!admin) {
+    heardFrom(url);
+    return;
+  }
   const at = Date.now();
   if (!now && at - savedAt < SAVE_EVERY_MS) return;
   savedAt = at;
@@ -102,31 +136,36 @@ export function heardFrom(url) {
   const at = Date.now();
   if (at - savedAt < SAVE_EVERY_MS) return;
   savedAt = at;
-  update(url, { at });
+  if (!url) return;
+  const all = readAll();
+  all[url] = { url, name: boxName(url, ''), host: '', at, upSince: 0, cpu: 0, memory: 0, boot: '', entries: [] };
+  writeAll(all);
 }
 
 /**
  * Another way to the box than its saved address, for the outage page: its Tailscale address,
  * from what the box reports about itself (GET /box, links.tailscale). Kept only while
- * Tailscale runs there, and only when it differs from the address in use.
+ * Tailscale runs there, and only when it differs from the address in use. Admin-only.
  */
-export function heardSpare(url, tailscale) {
+export function heardSpare(url, tailscale, admin = true) {
+  if (!admin) return;
   const name = String(tailscale?.name || '').replace(/\.$/, '');
   if (!url || !name || tailscale?.state !== 'Running') return;
   const spare = `https://${name}`;
   if (spare !== url) update(url, { spare });
 }
 
-/** The newest entries of the box's global log, newest first. */
-export function heardLog(url, entries, boot = '') {
+/** The newest entries of the box's global log, newest first. Admin-only. */
+export function heardLog(url, entries, boot = '', admin = true) {
+  if (!admin) return;
   const kept = (entries || []).slice(0, KEEP_ENTRIES).map(({ at, action, detail }) => ({ at, action, detail }));
   update(url, { entries: kept, ...(boot ? { boot } : {}) });
 }
 
-/** One entry the box sent as it happened (the alert stream): added to the front. */
-export function heardEntry(url, entry) {
-  if (!entry?.action) return;
-  const had = lastContact(url)?.entries || [];
+/** One entry the box sent as it happened (the alert stream): added to the front. Admin-only. */
+export function heardEntry(url, entry, admin = true) {
+  if (!admin || !entry?.action) return;
+  const had = lastContact(url, { admin: true })?.entries || [];
   const { at, action, detail } = entry;
   update(url, { at: Date.now(), entries: [{ at, action, detail }, ...had].slice(0, KEEP_ENTRIES) });
 }

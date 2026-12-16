@@ -13,14 +13,13 @@ export const SETTING_GROUPS = [
   { id: 'connections', label: 'Connections', icon: Cable, blurb: 'How your devices reach this box when you are away from home.' },
   { id: 'box', label: 'This box', icon: Server, blurb: 'What this Castle is called and how it was started.' },
   { id: 'people', label: 'People and sign-in', icon: Users, blurb: 'Who can use the box and how they unlock it.' },
-  { id: 'notifications', label: 'Notifications', icon: Bell, blurb: 'What Castle tells you about as it happens.' },
+  { id: 'notifications', label: 'Notifications', icon: Bell, blurb: 'What Castle tells you about as it happens, and what rings on your phone.' },
   { id: 'storage', label: 'Storage', icon: HardDrive, blurb: 'How files, trash and old versions are kept.' },
   { id: 'arcade', label: 'Arcade', icon: Gamepad2, blurb: 'How the game library looks and how games start.' },
   { id: 'theater', label: 'Theater', icon: Clapperboard, blurb: 'Where film, show and album details come from, and subtitles.' },
   { id: 'clones', label: 'Automation Stable', icon: Boxes, blurb: 'Defaults for machines and automations.' },
   { id: 'ai', label: 'AI', icon: BrainCircuit, blurb: 'Where models run and how long they stay loaded.' },
   { id: 'network', label: 'Network', icon: Globe, blurb: 'DNS, ad blocking and how the connection is measured.' },
-  { id: 'notify', label: 'Notifications', icon: Bell, blurb: 'What rings on your phone. The Owner\'s alone; email and text come later.' },
   { id: 'live', label: 'Live updates', icon: Radio, blurb: 'What this device asks the box again and again, and how often. Turn any of it off.' },
   { id: 'look', label: 'Look and feel', icon: Palette, blurb: 'How Castle behaves on this device.' },
   { id: 'updates', label: 'Updates and backup', icon: RefreshCw, blurb: 'Keeping the box current and its data safe.' },
@@ -84,14 +83,15 @@ export const SETTINGS = [
 
   { id: 'changes.folders', group: 'storage', where: 'box', type: 'text', default: '', live: true, label: 'Watch for changes', help: 'Folders on the box to compare every night, separated by ";". Empty watches the vault and every drive it may live on. Security > What changed shows the reports.', placeholder: '/srv/castle/drives/bigship; /srv/castle/drives/data' },
 
-  // ---- look and feel ----
-  // ---- notifications (the phone app's watcher reads these: alerts.svelte.js sends them) ----
-  { id: 'notify.signins', group: 'notify', where: 'device', type: 'toggle', default: true, live: true, label: 'Sign-ins on the box', help: 'Someone got in, any account, admin too: SSH, the box\'s lock screen (Box > Screen), its desktop or console. Every one rings.' },
-  { id: 'notify.admin', group: 'notify', where: 'device', type: 'toggle', default: true, live: true, label: 'Someone becomes admin', help: 'sudo, su or a polkit password on the box. Every one rings.' },
-  { id: 'notify.refused', group: 'notify', where: 'device', type: 'toggle', default: true, live: true, label: 'Refused sign-ins', help: 'A wrong password or a refused key, at any of the doors above.' },
-  { id: 'notify.global', group: 'notify', where: 'device', type: 'toggle', default: true, live: true, label: 'Everything else in the global log', help: 'Commands run, files changed, Castle\'s setup: one notification that keeps the newest few.' },
-  { id: 'notify.money24', group: 'notify', where: 'device', type: 'toggle', default: false, live: true, label: 'Money24 writing its own files', help: 'Money24 saving its data on the box. Routine, so off; the global log keeps it either way.' },
+  // ---- notifications: what rings on the Owner's phone (its watcher reads these: alerts.svelte.js
+  // sends them). What each app on the box writes is chosen app by app in the same place, and kept
+  // on the box (NotificationsPanel.svelte) ----
+  { id: 'notify.signins', group: 'notifications', where: 'device', type: 'toggle', default: true, live: true, label: 'Sign-ins on the box', help: 'Someone got in, any account, admin too: SSH, the box\'s lock screen (Box > Screen), its desktop or console. Every one rings.' },
+  { id: 'notify.admin', group: 'notifications', where: 'device', type: 'toggle', default: true, live: true, label: 'Someone becomes admin', help: 'sudo, su or a polkit password on the box. Every one rings.' },
+  { id: 'notify.refused', group: 'notifications', where: 'device', type: 'toggle', default: true, live: true, label: 'Refused sign-ins', help: 'A wrong password or a refused key, at any of the doors above.' },
+  { id: 'notify.global', group: 'notifications', where: 'device', type: 'toggle', default: true, live: true, label: 'Everything else in the global log', help: 'Commands run, files changed, Castle\'s setup: one notification that keeps the newest few.' },
 
+  // ---- look and feel ----
   { id: 'look.motion', group: 'look', where: 'device', type: 'choice', default: 'full', live: true, label: 'Motion', help: 'Reduced turns off animations and transitions.', options: [choice('full', 'Full'), choice('reduced', 'Reduced')] },
   { id: 'look.startSection', group: 'look', where: 'device', type: 'choice', default: 'last', live: true, label: 'Open Castle in', help: 'The section shown when the app starts.', options: [choice('last', 'Where I left off'), choice('storage', 'Storage'), choice('ai', 'AI'), choice('arcade', 'Arcade'), choice('theater', 'Theater'), choice('comms', 'Comms'), choice('contacts', 'Contacts'), choice('links', 'Links'), choice('clones', 'Automation Stable'), choice('network', 'Network')] },
   { id: 'look.wheelInvert', group: 'look', where: 'device', type: 'toggle', default: false, live: true, label: 'Reverse the wheel', help: 'Turns the section wheel the other way when you scroll.' },
@@ -102,6 +102,9 @@ export const SETTINGS = [
   { id: 'backup.schedule', group: 'updates', where: 'box', type: 'choice', default: 'off', label: 'Back up the vault', help: 'How often a sealed copy of everything is made.', options: [choice('off', 'Off'), choice('daily', 'Daily'), choice('weekly', 'Weekly')] },
   { id: 'backup.keep', group: 'updates', where: 'box', type: 'number', default: 7, min: 1, max: 365, unit: 'copies', label: 'Backups to keep', help: 'Older copies are removed once there are more than this.' },
 ];
+
+/** The switches for what rings on the phone: the Owner's alone, whoever else sees the group. */
+export const ringsPhone = (setting) => setting.id.startsWith('notify.');
 
 export const settingById = (id) => SETTINGS.find((s) => s.id === id);
 

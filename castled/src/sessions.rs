@@ -49,6 +49,8 @@ const SECRET_BYTES: usize = 32;
 /// A device's name is cut to this many characters.
 const MAX_DEVICE_CHARS: usize = 80;
 const UNNAMED: &str = "A device";
+/// How many sessions that ran out are remembered, so their device can be told that is all it was.
+const MAX_RAN_OUT: usize = 256;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -119,6 +121,30 @@ struct Inner {
     by_hash: HashMap<String, Stored>,
     /// When the file was last written, in ms.
     written: u64,
+    /// Sessions time alone ended, the newest last. In memory only. One that someone ended
+    /// (signed out, taken back, the person removed) is never here, and leaves when that happens.
+    ran_out: Vec<Stored>,
+}
+
+impl Inner {
+    /// Takes out every session time has ended, and remembers the last of them.
+    fn retire(&mut self, now: u64) {
+        let dead: Vec<String> = self.by_hash.values().filter(|s| !alive(s, now)).map(|s| s.hash.clone()).collect();
+        for hash in dead {
+            self.ran_out.extend(self.by_hash.remove(&hash));
+        }
+        let over = self.ran_out.len().saturating_sub(MAX_RAN_OUT);
+        self.ran_out.drain(..over);
+    }
+
+    /// Ends every session `gone` picks, the ones that had already run out included: nothing
+    /// may come back by itself after someone ended it. Answers the ids of the live ones.
+    fn end_where(&mut self, gone: impl Fn(&Stored) -> bool) -> Vec<String> {
+        let ids = self.by_hash.values().filter(|s| gone(s)).map(|s| s.id.clone()).collect();
+        self.by_hash.retain(|_, s| !gone(s));
+        self.ran_out.retain(|s| !gone(s));
+        ids
+    }
 }
 
 fn owner() -> String {
@@ -184,12 +210,12 @@ impl Sessions {
             .into_iter()
             .map(|mut s| {
                 s.door |= s.device.ends_with(DOOR_DEVICE_SUFFIX);
-                s
+                (s.hash.clone(), s)
             })
-            .filter(|s| alive(s, now))
-            .map(|s| (s.hash.clone(), s))
             .collect();
-        Self { file, inner: Mutex::new(Inner { by_hash, written: now }) }
+        let mut inner = Inner { by_hash, written: now, ran_out: Vec::new() };
+        inner.retire(now);
+        Self { file, inner: Mutex::new(inner) }
     }
 
     /// Signs a device in as `person`: with the box token (the owner) or a person's own
@@ -215,7 +241,7 @@ impl Sessions {
         let stored = Stored { id: random_hex(8), hash: sha256_hex(&secret), person: person.to_string(), space, device: clean_device(device), created: now, last_seen: now, door, registration: Some(registration.into()), from: from.chars().filter(|c| !c.is_control()).take(100).collect() };
         let shown = view(&stored, Some(&stored.id));
         let mut inner = self.lock()?;
-        inner.by_hash.retain(|_, s| alive(s, now));
+        inner.retire(now);
         while inner.by_hash.len() >= MAX_SESSIONS {
             let Some(oldest) = inner.by_hash.values().min_by_key(|s| s.last_seen).map(|s| s.hash.clone()) else { break };
             inner.by_hash.remove(&oldest);
@@ -236,7 +262,7 @@ impl Sessions {
         let mut inner = self.inner.lock().ok()?;
         let session = inner.by_hash.get_mut(&hash)?;
         if !alive(session, now) {
-            inner.by_hash.remove(&hash);
+            inner.retire(now);
             let _ = self.write(&mut inner, now);
             return None;
         }
@@ -262,6 +288,21 @@ impl Sessions {
         }
         let inner = self.inner.lock().ok()?;
         inner.by_hash.get(&sha256_hex(secret)).filter(|s| s.door && alive(s, now_ms())).map(|s| view(s, None))
+    }
+
+    /// When `secret` names a door session that time alone ended (unused too long, or its day was
+    /// over): whose it was, and the device registration it was bound to. None for one that was
+    /// signed out or taken back, and for anything the box does not know. Opens nothing: it only
+    /// lets the door say which of the two it was (door/devices.rs `ended`).
+    pub fn ran_out_door(&self, secret: &str) -> Option<(String, String)> {
+        if secret.len() != SECRET_BYTES * 2 {
+            return None;
+        }
+        let hash = sha256_hex(secret);
+        let now = now_ms();
+        let inner = self.inner.lock().ok()?;
+        let old = inner.by_hash.get(&hash).filter(|s| !alive(s, now)).or_else(|| inner.ran_out.iter().find(|s| s.hash == hash))?;
+        old.door.then(|| (old.person.clone(), old.registration.clone().unwrap_or_default()))
     }
 
     /// The device registration a session is bound to: None for one from before device
@@ -369,9 +410,7 @@ impl Sessions {
     /// Signs one device out. True when it was signed in.
     pub fn end(&self, id: &str) -> Result<bool, String> {
         let mut inner = self.lock()?;
-        let before = inner.by_hash.len();
-        inner.by_hash.retain(|_, s| s.id != id);
-        let ended = inner.by_hash.len() != before;
+        let ended = !inner.end_where(|s| s.id == id).is_empty();
         if ended {
             self.write(&mut inner, now_ms())?;
         }
@@ -381,18 +420,21 @@ impl Sessions {
     /// Signs out every device of one person (their account was removed). Returns the ids.
     pub fn end_person(&self, person: &str) -> Result<Vec<String>, String> {
         let mut inner = self.lock()?;
-        let gone: Vec<String> = inner.by_hash.values().filter(|s| s.person == person).map(|s| s.id.clone()).collect();
-        inner.by_hash.retain(|_, s| s.person != person);
+        let gone = inner.end_where(|s| s.person == person);
         self.write(&mut inner, now_ms())?;
         Ok(gone)
+    }
+
+    /// The ids of every session one person has, at home and at the door.
+    pub fn ids_of(&self, person: &str) -> Vec<String> {
+        self.inner.lock().map(|inner| inner.by_hash.values().filter(|s| s.person == person).map(|s| s.id.clone()).collect()).unwrap_or_default()
     }
 
     /// Signs out every door session of one person (their way in through the door was taken
     /// back). Their sessions at home stay. Returns the ids.
     pub fn end_person_door(&self, person: &str) -> Result<Vec<String>, String> {
         let mut inner = self.lock()?;
-        let gone: Vec<String> = inner.by_hash.values().filter(|s| s.person == person && s.door).map(|s| s.id.clone()).collect();
-        inner.by_hash.retain(|_, s| !(s.person == person && s.door));
+        let gone = inner.end_where(|s| s.person == person && s.door);
         self.write(&mut inner, now_ms())?;
         Ok(gone)
     }
@@ -400,8 +442,7 @@ impl Sessions {
     /// Signs out every device but `keep` (none, when it is None). Returns the ids signed out.
     pub fn end_all_but(&self, keep: Option<&str>) -> Result<Vec<String>, String> {
         let mut inner = self.lock()?;
-        let gone: Vec<String> = inner.by_hash.values().filter(|s| Some(s.id.as_str()) != keep).map(|s| s.id.clone()).collect();
-        inner.by_hash.retain(|_, s| Some(s.id.as_str()) == keep);
+        let gone = inner.end_where(|s| Some(s.id.as_str()) != keep);
         self.write(&mut inner, now_ms())?;
         Ok(gone)
     }
@@ -577,6 +618,33 @@ mod tests {
         sessions.backdate_created(&s.view.id, Duration::from_secs(12 * 60 * 60 + 1));
         assert!(sessions.alive_id(&s.view.id), "still alive under 24h");
         assert!(!sessions.fresh_for_sensitive(&s.view.id), "too old for sensitive app past 12h");
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_session_that_ran_out_is_told_apart_from_one_that_was_ended() {
+        let file = scratch();
+        let sessions = Sessions::open(file.clone());
+        let day = DOOR_LONGEST + Duration::from_secs(1);
+        let old = sessions.start_door("Phone", "sam", "", "reg-1").unwrap();
+        assert_eq!(sessions.ran_out_door(&old.secret), None, "still good");
+        sessions.backdate_created(&old.view.id, day);
+        let was = Some(("sam".to_string(), "reg-1".to_string()));
+        assert_eq!(sessions.ran_out_door(&old.secret), was);
+        assert!(sessions.check(&old.secret).is_none(), "and it opens nothing");
+        let _ = sessions.start_door("Another", "sam", "", "reg-1").unwrap();
+        assert_eq!(sessions.ran_out_door(&old.secret), was, "still known once it is off the list");
+        // Ended by someone: never said to have run out, even when it had before.
+        assert!(sessions.end_person_door("sam").unwrap().len() == 1);
+        assert_eq!(sessions.ran_out_door(&old.secret), None);
+        let ended = sessions.start_door("Phone", "sam", "", "reg-1").unwrap();
+        sessions.end(&ended.view.id).unwrap();
+        assert_eq!(sessions.ran_out_door(&ended.secret), None);
+        // A home session, a guess: nothing is said.
+        let home = sessions.start("Laptop", "sam", None).unwrap();
+        sessions.backdate_created(&home.view.id, LONGEST + Duration::from_secs(1));
+        assert_eq!(sessions.ran_out_door(&home.secret), None);
+        assert_eq!(sessions.ran_out_door(&"0".repeat(64)), None);
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 

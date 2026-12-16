@@ -15,7 +15,7 @@
   import { store } from '../../lib/store.svelte.js';
   import { prefs } from '../../lib/prefs.svelte.js';
   import { SHOWCASE, refused } from '../../lib/showcase.js';
-  import { SETTING_GROUPS, SETTINGS, defaultsFor } from '../../lib/settings.js';
+  import { SETTING_GROUPS, SETTINGS, defaultsFor, ringsPhone } from '../../lib/settings.js';
   import SectionFrame from '../SectionFrame.svelte';
   import LiveUpdatesView from '../settings/LiveUpdatesView.svelte';
   import AddonsView from '../settings/AddonsView.svelte';
@@ -42,10 +42,9 @@
 
   // A member sees only their own account and this device's look; the box's settings are an admin's.
   const MEMBER_GROUPS = ['people', 'live', 'look'];
-  // Notifications are the Owner's: what rings on their phone about the whole box.
-  const groups = $derived(
-    (shell.isAdmin ? SETTING_GROUPS : SETTING_GROUPS.filter((g) => MEMBER_GROUPS.includes(g.id))).filter((g) => g.id !== 'notify' || shell.me?.id === 'owner'),
-  );
+  const groups = $derived(shell.isAdmin ? SETTING_GROUPS : SETTING_GROUPS.filter((g) => MEMBER_GROUPS.includes(g.id)));
+  // What rings on the phone about the whole box is the Owner's; the rest of Notifications is each admin's own.
+  const ringsHere = $derived(shell.me?.id === 'owner');
   // A link can open a part of Settings: /?section=settings&group=live.
   const linkedGroup = typeof location === 'undefined' ? null : new URLSearchParams(location.search).get('group');
   let group = $state(groups.some((g) => g.id === linkedGroup) ? linkedGroup : shell.isAdmin ? SETTING_GROUPS[0].id : 'people');
@@ -120,6 +119,10 @@
     }
     makingSpace = false;
   }
+
+  /** Who decides a space's members (castled spaces.rs); whoever made it, in one from before managers. */
+  const managersOf = (space) => (space.managers?.length ? space.managers : [space.madeBy]);
+  const manages = (space) => managersOf(space).includes(shell.me?.id);
 
   async function toggleMember(space, id) {
     const members = space.members.includes(id) ? space.members.filter((m) => m !== id) : [...space.members, id];
@@ -269,7 +272,7 @@
     connectingAi = false;
   }
   const current = $derived(SETTING_GROUPS.find((g) => g.id === group));
-  const rows = $derived(SETTINGS.filter((s) => s.group === group && (shell.isAdmin || s.where === 'device')));
+  const rows = $derived(SETTINGS.filter((s) => s.group === group && (shell.isAdmin || s.where === 'device') && (ringsHere || !ringsPhone(s))));
   const port = $derived(info?.listen?.split(':').pop() || BOX_PORT_FALLBACK);
   const tailscale = $derived(info?.links?.tailscale || null);
   const serveCommand = $derived(`tailscale serve --bg ${port}`);
@@ -282,7 +285,7 @@
     if (setting.where === 'device') {
       prefs.set(setting.id, value);
       if (setting.id === 'storage.fileView') store.setViewMode(value);
-      if (setting.group === 'notify') alerts.sendNotify();
+      if (ringsPhone(setting)) alerts.sendNotify();
       return;
     }
     const before = boxValues[setting.id];
@@ -490,7 +493,7 @@
       <section class="glass mb-4 p-5" aria-label="Private spaces">
         <h2 class="text-[15px] font-bold text-white">Private spaces</h2>
         <p class="mt-1 text-[13px] leading-relaxed text-text-dim">
-          Create a folder {spaceWhere} and choose who can open it. Only space members have access, even if someone else is a Castle admin. Members can add or remove people.
+          Create a folder {spaceWhere} and choose who can open it. Only its members can open it, not even a Castle admin who is not one of them. Its managers decide who is a member: you, for a space you make.
         </p>
         {#if spaces.length}
           <ul class="mt-3 border border-hairline">
@@ -507,10 +510,10 @@
                     {@const inIt = space.members.includes(person.id)}
                     <button
                       class="micro h-7 border px-2 {inIt ? 'border-chiral/60 text-chiral' : 'border-hairline text-text-faint'} disabled:opacity-60"
-                      disabled={person.id === space.madeBy}
+                      disabled={!manages(space) || managersOf(space).includes(person.id)}
                       onclick={() => toggleMember(space, person.id)}
                       aria-pressed={inIt}
-                      title={person.id === space.madeBy ? 'Made it: always a member' : inIt ? `Take ${person.name} out` : `Add ${person.name}`}
+                      title={managersOf(space).includes(person.id) ? 'Manages it: always a member' : !manages(space) ? (inIt ? 'A member' : 'Not a member') : inIt ? `Take ${person.name} out` : `Add ${person.name}`}
                     >{person.name.toUpperCase()}</button>
                   {/each}
                 </div>
@@ -811,7 +814,7 @@
       </section>
     {/if}
 
-    {#if group === 'notify'}
+    {#if group === 'notifications' && ringsHere}
       <section class="glass mb-6 p-5">
         <h2 class="text-[15px] font-bold text-white">Where these ring</h2>
         <p class="mt-1 text-[13px] leading-relaxed text-text-dim">

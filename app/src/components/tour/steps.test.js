@@ -23,7 +23,7 @@ test('every section has a short tutorial', () => {
 
 test('storage describes the core-folder design', () => {
   const words = TOURS.storage.map((s) => s.text).join(' ');
-  for (const folder of ['Documents', 'Games', 'Music', 'Pictures', 'Videos', 'Shared']) assert.ok(words.includes(folder), folder);
+  for (const folder of ['Documents', 'Games', 'Music', 'Photos', 'Videos', 'Shared']) assert.ok(words.includes(folder), folder);
 });
 
 test('the full tour only names sections the person may open', () => {

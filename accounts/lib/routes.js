@@ -30,6 +30,8 @@ import {
   ownerHandleRedirect,
 } from './door.js';
 import {
+  DOOR_COOKIE,
+  SESSION_COOKIE,
   deviceByCode,
   hasDoorCookie,
   pairByCode,
@@ -53,13 +55,16 @@ import {
   welcomePage,
 } from './pages.js';
 import {
+  DAY_SECONDS,
   bearer,
   clientIp,
+  cookie,
   isAllowedCastleName,
   isLegacyHost,
   localPath,
   onSite,
   redirect,
+  setCookie,
   toCanonical,
   validCastleName,
   validHandle,
@@ -70,6 +75,11 @@ const TOO_MANY = 'Too many tries from here. Wait a few minutes and try again.';
 const NOT_SET_UP = ['Not set up yet', 'Castle accounts are not switched on here.'];
 const MAX_CODE = 128;
 const HUB_SECTIONS = new Set(['', 'castles', 'devices', 'security']);
+/** Path-scoped site cookie binding a castle's `__Secure-castle` to `<personId>:<sessionId>`. */
+const DOOR_ACTOR_COOKIE = '__Secure-castle-actor';
+/** Root-scoped site cookie stamped on sign-out / account-switch so stale castle cookies re-enter. */
+const REAUTH_COOKIE = '__Host-door-reauth';
+const ACTOR_MAX_AGE = 30 * DAY_SECONDS;
 
 const slowDown = () => messagePage('Slow down', TOO_MANY, 429);
 const notReady = () => messagePage('This castle is not ready', 'Its box has not been linked to Castle yet.', 503);
@@ -77,6 +87,84 @@ const accentOf = (doc) => (doc.published === true && doc.accent) || '';
 
 function withSessionCookie(response, session) {
   return session?.rotatedCookie ? withCookies(response, [session.rotatedCookie]) : response;
+}
+
+function doorActorValue(session) {
+  return session?.person?.id && session?.sessionId ? `${session.person.id}:${session.sessionId}` : '';
+}
+
+function setDoorActorCookie(castleName, session) {
+  const val = doorActorValue(session);
+  if (!val) return '';
+  return `${DOOR_ACTOR_COOKIE}=${encodeURIComponent(val)}; Path=/${castleName}/; Max-Age=${ACTOR_MAX_AGE}; HttpOnly; Secure; SameSite=Lax`;
+}
+
+function clearDoorCookie(castleName) {
+  return `${DOOR_COOKIE}=; Path=/${castleName}/; Max-Age=0; HttpOnly; Secure; SameSite=Strict`;
+}
+
+function clearDoorCookies(castleName) {
+  return [
+    clearDoorCookie(castleName),
+    `${DOOR_ACTOR_COOKIE}=; Path=/${castleName}/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`,
+  ];
+}
+
+function setReauthCookie() {
+  return setCookie(REAUTH_COOKIE, '1', { maxAge: DAY_SECONDS });
+}
+
+function withMutableCookies(response, cookies) {
+  const filtered = cookies.filter(Boolean);
+  if (!filtered.length) return response;
+  const out = new Response(response.body, response);
+  return withCookies(out, filtered);
+}
+
+/**
+ * Checks whether a browser carrying `__Secure-castle` may pass straight through `/<castle>/`
+ * (or a signed `/<castle>/apps/...` request) without re-entering via `/<castle>/enter`.
+ *
+ * Prevents shared-browser cross-user hijack: after User A signs out or switches accounts at
+ * `/account`, or whenever the active `__Host-door` session belongs to another person, a
+ * different session, or a non-approved member, stale `__Secure-castle` MUST NOT bypass `/enter`.
+ */
+async function checkDoorPassthrough(env, request, castle) {
+  const hasCloudSession = !!cookie(request, SESSION_COOKIE);
+  const actor = cookie(request, DOOR_ACTOR_COOKIE);
+  const reauth = !!cookie(request, REAUTH_COOKIE);
+
+  // A self-hosted uplink shell request that carries ONLY __Secure-castle (no cloud session,
+  // no actor binding, and no sign-out/switch marker) serves castle.dogs.red's own static shell;
+  // every box API call still authenticates against the box itself.
+  if (!hasCloudSession && !actor && !reauth && castle.reach === 'uplink') {
+    return { allow: true, session: null };
+  }
+
+  // Signed out (no __Host-door cookie): never bypass /enter with a stale __Secure-castle.
+  if (!hasCloudSession) {
+    return { allow: false, session: null };
+  }
+
+  const session = await sessionState(env, env.DB, request);
+  if (!session?.person) {
+    return { allow: false, session: null };
+  }
+
+  const member = await membership(env.DB, castle.name, session.person.id);
+  if (member?.status !== 'approved') {
+    return { allow: false, session };
+  }
+
+  const expected = doorActorValue(session);
+  if (actor && actor !== expected) {
+    return { allow: false, session };
+  }
+  if (reauth && actor !== expected) {
+    return { allow: false, session };
+  }
+
+  return { allow: true, session };
 }
 
 function stateFor(member) {
@@ -164,17 +252,22 @@ export async function account({ request, env }) {
 
   // ?out: the app's Sign out. The session here is already ended; Clerk's is ended on the page
   // too (the sign-in script signs out before it shows sign-in), so nothing signs back in.
+  // Stamp __Host-door-reauth so any stale per-castle __Secure-castle cookie on a shared
+  // browser must re-enter via /<castle>/enter instead of bypassing as the prior user.
   const out = q.has('out');
   if (!person || q.has('again') || out) {
     const here = person ? '/account?again' : '/account';
-    return withSessionCookie(
-      welcomePage({
-        clerk,
-        ctx: person || out ? { account: true } : {},
-        here,
-        provider: q.get('provider') || '',
-      }),
-      session,
+    return withCookies(
+      withSessionCookie(
+        welcomePage({
+          clerk,
+          ctx: person || out ? { account: true } : {},
+          here,
+          provider: q.get('provider') || '',
+        }),
+        session,
+      ),
+      [setReauthCookie()],
     );
   }
 
@@ -280,7 +373,7 @@ export function startedFrom(ctx) {
 export async function ssoCallback({ request, env }) {
   if (isLegacyHost(request) || !onSite(request, env)) return toCanonical(request, env);
   const ctx = signInContext(new URL(request.url).searchParams);
-  return finishPage({ clerk: clerkConfig(env), ctx, back: startedFrom(ctx) });
+  return withCookies(finishPage({ clerk: clerkConfig(env), ctx, back: startedFrom(ctx) }), [setReauthCookie()]);
 }
 
 // ---- /link?code= : an app or TV asks to sign in ----
@@ -372,11 +465,20 @@ export async function castleHome({ request, env, params, next }) {
   // Legacy /<castle>?join=<key> redirects to /<castle>/invite?k=<key>, ignoring other params.
   const join = url.searchParams.get('join');
   if (join) return redirect(`/${castle.name}/invite?k=${encodeURIComponent(join)}`, {}, 301);
-  // An already-entered browser hitting /<castle>/ with its door cookie goes straight to the box.
+  // An already-entered browser hitting /<castle>/ with its door cookie goes straight to the box
+  // ONLY when its cloud session matches this castle's door session (prevents shared-browser
+  // cross-user hijack via a stale __Secure-castle cookie after sign-out or account switch).
+  let staleDoor = false;
   if (url.pathname === `/${castle.name}/` && hasDoorCookie(request) && env.EDGE) {
-    // A self-hosted box never sends the page itself: castle.dogs.red's own build does (shell.js).
-    if (castle.reach === 'uplink') return uplinkShell(env, request, castle);
-    return env.EDGE.fetch(request);
+    const check = await checkDoorPassthrough(env, request, castle);
+    if (check.allow) {
+      const res = castle.reach === 'uplink' ? await uplinkShell(env, request, castle) : await env.EDGE.fetch(request);
+      const cookies = [];
+      if (check.session?.rotatedCookie) cookies.push(check.session.rotatedCookie);
+      if (check.session) cookies.push(setDoorActorCookie(castle.name, check.session));
+      return withMutableCookies(res, cookies);
+    }
+    staleDoor = true;
   }
   const db = env.DB;
   if (!(await allow(db, 'page', clientIp(request)))) return slowDown();
@@ -390,13 +492,18 @@ export async function castleHome({ request, env, params, next }) {
       subtitle: `to open ${castle.title || castle.name}`,
       accent: accentOf(doc),
     });
-    return castlePage({ castle, page: doc, state: 'signin', signIn });
+    const page = castlePage({ castle, page: doc, state: 'signin', signIn });
+    return staleDoor ? withCookies(page, clearDoorCookies(castle.name)) : page;
   }
   if (member?.status === 'approved') {
     const entered = await enterCastle(env, castle, person, '', member.role);
-    return withSessionCookie(entered || notReady(), session);
+    const res = withSessionCookie(entered || notReady(), session);
+    const cookies = [];
+    if (staleDoor) cookies.push(clearDoorCookie(castle.name));
+    if (entered) cookies.push(setDoorActorCookie(castle.name, session));
+    return withCookies(res, cookies);
   }
-  return withSessionCookie(
+  const page = withSessionCookie(
     castlePage({
       castle,
       page: doc,
@@ -407,6 +514,7 @@ export async function castleHome({ request, env, params, next }) {
     }),
     session,
   );
+  return staleDoor ? withCookies(page, clearDoorCookies(castle.name)) : page;
 }
 
 // ---- /<castle>/invite?k= ----
@@ -430,7 +538,8 @@ export async function castleInvite({ request, env, params, next }) {
   if (person) {
     if (member?.status === 'approved') {
       const entered = await enterCastle(env, castle, person, '', member.role);
-      return withSessionCookie(entered || notReady(), session);
+      const res = withSessionCookie(entered || notReady(), session);
+      return entered ? withCookies(res, [setDoorActorCookie(castle.name, session)]) : res;
     }
     if (member?.status === 'pending') {
       const join = await waitingDevice(env, request, castle, person, member);
@@ -492,9 +601,22 @@ export async function castleApp({ request, env, params, next }) {
   // in this browser yet, or was cleared), so it goes through /enter again, which starts it.
   const isWs = (request.headers.get('Upgrade') || '').toLowerCase() === 'websocket';
   const signedBrowser = hasDoorCookie(request) && request.headers.has('Castle-Proof');
-  if (signedBrowser || bearer(request) || isWs || (request.method !== 'GET' && request.method !== 'HEAD')) {
+  let staleDoor = false;
+  if (bearer(request) || isWs || (request.method !== 'GET' && request.method !== 'HEAD')) {
     if (!env.EDGE) return notReady();
     return env.EDGE.fetch(request);
+  }
+  if (signedBrowser) {
+    if (!env.EDGE) return notReady();
+    const check = await checkDoorPassthrough(env, request, castle);
+    if (check.allow) {
+      const res = await env.EDGE.fetch(request);
+      const cookies = [];
+      if (check.session?.rotatedCookie) cookies.push(check.session.rotatedCookie);
+      if (check.session) cookies.push(setDoorActorCookie(castle.name, check.session));
+      return withMutableCookies(res, cookies);
+    }
+    staleDoor = true;
   }
   const db = env.DB;
   if (!(await allow(db, 'page', clientIp(request)))) return slowDown();
@@ -512,14 +634,20 @@ export async function castleApp({ request, env, params, next }) {
       subtitle: `to open ${castle.title || castle.name}`,
       accent: accentOf(doc),
     });
-    return castlePage({ castle, page: doc, state: 'signin', signIn, forceSignIn: true });
+    const page = castlePage({ castle, page: doc, state: 'signin', signIn, forceSignIn: true });
+    return staleDoor ? withCookies(page, clearDoorCookies(castle.name)) : page;
   }
   if (member?.status === 'approved') {
     const entered = await enterCastle(env, castle, person, target.next, member.role);
-    return withSessionCookie(entered || notReady(), session);
+    const res = withSessionCookie(entered || notReady(), session);
+    const cookies = [];
+    if (staleDoor) cookies.push(clearDoorCookie(castle.name));
+    if (entered) cookies.push(setDoorActorCookie(castle.name, session));
+    return withCookies(res, cookies);
   }
   const join = await waitingDevice(env, request, castle, person, member);
-  return withSessionCookie(castlePage({ castle, page: doc, state: stateFor(member), person, role: member?.role, join }), session);
+  const page = withSessionCookie(castlePage({ castle, page: doc, state: stateFor(member), person, role: member?.role, join }), session);
+  return staleDoor ? withCookies(page, clearDoorCookies(castle.name)) : page;
 }
 
 // ---- /<castle>/<rest> : catch-all door proxy via env.EDGE ----
@@ -549,7 +677,17 @@ export async function castleDoorProxy({ request, env, params, next }) {
     const url = new URL(request.url);
     // `legacy=1`: the entry page found a box from before device approval, and hands the
     // browser to that box's own /enter (a box that approves devices refuses it there).
-    if (parts[0] === 'enter' && !url.searchParams.has('legacy')) return entryPage({ castle, origin: url.origin, owner: url.searchParams.get('o') === '1', worker: castle.reach !== 'uplink', migrate: hasDoorCookie(request) });
+    if (parts[0] === 'enter' && !url.searchParams.has('legacy')) {
+      const actor = cookie(request, DOOR_ACTOR_COOKIE);
+      const reauth = !!cookie(request, REAUTH_COOKIE);
+      let migrate = hasDoorCookie(request);
+      if (migrate && (reauth || actor) && env.EDGE && env.DB) {
+        const session = await sessionState(env, env.DB, request);
+        const expected = doorActorValue(session);
+        if (!expected || actor !== expected) migrate = false;
+      }
+      return entryPage({ castle, origin: url.origin, owner: url.searchParams.get('o') === '1', worker: castle.reach !== 'uplink', migrate });
+    }
     if (parts[0] === 'device-worker.js') return deviceWorker(env, request, castle);
   }
   if (castle.reach === 'uplink' && (request.method === 'GET' || request.method === 'HEAD')) {

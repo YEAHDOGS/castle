@@ -379,6 +379,11 @@ impl Door {
         self.kept.lock().ok()?.devices.iter().find(|d| d.id == id && d.person == session.person).map(|d| d.key.clone())
     }
 
+    /// Whether the device registered as `id` may still come in as `person`.
+    fn allows_device(&self, person: &str, id: &str) -> bool {
+        !id.is_empty() && self.kept.lock().is_ok_and(|kept| kept.devices.iter().any(|d| d.id == id && d.person == person))
+    }
+
     /// Takes a device off the list and ends every session that signed in on it.
     fn revoke(&self, st: &AppState, id: &str, person: &str) -> ApiResult<()> {
         {
@@ -717,6 +722,19 @@ fn signed_out() -> Response {
     refuse(StatusCode::UNAUTHORIZED, crate::SIGNED_OUT)
 }
 
+/// The answer to a session that is no longer good. `expired` is added when time alone ended it
+/// and its device may still come in: the app then goes back in by itself. Without it (signed
+/// out from another device, the device or the way in taken back, or not known) the person signs
+/// in again (app store.svelte.js `lostSession`).
+fn ended(st: &AppState, door: &Door, secret: &str) -> Response {
+    match st.sessions.ran_out_door(secret) {
+        Some((person, registration)) if door.allows_device(&person, &registration) => {
+            (StatusCode::UNAUTHORIZED, Json(json!({ "error": crate::SIGNED_OUT, "expired": true }))).into_response()
+        }
+        _ => signed_out(),
+    }
+}
+
 /// Whether a call carries a door session on an allowed device, without counting as a use of
 /// it: for the page itself, which a browser asks for with nothing but its cookie.
 pub(super) fn has_session(st: &AppState, door: &Door, headers: &HeaderMap) -> bool {
@@ -737,7 +755,7 @@ pub(super) fn has_session(st: &AppState, door: &Door, headers: &HeaderMap) -> bo
 /// without its device does not even stay alive.
 pub(super) async fn authenticated(st: &AppState, door: &Door, req: Request) -> Result<Request, Response> {
     let (secret, _) = door_secret(req.headers()).ok_or_else(signed_out)?;
-    let session = st.sessions.inspect_door(&secret).ok_or_else(signed_out)?;
+    let session = st.sessions.inspect_door(&secret).ok_or_else(|| ended(st, door, &secret))?;
     let key = door.session_key(st, &session).ok_or_else(signed_out)?;
     if let Some(proven) = proven_device(&req) {
         return if proven == key { Ok(req) } else { Err(signed_out()) };

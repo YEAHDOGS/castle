@@ -1,0 +1,198 @@
+name: Tests
+
+# Every push to master and every pull request is checked before anything is built for release:
+#
+#   castled       cargo test, on Linux and on Windows (the Castle service is Windows-only code)
+#   desktop       the desktop app's Rust, with its tests, compiled on Windows (cargo check --tests)
+#   app           npm test, then the web app is built
+#   accounts      npm test (castle.dogs.red's Functions; no dependencies)
+#   docker        the box image is built (never pushed), only when the Dockerfile, castled or the
+#                 app changed
+#
+# Read-only, no secrets, nothing published: box-build.yml and windows-app.yml do that.
+# The submodules (app/ai, app/phoenix) are checked out: castled's tests look for Castle's own
+# copy of DOGS AI, and the app's tests include theirs.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "24"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  castled:
+    name: castled (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-24.04
+          - name: Windows
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: castled
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+          persist-credentials: false
+      # The sealed channel's tests run the app's own client with node (door/seal_tests.rs).
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            castled/target
+          key: tests-castled-${{ runner.os }}-${{ hashFiles('castled/Cargo.lock') }}
+          restore-keys: tests-castled-${{ runner.os }}-
+      - name: cargo test
+        run: cargo test --locked
+
+  desktop:
+    name: desktop app (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      # The Windows bundle carries the built web app (tauri.windows.conf.json: ../dist -> web/),
+      # and tauri-build stops when a folder it names is not there.
+      - run: npm run build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            app/src-tauri/target
+          key: tests-desktop-${{ runner.os }}-${{ hashFiles('app/src-tauri/Cargo.lock') }}
+          restore-keys: tests-desktop-${{ runner.os }}-
+      # tauri-build also wants the programs and the folder the bundle carries to be there. Nothing
+      # runs them in a check, so empty stand-ins do (scripts/daemon.js and scripts/tunnel.js build
+      # the real ones for a release: windows-app.yml).
+      - name: Stand-ins for what the bundle carries
+        run: |
+          triple=$(rustc -vV | sed -n 's/^host: //p')
+          mkdir -p src-tauri/binaries/clonewars
+          : > "src-tauri/binaries/castled-$triple.exe"
+          : > "src-tauri/binaries/castle-tunnel-$triple.exe"
+          : > src-tauri/binaries/clonewars/start.ps1
+      - name: cargo check --tests
+        working-directory: app/src-tauri
+        run: cargo check --tests --locked
+
+  app:
+    name: app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - run: npm run build
+
+  accounts:
+    name: accounts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: accounts
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - run: npm test
+
+  # Whether this push or pull request touches what the box image is built from.
+  changes:
+    name: what changed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docker: ${{ steps.diff.outputs.docker }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Nothing to compare with (a run started by hand, a first push, a rewritten branch): build.
+          if [ -z "$BASE" ] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only "$BASE" "$GITHUB_SHA" | grep -qE '^(Dockerfile$|\.dockerignore$|castled/|app/|\.github/workflows/tests\.yml$)'; then
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docker=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  docker:
+    name: docker build
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+          persist-credentials: false
+      # Built as compose.yml builds it, and thrown away: nothing is pushed anywhere.
+      - name: docker build
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: docker build --tag castle-box:check .

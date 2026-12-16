@@ -16,6 +16,9 @@
   },
   "bundle": {
     "externalBin": ["binaries/castled", "binaries/castle-tunnel"],
-    "resources": { "binaries/clonewars/": "clonewars/" }
+    "resources": { "binaries/clonewars/": "clonewars/", "../dist/": "web/" },
+    "windows": {
+      "nsis": { "installerHooks": "nsis/hooks.nsh" }
+    }
   }
 }

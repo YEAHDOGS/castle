@@ -23,19 +23,21 @@
 //!
 //! **What "write" allows.** Everything a person may do with files: add, rename, move, copy,
 //! trash, restore and delete, the same on every router. What differs for a person let in
-//! through the door (an invite) is *where* their grants reach: Shared, their own space and
-//! their folder grants, nothing else.
+//! through the door (an invite) is *where* their grants reach: Shared, their own space, the
+//! shared spaces they are a member of and their folder grants, nothing else.
 //!
 //! Defaults, for a person with nothing kept here:
-//! - a person the door let in (an invite): Shared and their own space write, no folders, and
-//!   the sections that hold only what is theirs: storage, comms, contacts, calendar. Theater
-//!   shows the castle's libraries, so it is the Owner's to add (the Family invite does);
+//! - a person the door let in (an invite): Shared (the Community folder) to look and download,
+//!   their own space write, no folders, and the sections that hold only what is theirs: storage,
+//!   comms, contacts, calendar; and Theater, which shows the libraries for their kind of person.
+//!   Adding to Shared is the Owner's to give;
 //! - at home (a member an admin added): what a member could do before grants existed: Shared
 //!   and their own space write, and the sections a member has (storage, calendar, wallet,
 //!   transfers, home).
 //!
 //! A widening change takes effect on the person's next call; narrowing or revoking any grant
-//! ends the person's door sessions at once so a removed permission stops immediately.
+//! ends the person's door sessions, and the links any of their sessions asked for, at once so
+//! a removed permission stops immediately.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -88,10 +90,10 @@ const MAX_APP_CHARS: usize = 40;
 
 impl Grants {
     /// What someone let in through the public door has unless the Owner says otherwise:
-    /// Shared, a personal folder, personal apps and audience-filtered Theater.
+    /// Shared to read, a personal folder, personal apps and audience-filtered Theater.
     pub fn door_default() -> Self {
         Self {
-            storage: StorageGrant { shared: Level::Write, home: Level::Write, folders: Vec::new() },
+            storage: StorageGrant { shared: Level::Read, home: Level::Write, folders: Vec::new() },
             apps: [STORAGE, "theater", "comms", "contacts", "calendar"].into_iter().map(String::from).collect(),
         }
     }
@@ -201,6 +203,8 @@ const CALLS: &[(&str, Need)] = &[
     ("/door/devices/enroll", Anyone),
     ("/me/folders", Anyone),
     ("/me/notices", Anyone),
+    // Their own recent transfers and backups, and nobody else's (my_activity.rs).
+    ("/my-activity", Anyone),
     ("/session", Anyone),
     ("/session/end", Anyone),
     ("/people", Anyone),
@@ -319,7 +323,7 @@ const CALLS: &[(&str, Need)] = &[
 const ADMIN_FAMILIES: &[&str] = &[
     "/theater", "/contacts", "/comms", "/links", "/steam", "/ai", "/phoenix", "/docked", "/deployments", "/clones", "/arcade", "/network",
     "/settings", "/box", "/system", "/specs", "/security", "/alerts", "/downloads", "/mullvad", "/torrents", "/addons", "/later", "/presence",
-    "/watch", "/sites", "/changes", "/host", "/sessions", "/door", "/setup", "/updates",
+    "/watch", "/sites", "/changes", "/host", "/sessions", "/door", "/setup", "/updates", "/lock",
 ];
 
 /// What a call on the private router needs. None: the call is not known here, and only an
@@ -381,23 +385,34 @@ fn covers(folder: &str, id: &str) -> bool {
     id == folder || id.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// What the folder grants say about `id`, if any of them covers it. In `Spaces/` the letters'
+/// case does not matter, as it does not for membership (main.rs `rules_open`).
+fn folder_level(g: &Grants, id: &str) -> Option<Level> {
+    let space = id.starts_with(&format!("{}/", crate::SPACES_DIR));
+    let over = |f: &Folder| covers(&f.path, id) || (space && covers(&f.path.to_lowercase(), &id.to_lowercase()));
+    g.storage.folders.iter().filter(|f| over(f)).map(|f| f.mode).max()
+}
+
 /// Whether grants `g` let `person` do `mode` to vault item `id`. `door`: the person came in
-/// through the public door (an invite), so nothing outside Shared, their own space and their
-/// folder grants is reached; "write" there means write, deleting included, wherever they
-/// connect from.
+/// through the public door (an invite), so nothing outside Shared, their own space, the shared
+/// spaces they are in and their folder grants is reached; "write" there means write, deleting
+/// included, wherever they connect from.
 ///
 /// At home, a shared space (`Spaces/<id>`) and administrative storage are left to the box's
 /// own rules (space membership, Master), which are themselves an admin's grant.
 #[cfg(test)]
 pub fn allows(g: &Grants, person: &str, id: &str, mode: Mode, door: bool) -> bool {
-    allows_for(g, person, false, None, id, mode, door)
+    allows_for(g, person, false, None, &[], id, mode, door)
 }
 
 /// `allows`, on a box with a storage root (storage.rs, `on_root`): `folder` is the person's
 /// folder under it, so `user/<folder>` is their own folder as `People/<id>` is ("home"), and
 /// `shared/` is the castle's shared folder as `Shared/` is, whether or not the person has a
-/// folder yet.
-pub fn allows_for(g: &Grants, person: &str, on_root: bool, folder: Option<&str>, id: &str, mode: Mode, door: bool) -> bool {
+/// folder yet. `spaces`: the shared spaces they are a member of (spaces.rs). Being a member is
+/// what opens one, to read and write, with no folder grant besides; a folder grant the Owner
+/// did set on it still says how far (a space given to look at stays that).
+#[allow(clippy::too_many_arguments)]
+pub fn allows_for(g: &Grants, person: &str, on_root: bool, folder: Option<&str>, spaces: &[String], id: &str, mode: Mode, door: bool) -> bool {
     let id = id.trim_matches('/');
     let mut parts = id.split('/');
     let top = parts.next().unwrap_or("");
@@ -409,13 +424,16 @@ pub fn allows_for(g: &Grants, person: &str, on_root: bool, folder: Option<&str>,
     if id.is_empty() || (second.is_none() && (top == crate::PEOPLE_DIR || top == crate::SPACES_DIR || user_top)) {
         return mode == Mode::Read;
     }
-    let mut level = g.storage.folders.iter().filter(|f| covers(&f.path, id)).map(|f| f.mode).max().unwrap_or(Level::None);
+    let given = folder_level(g, id);
+    let mut level = given.unwrap_or(Level::None);
     if shared_top {
         level = level.max(g.storage.shared);
     } else if top == crate::PEOPLE_DIR && second.is_some_and(|p| p.eq_ignore_ascii_case(person)) {
         level = level.max(g.storage.home);
     } else if user_top && second.is_some() && second == folder {
         level = level.max(g.storage.home);
+    } else if door && top == crate::SPACES_DIR && second.is_some_and(|s| spaces.iter().any(|m| m.eq_ignore_ascii_case(s))) {
+        level = given.unwrap_or(Level::Write);
     } else if !door && top != crate::PEOPLE_DIR && !user_top {
         return true;
     }
@@ -426,16 +444,18 @@ pub fn allows_for(g: &Grants, person: &str, on_root: bool, folder: Option<&str>,
 /// `Shared/Photos` is granted): it may be listed, showing only that way, and nothing more.
 #[cfg(test)]
 pub fn on_the_way(g: &Grants, person: &str, id: &str) -> bool {
-    on_the_way_for(g, person, false, None, id)
+    on_the_way_for(g, person, false, None, &[], id)
 }
 
 /// `on_the_way`, on a box with a storage root: the person's own folder is `user/<folder>`
-/// as well, and the shared folder `shared` as well.
-pub fn on_the_way_for(g: &Grants, person: &str, on_root: bool, folder: Option<&str>, id: &str) -> bool {
+/// as well, and the shared folder `shared` as well. `spaces`: as for `allows_for`.
+pub fn on_the_way_for(g: &Grants, person: &str, on_root: bool, folder: Option<&str>, spaces: &[String], id: &str) -> bool {
     let id = id.trim_matches('/');
+    let spaces: Vec<String> = spaces.iter().map(|s| format!("{}/{s}", crate::SPACES_DIR)).collect();
     let home = format!("{}/{person}", crate::PEOPLE_DIR);
     let user_home = folder.map(|f| format!("{}/{f}", crate::storage::USER_DIR));
     let mut opened: Vec<&str> = g.storage.folders.iter().filter(|f| f.mode >= Level::Read).map(|f| f.path.as_str()).collect();
+    opened.extend(spaces.iter().map(String::as_str));
     if g.storage.shared >= Level::Read {
         opened.push(crate::SHARED_DIR);
         if on_root {
@@ -635,7 +655,7 @@ mod tests {
     fn the_wire_shape_is_the_contracts() {
         assert!(Grants::home_default().has_app("theater"));
         let text = serde_json::to_value(Grants::door_default()).unwrap();
-        assert_eq!(text, serde_json::json!({ "storage": { "shared": "write", "home": "write", "folders": [] }, "apps": ["storage", "theater", "comms", "contacts", "calendar"] }));
+        assert_eq!(text, serde_json::json!({ "storage": { "shared": "read", "home": "write", "folders": [] }, "apps": ["storage", "theater", "comms", "contacts", "calendar"] }));
         let read: Grants = serde_json::from_value(serde_json::json!({ "storage": { "shared": "read", "folders": [{ "path": "Shared/Photos", "mode": "write" }] }, "apps": ["app:money24"] })).unwrap();
         assert_eq!(read.storage.home, Level::None);
         assert_eq!(read.storage.folders[0].mode, Level::Write);
@@ -695,6 +715,26 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_space_opens_for_its_members_with_no_folder_grant_besides() {
+        let mine = ["family".to_string()];
+        let may = |g: &Grants, spaces: &[String], id: &str, mode: Mode| allows_for(g, "mom", false, None, spaces, id, mode, true);
+        let given = Grants::door_default();
+        for mode in [Mode::Read, Mode::Add, Mode::Change] {
+            assert!(may(&given, &mine, "Spaces/family", mode) && may(&given, &mine, "Spaces/family/a.jpg", mode));
+            assert!(!may(&given, &[], "Spaces/family/a.jpg", mode), "not a member");
+            assert!(!may(&given, &mine, "Spaces/family-2/a.jpg", mode) && !may(&given, &mine, "Spaces/trip/a.jpg", mode));
+        }
+        assert!(!may(&given, &mine, "Spaces", Mode::Add), "Spaces itself is listed, never written");
+        // The way to it shows, and only to a member.
+        assert!(on_the_way_for(&given, "mom", false, None, &mine, "Spaces") && !on_the_way_for(&given, "mom", false, None, &[], "Spaces"));
+        // A grant the Owner set on the space still says how far, however its letters are written.
+        let look = g(Level::Read, Level::Write, &[("Spaces/family", Level::Read)]);
+        for id in ["Spaces/family/a.jpg", "Spaces/Family/a.jpg"] {
+            assert!(may(&look, &mine, id, Mode::Read) && !may(&look, &mine, id, Mode::Add), "{id}");
+        }
+    }
+
+    #[test]
     fn grants_an_admin_sends_are_checked_and_tidied() {
         let raw = g(Level::Read, Level::None, &[("/Shared/Photos/", Level::Read), ("Shared/Photos", Level::Write), ("Shared/Old", Level::None)]);
         let clean = raw.cleaned().unwrap();
@@ -739,6 +779,10 @@ mod tests {
         assert_eq!(need_of("/door/apps/decide"), Some(Admin));
         assert_eq!(need_of("/doorway"), None);
         assert_eq!(need_of("/nothing"), None);
+        assert_eq!(need_of("/my-activity"), Some(Anyone));
+        for lock in ["/lock", "/lock/unlock", "/lock/ticket", "/lock/upload"] {
+            assert_eq!(need_of(lock), Some(Admin), "{lock}");
+        }
         // The door's own calls; every other call on the door is mapped by need_of.
         assert_eq!(door_need_of("/signout"), Some(Anyone));
         assert_eq!(door_need_of("/apps/money24/approval"), Some(Anyone));
@@ -781,7 +825,7 @@ mod tests {
         preset.apps.push("app:money24".into());
         assert_eq!(
             summarize(&preset, &registry),
-            vec!["Shared folder: add files", "Your own folder: add files", "Theater", "Comms", "Contacts", "Calendar", "Money24 (needs approval of each device)"]
+            vec!["Shared folder: view and download", "Your own folder: add files", "Theater", "Comms", "Contacts", "Calendar", "Money24 (needs approval of each device)"]
         );
     }
 

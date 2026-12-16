@@ -28,7 +28,7 @@ export const TOURS = {
     mid('hosting', 'You own the box', 'Castle runs on a computer at home. Phones, desktops and the website are just windows onto it.'),
   ],
   storage: [
-    { id: 'folders', title: 'Start with a folder', text: 'Storage opens on big tiles: Documents, Games, Music, Pictures, then Videos. Each gathers files from every drive in the box.', demo: 'Sample files only: open anything.' },
+    { id: 'folders', title: 'Start with a folder', text: 'Storage opens on big tiles: Documents, Music, Photos, Videos, Games and the rest. Each gathers files from every drive in the box.', demo: 'Sample files only: open anything.' },
     mid('shared', 'Shared is for everyone', 'Shared has its own colour. What you put there, everyone in the castle can see. Your own folders stay yours.'),
     mid('add', 'Add files', 'Drag files in, or tap New. On a phone, share to Castle. Uploads show in Transfers.'),
     bar('search-storage', 'Find it fast', 'Search, sort and switch between big tiles and a list, up here.'),
@@ -113,7 +113,7 @@ export const TOURS = {
 // One short blurb per section for the full Tour, in the words of its own tutorial's first step.
 const BLURBS = {
   home: ['Home', 'The box at a glance: what is running, how full, what needs you.'],
-  storage: ['Storage', 'Big folder tiles first: Documents, Games, Music, Pictures, Videos. Shared is its own colour.'],
+  storage: ['Storage', 'Big folder tiles first: Documents, Music, Photos, Videos, Games and more. Shared is its own colour.'],
   theater: ['Theater', 'Films, shows, music and photos from the box. Tap a poster, then Play.'],
   comms: ['Comms', 'Texts, calls, email and chats, kept on the box instead of a lost phone.'],
   clones: ['Automation Stable', 'Machines and docked phones that run automations for you.'],

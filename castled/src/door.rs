@@ -584,16 +584,18 @@ impl Door {
 
     /// Forgets every castle.dogs.red account that was the person `local`, when that person is
     /// taken off the box: none of them may come in as whoever is given that name next.
-    /// Answers the accounts, for castle.dogs.red to be told.
-    pub(crate) fn forget_local(&self, local: &str) -> Vec<String> {
-        let Ok(mut kept) = self.kept.lock() else { return Vec::new() };
+    /// Answers the accounts, for castle.dogs.red to be told, or why that could not be kept: they
+    /// are forgotten until the box starts again, and then are no one's (their id is never given
+    /// to anyone else, people.rs).
+    pub(crate) fn forget_local(&self, local: &str) -> Result<Vec<String>, String> {
+        let mut kept = self.kept.lock().map_err(|_| "the door's list is busy".to_string())?;
         let gone: Vec<String> = kept.members.iter().filter(|(_, id)| id.as_str() == local).map(|(cloud, _)| cloud.clone()).collect();
         if !gone.is_empty() {
             kept.members.retain(|_, id| id.as_str() != local);
             kept.devices.retain(|d| d.person != local);
-            let _ = self.save(&kept);
+            self.save(&kept)?;
         }
-        gone
+        Ok(gone)
     }
 
     /// Tells castle.dogs.red that an account is no longer let in to this castle, so its page
@@ -1251,10 +1253,7 @@ pub async fn decide(State(st): State<Shared>, Extension(who): Extension<crate::W
             let old = st.grants.of(id, true);
             st.grants.set(id, g.clone()).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
             if grants::narrowed(&old, &g) {
-                for session in st.sessions.end_person_door(id).unwrap_or_default() {
-                    st.end_links_of(&session);
-                }
-                door.prune_approved(&st);
+                crate::end_narrowed(&st, id);
             }
         }
     }
@@ -1596,7 +1595,7 @@ pub(crate) fn admit(st: &crate::AppState, door: &Door, req: &Request, from: &str
     let preflight = req.method() == Method::OPTIONS && req.headers().contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
     let enter = !preflight && (path == enter_browser || path == enter_api || path == format!("/{}/api/v1/prove", door.config.name));
     let signed_in = !enter && door_secret(req.headers()).is_some_and(|(secret, _)| st.sessions.is_live_door(&secret));
-    let ticketed = path.starts_with(&format!("/{}/api/v1/media/", door.config.name)) || path.starts_with(&format!("/{}/api/v1/download/", door.config.name));
+    let ticketed = path.starts_with(&format!("/{}/api/v1/media/", door.config.name)) || path.starts_with(&format!("/{}/api/v1/download/", door.config.name)) || path.starts_with(&format!("/{}/api/v1/lock/open/", door.config.name));
     let hello = path == format!("/{}/api/v1/seal/hello", door.config.name);
     let (bucket, limit) = if hello {
         // Counted even with a session: a hello carries none, so anyone could claim one.
@@ -1631,7 +1630,8 @@ pub(crate) fn admit(st: &crate::AppState, door: &Door, req: &Request, from: &str
         || path.starts_with(&file_prefix)
         || path.starts_with(&upload_prefix)
         || path.starts_with(&media_prefix)
-        || path.starts_with(&download_prefix);
+        || path.starts_with(&download_prefix)
+        || path.starts_with(&format!("/{}/api/v1/lock/open/", door.config.name));
     Ok(streamed)
 }
 
@@ -1963,6 +1963,7 @@ pub(crate) fn routes(st: Shared) -> Router {
         .route("/enter", post(devices::challenge))
         .route("/prove", post(devices::prove))
         .route("/download/{ticket}", get(crate::download_get))
+        .merge(crate::lock::open_routes(&st.lock))
         .merge(
             Router::new()
                 .route("/media/{ticket}", get(crate::media))
@@ -2089,7 +2090,7 @@ mod tests {
     #[test]
     fn a_removed_door_member_let_in_again_is_someone_new() {
         let (door, dir) = door_with(&[("cloud-sam", "sam"), ("cloud-pat", "pat")]);
-        assert_eq!(door.forget_local("sam"), ["cloud-sam"]);
+        assert_eq!(door.forget_local("sam").unwrap(), ["cloud-sam"]);
         let exp = now_secs() + 60;
         assert_eq!(door.check_ticket(&mint_test_ticket(&[7u8; 32], "home", "cloud-sam", "aaaaaaaaaaaaaaaa", exp, false), TicketKind::Browser), Err(Refused::NotMember));
         assert_eq!(door.locals(), vec!["pat".to_string()]);

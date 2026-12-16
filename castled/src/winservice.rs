@@ -5,10 +5,16 @@
 //! Windows' own permission prompt (UAC). That:
 //!   - copies this castled to `%ProgramFiles%\Castle Box\castled.exe` (only administrators can
 //!     change it there: a program the service runs as LocalSystem must not be one a person can
-//!     swap), with `service.json` beside it (the vault, the port, the owner's profile folder);
+//!     swap), with `service.json` beside it (the vault, the port, the owner's profile folder).
+//!     `service.json` `build` always says which windows-N that castled.exe is: an install writes
+//!     the number of the castled it copies, and a castled already there that is newer (the
+//!     service updated itself overnight) is kept rather than put back to the app's older one;
+//!   - copies the built web app that ships beside this castled (`web\`) there too, and the box is
+//!     then run with `--web`: a browser on the tailnet gets the app from the box itself;
 //!   - registers the `CastleBox` service with sc.exe: start automatically, restart after 5 s,
 //!     30 s, then every minute when it fails, and lets signed-in people start it (never stop it);
-//!   - starts it. `castled service remove` undoes all of it and leaves the vault alone.
+//!   - starts it. `castled service remove` undoes all of it and leaves the vault alone: a folder
+//!     of the service's that holds the vault (or is in it) loses only the service's own files.
 //!
 //! The service (`castled service run`, started by Windows) is a small supervisor: it runs the
 //! box as a child (`castled --data ... --bind 127.0.0.1:<port>`), starts it again at once when
@@ -46,8 +52,15 @@ const EXE: &str = "castled.exe";
 const PREV: &str = "castled.prev.exe";
 const NEW: &str = "castled.new.exe";
 pub const CONFIG: &str = "service.json";
+/// The built web app beside the service's castled, when the app that installed it shipped one.
+const WEB: &str = "web";
+const WEB_INDEX: &str = "index.html";
+/// The box's own folder in a vault (the app's TOKEN_PATH): a folder holding one holds a vault.
+const VAULT_MARK: &str = ".castle";
 const LOG_FOLDER: &str = "Castle";
 const LOG: &str = "box.log";
+/// The log before this one (kept once when box.log grows past LOG_MAX).
+const LOG_BEFORE: &str = "box.log.1";
 const LOG_MAX: u64 = 10 * 1024 * 1024;
 /// The service's child has this set: the box knows a service runs it (release.rs `installs`).
 pub const CHILD_ENV: &str = "CASTLE_SERVICE";
@@ -75,9 +88,14 @@ pub struct ServiceConfig {
     /// The owner's own profile folder (C:\Users\<name>).
     #[serde(default)]
     pub profile: Option<PathBuf>,
-    /// The windows-N this castled is (0: as the app shipped it, not known).
+    /// The windows-N the castled.exe beside this file is (0: a build made by hand, not known).
     #[serde(default)]
     pub build: u64,
+    /// `build` was written by an install or an update that says which castled.exe is there
+    /// (`stamp`). A service.json from before that could keep a newer number over an older
+    /// program, so its `build` is not taken as a reason to keep the program.
+    #[serde(default)]
+    pub stamped: bool,
     /// Builds that were installed and did not answer: never tried again.
     #[serde(default)]
     pub refused: Vec<u64>,
@@ -113,9 +131,20 @@ pub fn bin_path(dir: &Path) -> String {
     format!("\"{}\" service run", dir.join(EXE).display())
 }
 
-/// The box's own command line.
-pub fn child_args(cfg: &ServiceConfig) -> Vec<OsString> {
+/// The built web app beside the service's castled in `dir`, when there is one. Never a folder
+/// service.json names: only administrators can change what is in the service's own folder.
+pub fn web_dir(dir: &Path) -> Option<PathBuf> {
+    let web = dir.join(WEB);
+    web.join(WEB_INDEX).is_file().then_some(web)
+}
+
+/// The box's own command line. `web` is the built web app to serve at / (`web_dir`): with it a
+/// browser that reaches the box (over the tailnet) is given the app by the box itself.
+pub fn child_args(cfg: &ServiceConfig, web: Option<&Path>) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec!["--data".into(), cfg.data.clone().into(), "--bind".into(), format!("127.0.0.1:{}", cfg.port).into()];
+    if let Some(web) = web {
+        args.extend(["--web".into(), web.to_path_buf().into()]);
+    }
     if let Some(dir) = cfg.arcade.as_ref().filter(|d| d.is_dir()) {
         args.extend(["--arcade".into(), dir.clone().into()]);
     }
@@ -200,6 +229,8 @@ pub enum Step {
     MakeDir(PathBuf),
     StopService,
     Copy(PathBuf, PathBuf),
+    /// A whole folder put in place of the one there (links in it are left out).
+    CopyDir(PathBuf, PathBuf),
     WriteConfig(PathBuf),
     Sc(Vec<String>),
     AllowStart,
@@ -207,12 +238,34 @@ pub enum Step {
     Remove(PathBuf),
 }
 
-pub fn plan_install(exists: bool, from: &Path, dir: &Path, logs: &Path) -> Vec<Step> {
+/// What an install does with the castled.exe already there, and the windows-N service.json then
+/// says: (copy this castled over it, build). `incoming` is the build of the castled being
+/// installed (0: made by hand), `old` the service.json there, `there` whether its castled.exe is.
+///
+/// The number always describes the program that ends up there. This castled is copied and its
+/// own number written, unless the one there is known to be newer (the service updated itself
+/// overnight; the app reinstalling to move the vault still carries the castled it shipped with):
+/// then that one stays, with its number. Never the old number over a different program.
+pub fn stamp(incoming: u64, old: Option<&ServiceConfig>, there: bool) -> (bool, u64) {
+    match old {
+        Some(old) if there && old.stamped && incoming != 0 && old.build > incoming => (false, old.build),
+        _ => (true, incoming),
+    }
+}
+
+/// `from`: this castled, unless the one there stays (`stamp`). `web`: the built web app that
+/// ships beside this castled, when one does.
+pub fn plan_install(exists: bool, from: Option<&Path>, web: Option<&Path>, dir: &Path, logs: &Path) -> Vec<Step> {
     let mut steps = vec![Step::MakeDir(dir.to_path_buf()), Step::MakeDir(logs.to_path_buf())];
     if exists {
         steps.push(Step::StopService);
     }
-    steps.push(Step::Copy(from.to_path_buf(), dir.join(EXE)));
+    if let Some(from) = from {
+        steps.push(Step::Copy(from.to_path_buf(), dir.join(EXE)));
+    }
+    if let Some(web) = web {
+        steps.push(Step::CopyDir(web.to_path_buf(), dir.join(WEB)));
+    }
     steps.push(Step::WriteConfig(dir.join(CONFIG)));
     let verb = if exists { "config" } else { "create" };
     steps.push(Step::Sc(vec![verb.into(), NAME.into(), "binPath=".into(), bin_path(dir), "start=".into(), "auto".into(), "DisplayName=".into(), DISPLAY.into()]));
@@ -225,7 +278,17 @@ pub fn plan_install(exists: bool, from: &Path, dir: &Path, logs: &Path) -> Vec<S
     steps
 }
 
-pub fn plan_remove(exists: bool, dir: &Path, logs: &Path) -> Vec<Step> {
+/// Whether one folder is the other, or inside it. Windows does not mind case in names.
+fn within(a: &Path, b: &Path) -> bool {
+    let (a, b) = (a.to_string_lossy().to_lowercase(), b.to_string_lossy().to_lowercase());
+    let (a, b) = (PathBuf::from(a), PathBuf::from(b));
+    a.starts_with(&b) || b.starts_with(&a)
+}
+
+/// `vaults`: every folder known to hold someone's files (service.json `data`, and a folder of
+/// the service's with a vault's own `.castle` in it). The service's folders are removed whole,
+/// except one that holds a vault or is in one: that loses only the files the service put there.
+pub fn plan_remove(exists: bool, dir: &Path, logs: &Path, vaults: &[PathBuf]) -> Vec<Step> {
     let mut steps = Vec::new();
     if exists {
         steps.push(Step::StopService);
@@ -234,8 +297,15 @@ pub fn plan_remove(exists: bool, dir: &Path, logs: &Path) -> Vec<Step> {
     for file in [EXE, PREV, NEW, CONFIG] {
         steps.push(Step::Remove(dir.join(file)));
     }
-    steps.push(Step::Remove(dir.to_path_buf()));
-    steps.push(Step::Remove(logs.to_path_buf()));
+    let kept = |folder: &Path| vaults.iter().any(|vault| within(vault, folder));
+    if !kept(dir) {
+        steps.push(Step::Remove(dir.to_path_buf()));
+    }
+    if kept(logs) {
+        steps.extend([LOG, LOG_BEFORE].map(|file| Step::Remove(logs.join(file))));
+    } else {
+        steps.push(Step::Remove(logs.to_path_buf()));
+    }
     steps
 }
 
@@ -299,13 +369,22 @@ pub fn cli(args: Vec<String>) -> i32 {
 
 fn install(cfg: &ServiceConfig, dry: bool) -> Result<(), String> {
     let from = std::env::current_exe().map_err(|e| e.to_string())?;
-    let steps = plan_install(service_exists(), &from, &install_dir(), &log_dir());
-    // What the box already is, when the service was installed before: kept.
+    let dir = install_dir();
+    let old = read_config(&dir);
+    // This castled knows which windows-N it is; `--build` says it for one made by hand.
+    let incoming = match crate::release::built() {
+        0 => cfg.build,
+        n => n,
+    };
+    let (copy, build) = stamp(incoming, old.as_ref(), dir.join(EXE).is_file());
+    // The built web app the desktop app ships beside its castled (tauri.windows.conf.json).
+    let web = from.parent().and_then(web_dir).filter(|web| *web != dir.join(WEB));
+    let steps = plan_install(service_exists(), copy.then_some(from.as_path()), web.as_deref(), &dir, &log_dir());
     let mut cfg = cfg.clone();
-    if let Some(old) = read_config(&install_dir()) {
-        if cfg.build == 0 {
-            cfg.build = old.build;
-        }
+    cfg.build = build;
+    cfg.stamped = true;
+    // What the box already is, when the service was installed before: kept.
+    if let Some(old) = old {
         cfg.refused = old.refused;
         // What an administrator named in service.json stays named.
         cfg.phoenix = cfg.phoenix.or(old.phoenix);
@@ -320,7 +399,12 @@ fn install(cfg: &ServiceConfig, dry: bool) -> Result<(), String> {
 }
 
 fn remove(dry: bool) -> Result<(), String> {
-    carry_out(&plan_remove(service_exists(), &install_dir(), &log_dir()), &ServiceConfig::default(), dry)
+    let (dir, logs) = (install_dir(), log_dir());
+    // The vault is never the service's to remove: not where service.json says it is, and not a
+    // folder with a vault's own `.castle` in it, whatever service.json says (or if it is gone).
+    let mut vaults: Vec<PathBuf> = read_config(&dir).map(|cfg| cfg.data).filter(|data| !data.as_os_str().is_empty()).into_iter().collect();
+    vaults.extend([&dir, &logs].into_iter().filter(|folder| folder.join(VAULT_MARK).exists()).cloned());
+    carry_out(&plan_remove(service_exists(), &dir, &logs, &vaults), &ServiceConfig::default(), dry)
 }
 
 pub fn read_config(dir: &Path) -> Option<ServiceConfig> {
@@ -343,6 +427,13 @@ fn carry_out(steps: &[Step], cfg: &ServiceConfig, dry: bool) -> Result<(), Strin
             Step::MakeDir(dir) => std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?,
             Step::StopService => stop_service()?,
             Step::Copy(from, to) => copy_exe(from, to)?,
+            // The box runs without the web app (the desktop app has its own): a copy that fails
+            // leaves the one that was there, and the install carries on.
+            Step::CopyDir(from, to) => {
+                if let Err(why) = replace_dir(from, to) {
+                    eprintln!("castled service: {why}");
+                }
+            }
             Step::WriteConfig(file) => write_config(file, cfg)?,
             Step::Sc(args) => {
                 sc(args)?;
@@ -374,6 +465,39 @@ fn copy_exe(from: &Path, to: &Path) -> Result<(), String> {
     let aside = to.with_extension(format!("old-{}.exe", std::process::id()));
     let _ = std::fs::rename(to, &aside);
     std::fs::copy(from, to).map(|_| ()).map_err(|e| format!("Castle could not be copied to {}: {e}", to.display()))
+}
+
+/// Puts a copy of `from` in place of `to`: made beside it first, so a copy that fails half way
+/// leaves what was there.
+fn replace_dir(from: &Path, to: &Path) -> Result<(), String> {
+    let fresh = to.with_extension("new");
+    let _ = std::fs::remove_dir_all(&fresh);
+    let said = |e: std::io::Error| format!("{} could not be copied to {}: {e}", from.display(), to.display());
+    if let Err(e) = copy_tree(from, &fresh) {
+        let _ = std::fs::remove_dir_all(&fresh);
+        return Err(said(e));
+    }
+    if to.exists() {
+        std::fs::remove_dir_all(to).map_err(said)?;
+    }
+    std::fs::rename(&fresh, to).map_err(said)
+}
+
+/// A folder's own files and folders. Links are left out (a link or a junction is neither a file
+/// nor a folder here): nothing outside `from` is read into a folder the box serves.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 fn quiet(program: &str) -> std::process::Command {
@@ -590,7 +714,7 @@ mod windows {
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join(LOG);
         if std::fs::metadata(&file).is_ok_and(|m| m.len() > LOG_MAX) {
-            let _ = std::fs::rename(&file, dir.join(format!("{LOG}.1")));
+            let _ = std::fs::rename(&file, dir.join(LOG_BEFORE));
         }
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
             use std::io::Write;
@@ -604,7 +728,7 @@ mod windows {
         let _ = std::fs::create_dir_all(&logs);
         let file = std::fs::OpenOptions::new().create(true).append(true).open(logs.join(LOG)).map_err(|e| e.to_string())?;
         let mut cmd = Command::new(dir.join(EXE));
-        cmd.args(child_args(cfg)).stdin(Stdio::null()).stdout(file.try_clone().map_err(|e| e.to_string())?).stderr(file).creation_flags(CREATE_NO_WINDOW);
+        cmd.args(child_args(cfg, web_dir(dir).as_deref())).stdin(Stdio::null()).stdout(file.try_clone().map_err(|e| e.to_string())?).stderr(file).creation_flags(CREATE_NO_WINDOW);
         let system32 = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("System32");
         let path = child_path(std::env::var_os("PATH"), &system32, crate::service_paths::admin_only_folders);
         for (key, value) in child_env(cfg).into_iter().chain(path) {
@@ -754,6 +878,7 @@ mod windows {
                 }
                 if answers(cfg.port) {
                     next.build = n;
+                    next.stamped = true;
                     let _ = write_config(&dir.join(CONFIG), &next);
                     log(&format!("windows-{n} answers; the service starts again on it"));
                     stop_child(&mut c, cfg);
@@ -808,7 +933,7 @@ mod tests {
     #[test]
     fn the_box_runs_with_the_owners_folder_named_never_handed_on() {
         let cfg = ServiceConfig { data: PathBuf::from(r"D:\Castle"), port: 8787, profile: Some(PathBuf::from(r"C:\Users\owner")), ..Default::default() };
-        let args: Vec<String> = child_args(&cfg).iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let args: Vec<String> = child_args(&cfg, None).iter().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["--data", r"D:\Castle", "--bind", "127.0.0.1:8787"]);
         let env = child_env(&cfg);
         assert!(env.contains(&(CHILD_ENV.to_string(), "1".into())));
@@ -877,17 +1002,20 @@ mod tests {
     #[test]
     fn install_and_remove_plans() {
         let (from, dir, logs) = (Path::new(r"C:\Users\o\AppData\Local\Castle\castled.exe"), Path::new(r"C:\Program Files\Castle Box"), Path::new(r"C:\ProgramData\Castle"));
-        let fresh = plan_install(false, from, dir, logs);
+        let fresh = plan_install(false, Some(from), None, dir, logs);
         assert!(!fresh.contains(&Step::StopService), "nothing to stop the first time");
+        assert!(fresh.contains(&Step::Copy(from.to_path_buf(), dir.join(EXE))));
+        assert!(!fresh.iter().any(|s| matches!(s, Step::CopyDir(..))), "no web app beside this castled: none copied");
         assert!(fresh.iter().any(|s| matches!(s, Step::Sc(a) if a[0] == "create" && a.contains(&"auto".to_string()) && a.contains(&bin_path(dir)))));
         assert!(fresh.iter().any(|s| matches!(s, Step::Sc(a) if a[0] == "failure" && a.iter().any(|x| x.starts_with("restart/")))));
         assert_eq!(fresh.last(), Some(&Step::StartService));
-        let again = plan_install(true, from, dir, logs);
+        let again = plan_install(true, Some(from), None, dir, logs);
         assert_eq!(again[2], Step::StopService, "stopped before its program is replaced");
         assert!(again.iter().any(|s| matches!(s, Step::Sc(a) if a[0] == "config")));
-        let gone = plan_remove(true, dir, logs);
+        let gone = plan_remove(true, dir, logs, &[]);
         assert_eq!(gone[0], Step::StopService);
         assert_eq!(gone[1], Step::Sc(vec!["delete".into(), NAME.into()]));
+        assert!(gone.contains(&Step::Remove(dir.to_path_buf())));
         assert!(gone.contains(&Step::Remove(logs.to_path_buf())));
         assert_eq!(bin_path(dir), format!("\"{}\" service run", dir.join(EXE).display()));
     }
@@ -906,5 +1034,99 @@ mod tests {
     fn service_json_keeps_what_it_does_not_know() {
         let cfg: ServiceConfig = serde_json::from_str(r#"{"data":"D:\\Castle","port":8787}"#).unwrap();
         assert_eq!((cfg.build, cfg.refused.len()), (0, 0));
+        assert!(!cfg.stamped, "a service.json from before: its build is not known to be the program there");
+    }
+
+    #[test]
+    fn the_build_number_is_always_the_program_that_is_there() {
+        let was = |build, stamped| ServiceConfig { build, stamped, ..Default::default() };
+        // The first install: this castled, with its own number.
+        assert_eq!(stamp(48, None, false), (true, 48));
+        // Reinstalled (the vault moved) after the service updated itself to windows-50 overnight:
+        // the newer one stays, and so does its number.
+        assert_eq!(stamp(48, Some(&was(50, true)), true), (false, 50));
+        // The app brings a newer or the same build: copied, with the number of what was copied.
+        assert_eq!(stamp(51, Some(&was(50, true)), true), (true, 51));
+        assert_eq!(stamp(50, Some(&was(50, true)), true), (true, 50));
+        // Never the old number over a different program: a service.json from before said 50 over
+        // whatever was last copied, so nothing is kept on its word.
+        assert_eq!(stamp(48, Some(&was(50, false)), true), (true, 48));
+        // The newer program is gone (only service.json is left): this one, with its own number.
+        assert_eq!(stamp(48, Some(&was(50, true)), false), (true, 48));
+        // A castled made by hand does not know its number: installed as asked, said to be 0, so
+        // the service's updater takes the newest promoted build over it.
+        assert_eq!(stamp(0, Some(&was(50, true)), true), (true, 0));
+        assert_eq!(stamp(0, None, false), (true, 0));
+    }
+
+    #[test]
+    fn the_newer_castled_stays_and_the_web_app_is_still_brought() {
+        let (from, dir, logs) = (Path::new("app").join("castled.exe"), Path::new("srv").join("Castle Box"), Path::new("data").join("Castle"));
+        let web = Path::new("app").join(WEB);
+        let kept = plan_install(true, None, Some(&web), &dir, &logs);
+        assert!(!kept.iter().any(|s| matches!(s, Step::Copy(..))), "the castled there is newer: not put back");
+        assert!(kept.contains(&Step::CopyDir(web.clone(), dir.join(WEB))));
+        assert!(kept.contains(&Step::WriteConfig(dir.join(CONFIG))), "service.json is still written (a new vault)");
+        assert_eq!(kept.last(), Some(&Step::StartService));
+        let both = plan_install(true, Some(&from), Some(&web), &dir, &logs);
+        let at = |want: &Step| both.iter().position(|s| s == want).unwrap();
+        assert!(at(&Step::StopService) < at(&Step::Copy(from.clone(), dir.join(EXE))));
+        assert!(at(&Step::CopyDir(web.clone(), dir.join(WEB))) < at(&Step::StartService), "there before the box starts");
+    }
+
+    #[test]
+    fn the_box_serves_the_web_app_beside_it() {
+        let cfg = ServiceConfig { data: PathBuf::from("vault"), port: 8787, ..Default::default() };
+        let dir = std::env::temp_dir().join(format!("castle-winservice-web-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(WEB)).unwrap();
+        assert_eq!(web_dir(&dir), None, "a folder with no app in it is not served");
+        std::fs::write(dir.join(WEB).join(WEB_INDEX), "<!doctype html>").unwrap();
+        assert_eq!(web_dir(&dir), Some(dir.join(WEB)));
+        let args = child_args(&cfg, web_dir(&dir).as_deref());
+        let at = args.iter().position(|a| a == "--web").expect("--web is passed");
+        assert_eq!(args[at + 1], dir.join(WEB).into_os_string());
+        assert_eq!(&args[..4], ["--data", "vault", "--bind", "127.0.0.1:8787"].map(OsString::from));
+        // Put in place whole, links left out, and what was there before replaced.
+        let (from, to) = (dir.join(WEB), dir.join("installed").join(WEB));
+        std::fs::create_dir_all(from.join("assets")).unwrap();
+        std::fs::write(from.join("assets").join("app.js"), "1").unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(to.join("old.js"), "0").unwrap();
+        replace_dir(&from, &to).unwrap();
+        assert!(to.join(WEB_INDEX).is_file() && to.join("assets").join("app.js").is_file());
+        assert!(!to.join("old.js").exists(), "the build before is gone");
+        assert!(!to.with_extension("new").exists());
+        // A copy that cannot be made leaves the one that was there.
+        assert!(replace_dir(&dir.join("not-there"), &to).is_err());
+        assert!(to.join(WEB_INDEX).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removing_the_service_never_removes_a_vault() {
+        let (dir, logs) = (Path::new("srv").join("Castle Box"), Path::new("data").join("Castle"));
+        let whole = |steps: &[Step], folder: &Path| steps.contains(&Step::Remove(folder.to_path_buf()));
+        // The vault somewhere else (as it always should be): both folders go.
+        let plain = plan_remove(true, &dir, &logs, &[Path::new("home").join("Castle")]);
+        assert!(whole(&plain, &dir) && whole(&plain, &logs));
+        // The vault is the log folder, in it, or around it: only the log files go.
+        for vault in [logs.clone(), logs.join("Vault"), Path::new("data").to_path_buf(), Path::new("DATA").join("castle")] {
+            let steps = plan_remove(true, &dir, &logs, std::slice::from_ref(&vault));
+            assert!(!whole(&steps, &logs), "{}", vault.display());
+            assert!(steps.contains(&Step::Remove(logs.join(LOG))) && steps.contains(&Step::Remove(logs.join(LOG_BEFORE))));
+            assert!(whole(&steps, &dir), "the service's own folder still goes");
+            assert!(!steps.iter().any(|s| matches!(s, Step::Remove(p) if *p == vault)), "{}", vault.display());
+        }
+        // The vault in the service's own folder: the service's files go, the folder stays.
+        let inside = plan_remove(false, &dir, &logs, &[dir.join("Vault")]);
+        assert!(!whole(&inside, &dir));
+        for file in [EXE, PREV, NEW, CONFIG] {
+            assert!(inside.contains(&Step::Remove(dir.join(file))), "{file}");
+        }
+        assert!(whole(&inside, &logs));
+        // A folder that only starts with the same letters is another folder.
+        let beside = plan_remove(true, &dir, &logs, &[Path::new("data").join("Castle Vault")]);
+        assert!(whole(&beside, &logs));
     }
 }

@@ -434,6 +434,55 @@ pub struct Theater {
     gate: Gate,
 }
 
+/// Strips all host disk paths from an item before sending it to a non-admin member:
+/// both the media file's `path` and every subtitle entry's `file`.
+pub fn redact_item_for_member(item: &mut Item) {
+    item.path.clear();
+    for sub in &mut item.subtitles {
+        sub.file.clear();
+    }
+}
+
+/// Whether `path` points to or inside a personal or internal folder (`People/`,
+/// `Castle/user/`, or `.castle/`) that Theater must never index as a media library.
+pub fn is_protected_library_path(path: &Path) -> bool {
+    fn has_protected_component(p: &Path) -> bool {
+        let parts: Vec<String> = p
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect();
+        for (i, part) in parts.iter().enumerate() {
+            if part == ".castle" || part == "people" {
+                return true;
+            }
+            if part == "castle" && parts.get(i + 1).is_some_and(|next| next == "user") {
+                return true;
+            }
+        }
+        false
+    }
+    if has_protected_component(path) {
+        return true;
+    }
+    if let Ok(real) = std::fs::canonicalize(path) {
+        if has_protected_component(&real) {
+            return true;
+        }
+    }
+    path.join(".castle").exists() || path.join("People").is_dir() || path.join("Castle").join("user").is_dir()
+}
+
+/// The items someone of `role` may see, without where their files or subtitles are on the box.
+pub fn items_for_role(items: Vec<Item>, libraries: &[Library], role: &str) -> Vec<Item> {
+    let by_id: HashMap<&str, &Library> = libraries.iter().map(|l| (l.id.as_str(), l)).collect();
+    let mut out: Vec<Item> = items.into_iter().filter(|item| cards::can_see_item(role, item, &by_id)).collect();
+    out.iter_mut().for_each(redact_item_for_member);
+    out
+}
+
 /// ffmpeg and ffprobe, for other parts of the box (converting on command, jobs.rs).
 pub fn ffmpeg_paths() -> Option<(PathBuf, PathBuf)> {
     find_ffmpeg()
@@ -522,13 +571,10 @@ impl Theater {
         overview
     }
 
-    /// The items someone of `role` may see, without where their files are on the box.
+    /// The items someone of `role` may see, without where their files or subtitles are on the box.
     pub fn items_for(&self, library: Option<&str>, role: &str) -> Vec<Item> {
         let libraries = self.index.lock().map(|i| i.libraries.clone()).unwrap_or_default();
-        let by_id: HashMap<&str, &Library> = libraries.iter().map(|l| (l.id.as_str(), l)).collect();
-        let mut items: Vec<Item> = self.items(library).into_iter().filter(|item| cards::can_see_item(role, item, &by_id)).collect();
-        items.iter_mut().for_each(|item| item.path.clear());
-        items
+        items_for_role(self.items(library), &libraries, role)
     }
 
     /// Whether someone of `role` may open the item `id`: it is in a library they see, and is
@@ -548,6 +594,9 @@ impl Theater {
         }
         if !AUDIENCES.contains(&audience) {
             return Err("unknown audience".into());
+        }
+        if is_protected_library_path(path) {
+            return Err("Personal folders and Castle's internal files cannot be added as a Theater library.".into());
         }
         if !path.is_dir() {
             return Err("That folder is not there.".into());
@@ -644,15 +693,41 @@ impl Theater {
     }
 
     /// One page of a kind's cards, sorted and grouped on the box (cards.rs).
+    /// Non-admin roles automatically have all host disk paths and subtitle file paths stripped.
+    #[cfg(test)]
     pub fn cards(&self, query: &cards::CardsQuery) -> cards::Page {
+        let admin = matches!(query.role.as_str(), "Admin" | "");
+        self.cards_for(admin, query)
+    }
+
+    /// One page of a kind's cards with explicit admin flag: when `admin` is false, all host
+    /// disk paths and subtitle file paths are stripped from every item in every card.
+    pub fn cards_for(&self, admin: bool, query: &cards::CardsQuery) -> cards::Page {
         let libraries = self.index.lock().map(|i| i.libraries.clone()).unwrap_or_default();
-        cards::page(self.items(None), &libraries, query)
+        let mut items = self.items(None);
+        if !admin {
+            items.iter_mut().for_each(redact_item_for_member);
+        }
+        cards::page(items, &libraries, query)
     }
 
     /// A search across Theater, or one kind of it (cards.rs `search`).
+    /// Non-admin roles automatically have all host disk paths and subtitle file paths stripped.
+    #[cfg(test)]
     pub fn search(&self, query: &cards::SearchQuery) -> cards::Found {
+        let admin = matches!(query.role.as_str(), "Admin" | "");
+        self.search_for(admin, query)
+    }
+
+    /// A search across Theater with explicit admin flag: when `admin` is false, all host disk
+    /// paths and subtitle file paths are stripped from every returned artist, song, and card.
+    pub fn search_for(&self, admin: bool, query: &cards::SearchQuery) -> cards::Found {
         let libraries = self.index.lock().map(|i| i.libraries.clone()).unwrap_or_default();
-        cards::search(self.items(None), &libraries, query)
+        let mut items = self.items(None);
+        if !admin {
+            items.iter_mut().for_each(redact_item_for_member);
+        }
+        cards::search(items, &libraries, query)
     }
 
     /// The files behind `ids`, for a download: each must still be in Theater and on its drive.
@@ -1071,7 +1146,7 @@ fn scan_library(library: &Library, known: &HashMap<String, Item>) -> Vec<Item> {
                 continue;
             }
             if meta.is_dir() {
-                if depth < MAX_DEPTH {
+                if depth < MAX_DEPTH && !is_protected_library_path(&entry.path()) {
                     folders.push((entry.path(), depth + 1));
                 }
                 continue;
@@ -1335,6 +1410,141 @@ mod tests {
         theater.remove_library(&library.id).unwrap();
         assert!(theater.items(None).is_empty());
         assert!(films.join("Arrival.2016.mp4").exists(), "forgetting a library leaves its files alone");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn member_views_strip_all_host_disk_and_subtitle_paths() {
+        let dir = std::env::temp_dir().join(format!("castled-theater-redact-{}", crate::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let theater = Theater::open(dir.join("state"));
+        {
+            let mut idx = theater.index.lock().unwrap();
+            idx.libraries.push(Library {
+                id: "lib-mov".into(),
+                name: "Movies".into(),
+                kind: "movies".into(),
+                path: "/srv/castle/drives/bigship/Movies".into(),
+                audience: "everyone".into(),
+                added: 1,
+                scanned: 1,
+                count: 2,
+            });
+            idx.libraries.push(Library {
+                id: "lib-mus".into(),
+                name: "Music".into(),
+                kind: "music".into(),
+                path: r"C:\Media\Music".into(),
+                audience: "everyone".into(),
+                added: 1,
+                scanned: 1,
+                count: 1,
+            });
+            idx.items.push(Item {
+                id: "m1".into(),
+                library: "lib-mov".into(),
+                kind: "movie".into(),
+                title: "Blade Runner".into(),
+                year: 1982,
+                path: "/srv/castle/drives/bigship/Movies/Blade.Runner.1982.mkv".into(),
+                subtitles: vec![
+                    Subtitle { label: "en".into(), file: "/srv/castle/drives/bigship/Movies/Blade.Runner.1982.en.srt".into() },
+                    Subtitle { label: "es".into(), file: "/mnt/data/subs/Blade.Runner.1982.es.vtt".into() },
+                ],
+                ..Item::default()
+            });
+            idx.items.push(Item {
+                id: "m2".into(),
+                library: "lib-mov".into(),
+                kind: "movie".into(),
+                title: "Blade II".into(),
+                year: 2002,
+                path: r"C:\Media\Movies\Blade.II.2002.mkv".into(),
+                subtitles: vec![Subtitle { label: "en".into(), file: r"C:\Media\Movies\Blade.II.2002.en.srt".into() }],
+                ..Item::default()
+            });
+            idx.items.push(Item {
+                id: "t1".into(),
+                library: "lib-mus".into(),
+                kind: "track".into(),
+                title: "Blade Theme".into(),
+                artist: "Blade Orchestra".into(),
+                album: "Blade OST".into(),
+                path: "/mnt/music/Blade/01-theme.flac".into(),
+                ..Item::default()
+            });
+        }
+
+        let assert_no_disk_paths = |label: &str, json: &str| {
+            for forbidden in ["/srv/", "/mnt/", r"C:\\", "C:\\", ".mkv", ".srt", ".vtt", ".flac"] {
+                assert!(!json.contains(forbidden), "{label} leaked host path fragment {forbidden:?}: {json}");
+            }
+        };
+
+        // 1. items_for strips both item.path and every sub.file.
+        let member_items = theater.items_for(None, "Member");
+        assert_eq!(member_items.len(), 3);
+        for item in &member_items {
+            assert!(item.path.is_empty(), "item.path must be empty for member");
+            for sub in &item.subtitles {
+                assert!(sub.file.is_empty(), "sub.file must be empty for member");
+                assert!(!sub.label.is_empty(), "subtitle label should stay intact");
+            }
+        }
+        assert_no_disk_paths("items_for", &serde_json::to_string(&member_items).unwrap());
+
+        // 2. cards_for(false, ...) strips all disk paths even if query.role is empty or Admin.
+        let cards_page = theater.cards_for(false, &cards::CardsQuery { kind: "movies".into(), role: "Member".into(), ..cards::CardsQuery::default() });
+        assert_eq!(cards_page.cards.len(), 2);
+        assert_no_disk_paths("cards_for(false)", &serde_json::to_string(&cards_page).unwrap());
+
+        let cards_via_role = theater.cards(&cards::CardsQuery { kind: "movies".into(), role: "Member".into(), ..cards::CardsQuery::default() });
+        assert_no_disk_paths("cards(Member)", &serde_json::to_string(&cards_via_role).unwrap());
+
+        // 3. search_for(false, ...) strips all disk paths across artists, songs, and shelves.
+        let found = theater.search_for(false, &cards::SearchQuery { q: "blade".into(), role: "Member".into(), ..cards::SearchQuery::default() });
+        assert!(!found.artists.is_empty() && !found.songs.is_empty() && !found.shelves.is_empty());
+        assert_no_disk_paths("search_for(false)", &serde_json::to_string(&found).unwrap());
+
+        let found_via_role = theater.search(&cards::SearchQuery { q: "blade".into(), role: "Child".into(), ..cards::SearchQuery::default() });
+        assert_no_disk_paths("search(Child)", &serde_json::to_string(&found_via_role).unwrap());
+
+        // 4. Admin views still retain physical paths when admin=true.
+        let admin_cards = theater.cards_for(true, &cards::CardsQuery { kind: "movies".into(), role: "Admin".into(), ..cards::CardsQuery::default() });
+        assert!(admin_cards.cards.iter().any(|c| c.lead.path.contains("/srv/")));
+        let admin_search = theater.search_for(true, &cards::SearchQuery { q: "blade".into(), role: "Admin".into(), ..cards::SearchQuery::default() });
+        assert!(admin_search.songs.iter().any(|s| s.path.contains("/mnt/")));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn add_library_rejects_personal_and_internal_castle_paths() {
+        let dir = std::env::temp_dir().join(format!("castled-theater-guard-{}", crate::random_hex(6)));
+        let people_mom = dir.join("vault").join("People").join("mom").join("Videos");
+        let castle_user = dir.join("bigship").join("Castle").join("user").join("sam").join("Movies");
+        let dot_castle = dir.join("vault").join(".castle").join("theater");
+        let allowed_movies = dir.join("media").join("Movies");
+        for p in [&people_mom, &castle_user, &dot_castle, &allowed_movies] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let theater = Theater::open(dir.join("state"));
+
+        // Direct personal and internal folders are rejected.
+        assert!(theater.add_library(&people_mom, "videos", "", "everyone").is_err());
+        assert!(theater.add_library(&dir.join("vault").join("People"), "videos", "", "everyone").is_err());
+        assert!(theater.add_library(&castle_user, "movies", "", "everyone").is_err());
+        assert!(theater.add_library(&dir.join("bigship").join("Castle").join("user"), "movies", "", "everyone").is_err());
+        assert!(theater.add_library(&dot_castle, "videos", "", "everyone").is_err());
+        assert!(theater.add_library(&dir.join("vault").join(".castle"), "videos", "", "everyone").is_err());
+        // Vault root directly containing `.castle` / `People` is rejected.
+        assert!(theater.add_library(&dir.join("vault"), "movies", "", "everyone").is_err());
+        // Drive root directly containing `Castle/user` is rejected.
+        assert!(theater.add_library(&dir.join("bigship"), "movies", "", "everyone").is_err());
+        // Regular media directory is allowed.
+        let ok = theater.add_library(&allowed_movies, "movies", "", "everyone").unwrap();
+        assert_eq!(ok.name, "Movies");
+
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

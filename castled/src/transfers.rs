@@ -10,11 +10,10 @@
 //! does (security.rs), so a line changed or removed in the middle shows when the history is
 //! checked. Nothing in Castle edits or deletes it: there is no call for that.
 //!
-//! Who sees what. Everyone sees their own. The owner also sees everyone else's, except the
-//! people who turned that off for themselves ("keep my transfers from the owner"); that only
-//! hides them from the owner's view, it removes nothing. The choice is kept beside the
-//! history. A transfer marked `mine_only` (the files of a backup job, backups.rs) is seen by
-//! the person who made it and nobody else, the owner included, whatever that choice is.
+//! Who sees what. Transfers are strictly per-account: every viewer — the owner included —
+//! sees only their own live and historical transfers. Nothing from another person's account
+//! (including `People/<member>/`, `user/<member>/`, or `.castle/lock` paths) is ever exposed
+//! across accounts, and Lock paths are never shown in transfer views.
 //!
 //! Where a file went is written two ways: `place`, as Castle shows it (a vault path such as
 //! `Shared/Photos/beach.jpg`, a path on the box's drives, or the bucket), and `disk`, the full
@@ -42,10 +41,50 @@ const MAX_TEXT: usize = 1024;
 pub const MAX_PAGE: usize = 500;
 const READ_BACK_CHUNK: u64 = 64 * 1024;
 /// The owner's person id (people.rs).
+#[allow(dead_code)]
 const OWNER: &str = crate::people::OWNER;
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Whether `path` points inside `.castle/lock` (with either slash style, any case).
+pub(crate) fn is_lock_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/").to_ascii_lowercase();
+    let trimmed = norm.trim_matches('/');
+    trimmed == ".castle/lock"
+        || trimmed.starts_with(".castle/lock/")
+        || trimmed.ends_with("/.castle/lock")
+        || trimmed.contains("/.castle/lock/")
+}
+
+/// Whether `path` is a path on a disk (`/srv/...`, `C:\...`), not a place in the vault.
+fn is_disk_path(path: &str) -> bool {
+    path.starts_with(['/', '\\']) || path.as_bytes().get(1) == Some(&b':')
+}
+
+/// Whether `path` targets a private space (`People/<id>/`, or `user/<folder>/` under the
+/// storage root) belonging to someone other than `viewer`. The first folder that says whose it
+/// is decides: a `People` album inside someone's own folder, or inside the shared one, is an
+/// ordinary folder. The viewer's own folder under the storage root need not be called as their
+/// id is (storage.rs), so it is compared by its own name.
+fn is_other_persons_private_path(path: &str, viewer: &Viewer) -> bool {
+    let norm = path.replace('\\', "/");
+    let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    let look = if is_disk_path(path) { segs.len() } else { 1 };
+    for (i, seg) in segs.iter().enumerate().take(look) {
+        let Some(owner) = segs.get(i + 1) else { break };
+        if seg.eq_ignore_ascii_case("people") {
+            return !owner.eq_ignore_ascii_case(viewer.person);
+        }
+        if seg.eq_ignore_ascii_case("user") && (i == 0 || !["run", "home"].iter().any(|of| segs[i - 1].eq_ignore_ascii_case(of))) {
+            return !owner.eq_ignore_ascii_case(viewer.folder.unwrap_or(viewer.person));
+        }
+        if seg.eq_ignore_ascii_case("shared") {
+            return false;
+        }
+    }
+    false
 }
 
 /// One line, no control characters, bounded: what is safe to keep and to show.
@@ -154,6 +193,7 @@ pub struct LiveRow {
     pub batch_name: String,
     pub started: u64,
     #[serde(skip)]
+    #[allow(dead_code)]
     pub mine_only: bool,
 }
 
@@ -176,9 +216,13 @@ pub struct Verdict {
 /// Who is looking.
 pub struct Viewer<'a> {
     pub person: &'a str,
+    /// Their folder's name under the storage root's `user/`, when there is one (storage.rs).
+    /// None: it is called as their id is.
+    pub folder: Option<&'a str>,
 }
 
 impl Viewer<'_> {
+    #[allow(dead_code)]
     fn is_owner(&self) -> bool {
         self.person.eq_ignore_ascii_case(OWNER)
     }
@@ -331,22 +375,32 @@ impl Transfers {
         }
     }
 
-    /// Whether `viewer` may see what `person` moved. `mine_only`: its person alone.
-    fn may_see(&self, viewer: &Viewer, person: &str, mine_only: bool, private: &BTreeSet<String>) -> bool {
-        person.eq_ignore_ascii_case(viewer.person) || (!mine_only && viewer.is_owner() && !private.contains(&person.to_ascii_lowercase()))
+    /// Whether `viewer` may see what `person` moved.
+    /// Strict per-account isolation by default: every viewer (the owner included) sees only
+    /// their own transfers, never another person's private paths, and never Lock paths.
+    fn may_see(&self, viewer: &Viewer, person: &str, place: &str, disk: &str) -> bool {
+        if viewer.person.is_empty() || !person.eq_ignore_ascii_case(viewer.person) {
+            return false;
+        }
+        if is_lock_path(place) || is_lock_path(disk) {
+            return false;
+        }
+        // `disk` is the same place again: it is asked only when `place` is not a vault place.
+        !is_other_persons_private_path(place, viewer) && (!(place.is_empty() || is_disk_path(place)) || !is_other_persons_private_path(disk, viewer))
     }
 
     /// What `viewer` may see: what is moving now, and a page of the history, newest first.
     /// `extra` is what is moving that this module does not hold (the box's own downloads).
     pub fn view(&self, viewer: &Viewer, ask: &Ask, extra: Vec<LiveRow>) -> View {
-        let private = self.private.lock().map(|p| p.clone()).unwrap_or_default();
-        let wanted = |person: &str, mine_only: bool| self.may_see(viewer, person, mine_only, &private) && (ask.person.is_empty() || person.eq_ignore_ascii_case(&ask.person));
+        let wanted = |person: &str, place: &str, disk: &str| {
+            self.may_see(viewer, person, place, disk) && (ask.person.is_empty() || person.eq_ignore_ascii_case(&ask.person))
+        };
         let mut running: Vec<LiveRow> = self
             .live
             .lock()
             .map(|live| {
                 live.iter()
-                    .filter(|(_, l)| wanted(&l.start.person, l.start.mine_only))
+                    .filter(|(_, l)| wanted(&l.start.person, &l.start.place, &l.start.disk))
                     .map(|(id, l)| LiveRow {
                         id: id.clone(),
                         kind: l.kind,
@@ -366,14 +420,14 @@ impl Transfers {
                     .collect()
             })
             .unwrap_or_default();
-        running.extend(extra.into_iter().filter(|r| wanted(&r.person, r.mine_only)));
+        running.extend(extra.into_iter().filter(|r| wanted(&r.person, &r.place, &r.disk)));
         running.sort_by(|a, b| b.started.cmp(&a.started).then_with(|| a.name.cmp(&b.name)));
 
         let limit = ask.limit.unwrap_or(100).clamp(1, MAX_PAGE);
         let mut history = Vec::new();
         let mut more = false;
         scan_back(&self.file, |r| {
-            if ask.before.is_some_and(|b| r.seq >= b) || !wanted(&r.person, r.mine_only) {
+            if ask.before.is_some_and(|b| r.seq >= b) || !wanted(&r.person, &r.place, &r.disk) {
                 return true;
             }
             if history.len() == limit {
@@ -383,7 +437,7 @@ impl Transfers {
             history.push(r);
             true
         });
-        View { running, history, more, private: private.contains(&viewer.person.to_ascii_lowercase()), everyone: viewer.is_owner() }
+        View { running, history, more, private: true, everyone: false }
     }
 
     /// A person keeps their transfers from the owner, or lets the owner see them again.
@@ -523,7 +577,7 @@ mod tests {
         let hub = Transfers::open(dir.clone()).unwrap();
         let ticket = hub.begin(Kind::Upload, start("mom", "beach.jpg"));
         ticket.add(4);
-        let me = Viewer { person: "mom" };
+        let me = Viewer { person: "mom", folder: None };
         let view = hub.view(&me, &Ask::default(), Vec::new());
         assert_eq!(view.running.len(), 1);
         assert_eq!(view.running[0].bytes, 4);
@@ -543,36 +597,128 @@ mod tests {
         let dir = temp_dir("drop");
         let hub = Transfers::open(dir.clone()).unwrap();
         drop(hub.begin(Kind::Download, start("owner", "film.mkv")));
-        let view = hub.view(&Viewer { person: "owner" }, &Ask::default(), Vec::new());
+        let view = hub.view(&Viewer { person: "owner", folder: None }, &Ask::default(), Vec::new());
         assert_eq!(view.history[0].outcome, "stopped");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn the_owner_sees_everyone_but_those_who_keep_theirs_private() {
+    fn transfers_are_strictly_isolated_per_account_by_default() {
         let dir = temp_dir("see");
         let hub = Transfers::open(dir.clone()).unwrap();
-        hub.begin(Kind::Upload, start("mom", "a.jpg")).done();
-        hub.begin(Kind::Upload, start("owner", "b.jpg")).done();
-        hub.begin(Kind::Upload, start("wife", "c.jpg")).done();
-        let names = |v: View| v.history.into_iter().map(|r| r.name).collect::<Vec<_>>();
-        assert_eq!(names(hub.view(&Viewer { person: "owner" }, &Ask::default(), Vec::new())), ["c.jpg", "b.jpg", "a.jpg"]);
-        // Others see only their own, the owner's included.
-        assert_eq!(names(hub.view(&Viewer { person: "mom" }, &Ask::default(), Vec::new())), ["a.jpg"]);
-        hub.set_private("Wife", true).unwrap();
-        assert_eq!(names(hub.view(&Viewer { person: "owner" }, &Ask::default(), Vec::new())), ["b.jpg", "a.jpg"]);
-        // The choice outlives a restart, and hiding removed nothing.
+
+        // Member uploads and downloads in every state (done, failed, stopped, running)
+        // WITHOUT opting out via set_private.
+        let mom_live_upload = hub.begin(Kind::Upload, Start { place: "People/mom/Taxes/w2.pdf".into(), disk: "/srv/vault/People/mom/Taxes/w2.pdf".into(), ..start("mom", "w2.pdf") });
+        let mom_live_download = hub.begin(Kind::Download, Start { place: "user/mom/Docs/note.txt".into(), disk: "/srv/storage/user/mom/Docs/note.txt".into(), ..start("mom", "note.txt") });
+        hub.begin(Kind::Upload, start("mom", "done.jpg")).done();
+        hub.begin(Kind::Upload, start("mom", "failed.jpg")).fail("network error");
+        drop(hub.begin(Kind::Download, start("mom", "stopped.pdf")));
+
+        // Owner and third-party transfers.
+        let owner_live = hub.begin(Kind::Upload, start("owner", "owner-live.jpg"));
+        hub.begin(Kind::Upload, start("owner", "owner-done.jpg")).done();
+        hub.begin(Kind::Download, start("third", "third-done.jpg")).done();
+
+        let extra = vec![
+            LiveRow {
+                id: "ext-mom".into(),
+                kind: Kind::Fetch,
+                person: "mom".into(),
+                device: "box".into(),
+                name: "mom-fetch.mp4".into(),
+                place: "People/mom/Downloads/mom-fetch.mp4".into(),
+                disk: "/srv/vault/People/mom/Downloads/mom-fetch.mp4".into(),
+                from: "https://example.invalid/m".into(),
+                bytes: 12,
+                size: Some(20),
+                batch: String::new(),
+                batch_name: String::new(),
+                started: 100,
+                mine_only: false,
+            },
+            LiveRow {
+                id: "ext-owner".into(),
+                kind: Kind::Fetch,
+                person: "owner".into(),
+                device: "box".into(),
+                name: "owner-fetch.mp4".into(),
+                place: "Shared/owner-fetch.mp4".into(),
+                disk: "/srv/vault/Shared/owner-fetch.mp4".into(),
+                from: "https://example.invalid/o".into(),
+                bytes: 5,
+                size: Some(10),
+                batch: String::new(),
+                batch_name: String::new(),
+                started: 101,
+                mine_only: false,
+            },
+        ];
+
+        fn history_names(v: &View) -> Vec<&str> {
+            v.history.iter().map(|r| r.name.as_str()).collect()
+        }
+        fn running_names(v: &View) -> Vec<&str> {
+            v.running.iter().map(|r| r.name.as_str()).collect()
+        }
+
+        // Owner sees ONLY owner's own transfers (0 member rows, even without mom opting out).
+        let owner_view = hub.view(&Viewer { person: "owner", folder: None }, &Ask::default(), extra.clone());
+        assert_eq!(history_names(&owner_view), ["owner-done.jpg"]);
+        assert_eq!(running_names(&owner_view), ["owner-live.jpg", "owner-fetch.mp4"]);
+        assert!(owner_view.private);
+        assert!(!owner_view.everyone);
+
+        // Even asking explicitly for person="mom", owner sees 0 rows.
+        let owner_asking_mom = hub.view(&Viewer { person: "owner", folder: None }, &Ask { person: "mom".into(), ..Ask::default() }, extra.clone());
+        assert!(owner_asking_mom.running.is_empty());
+        assert!(owner_asking_mom.history.is_empty());
+
+        // Mom sees ONLY her own live and historical transfers (done, failed, stopped); zero owner/third rows.
+        let mom_view = hub.view(&Viewer { person: "mom", folder: None }, &Ask::default(), extra.clone());
+        assert_eq!(history_names(&mom_view), ["stopped.pdf", "failed.jpg", "done.jpg"]);
+        let mut mom_running = running_names(&mom_view);
+        mom_running.sort();
+        assert_eq!(mom_running, ["mom-fetch.mp4", "note.txt", "w2.pdf"]);
+        assert!(mom_view.history.iter().all(|r| r.person == "mom"));
+        assert!(mom_view.running.iter().all(|r| r.person == "mom"));
+
+        // Third sees only third's own rows; owner's transfers remain invisible to third and mom.
+        let third_view = hub.view(&Viewer { person: "third", folder: None }, &Ask::default(), extra);
+        assert!(third_view.running.is_empty());
+        assert_eq!(history_names(&third_view), ["third-done.jpg"]);
+
+        // Calling set_private(..., false) does not re-open cross-account visibility,
+        // and the append-only hash chain remains 100% intact across restart.
+        mom_live_upload.done();
+        mom_live_download.done();
+        owner_live.done();
+        hub.set_private("mom", false).unwrap();
         let again = Transfers::open(dir.clone()).unwrap();
-        assert!(again.view(&Viewer { person: "wife" }, &Ask::default(), Vec::new()).private);
-        assert_eq!(names(again.view(&Viewer { person: "wife" }, &Ask::default(), Vec::new())), ["c.jpg"]);
-        // The owner can narrow to one person.
-        let ask = Ask { person: "mom".into(), ..Ask::default() };
-        assert_eq!(names(again.view(&Viewer { person: "owner" }, &ask, Vec::new())), ["a.jpg"]);
+        let owner_after = again.view(&Viewer { person: "owner", folder: None }, &Ask::default(), Vec::new());
+        assert_eq!(history_names(&owner_after), ["owner-live.jpg", "owner-done.jpg"]);
+        assert!(again.verify().intact);
+        assert_eq!(again.verify().entries, 8);
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    // A backup job's files are their person's alone: the owner does not see them, while the
-    // ordinary rule (the owner sees others' unless they opt out) stays as it was.
+    #[test]
+    fn lock_paths_and_cross_account_private_paths_are_never_exposed() {
+        let dir = temp_dir("lock-paths");
+        let hub = Transfers::open(dir.clone()).unwrap();
+        hub.begin(Kind::Upload, Start { place: ".castle/lock/blob-1".into(), disk: "/srv/vault/.castle/lock/blob-1".into(), ..start("owner", "blob-1") }).done();
+        hub.begin(Kind::Upload, Start { place: "People/mom/secret.pdf".into(), disk: "/srv/vault/People/mom/secret.pdf".into(), ..start("owner", "secret.pdf") }).done();
+        hub.begin(Kind::Upload, Start { place: "user/third/private.pdf".into(), disk: "/srv/storage/user/third/private.pdf".into(), ..start("owner", "private.pdf") }).done();
+        hub.begin(Kind::Upload, start("owner", "normal.jpg")).done();
+
+        let owner_view = hub.view(&Viewer { person: "owner", folder: None }, &Ask::default(), Vec::new());
+        let names: Vec<&str> = owner_view.history.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["normal.jpg"]);
+        assert!(hub.verify().intact);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // A backup job's files are their person's alone, and ordinary transfers are isolated too.
     #[test]
     fn a_mine_only_transfer_is_seen_by_its_person_alone() {
         let dir = temp_dir("mine");
@@ -580,13 +726,13 @@ mod tests {
         hub.begin(Kind::Upload, start("mom", "ordinary.jpg")).done();
         let live = hub.begin(Kind::Upload, Start { mine_only: true, ..start("mom", "fg-01.bin") });
         let names = |v: &View| v.history.iter().map(|r| r.name.clone()).chain(v.running.iter().map(|r| r.name.clone())).collect::<Vec<_>>();
-        let owner = hub.view(&Viewer { person: "owner" }, &Ask::default(), Vec::new());
-        assert_eq!(names(&owner), ["ordinary.jpg"], "the owner sees the ordinary one, not the job's file under way");
-        let mom = hub.view(&Viewer { person: "mom" }, &Ask::default(), Vec::new());
+        let owner = hub.view(&Viewer { person: "owner", folder: None }, &Ask::default(), Vec::new());
+        assert!(names(&owner).is_empty(), "owner sees zero of mom's transfers");
+        let mom = hub.view(&Viewer { person: "mom", folder: None }, &Ask::default(), Vec::new());
         assert_eq!(names(&mom), ["ordinary.jpg", "fg-01.bin"]);
         live.done();
-        assert_eq!(names(&hub.view(&Viewer { person: "owner" }, &Ask { person: "mom".into(), ..Ask::default() }, Vec::new())), ["ordinary.jpg"]);
-        assert_eq!(names(&hub.view(&Viewer { person: "mom" }, &Ask::default(), Vec::new())), ["fg-01.bin", "ordinary.jpg"]);
+        assert!(names(&hub.view(&Viewer { person: "owner", folder: None }, &Ask { person: "mom".into(), ..Ask::default() }, Vec::new())).is_empty());
+        assert_eq!(names(&hub.view(&Viewer { person: "mom", folder: None }, &Ask::default(), Vec::new())), ["fg-01.bin", "ordinary.jpg"]);
         // Old lines (without the mark) still check, and the chain holds.
         assert!(hub.verify().intact);
         let text = std::fs::read_to_string(dir.join(LOG_FILE)).unwrap();
@@ -603,7 +749,7 @@ mod tests {
         for i in 0..300 {
             hub.record(Kind::Fetch, start("owner", &format!("{i:03}{long}")), 0, 1, "done", "");
         }
-        let me = Viewer { person: "owner" };
+        let me = Viewer { person: "owner", folder: None };
         let mut seen = Vec::new();
         let mut before = None;
         loop {

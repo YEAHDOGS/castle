@@ -132,6 +132,19 @@ class Door {
     }
   }
 
+  /** Clears all in-memory door state, including one-time invite URLs and dismissed prompts. */
+  reset() {
+    this.#stop?.();
+    this.#stop = null;
+    this.status = null;
+    this.apps = null;
+    this.access = null;
+    this.error = '';
+    this.busy = '';
+    this.madeLinks = {};
+    this.dismissed = [];
+  }
+
   /** Looks now and then every minute while an admin is signed in; stops otherwise. */
   follow(admin) {
     this.#stop?.();
@@ -139,6 +152,8 @@ class Door {
     if (!admin || !this.able) {
       this.status = null;
       this.apps = null;
+      this.madeLinks = {};
+      this.dismissed = [];
       // A member's own devices stay for their Settings (loadAccess); nobody's without a box.
       if (!this.able) this.access = null;
       return;

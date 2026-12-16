@@ -21,6 +21,14 @@
 //! fail the job: the run ends `waiting`, and the desktop app carries it on later. It prints one
 //! JSON line per event for the app to show:
 //! `{"event":"step"|"progress"|"waiting"|"done"|"failed", ...}`.
+//!
+//! Only to a box reached straight (`direct_box`: this computer, the home network, the tailnet).
+//! The sender talks plain HTTP with the session as a bearer: it has no sealed channel and no
+//! device proof (`Castle-Proof`), which is what a castle's door at castle.dogs.red takes
+//! (notes/zero-trust.md, "The channel"). Pointed at a door it would hand the session and every
+//! file to the relay in the clear, and then hang. So a job that names anything else is refused
+//! before a client is made (`NOT_DIRECT`, the job `failed` with those words), and the client
+//! follows no redirects, so a box cannot send the session or a file on to another address.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -42,8 +50,41 @@ const POLL: Duration = Duration::from_secs(1);
 /// Progress lines at most this often.
 const PROGRESS_EVERY: Duration = Duration::from_millis(500);
 
+/// What a job that names a box reached any other way is refused with. The same words as the
+/// desktop app's (app/src-tauri/src/backups.rs NOT_DIRECT), which refuses it first.
+pub const NOT_DIRECT: &str = "Folder backup from this computer only goes straight to the box for now: a box on this computer, on the home network, or over Tailscale. This castle is connected through castle.dogs.red (or another public address), where every call must go through the sealed channel, and the background sender cannot use that yet. Nothing was sent. Connect to the box at home or over Tailscale, then back the folder up again.";
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Whether `address` is a box reached straight, with nothing public in between: this computer,
+/// the home network, or the tailnet (the app's `directHost`, app/src/lib/box.js; kept the same as
+/// `direct_box` in app/src-tauri/src/backups.rs). Everything else is refused, not only
+/// castle.dogs.red: a door can live at any public address, and it is always an address with a
+/// path (`https://castle.dogs.red/<castle>`), which a box reached straight never has.
+///
+/// - http or https, no name or password in it, no path, query or fragment;
+/// - `localhost`, a `.local` or `.ts.net` name, or a name with no dot (this network's own);
+/// - 127.x, 10.x, 172.16-31.x, 192.168.x, and 100.64-127.x (Tailscale);
+/// - `::1` and Tailscale's own IPv6 addresses (fd7a:115c:a1e0::/48).
+pub fn direct_box(address: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(address.trim()) else { return false };
+    let plain = matches!(url.scheme(), "http" | "https") && url.username().is_empty() && url.password().is_none();
+    if !plain || !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else { return false };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        let [a, b, ..] = ip.octets();
+        return a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && (16..=31).contains(&b)) || (a == 100 && (64..=127).contains(&b));
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        let s = ip.segments();
+        return ip.is_loopback() || (s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0);
+    }
+    host == "localhost" || host.ends_with(".local") || host.ends_with(".ts.net") || !host.contains('.')
 }
 
 /// A file's hashes, with what the file was like when they were worked out.
@@ -254,10 +295,17 @@ pub struct BoxClient {
 }
 
 impl BoxClient {
+    /// Only for a box reached straight (`direct_box`): the session goes with every call, as it is.
     pub fn new(base: &str, bearer: &str) -> Result<Self, String> {
+        if !direct_box(base) {
+            return Err(NOT_DIRECT.into());
+        }
         let http = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(15 * 60))
+            // A box answers its own calls. Followed, a redirect would carry a file on to
+            // whatever address it names.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self { base: format!("{}/api/v1", base.trim_end_matches('/')), bearer: bearer.to_string(), http })
@@ -746,6 +794,15 @@ pub fn run(file: &Path, bearer: &str, opts: &Options, say: &mut dyn FnMut(Value)
     if matches!(state.outcome.as_str(), "verified" | "failed") {
         return Ok(Ran::default());
     }
+    // Before anything else is done, and before any client exists: the session and the files go
+    // nowhere but a box reached straight. The job ends failed, in words the app shows as they are.
+    if !direct_box(&state.box_url) {
+        state.outcome = "failed".into();
+        state.error = NOT_DIRECT.into();
+        let _ = state.save(file);
+        say(json!({ "event": "failed", "job": state.job, "error": NOT_DIRECT }));
+        return Err(NOT_DIRECT.into());
+    }
     if state.analysis.is_none() {
         analyze(&mut state)?;
     }
@@ -828,4 +885,118 @@ pub fn send_command(args: impl Iterator<Item = String>) -> Result<(), String> {
         let _ = out.flush();
     };
     run(&file, &bearer, &Options::default(), &mut say).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The same lists as app/src-tauri/src/backups.rs: both must refuse the same addresses.
+    const STRAIGHT: [&str; 16] = [
+        "http://127.0.0.1:8787",
+        "http://127.0.0.1:8787/",
+        "http://localhost:8787",
+        "http://[::1]:8787",
+        "http://192.168.1.20:8787",
+        "http://10.0.0.5:8787",
+        "http://172.16.4.2:8787",
+        "http://172.31.255.254",
+        "http://100.64.0.1:8787",
+        "http://100.101.102.103:8787",
+        "https://box.tail1234.ts.net",
+        "https://BOX.Tail1234.TS.net/",
+        "http://castle.local:8787",
+        "http://nas:8787",
+        "http://[fd7a:115c:a1e0::1234]:8787",
+        "  http://192.168.1.20:8787  ",
+    ];
+    const NOT_STRAIGHT: [&str; 26] = [
+        // A castle's door, and castle.dogs.red itself.
+        "https://castle.dogs.red/home",
+        "https://castle.dogs.red/home/",
+        "https://castle.dogs.red",
+        "https://c.dogs.red/sams-place",
+        "http://castle.dogs.red/home",
+        // A door anywhere else: any public name or address, and any address with a path.
+        "https://relay.example.com/home",
+        "https://box.example.com",
+        "http://8.8.8.8:8787",
+        "http://192.168.1.20:8787/home",
+        "https://box.tail1234.ts.net/castle",
+        "http://127.0.0.1:8787/?next=https://castle.dogs.red",
+        "http://127.0.0.1:8787/#x",
+        // Just outside the private and Tailscale ranges.
+        "http://172.32.0.1",
+        "http://172.15.0.1",
+        "http://100.128.0.1",
+        "http://100.63.255.255",
+        "http://192.169.1.1",
+        "http://[2001:db8::1]:8787",
+        "http://[::ffff:8.8.8.8]",
+        // Names made to look like a box at home.
+        "https://192.168.1.20.example.com",
+        "https://localhost.example.com",
+        "https://evil-ts.net",
+        "https://box.ts.net.example.com",
+        "http://127.0.0.1@castle.dogs.red",
+        "http://user:pass@192.168.1.20:8787",
+        "ftp://192.168.1.20",
+    ];
+
+    #[test]
+    fn only_a_box_reached_straight_is_sent_to() {
+        for address in STRAIGHT {
+            assert!(direct_box(address), "{address} is reached straight");
+        }
+        for address in NOT_STRAIGHT {
+            assert!(!direct_box(address), "{address} must be refused");
+        }
+        for address in ["", "castle.dogs.red/home", "not an address", "http://", "//192.168.1.20"] {
+            assert!(!direct_box(address), "{address:?} is no address at all");
+        }
+    }
+
+    #[test]
+    fn the_refusal_says_what_works_and_that_nothing_was_sent() {
+        for words in ["home network", "Tailscale", "castle.dogs.red", "sealed channel", "Nothing was sent"] {
+            assert!(NOT_DIRECT.contains(words), "{words}");
+        }
+    }
+
+    #[test]
+    fn no_client_is_made_for_a_door() {
+        for address in NOT_STRAIGHT {
+            let refused = BoxClient::new(address, "the-session").err();
+            assert_eq!(refused.as_deref(), Some(NOT_DIRECT), "{address}");
+        }
+        assert!(BoxClient::new("http://127.0.0.1:8787", "the-session").is_ok());
+    }
+
+    #[test]
+    fn a_job_for_a_door_fails_before_anything_is_read_or_sent() {
+        let dir = std::env::temp_dir().join(format!("castle-backup-send-door-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (n, address) in ["https://castle.dogs.red/home", "https://relay.example.com/home", "https://box.example.com"].iter().enumerate() {
+            let file = dir.join(format!("{n}.json"));
+            // The folder is not even there: a run that got as far as reading it would say so.
+            let state = State { source: dir.join("not-there").to_string_lossy().into_owned(), box_url: address.to_string(), outcome: "running".into(), ..State::default() };
+            state.save(&file).unwrap();
+            let mut said = Vec::new();
+            let ran = run(&file, "the-session", &Options::default(), &mut |line| said.push(line));
+            assert_eq!(ran.err().as_deref(), Some(NOT_DIRECT), "{address}");
+            // The app hears it as the job failing, in the same words, and nothing else.
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert_eq!((said[0]["event"].as_str(), said[0]["error"].as_str()), (Some("failed"), Some(NOT_DIRECT)));
+            // Kept as failed: the app does not start it again, and forgets the session.
+            let kept = State::load(&file).unwrap();
+            assert_eq!((kept.outcome.as_str(), kept.error.as_str()), ("failed", NOT_DIRECT));
+            assert!(kept.job.is_empty() && kept.analysis.is_none(), "it never started");
+            // Asked again (the app starting up): still over, and nothing more is said.
+            let mut again = Vec::new();
+            assert!(run(&file, "the-session", &Options::default(), &mut |line| again.push(line)).is_ok());
+            assert!(again.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

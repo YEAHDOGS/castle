@@ -66,6 +66,7 @@
   $effect(() => {
     store.boxUrl;
     store.isDemo;
+    store.accountRun; // another account on the same box is someone else
     shell.loadPeople();
   });
 

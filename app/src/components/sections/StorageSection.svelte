@@ -1,10 +1,10 @@
-<!-- Storage opens on four categories. More holds the traditional drive browser.
+<!-- Storage opens on the categories (lib/core-folders.js). More holds the traditional drive browser.
      On a phone the rail is one row under the bar: the view in use, which opens the list of
      all of them, with the box, layout and sort controls beside it. -->
 <script>
   import { every } from '../../lib/poll.svelte.js';
   import { onMount } from 'svelte';
-  import { Files, Gamepad2, Music, Images, ArrowUpRight, LayoutGrid, HardDrive, Users, History, Star, Trash2, Monitor, Usb, Disc3, MemoryStick, Cloud, ChevronDown, Folder, FolderLock, Lock, DatabaseBackup, UsersRound } from '@lucide/svelte';
+  import { Files, Gamepad2, Music, Images, ArrowUpRight, Film, FolderKanban, Smartphone, Download, AppWindow, LayoutGrid, HardDrive, Users, History, Star, Trash2, Monitor, Usb, Disc3, MemoryStick, Cloud, ChevronDown, Folder, FolderLock, Lock, DatabaseBackup, UsersRound } from '@lucide/svelte';
   import { railFor, SPACE_ROW } from '../../lib/storage-root.js';
   import { attachShortcuts } from '../../lib/keys.js';
   import { store } from '../../lib/store.svelte.js';
@@ -30,8 +30,14 @@
     Documents: { icon: Files, color: '#63c8ff' },
     Games: { icon: Gamepad2, color: '#ac94ff' },
     Music: { icon: Music, color: 'var(--color-chiral)' },
-    Pictures: { icon: Images, color: '#5ee0ae' },
+    Photos: { icon: Images, color: '#5ee0ae' },
+    Videos: { icon: Film, color: '#ff8fa3' },
+    Projects: { icon: FolderKanban, color: '#ffb86b' },
+    Devices: { icon: Smartphone, color: '#7fd6e8' },
+    Downloads: { icon: Download, color: '#9db4ff' },
+    'App Data': { icon: AppWindow, color: '#b8c0cc' },
   };
+  const PLAIN_TILE = { icon: Folder, color: 'var(--color-chiral)' };
   const folders = { id: 'folders', label: 'Storage', icon: LayoutGrid, action: true };
   let ready = $state(false);
   const tiles = $derived(!ready || store.atFolders);
@@ -78,7 +84,7 @@
   // public door) sees those places and nothing else: Shared, their own folder, any folders
   // given to them, then Recent and Starred, which the box fills from the same places.
   const PLACE_ITEM = 'place:';
-  const PLACE_ICONS = { shared: Users, home: HardDrive, folder: Folder };
+  const PLACE_ICONS = { shared: Users, home: HardDrive, space: UsersRound, folder: Folder };
   const held = $derived(!!store.places);
   const placeViews = $derived(
     (store.places || []).map((p) => ({ id: PLACE_ITEM + p.id, label: p.name, short: p.name, icon: p.mode === 'read' ? FolderLock : PLACE_ICONS[p.kind] || Folder })),
@@ -137,7 +143,7 @@
     }),
   );
 
-  let stats = $state({ used: 0, quota: 1 });
+  const stats = $derived(store.stats || { used: 0, quota: 0 });
   let bucketUsage = $state(null); // { used, objects, quota, complete } while the bucket is open
   // In the bucket the meter reads the bucket: how much of what was rented is used.
   const meterStats = $derived(inBucket ? bucketUsage || { used: 0, quota: 0 } : stats);
@@ -161,7 +167,7 @@
     if (!ready || store.inFolders) return;
     store.items; // refresh the meter whenever the drive changes
     if (inBucket) store.adapter.bucketUsage().then((u) => (bucketUsage = u)).catch(() => {});
-    else store.adapter.stats().then((s) => (stats = s)).catch(() => {}); // unreachable box: keep the last reading
+    else store.loadStats();
   });
 </script>
 
@@ -190,8 +196,9 @@
       </header>
       <nav aria-label="Folders" class="grid grid-cols-2 gap-3 sm:gap-5 lg:grid-cols-4">
         {#each categories as name, i (name)}
-          {@const Icon = artwork[name].icon}
-          <button class="tile hud-corners group" style:--ink={artwork[name].color} data-autofocus={i === 0 ? '' : undefined}
+          {@const art = artwork[name] || PLAIN_TILE}
+          {@const Icon = art.icon}
+          <button class="tile hud-corners group" style:--ink={art.color} data-autofocus={i === 0 ? '' : undefined}
             onclick={() => store.openCategory(name)}>
             <span class="folder-art" aria-hidden="true">
               <svg class="w-full" viewBox="0 0 112 88" fill="currentColor">

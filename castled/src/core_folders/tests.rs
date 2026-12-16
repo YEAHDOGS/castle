@@ -127,13 +127,17 @@ async fn member_cannot_address_other_people_drives_or_system_files() {
     let (root, st, web) = setup();
     web.ok("GET", "list?path=core:Documents", Value::Null).await;
     for path in ["host/drives", "storage/places", "storage/layout", "home", "list?path=People/owner", "file?path=Projects/secret.txt",
-        "list?path=core:Projects", "list?path=core:LifeData", "list?path=core:VST", "list?path=core:Documents/owner",
+        "list?path=core:LifeData", "list?path=core:VST", "list?path=core:Documents/owner",
         "file?path=core:Documents/shared/../user/owner/Documents/secret.txt",
         "file?path=core%3ADocuments%2Fshared%2F%2e%2e%2f%2E%2E%2fuser%2Fowner%2FDocuments%2Fsecret.txt",
         "file?path=core:Documents/mine/%252e%252e%252fowner/secret.txt", "list?path=core:Documents/mine/..%5Cowner",
         "list?path=core:Music/fast//etc", "stat?path=core:Documents/fast/../../owner/Documents/secret.txt"] {
         web.denied("GET", path, Value::Null).await;
     }
+    // `core:Projects` is one of the 9 personal roots and resolves to sam's own Projects,
+    // never to the owner's administrative vault `Projects/secret.txt`.
+    let sam_projects = web.ok("GET", "list?path=core:Projects", Value::Null).await;
+    assert_eq!(sam_projects.as_array().unwrap().len(), 0);
     for id in ["People", "People/owner", "core:Documents/shared/../../user/owner/Documents", "core:Documents/fast/../../owner/Documents", "core:Documents/owner", "core:Music/mine/../.."] {
         web.denied("POST", "download", json!({"ids":[id]})).await;
         web.denied("POST", "mkdir", json!({"parent":id,"name":"new"})).await;
@@ -223,4 +227,95 @@ async fn a_newcomer_never_gets_a_folder_that_holds_someone_s_files() {
     assert!(door::passed_over(&st, "casey", Some("Casey")), "never the owner's own BIGSHIP folder");
     assert!(door::passed_over(&st, "owner", None));
     assert!(!door::passed_over(&st, "casey", None));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn storage_root_reconciles_all_nine_roots_photos_alias_and_personal_app_data() {
+    let root = crate::wallet::tests::scratch();
+    let vault = root.join("vault");
+    let storage_root = root.join("storage-root");
+    let legacy_places = root.join("places");
+
+    // Put decoy files in legacy bigship/ssd mounts to verify they are ignored when a storage root is active.
+    let decoy = legacy_places.join("bigship/Castle/user/sam/Documents");
+    fs::create_dir_all(&decoy).unwrap();
+    fs::write(decoy.join("decoy.txt"), "legacy-decoy").unwrap();
+
+    let (mut st, key) = test_box_with_door(&vault, "https://castle.dogs.red", None);
+    Arc::get_mut(&mut st).unwrap().places = Some(places::Places { places: legacy_places, state: root.join("state"), default: vault.clone() });
+    st.people.add("Sam", "sam-password-1", people::MEMBER).unwrap();
+    st.door.as_ref().unwrap().remember("cloud-sam", Some("sam")).unwrap();
+    st.grants.set("sam", grants::Grants::home_default()).unwrap();
+
+    // Activate PR #13 storage root with user/sam + user/owner + shared/.
+    fs::create_dir_all(&storage_root).unwrap();
+    st.files.set_root(storage_root.clone(), None).unwrap();
+    st.files.ensure_all(&[("owner".into(), "Owner".into()), ("sam".into(), "Sam".into())]).unwrap();
+
+    // Seed files in Sam's storage root and Shared, plus Owner's secret and a shared App Data decoy.
+    fs::write(storage_root.join("user/sam/Documents/notes.txt"), "sam-notes").unwrap();
+    fs::write(storage_root.join("shared/Documents/family.txt"), "shared-doc").unwrap();
+    fs::write(storage_root.join("user/sam/Pictures/beach.jpg"), "sam-pic").unwrap();
+    fs::write(storage_root.join("shared/Pictures/trip.jpg"), "shared-pic").unwrap();
+    fs::write(storage_root.join("user/owner/Documents/secret.txt"), "owner-secret").unwrap();
+    fs::create_dir_all(storage_root.join("user/sam/App Data")).unwrap();
+    fs::write(storage_root.join("user/sam/App Data/prefs.json"), "{\"ok\":true}").unwrap();
+    fs::create_dir_all(storage_root.join("shared/App Data")).unwrap();
+    fs::write(storage_root.join("shared/App Data/leaked.json"), "must-never-show").unwrap();
+
+    let client = door::devices::tests::Client::new();
+    let session = st.sessions.start_door("browser", "sam", "", &client.trust(&st, "sam")).unwrap();
+    let web = Browser { client, session: session.view.id, app: door::router(st.clone()), key, cookie: format!("__Secure-castle={}", session.secret) };
+
+    // 1. Storage root Documents shows Sam's + Shared files, NEVER legacy bigship decoy or Owner's files.
+    let docs = web.ok("GET", "list?path=core:Documents", Value::Null).await;
+    let docs = docs.as_array().unwrap();
+    assert_eq!(docs.len(), 2);
+    assert!(docs.iter().any(|n| n["id"] == "core:Documents/mine/notes.txt" && n["shared"] == false));
+    assert!(docs.iter().any(|n| n["id"] == "core:Documents/shared/family.txt" && n["shared"] == true));
+    assert!(!docs.iter().any(|n| n["name"] == "decoy.txt"));
+    assert_eq!(web.call("GET", "file?path=core:Documents/mine/notes.txt", "").await, (StatusCode::OK, "sam-notes".into()));
+    assert_eq!(web.call("GET", "file?path=core:Documents/shared/family.txt", "").await, (StatusCode::OK, "shared-doc".into()));
+
+    // 2. Photos cleanly aliases physical Pictures without duplicating directories, and legacy core:Pictures still works.
+    let photos = web.ok("GET", "list?path=core:Photos", Value::Null).await;
+    let photos = photos.as_array().unwrap();
+    assert_eq!(photos.len(), 2);
+    assert!(photos.iter().any(|n| n["id"] == "core:Photos/mine/beach.jpg"));
+    assert!(photos.iter().any(|n| n["id"] == "core:Photos/shared/trip.jpg"));
+    assert_eq!(web.call("GET", "file?path=core:Photos/mine/beach.jpg", "").await, (StatusCode::OK, "sam-pic".into()));
+    assert_eq!(web.call("GET", "file?path=core:Pictures/mine/beach.jpg", "").await, (StatusCode::OK, "sam-pic".into()));
+
+    // Writing to core:Photos writes into physical Pictures/ (no duplicate Photos/ folder created!).
+    let (status, _) = web.call("PUT", "upload?parent=core:Photos&name=sunset.jpg", "sun").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fs::read(storage_root.join("user/sam/Pictures/sunset.jpg")).unwrap(), b"sun");
+    assert!(!storage_root.join("user/sam/Photos").exists(), "Photos must alias Pictures without creating a duplicate folder");
+
+    // 3. All 9 canonical roots are accepted and write into Sam's storage root.
+    for kind in ["Documents", "Music", "Photos", "Videos", "Projects", "Games", "Devices", "Downloads", "App Data"] {
+        let encoded = kind.replace(' ', "%20");
+        let list = web.ok("GET", &format!("list?path=core:{encoded}"), Value::Null).await;
+        assert!(list.is_array(), "root {kind} should list cleanly");
+    }
+    let dir = web.ok("POST", "mkdir", json!({"parent":"core:Devices","name":"Pixel"})).await;
+    assert_eq!(dir["id"], "core:Devices/mine/Pixel");
+    assert!(storage_root.join("user/sam/Devices/Pixel").is_dir());
+
+    // 4. App Data is strictly personal-only: never merges shared/, and refuses shared tag directly.
+    let app_data = web.ok("GET", "list?path=core:App%20Data", Value::Null).await;
+    let app_data = app_data.as_array().unwrap();
+    assert_eq!(app_data.len(), 1);
+    assert_eq!(app_data[0]["id"], "core:App Data/mine/prefs.json");
+    web.denied("GET", "file?path=core:App%20Data/shared/leaked.json", Value::Null).await;
+    web.denied("GET", "list?path=core:App%20Data/shared", Value::Null).await;
+    web.denied("POST", "move", json!({"id":"core:Documents/shared/family.txt","target":"core:App Data"})).await;
+
+    // 5. Unready storage root returns 503 instead of silently empty listing.
+    st.files.set_ready(false);
+    let (status, _) = web.call("GET", "list?path=core:Documents", "").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    let _ = fs::remove_dir_all(root);
 }

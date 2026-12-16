@@ -33,15 +33,16 @@ export const OWN_SECTIONS = Object.freeze(['home', 'settings']);
 
 /**
  * What someone approved through the public door gets when nothing else is chosen (castled
- * `Grants::door_default`): Theater still filters each library by audience.
+ * `Grants::door_default`; keep the two the same): their own folder, and Shared to look in and
+ * save from. Adding to Shared is given on purpose. Theater still filters each library by audience.
  */
-export const DEFAULT_GRANTS = Object.freeze({ storage: { shared: 'write', home: 'write', folders: [] }, apps: ['storage', 'theater', 'comms', 'contacts', 'calendar'] });
+export const DEFAULT_GRANTS = Object.freeze({ storage: { shared: 'read', home: 'write', folders: [] }, apps: ['storage', 'theater', 'comms', 'contacts', 'calendar'] });
 
 /** Ready-made permissions for an invite, most careful first. */
 export const PRESETS = [
   { id: 'look', label: 'Look only', about: 'See what is in Shared. Cannot add or change anything.', grants: { storage: { shared: 'read', home: 'none', folders: [] }, apps: ['storage'] } },
   { id: 'shared', label: 'Shared files', about: 'See Shared and add to it: photos, videos, files.', grants: { storage: { shared: 'write', home: 'none', folders: [] }, apps: ['storage'] } },
-  { id: 'member', label: 'Member', about: 'Shared files, a personal folder, Theater, Comms, Contacts and Calendar.', grants: DEFAULT_GRANTS },
+  { id: 'member', label: 'Member', about: 'A personal folder, Shared to look in, Theater, Comms, Contacts and Calendar.', grants: DEFAULT_GRANTS },
 ];
 export const DEFAULT_PRESET = 'member';
 
@@ -139,20 +140,27 @@ export function mayOpen(sections, access, id) {
 
 /**
  * The places Storage shows a held session, in order: their own folder (where Storage opens:
- * Documents, Pictures, ...), Shared, then each extra folder. `personId` is the person's id
- * on the box (their folder is People/<id>).
+ * Documents, Pictures, ...), Shared, the shared spaces they are a member of, then each extra
+ * folder. `personId` is the person's id on the box (their folder is People/<id>). `spaces` is
+ * what the box says they are in ({ id: 'Spaces/<id>', name }): being a member is enough to open
+ * and add to one, unless a folder grant names it and says less (castled grants.rs allows_for).
  * `files` is where a box with a storage root keeps them (lib/storage-root.js): the shared
  * folder and the person's own folder are those then.
- * @returns {{ id: string, name: string, mode: 'read' | 'write', kind: 'shared' | 'home' | 'folder' }[]}
+ * @returns {{ id: string, name: string, mode: 'read' | 'write', kind: 'shared' | 'home' | 'space' | 'folder' }[]}
  */
-export function storagePlaces(grants, personId = '', files = null) {
+export function storagePlaces(grants, personId = '', files = null, spaces = []) {
   const { storage } = cleanGrants(grants);
   const places = [];
   const home = files ? files.home : personId ? `${PEOPLE_PATH}/${personId}` : null;
   if (storage.home !== 'none' && home) places.push({ id: home, name: 'My files', mode: storage.home, kind: 'home' });
   if (storage.shared !== 'none') places.push({ id: files?.shared || SHARED_PATH, name: 'Shared', mode: storage.shared, kind: 'shared' });
+  const same = (a, b) => a.toLowerCase() === b.toLowerCase();
+  for (const space of spaces) {
+    const said = storage.folders.find((f) => same(f.path, space.id));
+    places.push({ id: space.id, name: space.name, mode: said ? said.mode : 'write', kind: 'space' });
+  }
   for (const folder of storage.folders) {
-    if (places.some((p) => p.id === folder.path)) continue;
+    if (places.some((p) => p.id === folder.path || (p.kind === 'space' && same(p.id, folder.path)))) continue;
     places.push({ id: folder.path, name: folder.path.split('/').pop(), mode: folder.mode, kind: 'folder' });
   }
   return places;

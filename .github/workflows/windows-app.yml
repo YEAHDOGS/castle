@@ -4,7 +4,7 @@ name: Windows app
 # installer and publishes it as a public pre-release, windows-<run number>, with
 # castle-windows-latest.exe (the app), castled-windows.exe (what the Castle service runs on a
 # Windows host), SHA256SUMS over both, and SHA256SUMS.sig: an Ed25519 signature made with the
-# CASTLE_RELEASE_KEY secret (notes/self-host.md, "Signed releases").
+# CASTLE_RELEASE_KEY secret of the `release` environment (notes/self-host.md, "Signed releases").
 #
 # A computer that only uses Castle installs every windows-N itself (app/src/lib/release.js,
 # app/src-tauri/src/update.rs, after checking the SHA-256 GitHub keeps for the upload). A
@@ -27,13 +27,15 @@ concurrency:
   group: windows-app
   cancel-in-progress: true
 
+# Read-only unless a job says otherwise: only publish below writes.
 permissions:
-  contents: write
+  contents: read
 
 env:
   NODE_VERSION: "24"
 
 jobs:
+  # Builds with read-only access and no token left in the checkout.
   build:
     name: windows
     runs-on: windows-latest
@@ -43,6 +45,8 @@ jobs:
         working-directory: app
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v6
         with:
           node-version: ${{ env.NODE_VERSION }}
@@ -76,16 +80,26 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Hashing, signing and publishing on a clean runner that never ran the build's code, in the
+  # `release` environment: the only place the CASTLE_RELEASE_KEY secret is given out, and only to
+  # master (notes/self-host.md, "Signed releases"). Without `environment: release` the secret is
+  # empty here and every windows-N is published unsigned, which no Windows host installs. A run
+  # started by hand on another branch only builds.
   publish:
     name: publish
     needs: build
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
     steps:
       # The whole history: the release notes list what changed since the last windows-N.
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
           path: repo
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           name: castle-windows

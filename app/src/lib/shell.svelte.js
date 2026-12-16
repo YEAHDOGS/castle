@@ -22,7 +22,7 @@ import { isDesktopApp, readBox } from './box.js';
 import { AppWindow } from '@lucide/svelte';
 import { isHeld, visibleSections, storagePlaces, cleanGrants, appKey } from './grants.js';
 import { openLink, openOutside } from './outside.js';
-import { cleanFiles } from './storage-root.js';
+import { cleanFiles, cleanSpaces } from './storage-root.js';
 import { demoFiles } from './demo.js';
 import { CLOUD_URL } from './cloud.js';
 
@@ -250,7 +250,7 @@ class Shell {
     // folders and Shared, and their Private space has its own row.
     store.files = cleanFiles(access && typeof access === 'object' ? access.files : null);
     // Held to permissions: Storage shows the places that were given, and opens in the first.
-    store.places = this.held ? storagePlaces(this.access?.grants, this.me?.id || '', store.files) : null;
+    store.places = this.held ? storagePlaces(this.access?.grants, this.me?.id || '', store.files, cleanSpaces(access?.spaces)) : null;
     // Storage opens in the person's own folder (Documents, Music, Pictures, ...), not the vault's
     // top; with a storage root, My Drive's top is already theirs.
     store.myFolder = this.me && !store.isDemo && !this.held && !store.files ? { id: `People/${this.me.id}`, name: this.me.name || 'My files' } : null;

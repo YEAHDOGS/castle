@@ -52,6 +52,14 @@ where a button can fix it. From the app (`host_health`: the service's state from
 power plan read back now, Tailscale), castled `/door/pair` (`online`: the uplink is open right now)
 and `/updates` (an update ready, signed; "Updates by hand" when this build has no release key).
 
+**Stopped, and its FIX** (Windows): the service being there is not the service running. FIX turns
+hosting on again (`host_here.rs` `set_service`, `host_service.rs` `change`), and what that does
+depends on the service as it is now: running or on its way there, nothing; stopped, started with
+`sc start` and no permission prompt (signed-in people may start it; "already running", 1056, is
+fine too); missing, installed through the prompt. If Windows will not start it (set up before
+signed-in people were allowed to, or disabled), it is set up again through the prompt, which
+starts it.
+
 ## Windows host: the Castle service
 
 A Windows computer that hosts a castle runs it as a real Windows service, so a Windows Update
@@ -65,6 +73,23 @@ restart, a power cut or a signed-out computer does not take the castle down
   it, and with sc.exe: creates `CastleBox` (start: automatic, before anyone signs in), restart on
   failure after 5 s, 30 s, then every minute (failure flag on), lets signed-in people **start** it
   (never stop it), and starts it. `--dry-run` (or `CASTLE_SERVICE_DRY_RUN=1`) prints the steps.
+- **Which build it runs** (`service.json` `build`, `stamped`; `winservice.rs` `stamp`): a castled
+  built by GitHub carries its windows-N (`GITHUB_RUN_NUMBER`, `release.rs` `built`); one made by
+  hand is 0. `build` is always the number of the `castled.exe` beside it. An install copies the
+  app's castled and writes that one's number, unless the one there is known to be newer (the
+  service updated itself overnight, and moving the vault reinstalls from an older app): then the
+  newer program stays, with its number. `stamped: true` says the number was written that way; a
+  `service.json` from before has no such mark, so nothing is kept on its word. A build made by
+  hand is installed as asked, as 0, so the nightly updater takes the newest promoted one over it.
+- **The app in a browser, from the box itself**: the desktop app ships the built web app beside its
+  castled (`tauri.windows.conf.json` `resources`: `../dist/` as `web/`, so **`npm run build` comes
+  before any Tauri build or `cargo test` in `app/src-tauri`**). Install copies it to `Castle Box\web`
+  and the service runs the box with `--web` on it when it holds an `index.html`. The box still
+  listens on 127.0.0.1 only: what reaches it is `tailscale serve` (below), so
+  `https://castle.<tailnet>.ts.net` opens Castle in any browser on the tailnet, with
+  castle.dogs.red out of the way. The folder is always the service's own, never one named in
+  `service.json`. A copy that fails leaves the one that was there. The nightly updater replaces
+  `castled.exe` alone: the web app is brought by the next install.
 - **The service** (`castled service run`, started by Windows): a supervisor. It runs the box as a
   child (`castled --data ... --bind 127.0.0.1:8787`), starts it again at once on exit 75 (pairing,
   setup change), after a crash with a growing wait (5 s doubling to 5 min, never giving up, back to
@@ -75,7 +100,15 @@ restart, a power cut or a signed-out computer does not take the castle down
   icon and the window. Quit leaves the castle running ("Quit Castle (the castle keeps running)").
 - **Moving the vault** reinstalls with the new folder (one more prompt). **Stop hosting** runs
   `castled service remove` (one prompt): stops and deletes the service, removes `Castle Box` and
-  the log; the vault is untouched and the app runs its own box again.
+  the log; the vault is untouched and the app runs its own box again. A folder of the service's
+  that holds a vault (or is inside one) loses only the service's own files.
+- **Uninstalling Castle** (`app/src-tauri/nsis/hooks.nsh`, `NSIS_HOOK_PREUNINSTALL`): the service
+  is its own copy of castled, outside the app's folder, and would go on running a castle whose
+  settings nobody can reach. So the uninstaller, when the `CastleBox` registry key is there, asks
+  whether to remove the service too, and runs `castled service remove` elevated (one prompt). Never
+  in an update (`/UPDATE`) or a passive reinstall (`/P`): the castle keeps running across those. A
+  silent uninstall (`/S`) takes Yes. The vault is never touched, and a refused prompt is said once
+  and does not stop the uninstall.
 - **LocalSystem, not an account of its own**: the box must read and write the vault wherever the
   owner put it (their profile, another drive), see every drive, reach Docker's and Tailscale's
   local APIs, and keep files the owner can open: what it writes takes the folder's permissions, so
@@ -397,7 +430,8 @@ openssl pkey -in castle-release.pem -pubout -outform DER | tail -c 32 | od -An -
    in it, Add environment secret: name `CASTLE_RELEASE_KEY`, value: the whole of
    `castle-release.pem` (the BEGIN and END lines too). The box build's `publish` job already
    runs in `release` (`.github/workflows/box-build.yml`; GitHub made the environment, empty, on
-   its first run); give `windows-app.yml`'s `publish` job `environment: release` too. Not a
+   its first run), and so does `windows-app.yml`'s, on `master` only: its build job has no write
+   access and never sees the key. Not a
    repository secret: every workflow on every branch could read that one.
 3. Keep `castle-release.pem` offline (a password manager or a USB stick in a drawer), then delete
    it from the computer. Anyone with it can sign builds every castle will install.
@@ -458,7 +492,8 @@ for the backup way in, Tailscale signed in to the same Tailscale account.
 ## Not done yet
 
 - **Not run on a real Windows machine**: the service install/remove (UAC prompt, sc.exe, the
-  service starting before sign-in and after a reboot, the update swap and its restart), Tailscale's
+  service starting before sign-in and after a reboot, the update swap and its restart), the
+  uninstaller's question and its prompt, the Stopped FIX, `--web` over the tailnet, Tailscale's
   install, `login --unattended`, `serve`, LocalSystem reading Tailscale's local API, and the owner
   sign-in over the tailnet on Windows. Unit tests cover the plans, parsing and checks; the first
   run needs a Windows VM (a throwaway one: it installs a service and Tailscale).

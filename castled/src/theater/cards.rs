@@ -247,9 +247,20 @@ fn heading(card: &Card, by: &str) -> String {
 }
 
 /// One page of a kind's cards for a person, sorted and grouped.
+/// Strips host disk paths and subtitle file paths for non-admin roles.
 pub fn page(items: Vec<Item>, libraries: &[Library], q: &CardsQuery) -> Page {
+    let redact = !matches!(q.role.as_str(), "Admin" | "");
     let by_id: HashMap<&str, &Library> = libraries.iter().map(|l| (l.id.as_str(), l)).collect();
-    let mine: Vec<Item> = items.into_iter().filter(|i| by_id.get(i.library.as_str()).is_some_and(|l| l.kind == q.kind) && can_see_item(&q.role, i, &by_id) && matches(i, &q.q)).collect();
+    let mine: Vec<Item> = items
+        .into_iter()
+        .filter(|i| by_id.get(i.library.as_str()).is_some_and(|l| l.kind == q.kind) && can_see_item(&q.role, i, &by_id) && matches(i, &q.q))
+        .map(|mut i| {
+            if redact {
+                super::redact_item_for_member(&mut i);
+            }
+            i
+        })
+        .collect();
     let mut cards = cards_for(&q.kind, mine);
     let sort = if ["title", "added", "year"].contains(&q.sort.as_str()) { q.sort.clone() } else { "title".into() };
     sort_cards(&mut cards, &sort);
@@ -354,7 +365,9 @@ fn rank(name: &str, q: &str) -> u8 {
 
 /// A search across Theater (or one kind of it): artists whose name matches, songs that
 /// match, and each kind's cards, the best matches first. One walk over the items.
+/// Strips host disk paths and subtitle file paths for non-admin roles.
 pub fn search(items: Vec<Item>, libraries: &[Library], q: &SearchQuery) -> Found {
+    let redact = !matches!(q.role.as_str(), "Admin" | "");
     let text = q.q.trim().to_lowercase();
     let mut found = Found { q: q.q.trim().to_string(), ..Found::default() };
     if text.is_empty() {
@@ -367,13 +380,16 @@ pub fn search(items: Vec<Item>, libraries: &[Library], q: &SearchQuery) -> Found
     // Artist name (lowercase) -> (name as written, songs, albums, a song)
     let mut artists: HashMap<String, (String, usize, std::collections::HashSet<String>, Item)> = HashMap::new();
     let mut album_items: Vec<Item> = Vec::new();
-    for item in items {
+    for mut item in items {
         let Some(library) = by_id.get(item.library.as_str()) else { continue };
         if !q.kind.is_empty() && library.kind != q.kind {
             continue;
         }
         if !can_see_item(&q.role, &item, &by_id) || !matches(&item, &text) {
             continue;
+        }
+        if redact {
+            super::redact_item_for_member(&mut item);
         }
         let kind = KIND_ORDER.iter().copied().find(|k| *k == library.kind).unwrap_or("");
         if kind == "music" {

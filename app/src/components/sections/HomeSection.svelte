@@ -87,7 +87,11 @@
     view = id;
     if (id !== GLANCE) specsOpen = true;
   }
-  const subtitle = $derived(glance ? vitals?.host || 'Castle' : SPEC_SUBTITLES[view] || reports.find((r) => r.id === view)?.about || '');
+  const subtitle = $derived(glance ? (shell.isAdmin ? vitals?.host : '') || 'Castle' : SPEC_SUBTITLES[view] || reports.find((r) => r.id === view)?.about || '');
+  const greetingName = $derived.by(() => {
+    const person = shell.access?.person || shell.me;
+    return person?.name || person?.id || '';
+  });
 
   // Another part of the app can open a view of Specs (the monitor window's buttons).
   $effect(() => {
@@ -155,7 +159,7 @@
       outage = null;
       misses = 0;
       firstMiss = 0;
-      heardVitals(store.boxUrl, reading);
+      heardVitals(store.boxUrl, reading, false, shell.isAdmin);
     } catch (err) {
       problem = err?.message || 'The box did not answer';
       // A box that stops answering for a few readings in a row (one slow reading is not an
@@ -164,7 +168,7 @@
       firstMiss ||= Date.now();
       if (vitals && misses < DOWN_AFTER_MISSES) return;
       vitals = null;
-      outage = lastContact(store.boxUrl) || noContact(store.boxUrl, firstMiss);
+      outage = lastContact(store.boxUrl, { admin: shell.isAdmin }) || noContact(store.boxUrl, firstMiss);
     } finally {
       reading = false;
     }
@@ -250,10 +254,10 @@
 
   /** Keeps the newest entries of the box's global log on this device, for a later outage page. */
   async function keepLog(from) {
-    if (store.isDemo || !from?.globalLog) return;
+    if (store.isDemo || !shell.isAdmin || !from?.globalLog) return;
     try {
       const { entries, boot } = await from.globalLog({ limit: LOG_KEPT });
-      heardLog(store.boxUrl, entries, boot);
+      heardLog(store.boxUrl, entries, boot, shell.isAdmin);
       // Starts and stops only, so the last time off is found however busy the log is.
       const box = await from.globalLog({ limit: 12, group: 'box' });
       lastOff = lastDown(box.entries);
@@ -264,9 +268,9 @@
 
   /** Once per connection: the box's Tailscale address, the way in when this one fails. */
   async function keepSpare(from) {
-    if (store.isDemo || !from?.boxInfo) return;
+    if (store.isDemo || !shell.isAdmin || !from?.boxInfo) return;
     try {
-      heardSpare(store.boxUrl, (await from.boxInfo())?.links?.tailscale);
+      heardSpare(store.boxUrl, (await from.boxInfo())?.links?.tailscale, shell.isAdmin);
     } catch {
       /* an older box, or not answering: nothing to keep */
     }
@@ -283,7 +287,7 @@
     } catch (err) {
       problem = err?.message || 'The box did not answer';
       firstMiss ||= Date.now();
-      outage = lastContact(store.boxUrl) || noContact(store.boxUrl, firstMiss);
+      outage = lastContact(store.boxUrl, { admin: false }) || noContact(store.boxUrl, firstMiss);
     }
   }
 
@@ -293,6 +297,13 @@
     // their own tiles only.
     if (!from || !glance) return;
     if (!shell.isAdmin) {
+      untrack(() => {
+        vitals = null;
+        lastOff = null;
+        clock = null;
+        upMs = null;
+        showStats = false;
+      });
       if (store.isDemo) return;
       untrack(checkIn);
       return every('home.check-in', checkIn, STATUS_MS);
@@ -341,9 +352,15 @@
     <!-- no box: the way in comes first -->
     <div class="py-2 md:py-6"><ConnectPanel /></div>
     <UpdatesCard />
-  {:else if down && outage}
+  {:else if down && outage && shell.isAdmin}
     <!-- the box answered here before and now does not: Home is the outage page until it answers -->
     <OutageView record={outage} />
+    <UpdatesCard />
+  {:else if down && !shell.isAdmin}
+    <section class="glass mb-3 border border-down/40 px-5 py-4" role="alert" aria-labelledby="member-outage-title">
+      <p id="member-outage-title" class="micro text-down">CASTLE IS NOT ANSWERING</p>
+      <p class="mt-2 text-[14px] text-text-dim">This box is currently unreachable. It may be restarting or offline — check back in a moment.</p>
+    </section>
     <UpdatesCard />
   {:else}
     {#if down}
@@ -351,7 +368,7 @@
       <p class="micro mb-3 border border-chiral/40 bg-chiral-dim px-4 py-3 text-chiral" role="alert">THE BOX THIS DEVICE IS CONNECTED TO IS NOT ANSWERING</p>
       <div class="mb-4"><ConnectPanel down /></div>
     {/if}
-    <HomeBanner admin={shell.isAdmin} handle={shell.access?.person?.handle} bind:showStats>
+    <HomeBanner admin={shell.isAdmin} handle={greetingName} bind:showStats>
     <div class="grid gap-3 md:grid-cols-2">
       {#if up}
         <div class="uptime hud-corners glass flex flex-wrap items-end justify-between gap-x-6 gap-y-2 px-5 py-4">

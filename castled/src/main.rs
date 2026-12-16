@@ -60,6 +60,8 @@ mod master;
 #[cfg(test)]
 mod master_tests;
 #[cfg(test)]
+mod isolation_tests;
+#[cfg(test)]
 mod member_tests;
 #[cfg(test)]
 mod storage_tests;
@@ -195,6 +197,8 @@ struct AppState {
     spaces: spaces::Spaces,
     /// Who has Master turned on, on which device (see master.rs).
     master: master::Master,
+    /// The Owner's Lock (lock.rs).
+    lock: Arc<lock::Lock>,
     /// The kernel's file encryption under each person's space, on a box set up for it
     /// (fscrypt.rs). Off everywhere else: nothing of it runs.
     fscrypt: fscrypt::Keeper,
@@ -299,6 +303,7 @@ type Shared = Arc<AppState>;
 impl AppState {
     /// Ends every link a session asked for (play links, download links): it signed out.
     fn end_links_of(&self, session: &str) {
+        self.lock.end_session(session);
         self.theater.end_links_of(session);
         self.downloads.end_links_of(session);
         self.relays.close_owner(session);
@@ -1528,6 +1533,8 @@ async fn copy_items(State(st): State<Shared>, Extension(who): Extension<Who>, Js
         return Err(ApiError::bad("nothing to copy"));
     }
     let mut items = Vec::new();
+    // What is copied is only read: looking at it is enough, adding is for where it goes.
+    let reading = Who { mode: grants::Mode::Read, ..who.clone() };
     for id in &b.ids {
         if id.is_empty() || b.target == *id || b.target.starts_with(&format!("{id}/")) {
             return Err(ApiError::bad("a folder cannot be copied into itself"));
@@ -1535,7 +1542,7 @@ async fn copy_items(State(st): State<Shared>, Extension(who): Extension<Who>, Js
         if holds_everyones(&who, id) {
             return Err(ApiError(StatusCode::FORBIDDEN, HOLDS_EVERYONES.into()));
         }
-        let path = resolve_for(&st, &who, id)?;
+        let path = resolve_for(&st, &reading, id)?;
         std::fs::symlink_metadata(&path)?;
         items.push(path);
     }
@@ -1656,6 +1663,7 @@ async fn jobs_stop(State(st): State<Shared>, Extension(who): Extension<Who>, Jso
 async fn stats(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiResult<Json<serde_json::Value>> {
     // The drive the files are on: the storage root's, once there is one.
     let root = st.files.root().filter(|r| r.is_dir()).unwrap_or_else(|| st.root.clone());
+    let admin = who.admin;
     let used = tokio::task::spawn_blocking(move || -> ApiResult<u64> {
         let mut out = Vec::new();
         walk_all(&st, &who, "", &mut out)?;
@@ -1663,9 +1671,10 @@ async fn stats(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiR
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))??;
-    // "quota" is what the vault holds now plus what the disk still has free.
-    let free = fs4::available_space(&root).unwrap_or(0);
-    Ok(Json(serde_json::json!({ "used": used, "quota": used + free })))
+    // "quota" is what the vault holds now plus what the disk still has free. That is an admin's
+    // to know: everyone else would see other people's files come and go in it. Null for them.
+    let quota = admin.then(|| used + fs4::available_space(&root).unwrap_or(0));
+    Ok(Json(serde_json::json!({ "used": used, "quota": quota })))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1885,6 +1894,8 @@ async fn download_get(State(st): State<Shared>, UrlPath(ticket): UrlPath<String>
     let session = st.sessions.get(&owner);
     let place_of = |item: &download::Item| match item.path.strip_prefix(&st.root) {
         Ok(rel) if !item.host => rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"),
+        // Under the storage root: `user/<folder>/...` or `shared/...`, as an upload's place is.
+        _ if !item.host => id_of_path(&st, &item.path).unwrap_or_else(|| disk_text(&item.path)),
         _ => disk_text(&item.path),
     };
     let more = if items.len() > 1 { format!(" and {} more", items.len() - 1) } else { String::new() };
@@ -2497,12 +2508,12 @@ async fn theater_items(State(st): State<Shared>, Extension(who): Extension<Who>,
 /// One page of a kind's cards, sorted and grouped on the box: `?kind=photos&sort=added&group=folder&offset=60&limit=60`.
 async fn theater_cards(State(st): State<Shared>, Extension(who): Extension<Who>, Query(mut q): Query<theater::cards::CardsQuery>) -> ApiResult<Json<theater::cards::Page>> {
     q.role = theater_role(&who, &q.role);
-    theater_call(st, move |st| Ok(st.theater.cards(&q))).await.map(Json)
+    theater_call(st, move |st| Ok(st.theater.cards_for(who.admin, &q))).await.map(Json)
 }
 
 async fn theater_search(State(st): State<Shared>, Extension(who): Extension<Who>, Query(mut q): Query<theater::cards::SearchQuery>) -> ApiResult<Json<theater::cards::Found>> {
     q.role = theater_role(&who, &q.role);
-    theater_call(st, move |st| Ok(st.theater.search(&q))).await.map(Json)
+    theater_call(st, move |st| Ok(st.theater.search_for(who.admin, &q))).await.map(Json)
 }
 
 #[derive(Deserialize)]
@@ -5125,7 +5136,7 @@ async fn run_blocking<T: Send + 'static>(st: Shared, action: impl FnOnce(&AppSta
 /// path is an admin's to see.
 async fn transfers_view(State(st): State<Shared>, Extension(who): Extension<Who>, Query(ask): Query<transfers::Ask>) -> ApiResult<Json<transfers::View>> {
     run_blocking(st, move |st| {
-        let mut view = st.transfers.view(&transfers::Viewer { person: &who.person }, &ask, st.downloader.moving());
+        let mut view = st.transfers.view(&transfers::Viewer { person: &who.person, folder: who.folder.as_deref() }, &ask, st.downloader.moving());
         if !who.admin {
             view.running.iter_mut().for_each(|r| r.disk.clear());
             view.history.iter_mut().for_each(|r| r.disk.clear());
@@ -5145,9 +5156,26 @@ async fn transfers_private(State(st): State<Shared>, Extension(who): Extension<W
     if who.person.eq_ignore_ascii_case(people::OWNER) {
         return Err(ApiError::bad("the owner's transfers are the owner's own already"));
     }
+    // Theirs to choose and nobody else's to read about: nothing is written to the activity
+    // record, here or by `run_checked`.
     st.transfers.set_private(&who.person, b.private)?;
-    st.security.record("transfers.private", &format!("{} {} their transfers from the owner", who.person, if b.private { "keeps" } else { "no longer keeps" }));
     Ok(Json(serde_json::json!({ "private": b.private })))
+}
+
+#[derive(Deserialize)]
+struct MyActivityQuery {
+    limit: Option<usize>,
+}
+
+/// `GET /my-activity?limit=100`: what the asker's own uploads, downloads and backups came to,
+/// newest first, and nobody else's, whoever asks (my_activity.rs).
+async fn my_activity_feed(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<MyActivityQuery>) -> ApiResult<Json<Vec<my_activity::ActivityItem>>> {
+    let limit = q.limit.unwrap_or(100).clamp(1, my_activity::MAX_LIMIT);
+    run_blocking(st, move |st| {
+        let viewer = transfers::Viewer { person: &who.person, folder: who.folder.as_deref() };
+        Ok(my_activity::feed_with_backups(&viewer, &st.transfers, Some(&st.backups), st.downloader.moving(), limit))
+    })
+    .await
 }
 
 /// Reads the whole history and says whether every line still follows from the one before.
@@ -5641,8 +5669,8 @@ struct Who {
     shut: Option<String>,
     /// What binds them (grants.rs): None only for an admin at home.
     grants: Option<grants::Grants>,
-    /// The person came in through the public door (an invite, door.json): their grants reach
-    /// Shared, their own space and their folder grants, nothing else. Where this call came
+    /// The person came in through the public door (an invite, door.json): they reach Shared,
+    /// their own space, the shared spaces they are in and their folder grants, nothing else. Where this call came
     /// from does not matter: the web is the same Castle as the apps (owner, 2026-12-09).
     door: bool,
     /// What this call does with the vault paths it touches, as grants.rs maps the call.
@@ -5757,7 +5785,7 @@ fn may_see(who: &Who, id: &str) -> bool {
 
 /// Whether the grants (grants.rs) let `who` do `mode` to `id`. No grants: an admin at home.
 fn granted(who: &Who, id: &str, mode: grants::Mode) -> bool {
-    who.grants.as_ref().is_none_or(|g| grants::allows_for(g, &who.person, who.on_root, who.folder.as_deref(), id, mode, who.door))
+    who.grants.as_ref().is_none_or(|g| grants::allows_for(g, &who.person, who.on_root, who.folder.as_deref(), &who.spaces, id, mode, who.door))
 }
 
 /// Whether the grants show `id` in a listing: it opens, or it is on the way to a folder
@@ -5766,13 +5794,13 @@ fn grant_shows(who: &Who, id: &str) -> bool {
     let Some(g) = &who.grants else { return true };
     let container = id == PEOPLE_DIR || id == SPACES_DIR || (who.on_root && id == storage::USER_DIR);
     let folder = who.folder.as_deref();
-    grants::on_the_way_for(g, &who.person, who.on_root, folder, id) || (!(who.door && container) && grants::allows_for(g, &who.person, who.on_root, folder, id, grants::Mode::Read, who.door))
+    grants::on_the_way_for(g, &who.person, who.on_root, folder, &who.spaces, id) || (!(who.door && container) && grants::allows_for(g, &who.person, who.on_root, folder, &who.spaces, id, grants::Mode::Read, who.door))
 }
 
 /// Whether `who` may list the folder `id`: they may open it, or it is on the way to a folder
 /// their grants open (and then the listing shows only that way, through `may_see`).
 fn may_list(who: &Who, id: &str) -> bool {
-    rules_open(who, id) && (granted(who, id, grants::Mode::Read) || who.grants.as_ref().is_some_and(|g| grants::on_the_way_for(g, &who.person, who.on_root, who.folder.as_deref(), id)))
+    rules_open(who, id) && (granted(who, id, grants::Mode::Read) || who.grants.as_ref().is_some_and(|g| grants::on_the_way_for(g, &who.person, who.on_root, who.folder.as_deref(), &who.spaces, id)))
 }
 
 /// Whether `id` is a folder that holds everyone's own (the vault's top, `People`, `Spaces`,
@@ -6018,11 +6046,22 @@ async fn spaces_add(State(st): State<Shared>, Extension(who): Extension<Who>, Js
     answer
 }
 
+/// A manager of a space changes who is in it. Anyone else is refused, in it or not, and is
+/// not told whether there is such a space.
 async fn spaces_members(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<SpaceBody>) -> ApiResult<Json<spaces::Space>> {
+    if !st.spaces.is_manager(&b.id, &who.person) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "only a manager of this shared space says who is in it".into()));
+    }
     let done = st.clone();
     let answer = security_call(st, move |st| {
         let known = |p: &str| st.people.get(p).is_some();
-        st.spaces.set_members(&b.id, &who.person, &b.members, &known)
+        let before = st.spaces.get(&b.id).map(|s| s.members).unwrap_or_default();
+        let space = st.spaces.set_members(&b.id, &who.person, &b.members, &known)?;
+        // Whoever is out of it now loses the links they had asked for to what is in it.
+        for gone in before.iter().filter(|m| !space.members.contains(m)) {
+            end_links_of_person(st, gone);
+        }
+        Ok(space)
     })
     .await;
     homes_changed(&done);
@@ -6056,6 +6095,14 @@ struct ShareBody {
 
 /// A link that opens one file for anyone who has it and can reach the box.
 async fn share_add(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<ShareBody>) -> ApiResult<Json<serde_json::Value>> {
+    // Never by link, whoever asks: what is in a shared space is for its members, and what is
+    // in Lock is for the Owner (lock.rs).
+    if spaces::is_space_path(&b.id) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "what is in a shared space is for its members: it cannot be shared by link".into()));
+    }
+    if lock::is_lock_path(&b.id) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "what is in Lock cannot be shared by link".into()));
+    }
     if in_sealed_space(&who, &b.id) {
         return Err(ApiError(StatusCode::CONFLICT, "a file in your encrypted private space cannot be shared by link: the link would have to carry your key. Copy it to a shared space first.".into()));
     }
@@ -6088,15 +6135,22 @@ async fn share_end(State(st): State<Shared>, Extension(who): Extension<Who>, Jso
 /// file themselves, and it must still be a file kept as it is (never a sealed one).
 async fn share_open(State(st): State<Shared>, UrlPath(token): UrlPath<String>, headers: HeaderMap) -> ApiResult<Response> {
     let (id, maker) = st.spaces.opens(&token).ok_or_else(ApiError::not_found)?;
+    if spaces::is_space_path(&id) || lock::is_lock_path(&id) {
+        return Err(ApiError::not_found());
+    }
     let person = st.people.get(&maker).ok_or_else(ApiError::not_found)?;
+    let door = door_member(&st, &person.id);
     // A link into administrative storage was made with Master on; it keeps working only
     // while its maker may still have Master, whichever device they are on now.
     // Their grants bind the link as they bind them: one taken back closes it too.
-    let grants = (!person.is_admin()).then(|| st.grants.of(&person.id, door_member(&st, &person.id)));
+    let grants = (!person.is_admin()).then(|| st.grants.of(&person.id, door));
+    if grants.as_ref().is_some_and(|g| !g.has_app(grants::STORAGE)) {
+        return Err(ApiError::not_found());
+    }
     let folder = folder_for(&st, &person);
     let on_root = st.files.root().is_some();
     let removed = removed_folders(&st, &person.id);
-    let who = Who { admin: person.is_admin(), sealed: person.sealed, first: false, space: None, spaces: st.spaces.of(&maker).into_iter().map(|s| s.id).collect(), master: person.master, shut: None, person: person.id, grants, door: false, mode: grants::Mode::Read, folder, on_root, removed };
+    let who = Who { admin: person.is_admin(), sealed: person.sealed, first: false, space: None, spaces: st.spaces.of(&maker).into_iter().map(|s| s.id).collect(), master: person.master, shut: None, person: person.id, grants, door, mode: grants::Mode::Read, folder, on_root, removed };
     if !may_open(&who, &id) || in_sealed_space(&who, &id) {
         return Err(ApiError::not_found());
     }
@@ -6112,7 +6166,8 @@ async fn share_open(State(st): State<Shared>, UrlPath(token): UrlPath<String>, h
     Ok(res)
 }
 
-/// Who is asking, and everyone on the box (names and roles only).
+/// Who is asking, and everyone on the box. Someone who is not an admin gets only themselves
+/// and the people they share a space with, names and roles only.
 async fn people_list(State(st): State<Shared>, Extension(who): Extension<Who>) -> Json<serde_json::Value> {
     // "unlocked": this device can open the person's encrypted space.
     // Who may have Master is for the Owner to see, and for each person about themselves.
@@ -6123,8 +6178,11 @@ async fn people_list(State(st): State<Shared>, Extension(who): Extension<Who>) -
         }
     }
     // Whether someone else has a password, when they joined and how their space is kept is
-    // an admin's to see: everyone else gets names and roles.
+    // an admin's to see: everyone else gets names and roles, and not of people they share
+    // nothing with: who else has an account here is not theirs to know.
     if !who.admin {
+        let known: BTreeSet<String> = st.spaces.of(&who.person).into_iter().flat_map(|s| s.members).collect();
+        people.retain(|p| p.id == who.person || known.contains(&p.id));
         for p in people.iter_mut().filter(|p| p.id != who.person) {
             p.has_password = false;
             p.sealed = false;
@@ -6416,7 +6474,14 @@ async fn people_remove(State(st): State<Shared>, Extension(who): Extension<Who>,
     let done = st.clone();
     let removed = b.id.clone();
     let gone = done.door.as_ref().map(|d| d.accounts_of(&removed)).unwrap_or_default();
-    let _ = security_call(st, move |st| remove_person(st, &b.id)).await?;
+    let answer = security_call(st, move |st| remove_person(st, &b.id)).await;
+    if done.people.get(&removed).is_some() {
+        // Not removed at all: nothing else changes.
+        let _ = answer?;
+        return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "they could not be removed".into()));
+    }
+    // They are gone, even when something after that could not be saved (which is answered):
+    // castle.dogs.red is told, and the homes follow.
     if let Some(door) = done.door.clone() {
         if !gone.is_empty() {
             tokio::spawn(async move {
@@ -6427,7 +6492,7 @@ async fn people_remove(State(st): State<Shared>, Extension(who): Extension<Who>,
         }
     }
     homes_changed(&done);
-    Ok(StatusCode::NO_CONTENT)
+    answer.map(|_| StatusCode::NO_CONTENT)
 }
 
 /// Adds a person (people.rs) and makes their folders: in the vault, under the storage root,
@@ -6508,10 +6573,11 @@ pub(crate) fn remove_person(st: &AppState, id: &str) -> Result<(), String> {
         Err(why) => note(Err(why)),
     }
     if let Some(door) = &st.door {
-        door.forget_local(id);
+        note(door.forget_local(id).map(|_| ()));
         door.prune_approved(st);
     }
-    st.spaces.unshare_all_of(id);
+    note(st.spaces.unshare_all_of(id));
+    note(st.spaces.remove_member_everywhere(id).map(|_| ()));
     note(st.grants.remove(id));
     note(st.files.retire(id));
     failed.map_or(Ok(()), |why| Err(format!("{id} was removed, but cleanup was incomplete: {why}")))
@@ -6571,7 +6637,18 @@ async fn me(State(st): State<Shared>, Extension(caller): Extension<Caller>, Exte
     Json(me_answer(&st, &who, caller.session()))
 }
 
-/// `{ person: { id, name }, admin, door, grants, apps, castle }`. `grants` is null for an
+/// The shared spaces `who` may open, as `/me` lists them: `{ id: "Spaces/<id>", name }`.
+fn spaces_shown(st: &AppState, who: &Who) -> Vec<serde_json::Value> {
+    member_spaces(st, who)
+        .into_iter()
+        .map(|id| {
+            let name = st.spaces.get(name_of(&id)).map(|s| s.name).unwrap_or_else(|| name_of(&id).to_string());
+            serde_json::json!({ "id": id, "name": name })
+        })
+        .collect()
+}
+
+/// `{ person: { id, name }, admin, door, grants, apps, castle, spaces }`. `grants` is null for an
 /// admin at home (nothing binds them); `apps` lists the apps behind the door this person is
 /// granted (door/apps.rs).
 fn me_answer(st: &AppState, who: &Who, session: &str) -> serde_json::Value {
@@ -6583,6 +6660,9 @@ fn me_answer(st: &AppState, who: &Who, session: &str) -> serde_json::Value {
         "grants": who.grants,
         "apps": door::apps::granted(st, who, session),
         "castle": st.door.as_ref().map(|d| d.config.name.clone()),
+        // The shared spaces they are in, with or without a storage root: someone held to their
+        // grants has each as a place of its own in Storage (app lib/grants.js storagePlaces).
+        "spaces": spaces_shown(st, who),
         // With a storage root (storage.rs): the person's own folder and the shared folder, by
         // their ids. Null on a box without one: files are in the vault, as before.
         "files": who.folder.as_ref().map(|folder| serde_json::json!({
@@ -6592,10 +6672,7 @@ fn me_answer(st: &AppState, who: &Who, session: &str) -> serde_json::Value {
             "hidden": st.files.hidden_of(&who.person),
             // The shared spaces they are in, each a row of its own beside My Drive: the top
             // lists only the person's folders and Shared.
-            "spaces": member_spaces(st, who).into_iter().map(|id| {
-                let name = st.spaces.get(name_of(&id)).map(|s| s.name).unwrap_or_else(|| name_of(&id).to_string());
-                serde_json::json!({ "id": id, "name": name })
-            }).collect::<Vec<_>>(),
+            "spaces": spaces_shown(st, who),
         })),
     })
 }
@@ -6618,26 +6695,41 @@ async fn grants_get(State(st): State<Shared>, Extension(who): Extension<Who>, Ur
 }
 
 /// `PUT /people/<id>/grants`: sets what a person may reach. Widening takes effect on their
-/// next call; narrowing or removing any grant ends their door sessions immediately. For an
-/// admin it binds their door sessions only.
+/// next call; narrowing or removing any grant ends their door sessions and every link any of
+/// their devices asked for, immediately.
 async fn grants_put(State(st): State<Shared>, Extension(who): Extension<Who>, UrlPath(id): UrlPath<String>, Json(b): Json<grants::Grants>) -> ApiResult<Json<serde_json::Value>> {
     if !who.admin {
         return Err(ApiError(StatusCode::FORBIDDEN, ADMINS_ONLY.into()));
     }
     let person = st.people.get(&id).ok_or_else(ApiError::not_found)?;
     let grants = b.cleaned().map_err(|e| ApiError::bad(&e))?;
-    let old = st.grants.of(&person.id, true);
+    let old = st.grants.of(&person.id, door_member(&st, &person.id));
     st.grants.set(&person.id, grants.clone()).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     if grants::narrowed(&old, &grants) {
-        for session in st.sessions.end_person_door(&person.id).unwrap_or_default() {
-            st.end_links_of(&session);
-        }
-        if let Some(door) = &st.door {
-            door.prune_approved(&st);
-        }
+        end_narrowed(&st, &person.id);
     }
     st.global.note("people.grants", &format!("what {} may reach was changed by {}", person.id, who.person));
     Ok(Json(serde_json::json!({ "person": person.id, "set": true, "grants": grants })))
+}
+
+/// `person` may reach less than before: their door sessions end, and so does every play,
+/// download and screen link any of their sessions asked for. A device signed in with a password
+/// at home stays signed in; its next call is checked against the new grants.
+pub(crate) fn end_narrowed(st: &AppState, person: &str) {
+    for session in st.sessions.end_person_door(person).unwrap_or_default() {
+        st.end_links_of(&session);
+    }
+    end_links_of_person(st, person);
+    if let Some(door) = &st.door {
+        door.prune_approved(st);
+    }
+}
+
+/// Ends every link `person`'s signed-in devices asked for; the devices stay signed in.
+fn end_links_of_person(st: &AppState, person: &str) {
+    for session in st.sessions.ids_of(person) {
+        st.end_links_of(&session);
+    }
 }
 
 /// Signs the asking device out. Its session opens nothing from now on, and neither do the
@@ -7160,7 +7252,9 @@ pub(crate) async fn run_checked(st: Shared, caller: Caller, mut who: Who, path: 
     // Reads are not recorded, nor re-checking the record, nor a link test's filler.
     // Nor what is typed into the box's terminal or screen: a password passes through it.
     // Nor each piece of an upload in pieces: its start is recorded (parts.rs).
-    if req.method() == Method::GET || path == "/security/verify" || path == "/link/up" || path == "/host/relay/in" || parts::is_piece(&path) {
+    // Nor anything of Lock's: a passphrase is in its body, and an upload is not read here.
+    // Nor that a person chose who sees their transfers.
+    if req.method() == Method::GET || path == "/security/verify" || path == "/link/up" || path == "/host/relay/in" || parts::is_piece(&path) || lock::is_lock_path(&path) || path == "/transfers/private" {
         return next.run(req).await;
     }
 
@@ -7727,6 +7821,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/downloads", get(downloads_overview))
         .route("/transfers", get(transfers_view))
         .route("/transfers/private", post(transfers_private))
+        .route("/my-activity", get(my_activity_feed))
         .route("/transfers/verify", get(transfers_verify))
         .route("/downloads/stream", get(downloads_stream))
         .route("/downloads/look", post(downloads_look))
@@ -7765,6 +7860,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/sites/delete", post(sites_delete))
         .route("/sites/requests", get(sites_requests))
         .merge(wallet::routes())
+        .merge(lock::routes(&state.lock))
         // Uploads are streamed straight to disk, so the usual in-memory body cap is lifted
         // for this one route only.
         .route("/upload", put(upload).layer(DefaultBodyLimit::disable()))
@@ -7813,6 +7909,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .route("/session/tailnet", post(session_tailnet))
         .route("/people/recover", post(people_recover))
         .route("/share/{token}", get(share_open))
+        .merge(lock::open_routes(&state.lock))
         .merge(
             Router::new()
                 .route("/media/{ticket}", get(media))
@@ -8091,6 +8188,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         people,
         spaces,
         master: master::Master::default(),
+        lock: Arc::new(lock::Lock::open(&root)),
         fscrypt: fscrypt::Keeper::new(kernel_encryption, root.join(PEOPLE_DIR)),
         layout: box_layout.clone(),
         home_root: cfg.homes.clone(),
@@ -8248,6 +8346,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+
+    // Lock (lock.rs) shuts by itself, on a device that went away as well.
+    let st = state.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            every.tick().await;
+            st.lock.keep_only(|session| st.sessions.alive_id(session));
+            st.lock.sweep_expired();
+        }
+    });
 
     // People's homes (home.rs): kept up to date every ten minutes as well, for what changes
     // without a call (a drive mounted, a folder made where a pin leads).
@@ -8519,6 +8628,7 @@ async fn terminated() {
 
 /// What the box started stops with it: Clones' machines and bots, then DOGS AI and its ComfyUI.
 fn stop_everything(st: &AppState) {
+    st.lock.lock_all();
     st.access.flush();
     if let Some(clones) = st.clones.read().ok().and_then(|slot| slot.clone()) {
         for problem in clones.stop_all() {
@@ -8977,8 +9087,8 @@ break"))] {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    // Every upload and download is kept in the transfer history: each person sees their own,
-    // the owner sees everyone's unless a person keeps theirs private, a member never sees
+    // Every upload and download is kept in the transfer history: each person sees their own and
+    // nobody else's, the owner included, with nothing to turn on first; a member never sees
     // the box's disk paths, and nothing can take a line out.
     #[tokio::test(flavor = "multi_thread")]
     async fn uploads_and_downloads_are_kept_and_shown_to_the_right_people() {
@@ -9023,9 +9133,11 @@ break"))] {
         assert_eq!(seen.status, StatusCode::OK, "{}", seen.text);
         assert_eq!(
             rows(&seen),
-            ["mom download done Shared/recipe.pdf", "mom upload done Shared/recipe (2).pdf", "mom upload done Shared/recipe.pdf", "owner upload failed Shared/broken.jpg", "owner upload done Shared/beach.jpg"]
+            ["owner upload failed Shared/broken.jpg", "owner upload done Shared/beach.jpg"],
+            "none of Mom's, before she ever chose anything"
         );
-        let first = &seen.body["history"][4];
+        assert!(!seen.text.contains("recipe") && rows(&call(&st, "GET", "/transfers?person=mom", &owner, None).await).is_empty());
+        let first = &seen.body["history"][1];
         assert_eq!((first["batch"].as_str(), first["batchName"].as_str(), first["bytes"].as_u64()), (Some("b1"), Some("Trip"), Some(5)));
         assert!(first["disk"].as_str().unwrap().ends_with("beach.jpg"), "the owner sees where on the disk");
         assert!(seen.body["running"].as_array().unwrap().is_empty());
@@ -9176,6 +9288,7 @@ break"))] {
         st.door.as_ref().unwrap().remember("cloud-sam", Some("sam")).unwrap();
         let mut sam_grants = grants::Grants::door_default();
         sam_grants.apps.push("app:money24".into());
+        sam_grants.storage.shared = grants::Level::Write; // adding to Shared is given, not the default
         st.grants.set("sam", sam_grants).unwrap();
 
         // 1. Without X-Castle-Edge, every request gets 401.

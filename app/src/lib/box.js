@@ -392,7 +392,7 @@ export function dropSession(url) {
 
 /** Who to tell when the box says this device is no longer signed in (store.svelte.js). */
 let onLost = null;
-/** @param {(message: string) => void} handler */
+/** @param {(message: string, why: { expired: boolean }) => void} handler */
 export function whenSignedOut(handler) {
   onLost = handler;
 }
@@ -538,14 +538,17 @@ export class HttpAdapter extends StorageAdapter {
     return !this.guarded || secretOf(readBox()) === this.token;
   }
 
-  /** The box, or this device, says the session is over: the app drops what it shows. */
-  lost() {
+  /**
+   * The box, or this device, says the session is over: the app drops what it shows. `expired`:
+   * the box said time alone ended it (castled door/devices.rs `ended`), so nobody took it back.
+   */
+  lost({ expired = false } = {}) {
     if (this.cookie) {
       if (typeof location !== 'undefined') location.assign(this.url);
       return;
     }
     this.token = '';
-    if (this.guarded) onLost?.(this.door ? DOOR_SIGNED_OUT : SIGNED_OUT);
+    if (this.guarded) onLost?.(this.door ? DOOR_SIGNED_OUT : SIGNED_OUT, { expired });
   }
 
   /**
@@ -596,7 +599,8 @@ export class HttpAdapter extends StorageAdapter {
     }
     if (res.ok) return res;
     if (res.status === 401) {
-      this.lost();
+      const said = await res.json().catch(() => null); // no JSON body: nothing said why
+      this.lost({ expired: said?.expired === true });
       throw Object.assign(new Error(SIGNED_OUT), { signedOut: true, status: 401 });
     }
     let message = `Box error ${res.status}`;
