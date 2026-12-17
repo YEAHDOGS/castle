@@ -36,11 +36,14 @@ pub type TheaterResult<T> = Result<T, String>;
 
 const VIDEO: [&str; 13] = ["mp4", "m4v", "mkv", "webm", "mov", "avi", "wmv", "mpg", "mpeg", "ts", "m2ts", "flv", "3gp"];
 const AUDIO: [&str; 14] = ["mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif", "amr", "awb", "3ga"];
-/// Sound no browser or phone app plays as it is: a phone's call recordings and voicemails (AMR),
-/// Windows Media and AIFF. The player is handed a copy it can play (AAC in an MP4 file), made
-/// once by ffmpeg and kept in the vault's private folder beside the small pictures, never
-/// beside the file. The file itself is not touched.
-const CONVERTED_AUDIO: [&str; 6] = ["amr", "awb", "3ga", "wma", "aiff", "aif"];
+/// Sound no browser plays as it is and the apps have no decoder for: Windows Media, AIFF and
+/// 3GP voice memos. The player is handed a copy it can play (AAC in an MP4 file), made once by
+/// ffmpeg and kept in the vault's private folder beside the small pictures, never beside the
+/// file. The file itself is not touched.
+///
+/// A phone's call recordings and voicemails (AMR: amr, awb) are not in this list: the apps
+/// decode those themselves (app/src/lib/amr), so the file goes to the player as it is.
+const CONVERTED_AUDIO: [&str; 4] = ["3ga", "wma", "aiff", "aif"];
 /// A copy made for playing that nobody asked for in this long is removed when the next is made.
 const HEARD_KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const PHOTO: [&str; 9] = ["jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "avif"];
@@ -1600,15 +1603,20 @@ mod tests {
         std::fs::write(dir.join("song.mp3"), b"x").unwrap();
         let (path, mime) = theater.playable(&file_item(&dir.join("song.mp3"))).unwrap();
         assert_eq!((path, mime.as_str()), (dir.join("song.mp3"), "audio/mpeg"));
-        // Not a recording at all: said so, and nothing is kept.
-        std::fs::write(dir.join("broken.amr"), b"not a recording").unwrap();
+        // A call recording goes as it is too: the apps decode AMR themselves.
+        std::fs::write(dir.join("voicemail.amr"), b"#!AMR\n").unwrap();
+        let (path, mime) = theater.playable(&file_item(&dir.join("voicemail.amr"))).unwrap();
+        assert_eq!((path, mime.as_str()), (dir.join("voicemail.amr"), "audio/amr"));
+        assert_eq!(media_type("call.awb"), "audio/amr-wb");
+        // Not sound at all: said so, and nothing is kept.
+        std::fs::write(dir.join("broken.wma"), b"not a recording").unwrap();
         if theater.ffmpeg.is_some() {
-            assert!(theater.playable(&file_item(&dir.join("broken.amr"))).is_err());
+            assert!(theater.playable(&file_item(&dir.join("broken.wma"))).is_err());
             assert_eq!(std::fs::read_dir(dir.join("theater/heard")).unwrap().count(), 0);
         }
         // Without ffmpeg it says what is needed.
         theater.ffmpeg = None;
-        assert!(theater.playable(&file_item(&dir.join("broken.amr"))).unwrap_err().contains("ffmpeg"));
+        assert!(theater.playable(&file_item(&dir.join("broken.wma"))).unwrap_err().contains("ffmpeg"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

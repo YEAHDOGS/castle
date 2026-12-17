@@ -7397,7 +7397,7 @@ pub(crate) async fn run_checked(st: Shared, caller: Caller, mut who: Who, path: 
 /// What the browser is told about every page and answer the box serves: load code only
 /// from the box itself, never show Castle inside another site's frame, and send no
 /// address of this page to anyone.
-const CONTENT_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline';     img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self';     object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const CONTENT_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline';     img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self';     object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// The content policy, plus the one thing it lets in from elsewhere: DOGS AI's app, shown in
 /// the AI section from its own server on this computer (or on the box, over the network).

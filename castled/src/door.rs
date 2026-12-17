@@ -103,7 +103,7 @@ const GUEST: &str = "Guest";
 const MAX_GUESTS: usize = 50;
 /// Headers only Tailscale may set on the private door; stripped on the public door.
 const TAILNET_HEADERS: [&str; 4] = ["tailscale-user-login", "tailscale-user-name", "tailscale-user-profile-pic", "tailscale-headers-info"];
-const CONTENT_POLICY: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' https://castle.dogs.red; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const CONTENT_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self' https://castle.dogs.red; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 const PAGE_HTML: &str = include_str!("door/index.html");
 const PAGE_JS: &str = include_str!("door/door.js");

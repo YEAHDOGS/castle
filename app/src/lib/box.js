@@ -2523,13 +2523,30 @@ export class HttpAdapter extends StorageAdapter {
 
   /** A link a player can open (the box's own address in front), with its captions and subtitle tracks. */
   async theaterPlay(id) {
-    return this.playLink(await (await this.post('/theater/play', { id })).json());
+    return this.heard(await (await this.post('/theater/play', { id })).json());
+  }
+
+  /**
+   * A play link the player can read. A phone's call recording or voicemail (AMR) is one no
+   * browser plays, so its own bytes are fetched and decoded here, in the app (lib/amr): the
+   * file on the castle stays as it is, and the box makes no copy of it.
+   */
+  async heard(raw) {
+    const link = this.playLink(raw);
+    if (!/^audio\/(amr|amr-wb)\b/i.test(String(raw.mime || '')) || typeof raw.url !== 'string') return link;
+    const { amrToWav } = await import('./amr/play.js');
+    const recording = await (await this.call(raw.url.replace(/^\/api\/v1/, ''))).blob();
+    const url = URL.createObjectURL(await amrToWav(recording));
+    // The few last ones stay for going back and forth; older ones are let go.
+    this.decoded = [...(this.decoded || []), url];
+    while (this.decoded.length > 6) URL.revokeObjectURL(this.decoded.shift());
+    return { ...link, url, mime: 'audio/wav' };
   }
 
   /** The same for any file in Storage: one in the vault, or elsewhere on the computer. */
   async playFile(node) {
     const route = isHostId(node.id) ? `/host/play?path=${encodeURIComponent(hostPath(node.id))}` : `/play?path=${encodeURIComponent(toBoxId(node.id))}`;
-    return this.playLink(await (await this.call(route)).json());
+    return this.heard(await (await this.call(route)).json());
   }
 
   /**
