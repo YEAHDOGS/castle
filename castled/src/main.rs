@@ -3563,7 +3563,7 @@ async fn arcade_enable(State(st): State<Shared>) -> ApiResult<Json<serde_json::V
             .ok_or_else(|| ApiError(StatusCode::CONFLICT, "No games folder was found. Plug in the drive that has Games (with Consoles and Roms inside) and try again.".into()))?;
         // As the Windows service this call is refused before it gets here (service_paths::off_as_service).
         service_paths::runnable(&dir).map_err(|why| ApiError(StatusCode::CONFLICT, why))?;
-        *st.arcade.write().map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))? = Some(Arc::new(arcade::Arcade::new(dir, st.loopback)));
+        *st.arcade.write().map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))? = Some(Arc::new(arcade::Arcade::new(dir, st.loopback).with_art(arcade_art_dir(&st.root))));
         Ok(Json(serde_json::json!({ "on": true })))
     })
     .await
@@ -3977,6 +3977,28 @@ where
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
+}
+
+/// Where the box art Castle fetches itself is kept: the vault's private folder (arcade.rs).
+fn arcade_art_dir(vault: &Path) -> PathBuf {
+    vault.join(META_DIR).join("arcade").join("thumbnails")
+}
+
+/// How fetching box art is going, or went.
+async fn arcade_art_status(State(st): State<Shared>) -> ApiResult<Json<arcade::ArtFetch>> {
+    arcade_call(st, |a| Ok(a.art_status())).await.map(Json)
+}
+
+/// An admin has the box art fetched for every game that has none. Answers at once.
+async fn arcade_art_fetch(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiResult<Json<arcade::ArtFetch>> {
+    if !who.admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "only an admin has the box art fetched".into()));
+    }
+    let arcade = st.arcade.read().ok().and_then(|slot| slot.clone()).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "this box was not started with --arcade".into()))?;
+    tokio::task::spawn_blocking(move || arcade.fetch_art().map_err(|msg| ApiError(StatusCode::CONFLICT, msg)))
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
+        .map(Json)
 }
 
 async fn arcade_systems(State(st): State<Shared>) -> ApiResult<Json<Vec<arcade::SystemSummary>>> {
@@ -7794,6 +7816,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/arcade", get(arcade_systems))
         .route("/arcade/games", get(arcade_games))
         .route("/arcade/art", get(arcade_art))
+        .route("/arcade/art/fetch", get(arcade_art_status).post(arcade_art_fetch))
         .route("/arcade/about", get(arcade_about))
         .route("/arcade/play", post(arcade_play))
         .route("/arcade/saves", get(saves_list))
@@ -8235,7 +8258,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             // As the Windows service the Arcade is off (service_paths::off_as_service).
             match if service_paths::as_service() { Err(service_paths::NOT_HOSTED.to_string()) } else { service_paths::runnable(&dir) } {
-                Ok(()) => Some(arcade::Arcade::new(dir, addr.ip().is_loopback())),
+                Ok(()) => Some(arcade::Arcade::new(dir, addr.ip().is_loopback()).with_art(arcade_art_dir(&root))),
                 Err(why) => {
                     eprintln!("castled: Arcade is off: {why}");
                     None

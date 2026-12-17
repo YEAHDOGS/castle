@@ -56,6 +56,7 @@
   let query = $state('');
   let loading = $state(true);
   let problem = $state(''); // why the library cannot be shown, when it cannot
+  let fetching = $state(null); // box art being fetched: { running, wanted, found, missing, stopped }
   let openGame = $state(null);
   let openSystemId = $state(null); // the open card's system: under a library-wide shuffle, not always the one listed
   let disc = $state(0); // which disc of the open game Play starts
@@ -107,6 +108,28 @@
     } else {
       mode = 'games';
       pickSystem(id);
+    }
+  }
+
+  // Box art for games that have none, fetched by the castle from where RetroArch gets its own.
+  const lacking = $derived(systems.reduce((n, s) => n + (s.games - s.withArt), 0));
+  async function fetchArt() {
+    if (fetching?.running || typeof source?.arcadeArtFetch !== 'function') return;
+    try {
+      fetching = await source.arcadeArtFetch();
+      while (fetching?.running) {
+        await new Promise((done) => setTimeout(done, 2000));
+        fetching = await source.arcadeArtStatus();
+      }
+      const keep = systemId;
+      art.clear();
+      gamesBySystem.clear();
+      systems = await source.arcadeSystems();
+      if (keep) await pickSystem(keep, source);
+      store.toast(fetching?.stopped ? fetching.stopped.charAt(0).toUpperCase() + fetching.stopped.slice(1) : `Box art found for ${fetching?.found ?? 0} games. ${fetching?.missing ?? 0} have none under their name.`, 7000);
+    } catch (err) {
+      fetching = null;
+      store.toast(err?.message || 'The box art could not be fetched');
     }
   }
 
@@ -571,6 +594,11 @@
       <p class="micro text-text-faint">
         {shown.length} {shown.length === 1 ? 'GAME' : 'GAMES'} · {system?.emulator} · {system?.withArt} WITH BOX ART
       </p>
+      {#if fetching?.running}
+        <p class="micro text-chiral" role="status">GETTING BOX ART: {fetching.found + fetching.missing} OF {fetching.wanted}</p>
+      {:else if lacking > 0 && typeof source?.arcadeArtFetch === 'function'}
+        <button class="micro expo t-hover border border-hairline px-2 py-1 text-text-dim transition-colors hover:border-chiral/60 hover:text-white" onclick={fetchArt} title="Fetches box art from where RetroArch gets its own, under the same names">GET BOX ART FOR {lacking} {lacking === 1 ? 'GAME' : 'GAMES'}</button>
+      {/if}
     </div>
 
     {#key systemId}

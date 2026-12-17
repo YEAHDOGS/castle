@@ -17,6 +17,15 @@
 //! A game that comes on several discs is one game here: "Title (USA) (Disc 1)" and
 //! "Title (USA) (Disc 2)" are shown once, as "Title (USA)" with two discs to choose from.
 //!
+//! RetroArch may be in `Consoles/RetroArch-Win64`, `Consoles/RetroArch`, `Apps/RetroArch-Win64`
+//! or `Apps/RetroArch`: the first that is there is the one read.
+//!
+//! Box art. RetroArch's own thumbnails are shown when it has them. A game it has none for
+//! (a drive RetroArch never scanned has none at all) gets the same picture RetroArch would
+//! fetch, from the same place and under the same name (thumbnails.libretro.com,
+//! `<system>/Named_Boxarts/<game>.png`), when an admin asks for it. Those are kept in the
+//! vault's private folder, laid out as RetroArch lays out its own, never on the games drive.
+//!
 //! Nothing here writes to the games folder. Starting a game runs the emulator that is
 //! already on the drive against a game this module found there itself; the app only ever
 //! sends back a system name, a list position and a disc number, never a path or a command.
@@ -31,6 +40,19 @@ use std::{
 use serde::Serialize;
 
 const RETROARCH_DIR: &str = "Consoles/RetroArch-Win64";
+/// Where RetroArch may be, the first that is there wins.
+const RETROARCH_DIRS: [&str; 4] = [RETROARCH_DIR, "Consoles/RetroArch", "Apps/RetroArch-Win64", "Apps/RetroArch"];
+/// Where RetroArch itself fetches thumbnails from.
+const ART_SERVER: &str = "https://thumbnails.libretro.com/";
+const BOXARTS: &str = "Named_Boxarts";
+const SNAPS: &str = "Named_Snaps";
+/// A picture larger than this is not one.
+const MAX_ART_BYTES: usize = 8 * 1024 * 1024;
+/// A game the server had no picture for is not asked about again for this long.
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Requests in a row that got no answer at all before the fetch gives up: the box is offline.
+const GIVE_UP_AFTER: usize = 5;
+const MISSES_FILE: &str = "misses.json";
 const RETROARCH_EXE: &str = "retroarch.exe";
 const LIBRARY_CACHE: Duration = Duration::from_secs(60);
 /// Characters RetroArch replaces with `_` when it names a thumbnail after a game.
@@ -266,8 +288,42 @@ struct System {
     emulator: String,
     /// Program and leading arguments that open a game; the game path is appended.
     launcher: Option<(PathBuf, Vec<String>)>,
-    thumbnails: Option<PathBuf>,
+    /// Where this system's pictures may be: RetroArch's own folder first, then Castle's.
+    thumbnails: Vec<PathBuf>,
     games: Vec<Game>,
+}
+
+/// How fetching box art is going, or went.
+#[derive(Serialize, Clone, Default, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtFetch {
+    pub running: bool,
+    /// Games that had no box art when it began.
+    pub wanted: usize,
+    pub found: usize,
+    /// The server has no picture under that game's name.
+    pub missing: usize,
+    /// Why it stopped early, or empty.
+    pub stopped: String,
+}
+
+fn has_art(dirs: &[PathBuf], folder: &str, name: &str) -> bool {
+    !name.is_empty() && dirs.iter().any(|dir| dir.join(folder).join(format!("{name}.png")).is_file())
+}
+
+/// A multi-disc game's cover may be filed under the title all its discs share.
+fn shared_art(games: &mut [Game], dirs: &[PathBuf]) {
+    for game in games.iter_mut().filter(|g| g.discs.len() > 1) {
+        let shared = thumbnail_name(&game.title);
+        if !game.has_boxart && has_art(dirs, BOXARTS, &shared) {
+            game.has_boxart = true;
+            game.art_name = shared.clone();
+        }
+        if !game.has_snap && has_art(dirs, SNAPS, &shared) {
+            game.has_snap = true;
+            game.snap_name = shared;
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -287,6 +343,9 @@ pub struct Arcade {
     root: PathBuf,
     loopback: bool,
     library: Mutex<Option<(Instant, Vec<System>)>>,
+    /// Castle's own pictures (see the top of this file). None: only RetroArch's are shown.
+    art: Option<PathBuf>,
+    fetch: Mutex<ArtFetch>,
 }
 
 pub type ArcadeResult<T> = Result<T, String>;
@@ -371,16 +430,65 @@ fn cue_track(line: &str) -> Option<&str> {
     (!name.is_empty() && !name.contains(['/', '\\', ':']) && name != "..").then_some(name)
 }
 
+/// One picture from the thumbnail server. Ok(None): it has none under that name. Err: no answer.
+fn fetch_picture(http: &reqwest::blocking::Client, system: &str, folder: &str, name: &str) -> Result<Option<Vec<u8>>, ()> {
+    let mut url = reqwest::Url::parse(ART_SERVER).map_err(|_| ())?;
+    url.path_segments_mut().map_err(|_| ())?.pop_if_empty().extend([system, folder, &format!("{name}.png")]);
+    let answer = http.get(url).send().map_err(|_| ())?;
+    if answer.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !answer.status().is_success() {
+        return Err(());
+    }
+    let bytes = answer.bytes().map_err(|_| ())?;
+    // Only ever a PNG, by its first bytes, whatever the server calls it.
+    let png = bytes.len() <= MAX_ART_BYTES && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    Ok(png.then(|| bytes.to_vec()))
+}
+
+/// Keeps a picture under `name` in `dir`, whole or not at all.
+fn keep_picture(dir: &Path, name: &str, bytes: &[u8]) -> ArcadeResult<()> {
+    let kept = || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let file = dir.join(format!("{name}.png"));
+        // Never outside the folder, whatever a game is called.
+        if file.parent() != Some(dir) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let tmp = dir.join(format!(".{}.tmp", crate::random_hex(6)));
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, &file)
+    };
+    kept().map_err(|_| "the box art could not be kept".to_string())
+}
+
 impl Arcade {
     pub fn new(root: PathBuf, loopback: bool) -> Self {
-        Self { root, loopback, library: Mutex::new(None) }
+        Self { root, loopback, library: Mutex::new(None), art: None, fetch: Mutex::default() }
+    }
+
+    /// Keeps the box art Castle fetches itself in `dir`.
+    pub fn with_art(mut self, dir: PathBuf) -> Self {
+        self.art = Some(dir);
+        self
+    }
+
+    fn retroarch(&self) -> PathBuf {
+        RETROARCH_DIRS.iter().map(|dir| self.root.join(dir)).find(|dir| dir.is_dir()).unwrap_or_else(|| self.root.join(RETROARCH_DIR))
+    }
+
+    fn art_dirs(&self, system: &str) -> Vec<PathBuf> {
+        let mut dirs = vec![self.retroarch().join("thumbnails").join(system)];
+        dirs.extend(self.art.as_ref().map(|art| art.join(system)));
+        dirs
     }
 
     fn read_playlist(&self, spec: &PlaylistSystem) -> Option<System> {
-        let retroarch = self.root.join(RETROARCH_DIR);
+        let retroarch = self.retroarch();
         let raw = std::fs::read(retroarch.join("playlists").join(format!("{}.lpl", spec.playlist))).ok()?;
         let json: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-        let thumbnails = retroarch.join("thumbnails").join(spec.playlist);
+        let thumbnails = self.art_dirs(spec.playlist);
         let entries = json["items"]
             .as_array()?
             .iter()
@@ -393,26 +501,15 @@ impl Arcade {
                     title: label.to_string(),
                     size: size.unwrap_or(0),
                     present: size.is_some(),
-                    has_boxart: thumbnails.join("Named_Boxarts").join(format!("{art_name}.png")).is_file(),
-                    has_snap: thumbnails.join("Named_Snaps").join(format!("{art_name}.png")).is_file(),
+                    has_boxart: has_art(&thumbnails, BOXARTS, &art_name),
+                    has_snap: has_art(&thumbnails, SNAPS, &art_name),
                     rom,
                     art_name,
                 })
             })
             .collect();
         let mut games = group_discs(entries);
-        // A multi-disc game's cover may be filed under the title all its discs share.
-        for game in games.iter_mut().filter(|g| g.discs.len() > 1) {
-            let shared = thumbnail_name(&game.title);
-            if !game.has_boxart && thumbnails.join("Named_Boxarts").join(format!("{shared}.png")).is_file() {
-                game.has_boxart = true;
-                game.art_name = shared.clone();
-            }
-            if !game.has_snap && thumbnails.join("Named_Snaps").join(format!("{shared}.png")).is_file() {
-                game.has_snap = true;
-                game.snap_name = shared;
-            }
-        }
+        shared_art(&mut games, &thumbnails);
         let exe = retroarch.join(RETROARCH_EXE);
         let core = retroarch.join("cores").join(spec.core);
         let launcher = (exe.is_file() && core.is_file())
@@ -423,7 +520,7 @@ impl Arcade {
             short: spec.short,
             emulator: "RetroArch".to_string(),
             launcher,
-            thumbnails: Some(thumbnails),
+            thumbnails,
             games,
         })
     }
@@ -432,23 +529,26 @@ impl Arcade {
         let dir = spec.roms.iter().map(|r| self.root.join(r)).find(|d| d.is_dir())?;
         let mut files = Vec::new();
         game_files(&dir, spec.extensions, FOLDER_DEPTH, &mut files);
+        let thumbnails = self.art_dirs(spec.name);
         let mut entries: Vec<Entry> = files
             .into_iter()
             .filter_map(|path| {
                 let title = path.file_stem()?.to_str()?.to_string();
+                let art_name = thumbnail_name(&title);
                 Some(Entry {
                     size: game_size(&path)?,
                     present: true,
-                    has_boxart: false,
-                    has_snap: false,
-                    art_name: thumbnail_name(&title),
+                    has_boxart: has_art(&thumbnails, BOXARTS, &art_name),
+                    has_snap: has_art(&thumbnails, SNAPS, &art_name),
+                    art_name,
                     title,
                     rom: path,
                 })
             })
             .collect();
         entries.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
-        let games = group_discs(entries);
+        let mut games = group_discs(entries);
+        shared_art(&mut games, &thumbnails);
         let exe = self.root.join(spec.exe);
         Some(System {
             id: spec.name.to_string(),
@@ -456,7 +556,7 @@ impl Arcade {
             short: spec.short,
             emulator: spec.emulator.to_string(),
             launcher: (!spec.exe.is_empty() && exe.is_file()).then(|| (exe, Vec::new())),
-            thumbnails: None,
+            thumbnails,
             games,
         })
     }
@@ -537,7 +637,96 @@ impl Arcade {
         Ok(self.system(system)?.games)
     }
 
-    /// The image file for one game: `boxart` or `snap`, straight from RetroArch's folder.
+    /// How fetching box art is going, or went.
+    pub fn art_status(&self) -> ArtFetch {
+        self.fetch.lock().map(|f| f.clone()).unwrap_or_default()
+    }
+
+    /// Starts fetching the box art (and a screenshot) of every game that has none, the way
+    /// RetroArch's own thumbnail updater does. Answers at once; `art_status` says how it goes.
+    pub fn fetch_art(self: &std::sync::Arc<Self>) -> ArcadeResult<ArtFetch> {
+        let dir = self.art.clone().ok_or("this box keeps no box art of its own")?;
+        // (system, the names its picture may be under, most exact first)
+        let mut wanted: Vec<(String, Vec<String>)> = Vec::new();
+        for system in self.library() {
+            for game in system.games.iter().filter(|g| !g.has_boxart) {
+                let mut names = vec![game.art_name.clone(), thumbnail_name(&game.title)];
+                names.retain(|n| !n.is_empty());
+                names.dedup();
+                wanted.push((system.id.clone(), names));
+            }
+        }
+        {
+            let mut fetch = self.fetch.lock().map_err(|_| "the Arcade is busy".to_string())?;
+            if fetch.running {
+                return Ok(fetch.clone());
+            }
+            *fetch = ArtFetch { running: true, wanted: wanted.len(), ..ArtFetch::default() };
+        }
+        let arcade = self.clone();
+        std::thread::spawn(move || {
+            let stopped = arcade.fetch_all(&dir, wanted).err().unwrap_or_default();
+            if let Ok(mut fetch) = arcade.fetch.lock() {
+                fetch.running = false;
+                fetch.stopped = stopped;
+            }
+            // The next look at the library sees the new pictures.
+            if let Ok(mut cached) = arcade.library.lock() {
+                *cached = None;
+            }
+        });
+        Ok(self.art_status())
+    }
+
+    fn fetch_all(&self, dir: &Path, wanted: Vec<(String, Vec<String>)>) -> ArcadeResult<()> {
+        let http = crate::wiki::client()?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let misses_file = dir.join(MISSES_FILE);
+        let mut misses: std::collections::BTreeMap<String, u64> = std::fs::read(&misses_file).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+        misses.retain(|_, at| now.saturating_sub(*at) < ASK_AGAIN_AFTER.as_secs());
+        let mut unanswered = 0;
+        let count = |found: bool| {
+            if let Ok(mut fetch) = self.fetch.lock() {
+                if found { fetch.found += 1 } else { fetch.missing += 1 }
+            }
+        };
+        for (system, names) in wanted {
+            let mut found = false;
+            for name in &names {
+                let key = format!("{system}/{name}");
+                if misses.contains_key(&key) {
+                    continue;
+                }
+                match fetch_picture(&http, &system, BOXARTS, name) {
+                    Ok(Some(bytes)) => {
+                        keep_picture(&dir.join(&system).join(BOXARTS), name, &bytes)?;
+                        // A screenshot of the same game, when there is one. Not having one is no miss.
+                        if let Ok(Some(snap)) = fetch_picture(&http, &system, SNAPS, name) {
+                            let _ = keep_picture(&dir.join(&system).join(SNAPS), name, &snap);
+                        }
+                        (found, unanswered) = (true, 0);
+                        break;
+                    }
+                    Ok(None) => {
+                        misses.insert(key, now);
+                        unanswered = 0;
+                    }
+                    Err(()) => {
+                        unanswered += 1;
+                        if unanswered >= GIVE_UP_AFTER {
+                            let _ = std::fs::write(&misses_file, serde_json::to_vec(&misses).unwrap_or_default());
+                            return Err("the box art server could not be reached from this castle".into());
+                        }
+                    }
+                }
+            }
+            count(found);
+        }
+        std::fs::create_dir_all(dir).map_err(|_| "the box art could not be kept".to_string())?;
+        std::fs::write(&misses_file, serde_json::to_vec(&misses).unwrap_or_default()).map_err(|_| "the box art could not be kept".to_string())
+    }
+
+    /// The image file for one game: `boxart` or `snap`, from RetroArch's folder or Castle's.
     pub fn art(&self, system: &str, game: usize, kind: &str) -> ArcadeResult<PathBuf> {
         let folder = match kind {
             "boxart" => "Named_Boxarts",
@@ -546,19 +735,19 @@ impl Arcade {
         };
         let system = self.system(system)?;
         let game = system.games.get(game).ok_or_else(|| "unknown game".to_string())?;
-        let dir = system.thumbnails.ok_or_else(|| "no image".to_string())?.join(folder);
         let name = if kind == "snap" { &game.snap_name } else { &game.art_name };
         if name.is_empty() {
             return Err("no image".into());
         }
-        let path = dir.join(format!("{name}.png"));
-        // The name came from a playlist on the drive; make sure it still names a file
-        // directly inside the thumbnails folder and nothing else.
-        if path.parent() == Some(dir.as_path()) && path.is_file() {
-            Ok(path)
-        } else {
-            Err("no image".into())
+        for dir in system.thumbnails.iter().map(|dir| dir.join(folder)) {
+            let path = dir.join(format!("{name}.png"));
+            // The name came from a playlist or a file name on the drive; make sure it still names
+            // a file directly inside the thumbnails folder and nothing else.
+            if path.parent() == Some(dir.as_path()) && path.is_file() {
+                return Ok(path);
+            }
         }
+        Err("no image".into())
     }
 
     /// One game's title and its system's short name ("PS1"), for looking the game up.
@@ -628,6 +817,37 @@ mod tests {
         assert_eq!(plain_title("Sims, The (USA)"), "The Sims");
         assert_eq!(plain_title("Ratchet & Clank - Up Your Arsenal [SCUS-97353]"), "Ratchet & Clank: Up Your Arsenal");
         assert_eq!(plain_title("Tetris"), "Tetris");
+    }
+
+    /// A drive RetroArch never scanned, with RetroArch under Apps: the games are read from
+    /// their folders, and a picture Castle keeps under RetroArch's own name is the game's.
+    #[test]
+    fn retroarch_under_apps_and_castles_own_art_are_found() {
+        let dir = std::env::temp_dir().join(format!("castled-arcade-art-{}", crate::random_hex(6)));
+        let ps2 = dir.join("Roms/Sony/PlayStation 2");
+        std::fs::create_dir_all(&ps2).unwrap();
+        std::fs::create_dir_all(dir.join("Apps/RetroArch/thumbnails/Sony - PlayStation 2/Named_Boxarts")).unwrap();
+        for game in ["Synthetic Game (USA)", "Other & Game (USA)", "Two Discs (USA) (Disc 1)", "Two Discs (USA) (Disc 2)"] {
+            std::fs::write(ps2.join(format!("{game}.iso")), b"x").unwrap();
+        }
+        let art = dir.join("vault-art");
+        let arcade = std::sync::Arc::new(Arcade::new(dir.clone(), true).with_art(art.clone()));
+        assert_eq!(arcade.retroarch(), dir.join("Apps/RetroArch"));
+        assert_eq!(arcade.systems()[0].with_art, 0);
+        // RetroArch's own, Castle's own (the name made safe as RetroArch does), and a shared title.
+        std::fs::write(dir.join("Apps/RetroArch/thumbnails/Sony - PlayStation 2/Named_Boxarts/Synthetic Game (USA).png"), b"png").unwrap();
+        keep_picture(&art.join("Sony - PlayStation 2").join(BOXARTS), "Other _ Game (USA)", b"png").unwrap();
+        keep_picture(&art.join("Sony - PlayStation 2").join(BOXARTS), "Two Discs (USA)", b"png").unwrap();
+        assert!(keep_picture(&art.join("x"), "../out", b"png").is_err());
+        *arcade.library.lock().unwrap() = None;
+        let games = arcade.games("Sony - PlayStation 2").unwrap();
+        assert_eq!(games.len(), 3);
+        assert!(games.iter().all(|g| g.has_boxart), "{:?}", games.iter().map(|g| (&g.title, g.has_boxart)).collect::<Vec<_>>());
+        for game in 0..3 {
+            assert!(arcade.art("Sony - PlayStation 2", game, "boxart").unwrap().is_file());
+        }
+        assert_eq!(arcade.art_status(), ArtFetch::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

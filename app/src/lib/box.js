@@ -2378,6 +2378,17 @@ export class HttpAdapter extends StorageAdapter {
     }
   }
 
+  /** How fetching box art is going, or went: { running, wanted, found, missing, stopped }. */
+  async arcadeArtStatus() {
+    return (await this.call('/arcade/art/fetch')).json();
+  }
+
+  /** An admin has the box art fetched for every game that has none (castled arcade.rs). Answers at once. */
+  async arcadeArtFetch() {
+    this.art.clear();
+    return (await this.post('/arcade/art/fetch', {})).json();
+  }
+
   /** Starts a game on the box's machine. `disc` picks one disc of a multi-disc game. */
   async arcadePlay(system, game, disc = 0) {
     return (await this.post('/arcade/play', { system, game, disc })).json();

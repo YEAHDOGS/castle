@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Folders, under the games folder, that hold one sub-folder of saves per core.
-const SAVE_ROOTS: [&str; 5] =
-    ["Consoles/RetroArch-Win64/saves", "Consoles/RetroArch-Win64/states", "Saves/RetroArch", "Saves/RetroArch/saves", "Saves/RetroArch/states"];
+const SAVE_ROOTS: [&str; 7] =
+    ["Consoles/RetroArch-Win64/saves", "Consoles/RetroArch-Win64/states", "Apps/RetroArch/saves", "Apps/RetroArch/states", "Saves/RetroArch", "Saves/RetroArch/saves", "Saves/RetroArch/states"];
 /// Folder names that hold cores rather than being one; they are read as roots of their own.
 const NOT_A_CORE: [&str; 2] = ["saves", "states"];
 /// In-game saves: what the game itself wrote to its cartridge or memory card.
