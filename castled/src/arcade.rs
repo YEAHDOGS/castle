@@ -21,9 +21,11 @@
 //! or `Apps/RetroArch`: the first that is there is the one read.
 //!
 //! Box art. RetroArch's own thumbnails are shown when it has them. A game it has none for
-//! (a drive RetroArch never scanned has none at all) gets the same picture RetroArch would
-//! fetch, from the same place and under the same name (thumbnails.libretro.com,
-//! `<system>/Named_Boxarts/<game>.png`), when an admin asks for it. Those are kept in the
+//! (a drive RetroArch never scanned has none at all) gets the picture RetroArch would show, from
+//! the collection RetroArch's own come from (the libretro-thumbnails repositories on GitHub,
+//! `<system>/Named_Boxarts/<game>.png`), when an admin asks for it. A game file named the old
+//! way ("Game (U) (V1.0) [!]") is matched to the picture of the same title ("Game (USA)").
+//! Each is kept under the game's own name, so it is found again without asking. Those are kept in the
 //! vault's private folder, laid out as RetroArch lays out its own, never on the games drive.
 //!
 //! Nothing here writes to the games folder. Starting a game runs the emulator that is
@@ -31,6 +33,7 @@
 //! sends back a system name, a list position and a disc number, never a path or a command.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Mutex,
@@ -42,8 +45,10 @@ use serde::Serialize;
 const RETROARCH_DIR: &str = "Consoles/RetroArch-Win64";
 /// Where RetroArch may be, the first that is there wins.
 const RETROARCH_DIRS: [&str; 4] = [RETROARCH_DIR, "Consoles/RetroArch", "Apps/RetroArch-Win64", "Apps/RetroArch"];
-/// Where RetroArch itself fetches thumbnails from.
-const ART_SERVER: &str = "https://thumbnails.libretro.com/";
+/// The collection RetroArch's thumbnails come from: one repository per system, its name the
+/// system's with `_` for each space.
+const ART_FILES: &str = "https://raw.githubusercontent.com/libretro-thumbnails/";
+const ART_LISTS: &str = "https://api.github.com/repos/libretro-thumbnails/";
 const BOXARTS: &str = "Named_Boxarts";
 const SNAPS: &str = "Named_Snaps";
 /// A picture larger than this is not one.
@@ -52,7 +57,7 @@ const MAX_ART_BYTES: usize = 8 * 1024 * 1024;
 const ASK_AGAIN_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Requests in a row that got no answer at all before the fetch gives up: the box is offline.
 const GIVE_UP_AFTER: usize = 5;
-const MISSES_FILE: &str = "misses.json";
+const MISSES_FILE: &str = "misses-2.json";
 const RETROARCH_EXE: &str = "retroarch.exe";
 const LIBRARY_CACHE: Duration = Duration::from_secs(60);
 /// Characters RetroArch replaces with `_` when it names a thumbnail after a game.
@@ -184,6 +189,9 @@ pub struct Game {
     art_name: String,
     #[serde(skip)]
     snap_name: String,
+    /// The name its first disc's pictures go by, whether or not there are any yet.
+    #[serde(skip)]
+    file_name: String,
 }
 
 /// Words that mark one disc of several inside a title's brackets: "(Disc 2)", "(CD 1 of 3)".
@@ -267,6 +275,7 @@ fn group_discs(entries: Vec<Entry>) -> Vec<Game> {
                 present: group.discs.iter().any(|(_, e, _)| e.present),
                 has_boxart: cover.is_some(),
                 has_snap: snap.is_some(),
+                file_name: group.discs.first().map(|(_, e, _)| e.art_name.clone()).unwrap_or_default(),
                 art_name: cover.unwrap_or_default(),
                 snap_name: snap.unwrap_or_default(),
                 title: if lone { group.discs[0].1.title.clone() } else { group.title },
@@ -430,21 +439,123 @@ fn cue_track(line: &str) -> Option<&str> {
     (!name.is_empty() && !name.contains(['/', '\\', ':']) && name != "..").then_some(name)
 }
 
-/// One picture from the thumbnail server. Ok(None): it has none under that name. Err: no answer.
-fn fetch_picture(http: &reqwest::blocking::Client, system: &str, folder: &str, name: &str) -> Result<Option<Vec<u8>>, ()> {
-    let mut url = reqwest::Url::parse(ART_SERVER).map_err(|_| ())?;
-    url.path_segments_mut().map_err(|_| ())?.pop_if_empty().extend([system, folder, &format!("{name}.png")]);
-    let answer = http.get(url).send().map_err(|_| ())?;
-    if answer.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
+/// One game that has no box art: the names its picture may be under, most exact first, and
+/// the name it is kept under.
+struct Wanted {
+    system: String,
+    names: Vec<String>,
+    keep_as: String,
+}
+
+/// The pictures the collection has for one system, by kind.
+struct ArtList {
+    names: HashMap<&'static str, Vec<String>>,
+    /// The collection answered with only a part of its list.
+    cut_short: bool,
+}
+
+/// A title with everything in brackets taken off, "the" left out, and only its letters and
+/// digits kept, so "The Game - Part 2 (U) (V1.0) [!]" and "Game, The - Part 2 (USA)" are the same.
+fn bare_title(name: &str) -> String {
+    let mut plain = String::new();
+    let mut depth = 0usize;
+    for c in name.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            c if depth == 0 && c.is_alphanumeric() => plain.extend(c.to_lowercase()),
+            // An apostrophe joins ("Bug's" is one word); anything else parts two words.
+            '\'' | '\u{2019}' => {}
+            _ if depth == 0 => plain.push(' '),
+            _ => {}
+        }
     }
+    plain.split_whitespace().filter(|word| *word != "the").collect()
+}
+
+impl ArtList {
+    /// The picture for a game called one of `names`: under that very name, or else the one of
+    /// the same title, from the game's own region when there is one, never a demo or a
+    /// prototype while there is anything else.
+    fn pick(&self, kind: &str, names: &[String]) -> Option<String> {
+        let have = self.names.get(kind)?;
+        if let Some(exact) = names.iter().find(|name| have.iter().any(|h| h == *name)) {
+            return Some(exact.clone());
+        }
+        let own = names.first()?;
+        let title = bare_title(own);
+        if title.is_empty() {
+            return None;
+        }
+        let regions: [&str; 3] = if own.contains("(E)") || own.contains("Europe") {
+            ["(Europe", "(World", "(USA"]
+        } else if own.contains("(J)") || own.contains("Japan") {
+            ["(Japan", "(World", "(USA"]
+        } else {
+            ["(USA", "(World", "(Europe"]
+        };
+        let rank = |name: &String| {
+            let early = ["(Demo", "(Beta", "(Proto", "(Sample", "(Kiosk"].iter().any(|tag| name.contains(tag));
+            let region = regions.iter().position(|r| name.contains(r)).unwrap_or(regions.len());
+            (early, region, name.len())
+        };
+        have.iter().filter(|h| bare_title(h) == title).min_by_key(|h| rank(h)).cloned()
+    }
+}
+
+fn art_repo(system: &str) -> String {
+    system.replace(' ', "_")
+}
+
+/// What the collection has for `system`. None when it could not be asked.
+fn art_list(http: &reqwest::blocking::Client, system: &str) -> Option<ArtList> {
+    let url = format!("{ART_LISTS}{}/git/trees/master?recursive=1", art_repo(system));
+    let answer = http.get(url).header("accept", "application/vnd.github+json").send().ok()?;
     if !answer.status().is_success() {
-        return Err(());
+        return None;
     }
-    let bytes = answer.bytes().map_err(|_| ())?;
-    // Only ever a PNG, by its first bytes, whatever the server calls it.
-    let png = bytes.len() <= MAX_ART_BYTES && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
-    Ok(png.then(|| bytes.to_vec()))
+    let json: serde_json::Value = answer.json().ok()?;
+    let mut names: HashMap<&'static str, Vec<String>> = HashMap::new();
+    for entry in json["tree"].as_array()? {
+        let Some(path) = entry["path"].as_str() else { continue };
+        for kind in [BOXARTS, SNAPS] {
+            if let Some(name) = path.strip_prefix(kind).and_then(|rest| rest.strip_prefix('/')).and_then(|file| file.strip_suffix(".png")) {
+                if !name.contains('/') {
+                    names.entry(kind).or_default().push(name.to_string());
+                }
+            }
+        }
+    }
+    Some(ArtList { names, cut_short: json["truncated"].as_bool().unwrap_or(false) })
+}
+
+/// One picture from the collection. Ok(None): it has none under that name. Err: no answer.
+fn fetch_picture(http: &reqwest::blocking::Client, system: &str, folder: &str, name: &str) -> Result<Option<Vec<u8>>, ()> {
+    let get = |name: &str| -> Result<Option<Vec<u8>>, ()> {
+        let mut url = reqwest::Url::parse(ART_FILES).map_err(|_| ())?;
+        url.path_segments_mut().map_err(|_| ())?.pop_if_empty().extend([art_repo(system).as_str(), "master", folder, &format!("{name}.png")]);
+        let answer = http.get(url).send().map_err(|_| ())?;
+        if answer.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !answer.status().is_success() {
+            return Err(());
+        }
+        let bytes = answer.bytes().map_err(|_| ())?;
+        Ok((bytes.len() <= MAX_ART_BYTES).then(|| bytes.to_vec()))
+    };
+    let is_png = |bytes: &[u8]| bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    let Some(bytes) = get(name)? else { return Ok(None) };
+    if is_png(&bytes) {
+        return Ok(Some(bytes));
+    }
+    // The collection files one picture under several names by a link: a short line naming
+    // the file beside it that is the picture. Followed once, and never out of the folder.
+    let other = std::str::from_utf8(&bytes).ok().map(str::trim).and_then(|link| link.strip_suffix(".png")).filter(|link| bytes.len() < 512 && !link.contains(['/', '\\']));
+    match other {
+        Some(other) => Ok(get(other)?.filter(|bytes| is_png(bytes))),
+        None => Ok(None),
+    }
 }
 
 /// Keeps a picture under `name` in `dir`, whole or not at all.
@@ -644,16 +755,14 @@ impl Arcade {
 
     /// Starts fetching the box art (and a screenshot) of every game that has none, the way
     /// RetroArch's own thumbnail updater does. Answers at once; `art_status` says how it goes.
-    pub fn fetch_art(self: &std::sync::Arc<Self>) -> ArcadeResult<ArtFetch> {
+    pub fn fetch_art(self: &std::sync::Arc<Self>, again: bool) -> ArcadeResult<ArtFetch> {
         let dir = self.art.clone().ok_or("this box keeps no box art of its own")?;
-        // (system, the names its picture may be under, most exact first)
-        let mut wanted: Vec<(String, Vec<String>)> = Vec::new();
+        let mut wanted: Vec<Wanted> = Vec::new();
         for system in self.library() {
-            for game in system.games.iter().filter(|g| !g.has_boxart) {
-                let mut names = vec![game.art_name.clone(), thumbnail_name(&game.title)];
-                names.retain(|n| !n.is_empty());
+            for game in system.games.iter().filter(|g| !g.has_boxart && !g.file_name.is_empty()) {
+                let mut names = vec![game.file_name.clone(), thumbnail_name(&game.title)];
                 names.dedup();
-                wanted.push((system.id.clone(), names));
+                wanted.push(Wanted { system: system.id.clone(), names, keep_as: game.file_name.clone() });
             }
         }
         {
@@ -665,7 +774,7 @@ impl Arcade {
         }
         let arcade = self.clone();
         std::thread::spawn(move || {
-            let stopped = arcade.fetch_all(&dir, wanted).err().unwrap_or_default();
+            let stopped = arcade.fetch_all(&dir, wanted, again).err().unwrap_or_default();
             if let Ok(mut fetch) = arcade.fetch.lock() {
                 fetch.running = false;
                 fetch.stopped = stopped;
@@ -678,52 +787,58 @@ impl Arcade {
         Ok(self.art_status())
     }
 
-    fn fetch_all(&self, dir: &Path, wanted: Vec<(String, Vec<String>)>) -> ArcadeResult<()> {
+    fn fetch_all(&self, dir: &Path, wanted: Vec<Wanted>, again: bool) -> ArcadeResult<()> {
         let http = crate::wiki::client()?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let misses_file = dir.join(MISSES_FILE);
         let mut misses: std::collections::BTreeMap<String, u64> = std::fs::read(&misses_file).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
-        misses.retain(|_, at| now.saturating_sub(*at) < ASK_AGAIN_AFTER.as_secs());
-        let mut unanswered = 0;
-        let count = |found: bool| {
-            if let Ok(mut fetch) = self.fetch.lock() {
-                if found { fetch.found += 1 } else { fetch.missing += 1 }
-            }
+        misses.retain(|_, at| !again && now.saturating_sub(*at) < ASK_AGAIN_AFTER.as_secs());
+        let keep_misses = |misses: &std::collections::BTreeMap<String, u64>| {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(&misses_file, serde_json::to_vec(misses).unwrap_or_default());
         };
-        for (system, names) in wanted {
+        let mut lists: HashMap<String, Option<ArtList>> = HashMap::new();
+        let mut unanswered = 0;
+        for want in wanted {
+            let key = format!("{}/{}", want.system, want.keep_as);
             let mut found = false;
-            for name in &names {
-                let key = format!("{system}/{name}");
-                if misses.contains_key(&key) {
-                    continue;
-                }
-                match fetch_picture(&http, &system, BOXARTS, name) {
-                    Ok(Some(bytes)) => {
-                        keep_picture(&dir.join(&system).join(BOXARTS), name, &bytes)?;
+            if !misses.contains_key(&key) {
+                let list = lists.entry(want.system.clone()).or_insert_with(|| art_list(&http, &want.system));
+                // By the list when there is one; by the game's own name when there is none, or
+                // the list was cut short.
+                let boxart = match list {
+                    Some(list) => list.pick(BOXARTS, &want.names).or_else(|| list.cut_short.then(|| want.names[0].clone())),
+                    None => Some(want.names[0].clone()),
+                };
+                match boxart.as_deref().map(|name| fetch_picture(&http, &want.system, BOXARTS, name)) {
+                    Some(Ok(Some(bytes))) => {
+                        keep_picture(&dir.join(&want.system).join(BOXARTS), &want.keep_as, &bytes)?;
                         // A screenshot of the same game, when there is one. Not having one is no miss.
-                        if let Ok(Some(snap)) = fetch_picture(&http, &system, SNAPS, name) {
-                            let _ = keep_picture(&dir.join(&system).join(SNAPS), name, &snap);
+                        let snap = list.as_ref().map_or_else(|| boxart.clone(), |list| list.pick(SNAPS, &want.names));
+                        if let Some(Ok(Some(bytes))) = snap.as_deref().map(|name| fetch_picture(&http, &want.system, SNAPS, name)) {
+                            let _ = keep_picture(&dir.join(&want.system).join(SNAPS), &want.keep_as, &bytes);
                         }
                         (found, unanswered) = (true, 0);
-                        break;
                     }
-                    Ok(None) => {
+                    Some(Ok(None)) | None => {
                         misses.insert(key, now);
                         unanswered = 0;
                     }
-                    Err(()) => {
+                    Some(Err(())) => {
                         unanswered += 1;
                         if unanswered >= GIVE_UP_AFTER {
-                            let _ = std::fs::write(&misses_file, serde_json::to_vec(&misses).unwrap_or_default());
-                            return Err("the box art server could not be reached from this castle".into());
+                            keep_misses(&misses);
+                            return Err("the box art collection could not be reached from this castle".into());
                         }
                     }
                 }
             }
-            count(found);
+            if let Ok(mut fetch) = self.fetch.lock() {
+                if found { fetch.found += 1 } else { fetch.missing += 1 }
+            }
         }
-        std::fs::create_dir_all(dir).map_err(|_| "the box art could not be kept".to_string())?;
-        std::fs::write(&misses_file, serde_json::to_vec(&misses).unwrap_or_default()).map_err(|_| "the box art could not be kept".to_string())
+        keep_misses(&misses);
+        Ok(())
     }
 
     /// The image file for one game: `boxart` or `snap`, from RetroArch's folder or Castle's.
@@ -817,6 +932,24 @@ mod tests {
         assert_eq!(plain_title("Sims, The (USA)"), "The Sims");
         assert_eq!(plain_title("Ratchet & Clank - Up Your Arsenal [SCUS-97353]"), "Ratchet & Clank: Up Your Arsenal");
         assert_eq!(plain_title("Tetris"), "Tetris");
+    }
+
+    #[test]
+    fn a_game_named_the_old_way_gets_the_picture_of_the_same_title() {
+        let have = |names: &[&str]| ArtList { names: HashMap::from([(BOXARTS, names.iter().map(|n| n.to_string()).collect())]), cut_short: false };
+        let list = have(&["Banjo-Kazooie (Europe) (En,Fr,De)", "Banjo-Kazooie (USA) (Rev 1)", "Banjo-Kazooie (USA)", "Banjo-Kazooie (USA) (Demo)", "Banjo-Tooie (USA)", "Legend of Zelda, The - Ocarina of Time (USA)"]);
+        let pick = |name: &str| list.pick(BOXARTS, &[name.to_string()]);
+        assert_eq!(pick("Banjo-Kazooie (U) (V1.0) [!]").as_deref(), Some("Banjo-Kazooie (USA)"));
+        assert_eq!(pick("Banjo-Kazooie (E) (M3) [!]").as_deref(), Some("Banjo-Kazooie (Europe) (En,Fr,De)"));
+        assert_eq!(pick("Banjo-Kazooie (USA) (Rev 1)").as_deref(), Some("Banjo-Kazooie (USA) (Rev 1)"), "its very own name first");
+        assert_eq!(pick("Legend of Zelda, The - Ocarina of Time (U) (V1.2) [!]").as_deref(), Some("Legend of Zelda, The - Ocarina of Time (USA)"));
+        assert_eq!(pick("Banjo (U)"), None, "another title is not it");
+        assert_eq!(pick("The Legend of Zelda - Ocarina of Time (U)").as_deref(), Some("Legend of Zelda, The - Ocarina of Time (USA)"));
+        assert_eq!(bare_title("Bug's Life, A (U) [!]"), "bugslifea");
+        assert_eq!(pick("(U) [!]"), None);
+        assert_eq!(have(&["Game (USA) (Demo)"]).pick(BOXARTS, &["Game (U)".to_string()]).as_deref(), Some("Game (USA) (Demo)"), "a demo's when there is nothing else");
+        assert_eq!(list.pick(SNAPS, &["Banjo-Kazooie (USA)".to_string()]), None);
+        assert_eq!(art_repo("Sega - Mega Drive - Genesis"), "Sega_-_Mega_Drive_-_Genesis");
     }
 
     /// A drive RetroArch never scanned, with RetroArch under Apps: the games are read from

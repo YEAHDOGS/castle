@@ -3989,13 +3989,20 @@ async fn arcade_art_status(State(st): State<Shared>) -> ApiResult<Json<arcade::A
     arcade_call(st, |a| Ok(a.art_status())).await.map(Json)
 }
 
+#[derive(Deserialize)]
+struct ArtFetchQuery {
+    /// Ask again about games the collection had nothing for last time.
+    #[serde(default)]
+    again: bool,
+}
+
 /// An admin has the box art fetched for every game that has none. Answers at once.
-async fn arcade_art_fetch(State(st): State<Shared>, Extension(who): Extension<Who>) -> ApiResult<Json<arcade::ArtFetch>> {
+async fn arcade_art_fetch(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q): Query<ArtFetchQuery>) -> ApiResult<Json<arcade::ArtFetch>> {
     if !who.admin {
         return Err(ApiError(StatusCode::FORBIDDEN, "only an admin has the box art fetched".into()));
     }
     let arcade = st.arcade.read().ok().and_then(|slot| slot.clone()).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "this box was not started with --arcade".into()))?;
-    tokio::task::spawn_blocking(move || arcade.fetch_art().map_err(|msg| ApiError(StatusCode::CONFLICT, msg)))
+    tokio::task::spawn_blocking(move || arcade.fetch_art(q.again).map_err(|msg| ApiError(StatusCode::CONFLICT, msg)))
         .await
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
         .map(Json)
