@@ -59,6 +59,7 @@ import {
   tokenState,
 } from './sessions.js';
 import { messagePage, namePage } from './pages.js';
+import { setReauthCookie } from './routes.js';
 import { noteTutorial, tutorialsOf } from './tutorials.js';
 import {
   bearer,
@@ -170,7 +171,7 @@ async function session(env, request) {
   const started = await startSession(env, person.id, request);
   if (person.fresh) await note(db, null, person.id, 'person.made');
   const next = await nextAfterSignIn(db, person, body.fields, { askName: person.fresh && seen?.nameFrom !== 'name', env });
-  return withCookies(json({ ok: true, next }), [started.cookie]);
+  return withCookies(json({ ok: true, next }), [started.cookie, setReauthCookie()]);
 }
 
 // ---- The account: who am I, sign out, session & token management ----
@@ -201,7 +202,7 @@ async function signOut(env, request, caller) {
     return json({ ok: true });
   }
   const cleared = await endSession(env, request);
-  return withCookies(fromForm(request) ? redirect('/account', {}, 303) : json({ ok: true }), [cleared]);
+  return withCookies(fromForm(request) ? redirect('/account', {}, 303) : json({ ok: true }), [cleared, setReauthCookie()]);
 }
 
 /** An app opens a castle: mints an app ticket and returns the rotated app token. */

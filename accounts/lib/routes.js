@@ -96,7 +96,7 @@ function doorActorValue(session) {
 function setDoorActorCookie(castleName, session) {
   const val = doorActorValue(session);
   if (!val) return '';
-  return `${DOOR_ACTOR_COOKIE}=${encodeURIComponent(val)}; Path=/${castleName}/; Max-Age=${ACTOR_MAX_AGE}; HttpOnly; Secure; SameSite=Lax`;
+  return `${DOOR_ACTOR_COOKIE}=${encodeURIComponent(val)}; Path=/${castleName}; Max-Age=${ACTOR_MAX_AGE}; HttpOnly; Secure; SameSite=Lax`;
 }
 
 function clearDoorCookie(castleName) {
@@ -106,12 +106,21 @@ function clearDoorCookie(castleName) {
 function clearDoorCookies(castleName) {
   return [
     clearDoorCookie(castleName),
+    `${DOOR_ACTOR_COOKIE}=; Path=/${castleName}; Max-Age=0; HttpOnly; Secure; SameSite=Lax`,
     `${DOOR_ACTOR_COOKIE}=; Path=/${castleName}/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`,
   ];
 }
 
-function setReauthCookie() {
+export function setReauthCookie() {
   return setCookie(REAUTH_COOKIE, '1', { maxAge: DAY_SECONDS });
+}
+
+function shouldClearDoorOnEnter(request, session, staleDoor = false) {
+  if (staleDoor) return true;
+  const actor = cookie(request, DOOR_ACTOR_COOKIE);
+  const reauth = !!cookie(request, REAUTH_COOKIE);
+  const expected = doorActorValue(session);
+  return (!!actor && actor !== expected) || (reauth && actor !== expected);
 }
 
 function withMutableCookies(response, cookies) {
@@ -499,7 +508,7 @@ export async function castleHome({ request, env, params, next }) {
     const entered = await enterCastle(env, castle, person, '', member.role);
     const res = withSessionCookie(entered || notReady(), session);
     const cookies = [];
-    if (staleDoor) cookies.push(clearDoorCookie(castle.name));
+    if (shouldClearDoorOnEnter(request, session, staleDoor)) cookies.push(clearDoorCookie(castle.name));
     if (entered) cookies.push(setDoorActorCookie(castle.name, session));
     return withCookies(res, cookies);
   }
@@ -514,7 +523,7 @@ export async function castleHome({ request, env, params, next }) {
     }),
     session,
   );
-  return staleDoor ? withCookies(page, clearDoorCookies(castle.name)) : page;
+  return shouldClearDoorOnEnter(request, session, staleDoor) ? withCookies(page, clearDoorCookies(castle.name)) : page;
 }
 
 // ---- /<castle>/invite?k= ----
@@ -539,7 +548,10 @@ export async function castleInvite({ request, env, params, next }) {
     if (member?.status === 'approved') {
       const entered = await enterCastle(env, castle, person, '', member.role);
       const res = withSessionCookie(entered || notReady(), session);
-      return entered ? withCookies(res, [setDoorActorCookie(castle.name, session)]) : res;
+      const cookies = [];
+      if (shouldClearDoorOnEnter(request, session)) cookies.push(clearDoorCookie(castle.name));
+      if (entered) cookies.push(setDoorActorCookie(castle.name, session));
+      return withCookies(res, cookies);
     }
     if (member?.status === 'pending') {
       const join = await waitingDevice(env, request, castle, person, member);
@@ -641,13 +653,13 @@ export async function castleApp({ request, env, params, next }) {
     const entered = await enterCastle(env, castle, person, target.next, member.role);
     const res = withSessionCookie(entered || notReady(), session);
     const cookies = [];
-    if (staleDoor) cookies.push(clearDoorCookie(castle.name));
+    if (shouldClearDoorOnEnter(request, session, staleDoor)) cookies.push(clearDoorCookie(castle.name));
     if (entered) cookies.push(setDoorActorCookie(castle.name, session));
     return withCookies(res, cookies);
   }
   const join = await waitingDevice(env, request, castle, person, member);
   const page = withSessionCookie(castlePage({ castle, page: doc, state: stateFor(member), person, role: member?.role, join }), session);
-  return staleDoor ? withCookies(page, clearDoorCookies(castle.name)) : page;
+  return shouldClearDoorOnEnter(request, session, staleDoor) ? withCookies(page, clearDoorCookies(castle.name)) : page;
 }
 
 // ---- /<castle>/<rest> : catch-all door proxy via env.EDGE ----

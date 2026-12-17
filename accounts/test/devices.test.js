@@ -49,9 +49,17 @@ test('/<castle>/enter is castle.dogs.red\'s own page: the device signs in there,
   assert.match(html, /id="device-entry" data-castle="home" data-role="owner" data-worker="1"/);
   assert.match(html, /<script type="module" nonce="[0-9a-f]+" src="\/static\/door-entry\.js"><\/script>/);
   assert.doesNotMatch(html, /ticket\.sig/, 'the ticket is read from the address by the script, never written into the page');
-  // Only the two device scripts may run, by their full addresses; the worker may start.
+  // Only the entry script and every static module it imports may run, by their full addresses; the worker may start.
   const policy = res.headers.get('Content-Security-Policy');
-  assert.match(policy, /script-src 'nonce-[0-9a-f]+' https:\/\/castle\.dogs\.red\/static\/door-entry\.js https:\/\/castle\.dogs\.red\/static\/device-key\.js;/);
+  assert.match(
+    policy,
+    /script-src 'nonce-[0-9a-f]+' https:\/\/castle\.dogs\.red\/static\/door-entry\.js https:\/\/castle\.dogs\.red\/static\/device-key\.js https:\/\/castle\.dogs\.red\/static\/door-next\.js;/,
+  );
+  // Every local ES module imported by door-entry.js must be explicitly allowed in script-src.
+  const entrySource = source('accounts', 'lib', 'door-entry.js');
+  for (const [, imported] of entrySource.matchAll(/from\s+['"]\.\/([^'"]+)['"]/g)) {
+    assert.ok(policy.includes(`https://castle.dogs.red/static/${imported}`), `CSP script-src must allow imported module ${imported}: ${policy}`);
+  }
   assert.match(policy, /worker-src 'self'/);
   assert.match(policy, /connect-src 'self'/);
   assert.equal(res.headers.get('Cache-Control'), 'no-store');

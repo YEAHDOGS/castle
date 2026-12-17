@@ -151,13 +151,14 @@ body.hub .cl-rootBox, body.hub .cl-cardBox { width: 100% !important; max-width: 
 /** The device's own scripts (scripts/build-site.mjs puts them in /static/). */
 export const DEVICE_SCRIPT = '/static/door-entry.js';
 const DEVICE_KEY_SCRIPT = '/static/device-key.js';
+const DEVICE_NEXT_SCRIPT = '/static/door-next.js';
 
 export function policy(nonce, clerkHost = '', deviceOrigin = '') {
   const clerk = clerkHost ? ` https://${clerkHost}` : '';
   const turnstile = clerkHost ? ' https://challenges.cloudflare.com' : '';
-  // The entry script and the one module it imports, by their full addresses: nothing else
+  // The entry script and the two modules it imports, by their full addresses: nothing else
   // on castle.dogs.red, and never a file a box handed out.
-  const device = deviceOrigin ? ` ${deviceOrigin}${DEVICE_SCRIPT} ${deviceOrigin}${DEVICE_KEY_SCRIPT}` : '';
+  const device = deviceOrigin ? ` ${deviceOrigin}${DEVICE_SCRIPT} ${deviceOrigin}${DEVICE_KEY_SCRIPT} ${deviceOrigin}${DEVICE_NEXT_SCRIPT}` : '';
   return [
     "default-src 'none'",
     `script-src 'nonce-${nonce}'${clerk}${turnstile}${device}`,

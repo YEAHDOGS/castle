@@ -1047,13 +1047,18 @@ export function castleCookie(line, castle) {
   const name = pair.slice(0, pair.indexOf('=')).trim();
   if (!name || (SITE_COOKIE.test(name) && name !== DOOR_COOKIE)) return false;
   let path = '';
+  let sawPath = false;
   for (const attr of attrs) {
     const [key, ...rest] = attr.split('=');
     const field = key.trim().toLowerCase();
     if (field === 'domain') return false;
-    if (field === 'path') path = rest.join('=').trim();
+    if (field === 'path') {
+      if (sawPath) return false;
+      sawPath = true;
+      path = rest.join('=').trim();
+    }
   }
-  if (path.includes('..') || path.includes('%')) return false;
+  if (path.includes('..') || path.includes('%') || path.includes('\\')) return false;
   return path === `/${castle}` || path.startsWith(`/${castle}/`);
 }
 
@@ -1093,12 +1098,18 @@ export function allowedBoxCookie(line, castle) {
   const [pair, ...attrs] = String(line || '').split(';').map((part) => part.trim());
   if (!pair.startsWith(`${DOOR_COOKIE}=`)) return false;
   let path = '';
+  let sawPath = false;
   for (const attr of attrs) {
     const [key, ...rest] = attr.split('=');
     const name = key.trim().toLowerCase();
     if (name === 'domain') return false;
-    if (name === 'path') path = rest.join('=').trim();
+    if (name === 'path') {
+      if (sawPath) return false;
+      sawPath = true;
+      path = rest.join('=').trim();
+    }
   }
+  if (path.includes('..') || path.includes('%') || path.includes('\\')) return false;
   return path === `/${castle}/` || path === `/${castle}`;
 }
 
