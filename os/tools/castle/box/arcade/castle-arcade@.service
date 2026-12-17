@@ -1,0 +1,73 @@
+# One game: `castled arcade` (castled/src/arcade_stream/stage.rs) runs RetroArch on a desktop
+# with no monitor (labwc, drawn by the graphics card), and sends its picture and sound back over
+# the connection that started it. When the connection closes, the game is told to quit, so it
+# writes its save, and this ends.
+#
+# Emulators are large programs that read files from everywhere, so this account can do little:
+# no network, no drives but the games folder (games.conf, written by castle-arcade-install), and
+# there only the folders saves live in can be written.
+[Unit]
+Description=Castle arcade: one game
+CollectMode=inactive-or-failed
+
+[Service]
+User=castle-arcade
+Group=castle-arcade
+# castledata reads the games drive; render draws with the graphics card.
+SupplementaryGroups=castledata render
+# Saves stay writable by Castle, which can put an older one back.
+UMask=0002
+ExecStart=/opt/castle/bin/castled arcade
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+Environment=HOME=/var/lib/castle-arcade PATH=/usr/bin
+# /var/lib/castle-arcade: shader caches and what the cores are set to. Nothing in it is a save.
+StateDirectory=castle-arcade
+StateDirectoryMode=0700
+RuntimeDirectory=castle-arcade-%i
+RuntimeDirectoryMode=0700
+# The game writes its save when it is told to quit; whatever then still runs is ended.
+TimeoutStopSec=20
+KillMode=mixed
+# A game someone is playing goes before the box's own jobs, and cannot take all its memory.
+CPUWeight=400
+IOWeight=400
+MemoryHigh=5G
+MemoryMax=6G
+OOMScoreAdjust=300
+
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectSystem=strict
+# The drives are out of sight; games.conf puts the games folder back.
+TemporaryFileSystem=/srv/castle/drives:ro
+InaccessiblePaths=-/var/lib/castle -/run/castle -/run/castle-net -/etc/castle
+ProtectHome=yes
+PrivateTmp=yes
+PrivateIPC=yes
+# Of the devices only the graphics card, and of it only the part that draws.
+DevicePolicy=closed
+DeviceAllow=char-drm rw
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+# mincore: the graphics driver asks it as it starts. Anything past these is refused, not
+# deadly, since an emulator may try something and go on without it.
+SystemCallFilter=@system-service mincore
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+# Not MemoryDenyWriteExecute: an emulator turns the console's program into this computer's as
+# it runs, which is just that.

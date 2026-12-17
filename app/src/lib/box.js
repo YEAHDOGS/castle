@@ -511,6 +511,9 @@ export function cleanBoxUrl(raw) {
 
 const toBoxId = (id) => (id === ROOT_ID ? '' : id);
 
+/** A file as the convert routes name it: a path on the computer, or an id. */
+const convertTarget = (id) => (isHostId(id) ? { host: hostPath(id) } : { id: toBoxId(id) });
+
 export class HttpAdapter extends StorageAdapter {
   isBox = true;
 
@@ -818,6 +821,26 @@ export class HttpAdapter extends StorageAdapter {
    */
   async convert(target, quality = '') {
     return (await this.post('/convert', { id: target.id ? toBoxId(target.id) : '', host: target.host || '', quality })).json();
+  }
+
+  /** What the box can make of a file, and whether a new one can go beside it (castled/src/convert.rs). */
+  async convertLook(id) {
+    return (await this.post('/convert/look', convertTarget(id))).json();
+  }
+
+  /** Has the box make `to` beside the file, and with `replace` put the original in Trash after. Resolves to a job. */
+  async convertStart(id, { to, lines = 0, replace = false, modified }) {
+    return (await this.post('/convert/start', { ...convertTarget(id), to, replace, modified, ...(lines && { lines }) })).json();
+  }
+
+  /** The original to Trash, now that `made` (sent beside it, `size` bytes) is there whole. Resolves to { name }. */
+  async convertReplace(id, { made, size, modified }) {
+    return (await this.post('/convert/replace', { ...convertTarget(id), made, size, modified })).json();
+  }
+
+  /** A whole file, into memory. */
+  async fileBytes(id, { signal } = {}) {
+    return (await this.call(this.fileUrl(id), { signal })).blob();
   }
 
   async jobs() {
@@ -2392,6 +2415,73 @@ export class HttpAdapter extends StorageAdapter {
   /** Starts a game on the box's machine. `disc` picks one disc of a multi-disc game. */
   async arcadePlay(system, game, disc = 0) {
     return (await this.post('/arcade/play', { system, game, disc })).json();
+  }
+
+  // ---- Play on the castle: a game the castle runs, shown here (castled/src/arcade_stream.rs;
+  // the bytes: arcade-stream.js) ----
+
+  /** { reason, systems: { [system]: what it lacks, '' for nothing }, playing: { id, title, mine, minutes } | null } */
+  async arcadeStream() {
+    return (await this.call('/arcade/stream')).json();
+  }
+
+  /** Starts a game on the castle. Resolves to { id, title }. */
+  async arcadeStreamStart(system, game, disc = 0) {
+    return (await this.post('/arcade/stream/start', { system, game, disc, away: !!this.door })).json();
+  }
+
+  /** The picture and the sound of a game, as one long answer to read. */
+  arcadeStreamOut(id, signal) {
+    return this.call(`/arcade/stream/out?id=${encodeURIComponent(id)}`, { signal });
+  }
+
+  /** What the player holds. */
+  async arcadeStreamIn(id, bytes) {
+    await this.call(`/arcade/stream/in?id=${encodeURIComponent(id)}`, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: bytes });
+  }
+
+  /** @param {'save' | 'load' | 'pause' | 'resume'} act */
+  async arcadeStreamDo(id, act) {
+    await this.post('/arcade/stream/do', { id, act });
+  }
+
+  /** Ends the game the castle is playing. */
+  async arcadeStreamStop() {
+    await this.post('/arcade/stream/stop', {});
+  }
+
+  // ---- Arcade on this computer: what a laptop needs to play a game itself, and its saves back
+  // (castled/src/arcade_here.rs; what it is for: arcade-here.js) ----
+
+  /** { castle, systems: { [id]: { emulator, statesOnly } } } */
+  async arcadeHere() {
+    return (await this.call('/arcade/here')).json();
+  }
+
+  /** What one disc of a game needs to be played elsewhere: its sets of files and its newest saves. */
+  async arcadeHerePlan(system, game, disc = 0, signal) {
+    return (await this.call(`/arcade/here/plan?system=${encodeURIComponent(system)}&game=${game}&disc=${disc}`, { signal })).json();
+  }
+
+  async arcadeHereFiles(set, stamp, signal) {
+    return (await this.call(`/arcade/here/files?set=${encodeURIComponent(set)}&stamp=${stamp}`, { signal })).json();
+  }
+
+  /** @returns {Promise<{ bytes: Uint8Array, hash: string }>} `size` bytes of a set from `at`, and their SHA-256 */
+  async arcadeHerePiece(set, stamp, at, size, signal) {
+    const res = await this.call(`/arcade/here/piece?set=${encodeURIComponent(set)}&stamp=${stamp}&at=${at}&size=${size}`, { signal });
+    return { bytes: new Uint8Array(await res.arrayBuffer()), hash: res.headers.get('x-castle-sha256') || '' };
+  }
+
+  async arcadeHereSave(hash, signal) {
+    const res = await this.call(`/arcade/here/save?hash=${hash}`, { signal });
+    return { bytes: new Uint8Array(await res.arrayBuffer()) };
+  }
+
+  /** Sends a save back. Answers { kept }: 'current', 'same', or 'aside' when the castle's changed meanwhile. */
+  async arcadeHereSavePut({ emulator, place, hash, base = '', replace = false }, bytes, signal) {
+    const query = new URLSearchParams({ emulator, place, hash, base, replace: String(replace) });
+    return (await this.call(`/arcade/here/save?${query}`, { method: 'PUT', body: bytes, signal })).json();
   }
 
   /**

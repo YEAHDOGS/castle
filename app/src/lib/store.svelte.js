@@ -1656,7 +1656,7 @@ class DriveStore {
       for (const job of jobs) {
         if (!wasRunning.has(job.id) || job.state === 'running') continue;
         const converting = job.what === 'convert';
-        if (job.state === 'done') this.toast(converting ? `Converted: ${job.to} is ready` : `Copied ${job.name} to ${job.to}`);
+        if (job.state === 'done') this.toast(converting ? `Converted: ${job.to} is ready${job.replaces ? '. The original is in the bin' : ''}` : `Copied ${job.name} to ${job.to}`);
         else if (job.state === 'failed') this.toast(job.error || (converting ? 'The conversion failed' : 'The copy failed'));
         else this.toast(converting ? 'Conversion stopped' : 'Copy stopped');
         if (this.browsing) this.refresh().catch(() => {});

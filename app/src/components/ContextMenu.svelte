@@ -1,6 +1,6 @@
 <!-- ContextMenu: right-click actions. Pops at the cursor, expo-out. -->
 <script>
-  import { FolderOpen, PenLine, Star, StarOff, Download, FileArchive, Trash2, RotateCcw, XOctagon, Link2, FolderInput, Copy, CheckCheck, Clapperboard, ShieldCheck, ShieldOff, EyeOff } from '@lucide/svelte';
+  import { FolderOpen, PenLine, Star, StarOff, Download, FileArchive, Trash2, RotateCcw, XOctagon, Link2, FolderInput, Copy, CheckCheck, RefreshCw, ShieldCheck, ShieldOff, EyeOff } from '@lucide/svelte';
   import { canHide } from '../lib/storage-root.js';
   import { scale, fade } from 'svelte/transition';
   import { store } from '../lib/store.svelte.js';
@@ -8,6 +8,7 @@
   import { isHostId } from '../lib/computer.js';
   import { isBucketId } from '../lib/bucket.js';
   import { pop, reducedMotion } from '../lib/motion.js';
+  import { canConvert, openConvert } from '../lib/convert/open.svelte.js';
 
   const menu = $derived(store.menu);
   const node = $derived(menu ? store.items.find((i) => i.id === menu.id) : null);
@@ -75,10 +76,7 @@
     const zips = typeof store.adapter.downloadLink === 'function';
     if (node.kind === 'file' || zips) rows.push({ label: node.kind === 'folder' ? 'Download as zip' : `Download${many}`, icon: Download, fn: () => (store.selected.size > 1 ? store.downloadSelection() : store.download(node.id)) });
     if (zips && (node.kind === 'file' || store.selected.size > 1)) rows.push({ label: `Download${many} as zip`, icon: FileArchive, fn: () => store.downloadSelection({ zip: true }) });
-    if (!store.coreFiles && node.kind === 'file' && typeof store.adapter.convert === 'function' && /\.(mkv|avi|wmv|flv|mov|m4v|mpg|mpeg|ts|m2ts|webm|vob|divx|3gp|ogv|mp4)$/i.test(node.name)) {
-      rows.push({ label: 'Convert to MP4 (720p)', icon: Clapperboard, fn: () => store.convert(node.id, '720') });
-      rows.push({ label: 'Convert to MP4 (full size)', icon: Clapperboard, fn: () => store.convert(node.id, '') });
-    }
+    if (store.selected.size <= 1 && canConvert(node)) rows.push({ label: 'Convert…', icon: RefreshCw, fn: () => openConvert(node) });
     if (!store.coreFiles && node.kind === 'file' && typeof store.adapter.shareLink === 'function' && !isHostId(node.id)) {
       rows.push({ label: 'Copy a share link', icon: Link2, fn: () => shareLink(node.id) });
     }

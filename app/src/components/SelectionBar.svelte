@@ -7,12 +7,13 @@
 
      Running copies show in a line above it, each with how far it is and a way to stop it. -->
 <script>
-  import { X, FolderInput, Copy, PenLine, Star, Download, FileArchive, Trash2, CheckCheck, LoaderCircle } from '@lucide/svelte';
+  import { X, FolderInput, Copy, PenLine, Star, Download, FileArchive, Trash2, CheckCheck, LoaderCircle, RefreshCw } from '@lucide/svelte';
   import { fly } from 'svelte/transition';
   import { store } from '../lib/store.svelte.js';
   import { isBucketId } from '../lib/bucket.js';
   import { fmtSize } from '../lib/format.js';
   import { reducedMotion } from '../lib/motion.js';
+  import { canConvert, openConvert } from '../lib/convert/open.svelte.js';
 
   const count = $derived(store.selected.size);
   const picked = $derived(store.items.filter((i) => store.selected.has(i.id)));
@@ -22,6 +23,7 @@
   const canZip = $derived(typeof store.adapter.downloadLink === 'function' && !inBucket);
   // In a view that is not one folder (Recent, a search) the box decides, item by item.
   const canChange = $derived(!store.browsing || store.canChange);
+  const canMake = $derived(typeof store.adapter.convertLook === 'function' && !inBucket && !store.isTrash);
   const allStarred = $derived(picked.length > 0 && picked.every((i) => i.starred));
   const running = $derived(store.jobs.filter((j) => j.state === 'running'));
 
@@ -29,6 +31,7 @@
     { id: 'move', label: 'MOVE', icon: FolderInput, allowed: canChange, on: canChange && count > 0, fn: () => store.openPicker('move') },
     { id: 'copy', label: 'COPY', icon: Copy, allowed: canCopy, on: canCopy && count > 0, fn: () => store.openPicker('copy') },
     { id: 'rename', label: 'RENAME', icon: PenLine, allowed: canChange, on: canChange && count === 1, fn: () => store.startRename(picked[0]?.id) },
+    { id: 'convert', label: 'CONVERT', icon: RefreshCw, allowed: canMake, on: canMake && count === 1 && canConvert(picked[0]), fn: () => openConvert(picked[0]) },
     { id: 'star', label: allStarred ? 'UNSTAR' : 'STAR', icon: Star, allowed: !inBucket, on: !inBucket && count > 0, fn: () => store.starSelection() },
     { id: 'download', label: 'DOWNLOAD', icon: Download, allowed: true, on: picked.some((i) => i.kind === 'file') || (canZip && count > 0), fn: () => store.downloadSelection() },
     { id: 'zip', label: 'ZIP', icon: FileArchive, allowed: canZip, on: canZip && count > 0, fn: () => store.downloadSelection({ zip: true }) },
@@ -64,10 +67,11 @@
       e.preventDefault();
       row.scrollBy({ left: e.deltaY, behavior: 'auto' });
     };
-    row.addEventListener('wheel', wheel, { passive: false });
+    const bar = row; // gone from `row` by the time this is undone
+    bar.addEventListener('wheel', wheel, { passive: false });
     return () => {
       observer.disconnect();
-      row.removeEventListener('wheel', wheel);
+      bar.removeEventListener('wheel', wheel);
     };
   });
 </script>
@@ -75,13 +79,13 @@
 {#if running.length || store.selecting}
   <div class="fixed inset-x-0 bottom-[calc(var(--strip)+var(--music,0px))] z-[54] border-t border-hairline bg-panel-solid" transition:fly={{ y: 80, duration: reducedMotion() ? 0 : 220 }}>
     {#each running as job (job.id)}
-      <div class="flex items-center gap-3 border-b border-hairline-faint px-4 py-2" role="status">
+      <div class="flex items-center gap-3 border-b border-hairline-faint px-4 py-2 max-md:pr-16" role="status">
         <LoaderCircle class="h-4 w-4 shrink-0 animate-spin text-chiral" strokeWidth={2} />
         <div class="min-w-0 flex-1">
           {#if job.what === 'convert'}
             <p class="micro truncate text-text-dim">CONVERTING {job.name.toUpperCase()} → {job.to.toUpperCase()}</p>
             <div class="mt-1.5 h-0.5 w-full bg-white/[0.08]"><div class="h-full bg-chiral" style:width="{job.bytesTotal ? Math.min(100, (job.bytes / job.bytesTotal) * 100) : 0}%"></div></div>
-            <p class="micro mt-1 text-text-faint">{job.bytesTotal ? `${Math.floor(Math.min(100, (job.bytes / job.bytesTotal) * 100))}%` : 'WORKING'} · ONE AT A TIME, THE ORIGINAL STAYS AS IT IS</p>
+            <p class="micro mt-1 text-text-faint">{job.bytesTotal ? `${Math.floor(Math.min(100, (job.bytes / job.bytesTotal) * 100))}%` : 'WORKING'} · {job.replaces ? 'THE ORIGINAL GOES TO THE BIN AFTER' : 'THE ORIGINAL STAYS AS IT IS'}</p>
           {:else}
             <p class="micro truncate text-text-dim">COPYING {job.name.toUpperCase()} TO {job.to.toUpperCase()}</p>
             <div class="mt-1.5 h-0.5 w-full bg-white/[0.08]"><div class="h-full bg-chiral" style:width="{job.bytesTotal ? Math.min(100, (job.bytes / job.bytesTotal) * 100) : 0}%"></div></div>

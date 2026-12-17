@@ -18,7 +18,8 @@
 //! "Title (USA) (Disc 2)" are shown once, as "Title (USA)" with two discs to choose from.
 //!
 //! RetroArch may be in `Consoles/RetroArch-Win64`, `Consoles/RetroArch`, `Apps/RetroArch-Win64`
-//! or `Apps/RetroArch`: the first that is there is the one read.
+//! or `Apps/RetroArch`: the first that is there is the one read. The other emulators are looked
+//! for under `Consoles` and `Apps` the same way.
 //!
 //! Box art. RetroArch's own thumbnails are shown when it has them. A game it has none for
 //! (a drive RetroArch never scanned has none at all) gets the picture RetroArch would show, from
@@ -96,8 +97,9 @@ struct FolderSystem {
     roms: &'static [&'static str],
     extensions: &'static [&'static str],
     emulator: &'static str,
-    /// The program that opens a game; "" when there is none on the drive to run.
-    exe: &'static str,
+    /// Where the program that opens a game may be, the first that is there wins; empty when
+    /// there is none on the drive to run.
+    exe: &'static [&'static str],
 }
 
 /// How deep below a system's folder games are looked for: a game in its own folder counts.
@@ -106,24 +108,24 @@ const FOLDER_DEPTH: usize = 2;
 const NOT_GAMES: [&str; 3] = ["imgs", "images", "saves"];
 
 const FOLDER_SYSTEMS: [FolderSystem; 18] = [
-    FolderSystem { name: "Sony - PlayStation 2", short: "PS2", roms: &["Roms/PlayStation 2", "Roms/Sony/PlayStation 2"], extensions: &["iso", "chd"], emulator: "PCSX2", exe: "Consoles/PCSX2/pcsx2-qt.exe" },
-    FolderSystem { name: "Sony - PlayStation Portable", short: "PSP", roms: &["Roms/PlayStation Portable", "Roms/Sony/PlayStation Portable"], extensions: &["iso", "chd", "cso"], emulator: "PPSSPP", exe: "Consoles/PPSSPP/PPSSPPWindows64.exe" },
-    FolderSystem { name: "Nintendo - Nintendo Entertainment System", short: "NES", roms: &["Roms/Nintendo/Nintendo Entertainment System", "Roms/NES"], extensions: &["nes", "fds", "unf"], emulator: "RetroArch", exe: "" },
-    FolderSystem { name: "Nintendo - Super Nintendo Entertainment System", short: "SNES", roms: &["Roms/Nintendo/Super Nintendo Entertainment System", "Roms/SNES"], extensions: &["sfc", "smc"], emulator: "RetroArch", exe: "" },
-    FolderSystem { name: "Nintendo - Nintendo 64", short: "N64", roms: &["Roms/Nintendo/Nintendo 64", "Roms/N64"], extensions: &["z64", "n64", "v64"], emulator: "RetroArch", exe: "" },
-    FolderSystem { name: "Nintendo - GameCube", short: "GameCube", roms: &["Roms/Nintendo/Gamecube", "Roms/Nintendo/GameCube", "Roms/GameCube"], extensions: &["rvz", "iso", "gcm", "gcz", "ciso"], emulator: "Dolphin", exe: "" },
-    FolderSystem { name: "Nintendo - Wii", short: "Wii", roms: &["Roms/Nintendo/Wii", "Roms/Wii"], extensions: &["rvz", "wbfs", "iso", "wad"], emulator: "Dolphin", exe: "" },
-    FolderSystem { name: "Nintendo - Game Boy Color", short: "GBC", roms: &["Roms/Nintendo/Game Boy Color", "Roms/GBC"], extensions: &["gbc", "gb"], emulator: "RetroArch", exe: "" },
-    FolderSystem { name: "Nintendo - Game Boy Advance", short: "GBA", roms: &["Roms/Nintendo/Game Boy Advanced", "Roms/Nintendo/Game Boy Advance", "Roms/GBA"], extensions: &["gba"], emulator: "RetroArch", exe: "" },
-    FolderSystem { name: "Nintendo - Nintendo DS", short: "DS", roms: &["Roms/Nintendo/Nintendo DS", "Roms/NDS"], extensions: &["nds"], emulator: "RetroArch", exe: "" },
-    FolderSystem { name: "Sony - PlayStation", short: "PS1", roms: &["Roms/Sony/PlayStation", "Roms/PlayStation"], extensions: &["chd", "cue", "pbp"], emulator: "RetroArch", exe: "" },
-    FolderSystem { name: "Sony - PlayStation 3", short: "PS3", roms: &["Roms/Sony/PlayStation 3"], extensions: &["iso", "pkg"], emulator: "RPCS3", exe: "" },
-    FolderSystem { name: "Sega - Dreamcast", short: "Dreamcast", roms: &["Roms/Retro/Sega Dreamcast", "Roms/Dreamcast"], extensions: &["chd", "gdi", "cdi"], emulator: "RetroArch", exe: "" },
-    FolderSystem { name: "Sega - Mega Drive - Genesis", short: "Genesis", roms: &["Roms/Retro/Sega Genesis", "Roms/Genesis"], extensions: &["md", "gen", "smd"], emulator: "RetroArch", exe: "" },
-    FolderSystem { name: "Atari - 7800", short: "7800", roms: &["Roms/Retro/Atari 7800"], extensions: &["a78"], emulator: "RetroArch", exe: "" },
-    FolderSystem { name: "Atari - Jaguar", short: "Jaguar", roms: &["Roms/Retro/Atari Jaguar"], extensions: &["j64", "jag"], emulator: "RetroArch", exe: "" },
-    FolderSystem { name: "Microsoft - Xbox", short: "Xbox", roms: &["Roms/Microsoft/Xbox"], extensions: &["iso", "xiso"], emulator: "xemu", exe: "" },
-    FolderSystem { name: "Microsoft - Xbox 360", short: "360", roms: &["Roms/Microsoft/Xbox 360"], extensions: &["iso", "xex"], emulator: "Xenia", exe: "" },
+    FolderSystem { name: "Sony - PlayStation 2", short: "PS2", roms: &["Roms/PlayStation 2", "Roms/Sony/PlayStation 2"], extensions: &["iso", "chd"], emulator: "PCSX2", exe: &["Consoles/PCSX2/pcsx2-qt.exe", "Apps/PCSX2/pcsx2-qt.exe"] },
+    FolderSystem { name: "Sony - PlayStation Portable", short: "PSP", roms: &["Roms/PlayStation Portable", "Roms/Sony/PlayStation Portable"], extensions: &["iso", "chd", "cso"], emulator: "PPSSPP", exe: &["Consoles/PPSSPP/PPSSPPWindows64.exe", "Apps/PPSSPP/PPSSPPWindows64.exe"] },
+    FolderSystem { name: "Nintendo - Nintendo Entertainment System", short: "NES", roms: &["Roms/Nintendo/Nintendo Entertainment System", "Roms/NES"], extensions: &["nes", "fds", "unf"], emulator: "RetroArch", exe: &[] },
+    FolderSystem { name: "Nintendo - Super Nintendo Entertainment System", short: "SNES", roms: &["Roms/Nintendo/Super Nintendo Entertainment System", "Roms/SNES"], extensions: &["sfc", "smc"], emulator: "RetroArch", exe: &[] },
+    FolderSystem { name: "Nintendo - Nintendo 64", short: "N64", roms: &["Roms/Nintendo/Nintendo 64", "Roms/N64"], extensions: &["z64", "n64", "v64"], emulator: "RetroArch", exe: &[] },
+    FolderSystem { name: "Nintendo - GameCube", short: "GameCube", roms: &["Roms/Nintendo/Gamecube", "Roms/Nintendo/GameCube", "Roms/GameCube"], extensions: &["rvz", "iso", "gcm", "gcz", "ciso"], emulator: "Dolphin", exe: &[] },
+    FolderSystem { name: "Nintendo - Wii", short: "Wii", roms: &["Roms/Nintendo/Wii", "Roms/Wii"], extensions: &["rvz", "wbfs", "iso", "wad"], emulator: "Dolphin", exe: &[] },
+    FolderSystem { name: "Nintendo - Game Boy Color", short: "GBC", roms: &["Roms/Nintendo/Game Boy Color", "Roms/GBC"], extensions: &["gbc", "gb"], emulator: "RetroArch", exe: &[] },
+    FolderSystem { name: "Nintendo - Game Boy Advance", short: "GBA", roms: &["Roms/Nintendo/Game Boy Advanced", "Roms/Nintendo/Game Boy Advance", "Roms/GBA"], extensions: &["gba"], emulator: "RetroArch", exe: &[] },
+    FolderSystem { name: "Nintendo - Nintendo DS", short: "DS", roms: &["Roms/Nintendo/Nintendo DS", "Roms/NDS"], extensions: &["nds"], emulator: "RetroArch", exe: &[] },
+    FolderSystem { name: "Sony - PlayStation", short: "PS1", roms: &["Roms/Sony/PlayStation", "Roms/PlayStation"], extensions: &["chd", "cue", "pbp"], emulator: "RetroArch", exe: &[] },
+    FolderSystem { name: "Sony - PlayStation 3", short: "PS3", roms: &["Roms/Sony/PlayStation 3"], extensions: &["iso", "pkg"], emulator: "RPCS3", exe: &[] },
+    FolderSystem { name: "Sega - Dreamcast", short: "Dreamcast", roms: &["Roms/Retro/Sega Dreamcast", "Roms/Dreamcast"], extensions: &["chd", "gdi", "cdi"], emulator: "RetroArch", exe: &[] },
+    FolderSystem { name: "Sega - Mega Drive - Genesis", short: "Genesis", roms: &["Roms/Retro/Sega Genesis", "Roms/Genesis"], extensions: &["md", "gen", "smd"], emulator: "RetroArch", exe: &[] },
+    FolderSystem { name: "Atari - 7800", short: "7800", roms: &["Roms/Retro/Atari 7800"], extensions: &["a78"], emulator: "RetroArch", exe: &[] },
+    FolderSystem { name: "Atari - Jaguar", short: "Jaguar", roms: &["Roms/Retro/Atari Jaguar"], extensions: &["j64", "jag"], emulator: "RetroArch", exe: &[] },
+    FolderSystem { name: "Microsoft - Xbox", short: "Xbox", roms: &["Roms/Microsoft/Xbox"], extensions: &["iso", "xiso"], emulator: "xemu", exe: &[] },
+    FolderSystem { name: "Microsoft - Xbox 360", short: "360", roms: &["Roms/Microsoft/Xbox 360"], extensions: &["iso", "xex"], emulator: "Xenia", exe: &[] },
 ];
 
 /// Every file of `extensions` in `dir` and below it, `depth` folders down at most.
@@ -430,7 +432,7 @@ fn game_size(path: &Path) -> Option<u64> {
 
 /// The file a cue sheet line names: `FILE "Game (Track 1).bin" BINARY` -> `Game (Track 1).bin`.
 /// None for other lines, and for a name that points anywhere but beside the sheet.
-fn cue_track(line: &str) -> Option<&str> {
+pub(crate) fn cue_track(line: &str) -> Option<&str> {
     let rest = line.trim().strip_prefix("FILE")?.trim_start();
     let name = match rest.strip_prefix('"') {
         Some(quoted) => quoted.split('"').next()?,
@@ -585,7 +587,7 @@ impl Arcade {
         self
     }
 
-    fn retroarch(&self) -> PathBuf {
+    pub(crate) fn retroarch(&self) -> PathBuf {
         RETROARCH_DIRS.iter().map(|dir| self.root.join(dir)).find(|dir| dir.is_dir()).unwrap_or_else(|| self.root.join(RETROARCH_DIR))
     }
 
@@ -660,13 +662,13 @@ impl Arcade {
         entries.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
         let mut games = group_discs(entries);
         shared_art(&mut games, &thumbnails);
-        let exe = self.root.join(spec.exe);
+        let exe = spec.exe.iter().map(|exe| self.root.join(exe)).find(|exe| exe.is_file());
         Some(System {
             id: spec.name.to_string(),
             name: spec.name.to_string(),
             short: spec.short,
             emulator: spec.emulator.to_string(),
-            launcher: (!spec.exe.is_empty() && exe.is_file()).then(|| (exe, Vec::new())),
+            launcher: exe.map(|exe| (exe, Vec::new())),
             thumbnails,
             games,
         })
@@ -870,6 +872,23 @@ impl Arcade {
         let system = self.system(system)?;
         let game = system.games.get(game).ok_or_else(|| "unknown game".to_string())?;
         Ok((game.title.clone(), system.short))
+    }
+
+    /// The files of one game, for playing it on another computer (arcade_here.rs): its title,
+    /// the chosen disc's label and file, and every disc's file.
+    pub(crate) fn files_of(&self, system: &str, game: usize, disc: usize) -> ArcadeResult<(String, String, PathBuf, Vec<PathBuf>)> {
+        let system = self.system(system)?;
+        let game = system.games.get(game).ok_or_else(|| "unknown game".to_string())?;
+        let chosen = game.discs.get(disc).ok_or_else(|| "that game has no such disc".to_string())?;
+        if !chosen.present || !chosen.rom.starts_with(&self.root) {
+            return Err("that game file is not on the drive".into());
+        }
+        Ok((game.title.clone(), chosen.label.clone(), chosen.rom.clone(), game.discs.iter().map(|d| d.rom.clone()).collect()))
+    }
+
+    /// The game codes of these files that are GameCube discs, which name their saves.
+    pub(crate) fn gamecube_codes(&self, files: &[PathBuf]) -> Vec<String> {
+        files.iter().filter_map(|rom| gamecube_code(rom)).collect()
     }
 
     /// Opens one disc of a game in its emulator on this machine.

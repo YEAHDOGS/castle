@@ -3,7 +3,7 @@
 // focused element as keydown events marked `fromPad`. See input.svelte.js for the map.
 //
 // It reads nothing while Castle's window is not the one in front: a game started from
-// Arcade gets the controller to itself.
+// Arcade gets the controller to itself. So does one shown in Castle itself (`away`).
 
 const STANDARD = {
   A: 0,
@@ -105,7 +105,7 @@ function frame() {
     return;
   }
   requestAnimationFrame(frame);
-  if (!document.hasFocus() || document.hidden) {
+  if (!document.hasFocus() || document.hidden || hooks.away?.()) {
     held.clear(); // nothing carries over from while a game had the controller
     for (const pad of pads) for (let b = 0; b < pad.buttons.length; b++) was.set(`${pad.index}:${b}`, pressed(pad.buttons[b]));
     return;
@@ -153,7 +153,7 @@ function start() {
 
 /**
  * Starts listening for controllers.
- * @param {{ onUse: (kind: string) => void, accept: (el: Element) => void, scrollBy: (dx: number, dy: number) => void }} with
+ * @param {{ onUse: (kind: string) => void, accept: (el: Element) => void, scrollBy: (dx: number, dy: number) => void, away?: () => boolean }} with
  */
 export function startGamepads(withHooks) {
   if (typeof navigator === 'undefined' || !navigator.getGamepads) return;

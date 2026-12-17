@@ -1,0 +1,7 @@
+# The graphics card stays awake (Play on the castle). With no monitor an AMD card goes to sleep
+# after five idle seconds, and when a program still has its video encoder open then, the driver
+# fails ("suspend of IP block <vce_v3_0> failed"), and the card answers nobody again until the
+# computer is restarted: no games, and no local AI models on it either. The game job closes its
+# encoder when it rests; this keeps the same from happening in any other way. It costs a few
+# watts.
+ACTION!="remove", SUBSYSTEM=="pci", DRIVER=="amdgpu", ATTR{power/control}="on"

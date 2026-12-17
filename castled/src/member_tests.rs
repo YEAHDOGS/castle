@@ -433,7 +433,7 @@ async fn everything_that_is_the_boxs_is_refused_to_a_member() {
         "/apps/{app}/approval", "/backups", "/backups/adopt", "/backups/fits", "/backups/new", "/backups/sample", "/backups/{id}", "/backups/{id}/cancel", "/backups/{id}/file", "/backups/{id}/step", "/backups/{id}/verify", "/calendar", "/calendar/delete", "/calendar/events", "/calendar/export", "/calendar/import", "/calendar/save", "/calendar/skip", "/calendar/upcoming",
         "/comms", "/comms/delete", "/comms/file", "/comms/import", "/comms/search", "/comms/thread",
         "/contacts", "/contacts/delete", "/contacts/duplicates", "/contacts/export", "/contacts/history", "/contacts/import", "/contacts/merge", "/contacts/photo", "/contacts/restore", "/contacts/save",
-        "/convert", "/copy", "/delete", "/door/devices", "/door/devices/enroll", "/download", "/download-progress", "/file", "/find/text", "/handoff", "/jobs", "/jobs/stop",
+        "/convert", "/convert/look", "/convert/replace", "/convert/start", "/copy", "/delete", "/door/devices", "/door/devices/enroll", "/download", "/download-progress", "/file", "/find/text", "/handoff", "/jobs", "/jobs/stop",
         "/link/down", "/link/up", "/list", "/master", "/me", "/me/folders", "/me/notices", "/mkdir", "/move", "/my-activity", "/people", "/people/password", "/people/rename", "/play", "/rename", "/restore", "/rules",
         "/session", "/session/end", "/share", "/share/end", "/shares", "/signout", "/spaces", "/spaces/add", "/spaces/members", "/spaces/remove", "/star", "/starred", "/stat", "/stats",
         "/theater", "/theater/art", "/theater/cards", "/theater/details", "/theater/download", "/theater/items", "/theater/play", "/theater/search",

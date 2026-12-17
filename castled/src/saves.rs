@@ -6,12 +6,16 @@
 //! lists every version in order. A version's name is its fingerprint, so a stored version
 //! that was altered no longer matches its name.
 //!
-//! Putting a version back is the one thing here that writes to the games folder. It
-//! replaces that single save file, and records what was there first.
+//! Putting a version back, and taking in a save made on another computer (`receive`, for
+//! arcade_here.rs), are the only things here that write to the games folder. Each replaces
+//! that single save file, and records what was there first.
 //!
 //! RetroArch is set to sort saves by core, so the layout read is
 //! `<saves or states>/<core>/<game file name>.<ext>`: the same game has separate saves per
 //! core. A save belongs to a game when its name, without the extension, is the game file's.
+//!
+//! PCSX2 keeps memory cards every game shares (`memcards/*.ps2`) and save states named by the
+//! disc's serial (`sstates/*.p2s`), in its own folder or under `Saves/PCSX2`.
 
 use std::{
     collections::HashMap,
@@ -25,8 +29,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Folders, under the games folder, that hold one sub-folder of saves per core.
-const SAVE_ROOTS: [&str; 7] =
+pub(crate) const SAVE_ROOTS: [&str; 7] =
     ["Consoles/RetroArch-Win64/saves", "Consoles/RetroArch-Win64/states", "Apps/RetroArch/saves", "Apps/RetroArch/states", "Saves/RetroArch", "Saves/RetroArch/saves", "Saves/RetroArch/states"];
+/// Folders, under the games folder, where PCSX2 may keep its cards and states.
+pub(crate) const PCSX2_ROOTS: [&str; 5] = ["Saves/PCSX2", "Apps/PCSX2/memcards", "Apps/PCSX2/sstates", "Consoles/PCSX2/memcards", "Consoles/PCSX2/sstates"];
+pub(crate) const PCSX2: &str = "PCSX2";
 /// Folder names that hold cores rather than being one; they are read as roots of their own.
 const NOT_A_CORE: [&str; 2] = ["saves", "states"];
 /// In-game saves: what the game itself wrote to its cartridge or memory card.
@@ -37,7 +44,7 @@ const STATE_MARKER: &str = ".state"; // RetroArch: name.state, name.state1, name
 const MAX_DEPTH: usize = 6;
 const MAX_SAVES: usize = 5000;
 /// Larger files are listed but not recorded: no save is this big, and it bounds memory.
-const MAX_RECORDED_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_RECORDED_BYTES: u64 = 64 * 1024 * 1024;
 const JOURNAL: &str = "journal.jsonl";
 const OBJECTS: &str = "objects";
 
@@ -61,7 +68,7 @@ pub fn gamecube_key(code: &str) -> String {
 }
 
 /// The game code in a GameCube memory-card file name: "7D-GZQE-GZQE.gci" -> "GZQE".
-fn gci_code(name: &str) -> Option<&str> {
+pub(crate) fn gci_code(name: &str) -> Option<&str> {
     const CODE_LEN: usize = 4;
     if !name.to_ascii_lowercase().ends_with(".gci") {
         return None;
@@ -99,21 +106,34 @@ pub struct Version {
     modified: u64,
 }
 
+/// How a save made on another computer was taken in (`Saves::receive`).
+#[derive(Serialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Received {
+    /// It is the save on the games drive now; the one before it is an older version.
+    Current,
+    /// The very same save was there already.
+    Same,
+    /// The save on the drive had changed meanwhile, or could not be written: this one is kept
+    /// as a version, and the file on the drive was left as it is.
+    Aside,
+}
+
 #[derive(Serialize)]
 pub struct Recorded {
     checked: usize,
     added: usize,
 }
 
-struct Found {
-    id: String,
+pub(crate) struct Found {
+    pub(crate) id: String,
     path: PathBuf,
-    name: String,
-    core: String,
-    kind: &'static str,
-    stem: String,
-    size: u64,
-    modified: u64,
+    pub(crate) name: String,
+    pub(crate) core: String,
+    pub(crate) kind: &'static str,
+    pub(crate) stem: String,
+    pub(crate) size: u64,
+    pub(crate) modified: u64,
 }
 
 pub struct Saves {
@@ -132,7 +152,7 @@ fn millis(time: SystemTime) -> u64 {
 
 /// What kind of save a file name is, and the game file name it belongs to. None for
 /// anything that is not a save (shader caches, thumbnails, emulator settings).
-fn classify(name: &str) -> Option<(&'static str, String)> {
+pub(crate) fn classify(name: &str) -> Option<(&'static str, String)> {
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".png") || lower.ends_with(".backup") {
         return None;
@@ -167,8 +187,21 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn discover(games_root: &Path) -> Vec<Found> {
+fn found_file(games_root: &Path, path: PathBuf, core: &str) -> Option<Found> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let (kind, stem) = classify(&name)?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let id = path.strip_prefix(games_root).ok()?.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+    Some(Found { id, path, name, core: core.to_string(), kind, stem, size: meta.len(), modified: meta.modified().map(millis).unwrap_or(0) })
+}
+
+pub(crate) fn discover(games_root: &Path) -> Vec<Found> {
     let mut found = Vec::new();
+    for root in PCSX2_ROOTS {
+        let mut files = Vec::new();
+        walk(&games_root.join(root), 1, &mut files);
+        found.extend(files.into_iter().filter_map(|path| found_file(games_root, path, PCSX2)));
+    }
     for root in SAVE_ROOTS {
         let base = games_root.join(root);
         let Ok(cores) = std::fs::read_dir(&base) else { continue };
@@ -179,21 +212,14 @@ fn discover(games_root: &Path) -> Vec<Found> {
             }
             let mut files = Vec::new();
             walk(&core.path(), 1, &mut files);
-            for path in files {
-                let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
-                let Some((kind, stem)) = classify(&name) else { continue };
-                let Ok(meta) = std::fs::metadata(&path) else { continue };
-                let Ok(relative) = path.strip_prefix(games_root) else { continue };
-                let id = relative.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
-                found.push(Found { id, path, name, core: core_name.clone(), kind, stem, size: meta.len(), modified: meta.modified().map(millis).unwrap_or(0) });
-            }
+            found.extend(files.into_iter().filter_map(|path| found_file(games_root, path, &core_name)));
         }
     }
     found.sort_by(|a, b| b.modified.cmp(&a.modified));
     found
 }
 
-fn fingerprint(bytes: &[u8]) -> String {
+pub(crate) fn fingerprint(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -248,14 +274,20 @@ impl Saves {
         if newest.is_some_and(|v| v.hash == hash) {
             return Ok(false);
         }
+        self.add_version(&found.id, &bytes, hash, found.modified, journal)?;
+        Ok(true)
+    }
+
+    /// Keeps `bytes` (whose fingerprint is `hash`) as the newest version of `save`.
+    fn add_version(&self, save: &str, bytes: &[u8], hash: String, modified: u64, journal: &mut Vec<Version>) -> SavesResult<()> {
         let objects = self.store.join(OBJECTS);
         std::fs::create_dir_all(&objects).map_err(|_| "could not create the save store".to_string())?;
         let object = objects.join(&hash);
         if !object.is_file() {
             let tmp = objects.join(format!("{hash}.tmp"));
-            std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, &object)).map_err(|_| "could not store the save".to_string())?;
+            std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, &object)).map_err(|_| "could not store the save".to_string())?;
         }
-        let version = Version { seq: journal.len() as u64 + 1, at: now_ms(), save: found.id.clone(), hash, size: bytes.len() as u64, modified: found.modified };
+        let version = Version { seq: journal.len() as u64 + 1, at: now_ms(), save: save.to_string(), hash, size: bytes.len() as u64, modified };
         let line = serde_json::to_string(&version).map_err(|_| "could not write the save journal".to_string())?;
         std::fs::OpenOptions::new()
             .create(true)
@@ -264,7 +296,7 @@ impl Saves {
             .and_then(|mut file| writeln!(file, "{line}"))
             .map_err(|_| "could not write the save journal".to_string())?;
         journal.push(version);
-        Ok(true)
+        Ok(())
     }
 
     /// Records every save file that changed since it was last recorded.
@@ -279,6 +311,109 @@ impl Saves {
             }
         }
         Ok(Recorded { checked: found.len(), added })
+    }
+
+    /// The fingerprint of each of the saves `ids` as it is on the drive now, after recording
+    /// it. A save too large to record is left out.
+    pub(crate) fn fingerprints(&self, games_root: &Path, ids: &[String]) -> SavesResult<HashMap<String, String>> {
+        let _guard = self.lock.lock();
+        let mut journal = self.journal();
+        let mut out = HashMap::new();
+        for found in discover(games_root).iter().filter(|f| f.size <= MAX_RECORDED_BYTES && ids.contains(&f.id)) {
+            self.record_one(found, &mut journal)?;
+            if let Some(newest) = journal.iter().rev().find(|v| v.save == found.id) {
+                out.insert(found.id.clone(), newest.hash.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// The bytes of one recorded version, by its fingerprint.
+    pub(crate) fn version(&self, hash: &str) -> SavesResult<Vec<u8>> {
+        let _guard = self.lock.lock();
+        if !self.journal().iter().any(|v| v.hash == hash) {
+            return Err("that version was never recorded".into());
+        }
+        let bytes = std::fs::read(self.store.join(OBJECTS).join(hash)).map_err(|_| "that version is missing from the store".to_string())?;
+        if fingerprint(&bytes) != hash {
+            return Err("that version is damaged in the store".into());
+        }
+        Ok(bytes)
+    }
+
+    /// Takes in a save made on another computer as the newest version of `save`, a path under
+    /// the games folder that the caller worked out itself (never one it was sent). `base` is
+    /// the version it was played from. When the save on the drive is still that one, or
+    /// `replace` is set, the new one takes its place; when it changed meanwhile, the new one is
+    /// kept as a version beside it and the drive is left alone. Either way what was on the
+    /// drive is recorded first, so no save is ever lost.
+    pub(crate) fn receive(&self, games_root: &Path, save: &str, bytes: &[u8], base: &str, replace: bool) -> SavesResult<Received> {
+        let _guard = self.lock.lock();
+        if bytes.len() as u64 > MAX_RECORDED_BYTES {
+            return Err("that save is too large to keep".into());
+        }
+        let hash = fingerprint(bytes);
+        let mut journal = self.journal();
+        let there = discover(games_root).into_iter().find(|f| f.id == save);
+        let target = games_root.join(save);
+        let mut now = None;
+        if let Some(there) = &there {
+            if there.size > MAX_RECORDED_BYTES {
+                return Err("the save on the castle is too large to record, so it was not replaced".into());
+            }
+            self.record_one(there, &mut journal)?;
+            let newest = journal.iter().rev().find(|v| v.save == save).cloned().ok_or("the save on the castle could not be recorded")?;
+            if newest.hash == hash {
+                return Ok(Received::Same);
+            }
+            now = Some(newest);
+        } else if std::fs::symlink_metadata(&target).is_ok() {
+            return Err("something that is not a save is in that place".into());
+        }
+        // Kept as a version without touching the drive. What is on the drive stays the newest.
+        let aside = |journal: &mut Vec<Version>, now: &Option<Version>| -> SavesResult<Received> {
+            if !journal.iter().any(|v| v.save == save && v.hash == hash) {
+                self.add_version(save, bytes, hash.clone(), now_ms(), journal)?;
+                if let Some(now) = now {
+                    let again = std::fs::read(self.store.join(OBJECTS).join(&now.hash)).map_err(|_| "could not read the save store".to_string())?;
+                    self.add_version(save, &again, now.hash.clone(), now.modified, journal)?;
+                }
+            }
+            Ok(Received::Aside)
+        };
+        if now.as_ref().is_some_and(|now| now.hash != base) && !replace {
+            return aside(&mut journal, &now);
+        }
+        let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let tmp = target.with_file_name(format!("{name}.castle-tmp"));
+        let written = || -> std::io::Result<u64> {
+            if let Some(dir) = target.parent() {
+                std::fs::create_dir_all(dir)?;
+                // The folder must really be in the games folder, whatever links are on the way.
+                if !dir.canonicalize()?.starts_with(games_root.canonicalize()?) {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+            }
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(file.metadata()?.modified().map(millis).unwrap_or(0))
+        };
+        let Ok(modified) = written() else {
+            let _ = std::fs::remove_file(&tmp);
+            return aside(&mut journal, &now);
+        };
+        // In the vault before it takes the old one's place on the drive.
+        self.add_version(save, bytes, hash.clone(), modified, &mut journal)?;
+        if std::fs::rename(&tmp, &target).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            if let Some(now) = &now {
+                let again = std::fs::read(self.store.join(OBJECTS).join(&now.hash)).map_err(|_| "could not read the save store".to_string())?;
+                self.add_version(save, &again, now.hash.clone(), now.modified, &mut journal)?;
+            }
+            return Ok(Received::Aside);
+        }
+        Ok(Received::Current)
     }
 
     /// Every recorded version of one save, newest first.
@@ -375,6 +510,52 @@ mod tests {
         assert_eq!(saves.record(&games).unwrap().added, 1);
         assert_eq!(saves.record(&games).unwrap().added, 0, "an unchanged save is not recorded twice");
         assert!(saves.list(&games, &roms)[0].recorded);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn pcsx2_cards_and_states_are_saves_too() {
+        let (base, games, store) = fixture("pcsx2");
+        for (dir, name) in [("Saves/PCSX2/memcards", "Mcd001.ps2"), ("Apps/PCSX2/sstates", "SLUS-00001 (0A1B2C3D).00.p2s"), ("Apps/PCSX2/resources", "not-a-save.sav")] {
+            std::fs::create_dir_all(games.join(dir)).unwrap();
+            std::fs::write(games.join(dir).join(name), name).unwrap();
+        }
+        let mut listed: Vec<(String, &str)> = Saves::new(store).list(&games, &RomIndex::new()).into_iter().map(|s| (s.id, s.kind)).collect();
+        listed.sort();
+        assert_eq!(listed, [("Apps/PCSX2/sstates/SLUS-00001 (0A1B2C3D).00.p2s".to_string(), "state"), ("Saves/PCSX2/memcards/Mcd001.ps2".to_string(), "battery")]);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_save_made_elsewhere_becomes_the_newest_and_loses_nothing() {
+        let (base, games, store) = fixture("receive");
+        let id = "Consoles/RetroArch-Win64/saves/mGBA/Emerald (USA).srm";
+        let saves = Saves::new(store);
+        // A game never saved at home: its file is made.
+        assert_eq!(saves.receive(&games, id, b"one", "", false).unwrap(), Received::Current);
+        assert_eq!(std::fs::read(games.join(id)).unwrap(), b"one");
+        assert!(saves.list(&games, &RomIndex::new())[0].recorded, "what was taken in is the newest version, as it is on the drive");
+        // Played on from that one: it takes its place, and the old one is still a version.
+        let one = fingerprint(b"one");
+        assert_eq!(saves.receive(&games, id, b"two", &one, false).unwrap(), Received::Current);
+        assert_eq!(saves.receive(&games, id, b"two", &one, false).unwrap(), Received::Same, "sent twice, kept once");
+        assert_eq!(saves.history(id).iter().map(|v| v.hash.clone()).collect::<Vec<_>>(), [fingerprint(b"two"), one.clone()]);
+        // Meanwhile somebody played at home, and nothing recorded it yet.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(games.join(id), b"home").unwrap();
+        assert_eq!(saves.receive(&games, id, b"away", &fingerprint(b"two"), false).unwrap(), Received::Aside);
+        assert_eq!(saves.receive(&games, id, b"away", &fingerprint(b"two"), false).unwrap(), Received::Aside);
+        assert_eq!(std::fs::read(games.join(id)).unwrap(), b"home", "the drive is left as it is");
+        let history = saves.history(id);
+        assert_eq!(history[0].hash, fingerprint(b"home"), "what is on the drive stays the newest");
+        assert!(saves.list(&games, &RomIndex::new())[0].recorded);
+        assert_eq!(history.iter().filter(|v| v.hash == fingerprint(b"away")).count(), 1);
+        assert_eq!(saves.version(&fingerprint(b"away")).unwrap(), b"away");
+        assert!(saves.version("../journal.jsonl").is_err());
+        // Chosen on purpose, it takes the place; what was there can still be put back.
+        assert_eq!(saves.receive(&games, id, b"away", &fingerprint(b"two"), true).unwrap(), Received::Current);
+        saves.restore(&games, id, &fingerprint(b"home")).unwrap();
+        assert_eq!(std::fs::read(games.join(id)).unwrap(), b"home");
         let _ = std::fs::remove_dir_all(base);
     }
 

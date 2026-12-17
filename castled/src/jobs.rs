@@ -50,6 +50,9 @@ pub struct JobView {
     pub files_total: u64,
     pub started: u64,
     pub ended: u64,
+    /// A conversion that puts the original in the bin once the new file is there (convert.rs).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub replaces: bool,
     /// The person who started it: only they see it (and can stop it).
     #[serde(skip)]
     pub owner: String,
@@ -76,6 +79,23 @@ pub type Made = Arc<Mutex<Vec<PathBuf>>>;
 
 /// Work done after a copy, before the job is called done.
 pub type Then = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+/// Work given to `run_work`: answers the name of the file it made, or why it did not
+/// (None: it was asked to stop).
+pub type Work = Box<dyn FnOnce(&Working) -> Result<String, Option<String>> + Send>;
+
+/// What running work may ask of its job, and tell it.
+pub struct Working<'a>(&'a Job);
+
+impl Working<'_> {
+    pub fn stopped(&self) -> bool {
+        self.0.stop.load(Ordering::Relaxed)
+    }
+
+    pub fn progress(&self, done: u64) {
+        self.0.update(|v| v.bytes = done.min(v.bytes_total));
+    }
+}
 
 #[derive(Default)]
 pub struct Jobs {
@@ -237,7 +257,7 @@ impl Job {
 }
 
 /// One conversion at a time: the box keeps serving while it works.
-static CONVERTING: Mutex<()> = Mutex::new(());
+pub(crate) static CONVERTING: Mutex<()> = Mutex::new(());
 /// How often a running conversion looks whether it was asked to stop.
 const CONVERT_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -405,6 +425,7 @@ impl Jobs {
             files_total: 0,
             started: now(),
             ended: 0,
+            replaces: false,
             owner: owner.to_string(),
         };
         let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false), from_key, to_key, then: Mutex::new(then), exact });
@@ -433,6 +454,7 @@ impl Jobs {
             files_total: 1,
             started: now(),
             ended: 0,
+            replaces: false,
             owner: owner.to_string(),
         };
         let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false), from_key: None, to_key: None, then: Mutex::new(None), exact: None });
@@ -442,6 +464,51 @@ impl Jobs {
             list.push(job.clone());
         }
         std::thread::spawn(move || job.run_convert(&ffmpeg, &source, &out, height));
+        view
+    }
+
+    /// Starts work that does its own steps (convert.rs) and is followed and stopped like any
+    /// other job. `total` is what its progress counts up to.
+    pub fn run_work(&self, name: String, to: String, total: u64, replaces: bool, owner: &str, work: Work) -> JobView {
+        let view = JobView {
+            id: crate::random_hex(8),
+            what: "convert",
+            name,
+            to,
+            state: RUNNING,
+            error: String::new(),
+            bytes: 0,
+            bytes_total: total,
+            files: 0,
+            files_total: 1,
+            started: now(),
+            ended: 0,
+            replaces,
+            owner: owner.to_string(),
+        };
+        let job = Arc::new(Job { view: Mutex::new(view.clone()), stop: AtomicBool::new(false), from_key: None, to_key: None, then: Mutex::new(None), exact: None });
+        {
+            let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+            prune(&mut list);
+            list.push(job.clone());
+        }
+        std::thread::spawn(move || {
+            // Work that panics is work that failed: a job must not run forever.
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&Working(&job)))).unwrap_or_else(|_| Err(Some("the conversion broke off".into())));
+            job.update(|v| {
+                (v.state, v.error) = match ended {
+                    Ok(made) => {
+                        v.to = made;
+                        v.bytes = v.bytes_total;
+                        v.files = 1;
+                        (DONE, String::new())
+                    }
+                    Err(Some(why)) => (FAILED, why),
+                    Err(None) => (STOPPED, String::new()),
+                };
+                v.ended = now();
+            });
+        });
         view
     }
 

@@ -28,6 +28,8 @@ mod addons;
 mod activity;
 mod ai;
 mod arcade;
+mod arcade_here;
+mod arcade_stream;
 mod bucket;
 mod calendar;
 mod changes;
@@ -35,6 +37,7 @@ mod clones;
 mod comms;
 mod console;
 mod contacts;
+mod convert;
 mod deployments;
 mod dns;
 mod docked;
@@ -228,6 +231,10 @@ struct AppState {
     network: network::Network,
     system: system::System,
     saves: saves::Saves,
+    /// Games lent to another computer to play there (see arcade_here.rs).
+    here: arcade_here::Here,
+    /// The game the castle plays itself, shown on another screen (see arcade_stream.rs).
+    stream: arcade_stream::Stream,
     /// What Wikipedia said about each game, so a game is looked up once.
     game_notes: wiki::Shelf,
     /// The rest of this computer, for Storage's "../". None when it is not allowed: the box
@@ -308,6 +315,7 @@ impl AppState {
         self.theater.end_links_of(session);
         self.downloads.end_links_of(session);
         self.relays.close_owner(session);
+        self.stream.close_owner(session);
         // A session ended: whoever has no device signed in any more has their folder closed.
         self.fscrypt.settle(|| self.sessions.space_holders());
     }
@@ -1128,30 +1136,36 @@ async fn star(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b):
 }
 
 async fn trash(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<IdBody>) -> ApiResult<StatusCode> {
-    if stays_put(&st, &b.id) {
+    trash_now(&st, &who, &b.id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Moves a vault item to Castle's Trash, for `who`: what was deleted, and the original a
+/// conversion replaced (convert.rs).
+fn trash_now(st: &AppState, who: &Who, id: &str) -> ApiResult<()> {
+    if stays_put(st, id) {
         return Err(ApiError::bad("that folder stays where it is"));
     }
-    let src = resolve_for(&st, &who, &b.id)?;
+    let src = resolve_for(st, who, id)?;
     st.rules.may_change(&src)?;
     std::fs::symlink_metadata(&src)?;
     let key = random_hex(16);
-    let slot = trash_slot(&st, &key, &b.id)?;
+    let slot = trash_slot(st, &key, id)?;
     std::fs::create_dir_all(&slot)?;
-    let record = TrashRecord { path: b.id.clone(), deleted: millis(SystemTime::now()) };
+    let record = TrashRecord { path: id.to_string(), deleted: millis(SystemTime::now()) };
     std::fs::write(
-        trash_dir(&st).join(format!("{key}.json")),
+        trash_dir(st).join(format!("{key}.json")),
         serde_json::to_vec(&record).unwrap_or_default(),
     )?;
-    if let Err(e) = storage::move_path(&src, &slot.join(name_of(&b.id))) {
+    if let Err(e) = storage::move_path(&src, &slot.join(name_of(id))) {
         // A cross-drive move may have copied the item but failed to remove the
         // source. Retain that copy and its record if the slot contains anything.
         if std::fs::remove_dir(&slot).is_ok() {
-            let _ = std::fs::remove_file(trash_dir(&st).join(format!("{key}.json")));
+            let _ = std::fs::remove_file(trash_dir(st).join(format!("{key}.json")));
         }
         return Err(e.into());
     }
-    retarget_stars(&st, &b.id, None)?;
-    Ok(StatusCode::NO_CONTENT)
+    retarget_stars(st, id, None)
 }
 
 /// Puts a trashed item back where it was. If that folder is gone it returns to the top of
@@ -5001,7 +5015,7 @@ const MAX_LOG_ENTRIES: usize = 2000;
 /// A call's JSON body is read to record what it acted on; anything larger is refused.
 const MAX_RECORDED_BODY: usize = 1024 * 1024;
 /// Calls whose body is a file: passed on untouched, not read into the record.
-const STREAMED_BODIES: [&str; 9] = ["/upload", "/host/upload", "/bucket/upload", "/comms/import", "/contacts/import", "/contacts/photo", "/calendar/import", "/link/up", "/backups/sample"];
+const STREAMED_BODIES: [&str; 10] = ["/upload", "/host/upload", "/bucket/upload", "/comms/import", "/contacts/import", "/contacts/photo", "/calendar/import", "/link/up", "/backups/sample", arcade_here::SAVE_CALL];
 /// Body fields worth recording. Never the whole body: a login's password must not land in the record.
 const RECORDED_FIELDS: [&str; 8] = ["id", "name", "parent", "to", "system", "hash", "path", "target"];
 
@@ -7354,10 +7368,11 @@ pub(crate) async fn run_checked(st: Shared, caller: Caller, mut who: Who, path: 
     req.extensions_mut().insert(who);
     // Reads are not recorded, nor re-checking the record, nor a link test's filler.
     // Nor what is typed into the box's terminal or screen: a password passes through it.
+    // Nor the buttons of a game played on the castle: many a second, and only buttons.
     // Nor each piece of an upload in pieces: its start is recorded (parts.rs).
     // Nor anything of Lock's: a passphrase is in its body, and an upload is not read here.
     // Nor that a person chose who sees their transfers.
-    if req.method() == Method::GET || path == "/security/verify" || path == "/link/up" || path == "/host/relay/in" || parts::is_piece(&path) || lock::is_lock_path(&path) || path == "/transfers/private" {
+    if req.method() == Method::GET || path == "/security/verify" || path == "/link/up" || path == "/host/relay/in" || path == arcade_stream::INPUT || parts::is_piece(&path) || lock::is_lock_path(&path) || path == "/transfers/private" {
         return match worker {
             Some(place) => stable_proxy::forward(&st, place, &path, req).await,
             None => next.run(req).await,
@@ -7843,6 +7858,8 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/arcade/saves/record", post(saves_record))
         .route("/arcade/saves/history", get(saves_history))
         .route("/arcade/saves/restore", post(saves_restore))
+        .merge(arcade_here::routes())
+        .merge(arcade_stream::routes())
         .route("/bucket", get(bucket_status))
         .route("/bucket/connect", post(bucket_connect))
         .route("/bucket/disconnect", post(bucket_disconnect))
@@ -7916,6 +7933,9 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/download", post(download_link))
         .route("/download-progress", post(download_progress))
         .route("/convert", post(convert_start))
+        .route("/convert/look", post(convert::look))
+        .route("/convert/start", post(convert::start))
+        .route("/convert/replace", post(convert::replace))
         .route("/changes", get(changes_overview))
         .route("/changes/check", post(changes_check))
         .route("/link/down", get(link_down))
@@ -8036,7 +8056,7 @@ fn router(state: Shared, web: Option<PathBuf>) -> Router {
         .allow_origin(APP_ORIGINS.map(HeaderValue::from_static))
         .allow_methods([Method::GET, Method::POST, Method::PUT])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE, axum::http::HeaderName::from_static("idempotency-key")])
-        .expose_headers([header::CONTENT_RANGE, header::ACCEPT_RANGES, header::CONTENT_LENGTH]);
+        .expose_headers([header::CONTENT_RANGE, header::ACCEPT_RANGES, header::CONTENT_LENGTH, axum::http::HeaderName::from_static(arcade_here::PIECE_HASH)]);
 
     let mut app = Router::new().nest("/api/v1", api.layer(middleware::from_fn(api_private)));
     // The apps behind the door, at this same address over Tailscale: for the Owner's own
@@ -8071,6 +8091,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // connection (see console.rs). Nothing else of the daemon starts.
     if std::env::args().nth(1).as_deref() == Some("console") {
         std::process::exit(console::serve());
+    }
+
+    // `castled arcade`: one game played on this computer, run by systemd as an account of its
+    // own once per connection (see arcade_stream/stage.rs). Nothing else of the daemon starts.
+    if std::env::args().nth(1).as_deref() == Some("arcade") {
+        std::process::exit(arcade_stream::stage());
     }
 
     // `castled activity`: which programs are using the disks, run by systemd as root once per
@@ -8336,6 +8362,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         network: network::Network::new(),
         system: system::System::new(),
         saves: saves::Saves::new(root.join(META_DIR).join("saves")),
+        here: arcade_here::Here::new(root.join(META_DIR).join("arcade")),
+        stream: arcade_stream::Stream::open(),
         game_notes: wiki::Shelf::open(root.join(META_DIR).join("arcade").join("about.json")),
         host: (addr.ip().is_loopback() || cfg.host_files).then(|| host::Host::new(&root, folder_rules).with_state(&key_dir).with_layout(box_layout.clone()).with_setup(&box_setup)),
         drives: drives::Drives::open(root.join(META_DIR).join("drives.json"), &root),

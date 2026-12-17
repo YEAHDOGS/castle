@@ -551,7 +551,8 @@ A read-only view of a games folder laid out like this:
 
 RetroArch's playlists are the library and its thumbnails folder is the box art, read
 where they are. PlayStation 2 and PSP have no playlist, so their `Roms` folders are
-listed directly and open in PCSX2 and PPSSPP. Nothing is written to the folder.
+listed directly and open in PCSX2 and PPSSPP. Nothing is written to the folder. The
+emulators may also be in `Apps/` (`Apps/RetroArch`, `Apps/PCSX2`, `Apps/PPSSPP`).
 
 | Call | Does |
 |---|---|
@@ -575,9 +576,41 @@ Saves are read from RetroArch's `saves/<core>/` and `states/<core>/` folders and
 extension, is the game file's name. GameCube memory-card files are named by game code, so
 they are matched by the code read from each GameCube game file. Versions live in `<vault>/.castle/saves`: each
 distinct file once under `objects/<sha256>`, and `journal.jsonl` listing every version in
-order. Restoring is the only call that writes to the games drive. It replaces that one
-save file, and records the file as it was first, so a restore can be undone. Recording is
-not automatic yet: it happens when the Saves view is opened or Record now is pressed.
+order. Restoring, and a save sent back from another computer (below), are the only calls that
+write to the games drive. Each replaces that one save file, and records the file as it was
+first, so it can be undone. Recording is not automatic yet: it happens when the Saves view is
+opened or Record now is pressed, and for a game's saves when it is played on another computer.
+
+### Play on this computer
+
+The desktop app on a Windows computer fetches a game, its emulator and its newest saves, plays
+it there, and sends the saves back (`src/arcade_here.rs`; the app's half is
+`app/src-tauri/src/arcade_here.rs` and `app/src/lib/arcade-here.js`). For an admin, as the rest
+of the Arcade. The castle names what is needed and never a program to run.
+
+| Call | Does |
+|---|---|
+| `GET /arcade/here` | This castle's id, and the systems that can be played elsewhere, with which emulator. |
+| `GET /arcade/here/plan?system=&game=&disc=` | What one game needs: its sets of files (emulator, core, BIOS, game), each with a stamp and size, and the game's newest saves by SHA-256. |
+| `GET /arcade/here/files?set=&stamp=` | A set's files in the order its bytes come. 412 when they changed since the plan. |
+| `GET /arcade/here/piece?set=&stamp=&at=&size=` | Up to 16 MB of a set from `at`, with its SHA-256 in `x-castle-sha256`. |
+| `GET /arcade/here/save?hash=` | One version of a save. |
+| `PUT /arcade/here/save?emulator=&place=&hash=&base=&replace=` | Takes a save back. `base` is the version it was played from: when the castle's save changed meanwhile, the sent one is kept as a version only (`aside`) unless `replace=true`. |
+
+### Play on the castle
+
+A Linux castle runs the game itself and the app shows it
+(`src/arcade_stream.rs`; setting it up: notes/arcade-on-the-castle.md). For an admin. The game
+belongs to the device that started it.
+
+| Call | Does |
+|---|---|
+| `GET /arcade/stream` | Why nothing can be played here (`reason`, empty when something can), what each console still needs, and what is being played. |
+| `POST /arcade/stream/start` `{system, game, disc, away}` | Starts a game. 409 with words when it cannot, or another is being played. |
+| `GET /arcade/stream/out?id=` | The picture, the sound and what happens, as one long answer (`src/arcade_stream/wire.rs`). |
+| `POST /arcade/stream/in?id=` | What the player holds: pad states of a fixed size. Not recorded. |
+| `POST /arcade/stream/do` `{id, act}` | `save`, `load`, `pause` or `resume`. |
+| `POST /arcade/stream/stop` | Ends the game. For its player on any device, or an admin. |
 
 ## Network
 

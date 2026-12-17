@@ -58,6 +58,8 @@ class Input {
   padKind = $state('xbox');
   /** Button hints by owner; the highest level shows. See setHints. */
   hintSets = $state([]);
+  /** True while a game played on the castle has the keys and the controller (CastlePlayer). */
+  game = $state(false);
   /** True while something sits along the bottom of the screen (the music bar). */
   lift = $state(false);
 
@@ -356,7 +358,7 @@ function onKey(e) {
 
 /** Shift+Enter opens and closes the dial before anything else sees the key. */
 function onKeyFirst(e) {
-  if (e.key !== 'Enter' || !e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (input.game || e.key !== 'Enter' || !e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
   const t = e.target;
   if (t?.tagName === 'TEXTAREA' || t?.isContentEditable) return; // a new line there
   e.preventDefault();
@@ -471,5 +473,6 @@ export function installInput() {
     },
     accept,
     scrollBy,
+    away: () => input.game,
   });
 }

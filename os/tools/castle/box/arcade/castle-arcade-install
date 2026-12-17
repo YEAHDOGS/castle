@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Castle box: sets up Play on the castle, games that run on this computer and are shown in the
+# Castle app. Run as root, from the folder holding castle-arcade.socket,
+# castle-arcade@.service and 70-castle-arcade.rules. Safe to run again: after moving the games folder, or to add cores.
+#
+#   castle-arcade-install                      the cores named in CORES below
+#   castle-arcade-install libretro-mgba ...    these packages instead
+#   castle-arcade-install --none               no new cores, only the rest
+#
+#   packages  retroarch labwc ffmpeg opus, and the cores (Arch's extra repository)
+#   account   castle-arcade (no login, home /var/lib/castle-arcade), in castledata and render
+#   units     castle-arcade.socket, castle-arcade@.service, and its games.conf: where the games
+#             are and which folders there it may write, from CASTLE_ARCADE_DIR of castle.service
+#   rule      /etc/udev/rules.d/70-castle-arcade.rules: the graphics card does not go to sleep
+#   folder    /opt/castle/arcade/cores: cores that no package brings go here by hand
+#             (notes/arcade-on-the-castle.md), each named <core>_libretro.so
+#
+# It changes nothing on the games drive and starts no game. To take it out again:
+#   systemctl disable --now castle-arcade.socket; rm /etc/udev/rules.d/70-castle-arcade.rules
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+CORES=(libretro-mesen libretro-snes9x libretro-mupen64plus-next libretro-dolphin libretro-mgba
+  libretro-desmume libretro-beetle-psx-hw libretro-flycast libretro-genesis-plus-gx libretro-ppsspp)
+NEEDS=(retroarch labwc ffmpeg opus)
+
+[ "$(id -u)" = 0 ] || { echo "castle-arcade-install: run this as root" >&2; exit 1; }
+if [ "${1:-}" = --none ]; then CORES=(); elif [ $# -gt 0 ]; then CORES=("$@"); fi
+for core in "${CORES[@]}"; do
+  case "$core" in libretro-*) ;; *) echo "castle-arcade-install: $core is not a libretro-* package" >&2; exit 1 ;; esac
+done
+
+# The games folder is the one Castle itself was given.
+games=$(systemctl show castle.service -p Environment --value | tr ' ' '\n' | sed -n 's/^CASTLE_ARCADE_DIR=//p' | tail -n 1)
+case "$games" in
+  /srv/castle/drives/?*) ;;
+  '') echo "castle-arcade-install: castle.service has no CASTLE_ARCADE_DIR" >&2; exit 1 ;;
+  *) echo "castle-arcade-install: the games folder is not under /srv/castle/drives" >&2; exit 1 ;;
+esac
+case "$games" in *[!A-Za-z0-9/._-]*) echo "castle-arcade-install: the path of the games folder may hold only letters, digits, / . _ -" >&2; exit 1 ;; esac
+
+# Packages need the update window open (castle-egress.nft). Already there: nothing is fetched.
+missing=$(pacman -T "${NEEDS[@]}" "${CORES[@]}" || true)
+if [ -n "$missing" ]; then
+  shut() { nft flush set inet castle_egress update_users 2>/dev/null || true; }
+  trap shut EXIT
+  nft add element inet castle_egress update_users "{ 0, $(id -u alpm) }" 2>/dev/null || true
+  # shellcheck disable=SC2086
+  pacman -S --noconfirm --needed $missing
+  shut
+  trap - EXIT
+fi
+
+getent group castle-arcade >/dev/null || groupadd --system castle-arcade
+id castle-arcade >/dev/null 2>&1 || useradd --system --gid castle-arcade --no-create-home --home-dir /var/lib/castle-arcade --shell /usr/bin/nologin castle-arcade
+usermod -aG castledata,render castle-arcade
+install -d -m 0755 -o root -g root /opt/castle/arcade /opt/castle/arcade/cores
+
+# The graphics card stays awake, from now and after every start (see the file for why).
+install -m 644 -o root -g root "$here/70-castle-arcade.rules" /etc/udev/rules.d/70-castle-arcade.rules
+udevadm control --reload
+for awake in /sys/bus/pci/drivers/amdgpu/*/power/control; do
+  if [ -w "$awake" ]; then echo on > "$awake" || true; fi
+done
+
+install -m 644 -o root -g root "$here/castle-arcade.socket" /etc/systemd/system/castle-arcade.socket
+install -m 644 -o root -g root "$here/castle-arcade@.service" /etc/systemd/system/castle-arcade@.service
+install -d -m 0755 /etc/systemd/system/castle-arcade@.service.d
+{
+  echo "# Written by castle-arcade-install, which is to be run again when the games folder moves."
+  echo "[Unit]"
+  echo "RequiresMountsFor=$games"
+  echo "[Service]"
+  echo "Environment=CASTLE_ARCADE_DIR=$games"
+  echo "BindReadOnlyPaths=$games"
+  # Where saves.rs reads saves, RetroArch's system folder (some cores keep the console's own
+  # memory there) and PCSX2's. "-": a folder that is not there is left out.
+  for dir in Saves Apps/RetroArch/saves Apps/RetroArch/states Apps/RetroArch/system \
+    Consoles/RetroArch-Win64/saves Consoles/RetroArch-Win64/states Consoles/RetroArch-Win64/system \
+    Apps/PCSX2/memcards Apps/PCSX2/bios Consoles/PCSX2/memcards Consoles/PCSX2/bios; do
+    echo "BindPaths=-$games/$dir"
+  done
+} > /etc/systemd/system/castle-arcade@.service.d/games.conf
+chmod 644 /etc/systemd/system/castle-arcade@.service.d/games.conf
+
+systemctl daemon-reload
+systemctl enable castle-arcade.socket
+systemctl restart castle-arcade.socket
+
+[ -c /dev/dri/renderD128 ] || echo "castle-arcade-install: no graphics card that can draw was found (/dev/dri/renderD128): games will be slow."
+if grep -qs error /sys/bus/pci/drivers/amdgpu/*/power/runtime_status; then
+  echo "castle-arcade-install: the graphics card has stopped answering. Restart this computer before playing."
+fi
+if ! runuser -u castle-arcade -- test -r "$games"; then
+  echo "castle-arcade-install: the castle-arcade account cannot read $games. It must be readable by the group castledata."
+fi
+echo "castle-arcade: set up. Cores here:"
+find /usr/lib/libretro /opt/castle/arcade/cores -name '*_libretro.so' 2>/dev/null | sort | sed 's/^/  /'

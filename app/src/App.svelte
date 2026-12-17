@@ -2,10 +2,11 @@
      the Castle mark (top left) switches person. Each section is its own interface.
      All of it works from the keyboard or a game controller too (lib/input.svelte.js). -->
 <script>
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { scale } from 'svelte/transition';
   import { sectionIn } from './lib/motion.js';
   import { store } from './lib/store.svelte.js';
+  import { arcadeHere } from './lib/arcade-here.svelte.js';
   import { shell } from './lib/shell.svelte.js';
   import { fullScreen } from './lib/fullscreen.svelte.js';
   import HomeSection from './components/sections/HomeSection.svelte';
@@ -29,6 +30,7 @@
   import WheelMenu from './components/WheelMenu.svelte';
   import UserMenu from './components/UserMenu.svelte';
   import ContextMenu from './components/ContextMenu.svelte';
+  import ConvertDialog from './components/ConvertDialog.svelte';
   import PreviewModal from './components/PreviewModal.svelte';
   import ConnectModal from './components/ConnectModal.svelte';
   import Toasts from './components/Toasts.svelte';
@@ -68,6 +70,13 @@
     store.isDemo;
     store.accountRun; // another account on the same box is someone else
     shell.loadPeople();
+  });
+
+  // A save of a game played on this computer that never reached the castle goes as soon as the
+  // app is in that castle again, whatever section is open (lib/arcade-here.svelte.js).
+  $effect(() => {
+    const source = shell.arcadeSource;
+    untrack(() => arcadeHere.follow(source, (...said) => store.toast(...said), { remembered: true }));
   });
 
   // Calendar reminders pop up while Castle is open, for whoever is signed in (lib/reminders.js).
@@ -143,6 +152,7 @@
   <WheelMenu />
   <UserMenu />
   <ContextMenu />
+  <ConvertDialog />
   <PreviewModal />
   <MusicBar />
   <DownloadBar />

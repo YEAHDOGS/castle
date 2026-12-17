@@ -1,0 +1,18 @@
+# Play on the castle: one game, run on this computer and shown in the Castle app. Only the
+# castle account may open this socket (castled/src/arcade_stream.rs); what comes over it is the
+# place of a game on the games drive, buttons and a few numbers.
+[Unit]
+Description=Castle arcade: a game played on the castle, for the Castle app
+
+[Socket]
+ListenStream=/run/castle/arcade.sock
+SocketUser=castle
+SocketGroup=castle
+SocketMode=0600
+DirectoryMode=0755
+Accept=yes
+# Castle starts one game at a time; two, so the next need not wait for the last to be cleared away.
+MaxConnections=2
+
+[Install]
+WantedBy=sockets.target

@@ -32,6 +32,7 @@
 //! app's config folder. Closing the main window quits Castle, monitor and all, unless Keep
 //! running is on (the monitor then stays where it is).
 
+mod arcade_here;
 mod host_here;
 mod host_service;
 mod backups;
@@ -935,7 +936,8 @@ pub fn run() {
     .manage(way_in::Job::default())
     .manage(backups::Senders::default())
     .manage(tray::TrayState::default())
-    .invoke_handler(tauri::generate_handler![local_box, open_castle_page, open_web_page, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable, tailnet::tailnet_find, tailscale_open, host_here::host_state, host_here::host_here, host_here::set_vault, host_here::host_health, way_in::way_in_state, way_in::way_in_start, way_in::way_in_install, backups::uploads_show, backups::backup_analyze, backups::backup_start, backups::backup_local, backups::backup_pause, backups::backup_resume, backups::backup_forget, tray::tray_tooltip, tray::tray_facts, tray::tray_set, tray::tray_open, tray::tray_hide])
+    .manage(arcade_here::State::default())
+    .invoke_handler(tauri::generate_handler![local_box, open_castle_page, open_web_page, monitor_toggle, monitor_open_main, update::install_update, update::open_update_page, watch::watch_enable, watch::watch_status, watch::watch_disable, tailnet::tailnet_find, tailscale_open, host_here::host_state, host_here::host_here, host_here::set_vault, host_here::host_health, way_in::way_in_state, way_in::way_in_start, way_in::way_in_install, backups::uploads_show, backups::backup_analyze, backups::backup_start, backups::backup_local, backups::backup_pause, backups::backup_resume, backups::backup_forget, tray::tray_tooltip, tray::tray_facts, tray::tray_set, tray::tray_open, tray::tray_hide, arcade_here::here_state, arcade_here::here_begin, arcade_here::here_piece, arcade_here::here_finish, arcade_here::here_remove, arcade_here::here_saves, arcade_here::here_save_put, arcade_here::here_save_read, arcade_here::here_save_sent, arcade_here::here_play])
     .on_window_event(|_window, _event| {
       #[cfg(desktop)]
       on_window_event(_window, _event);

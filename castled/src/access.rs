@@ -202,9 +202,10 @@ impl Entry {
 
     /// Two successful reads that differ only in time fold into one entry. So do the posts
     /// that carry typing to the box's terminal or screen (relay.rs): one each few keys. And
-    /// the taps and typing sent to a docked phone (docked.rs) or a clone, one a touch.
+    /// the taps and typing sent to a docked phone (docked.rs) or a clone, one a touch, and
+    /// the buttons of a game played on the castle (arcade_stream.rs).
     fn folds_with(&self, other: &Entry) -> bool {
-        (self.method == "GET" || self.path.ends_with("/host/relay/in") || self.path.ends_with("/docked/input") || self.path.ends_with("/clones/input"))
+        (self.method == "GET" || self.path.ends_with("/host/relay/in") || self.path.ends_with(crate::arcade_stream::INPUT) || self.path.ends_with("/docked/input") || self.path.ends_with("/clones/input"))
             && self.status < 400
             && self.note.is_empty()
             && (&self.method, &self.path, &self.query, self.status, &self.peer, &self.client, &self.tailnet_login, &self.agent, &self.caller, &self.session, &self.person)

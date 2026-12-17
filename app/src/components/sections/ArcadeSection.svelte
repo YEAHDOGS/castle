@@ -8,6 +8,12 @@
      arrows (on screen or on the keyboard) move through the games; Shuffle deals random ones,
      from one console or the whole library.
 
+     In the desktop app on Windows a game can also be played on the computer in front of you:
+     arcade/PlayHere in its card, and On this computer in the rail for what is kept there.
+
+     A castle that can also runs a game itself and shows it on this screen, wherever this is:
+     arcade/CastlePlay in its card, arcade/CastlePlayer for the game.
+
      Steam cache keeps Steam games on the box for every PC in the home (see arcade/SteamCache).
 
      With a controller: the D-pad walks the grid, A opens a game's card and A again plays it,
@@ -15,7 +21,7 @@
      LB and RB) move through the games and Y deals another. -->
 <script>
   import { inParens } from '../../lib/text.js';
-  import { Gamepad2, Search, Play, X, HardDrive, Power, Save, History, RotateCcw, RefreshCw, Dices, ChevronLeft, ChevronRight, Disc3, ExternalLink, HardDriveDownload } from '@lucide/svelte';
+  import { Gamepad2, Search, Play, X, HardDrive, Power, Save, History, RotateCcw, RefreshCw, Dices, ChevronLeft, ChevronRight, Disc3, ExternalLink, HardDriveDownload, Laptop } from '@lucide/svelte';
   import { untrack } from 'svelte';
   import { scale, fade, fly } from 'svelte/transition';
   import { ask } from '../../lib/ask.svelte.js';
@@ -30,6 +36,11 @@
   import SectionFrame from '../SectionFrame.svelte';
   import Notice from '../Notice.svelte';
   import SteamCache from '../arcade/SteamCache.svelte';
+  import PlayHere from '../arcade/PlayHere.svelte';
+  import HereKept from '../arcade/HereKept.svelte';
+  import CastlePlay from '../arcade/CastlePlay.svelte';
+  import CastlePlayer from '../arcade/CastlePlayer.svelte';
+  import { arcadeHere } from '../../lib/arcade-here.svelte.js';
   import { swipe } from '../../lib/swipe.js';
   import { NOT_HOSTED } from '../../lib/hosted.js';
 
@@ -38,6 +49,7 @@
   const SAVES = '@saves';
   const SHUFFLE = '@shuffle';
   const STEAM = '@steam';
+  const HERE = '@here';
   const RECENT_PICKS = 12; // a shuffle does not deal one of the last few games again
   const KIND_LABEL = { battery: 'IN-GAME SAVE', state: 'SAVE STATE' };
   const HASH_SHOWN = 10;
@@ -73,6 +85,8 @@
   let versions = $state([]);
   let restoring = $state('');
   let snap = $state(null); // in-game screenshot for the open card
+  let streamed = $state.raw(null); // the game the castle plays on this screen: { id, title, system }
+  let castleOffers = $state(false); // the open card has something to say about playing on the castle
   const art = new SvelteMap(); // `${system}:${game}` -> image URL, or null once known to be missing
 
   const source = $derived(shell.arcadeSource);
@@ -89,6 +103,7 @@
     { id: SAVES, label: 'Saves', icon: Save, count: saves.length },
     { id: SHUFFLE, label: 'Shuffle', icon: Dices, action: true },
     { id: STEAM, label: 'Steam cache', icon: HardDriveDownload },
+    ...(arcadeHere.can ? [{ id: HERE, label: 'On this computer', icon: Laptop, count: arcadeHere.games.length }] : []),
   ]);
   const gameSaves = $derived(openGame ? saves.filter((s) => s.game && s.game.system === openSystemId && s.game.id === openGame.id) : []);
   const unrecorded = $derived(saves.filter((s) => !s.recorded).length);
@@ -104,6 +119,9 @@
       shuffle('library');
     } else if (id === STEAM) {
       mode = 'steam';
+      openGame = null;
+    } else if (id === HERE) {
+      mode = 'here';
       openGame = null;
     } else {
       mode = 'games';
@@ -426,6 +444,13 @@
     }
   }
 
+  /** The castle records a game's saves as it closes: show them once it has. */
+  function doneStreaming() {
+    streamed = null;
+    const from = source;
+    setTimeout(() => from && from === source && loadSaves(), 2500);
+  }
+
   $effect(() => {
     const from = source; // the only thing this effect should re-run for
     untrack(() => {
@@ -433,7 +458,13 @@
       openSave = null;
       saves = [];
       loadSystems(from).then(() => from && loadSaves(from));
+      arcadeHere.follow(from, (...said) => store.toast(...said));
     });
+  });
+
+  // Saves of a game played on this computer reached the castle: show them.
+  $effect(() => {
+    if (arcadeHere.sentRun) untrack(() => source && loadSaves());
   });
 </script>
 
@@ -445,7 +476,7 @@
   subtitle={systems.length ? `${totalGames} games · ${systems.length} systems · ${fmtSize(totalBytes)}` : 'Your game library'}
   tag={store.isDemo ? 'SAMPLE DATA' : ''}
   items={railItems}
-  active={mode === 'saves' ? SAVES : mode === 'steam' ? STEAM : systemId}
+  active={mode === 'saves' ? SAVES : mode === 'steam' ? STEAM : mode === 'here' ? HERE : systemId}
   onselect={pickRail}
 >
   {#snippet actions()}
@@ -457,7 +488,7 @@
       >
         <RefreshCw class="h-3.5 w-3.5 {recording ? 'animate-spin' : ''}" /> <span class="hidden sm:inline">{recording ? 'RECORDING' : 'RECORD NOW'}</span>
       </button>
-    {:else if games.length && mode !== 'steam'}
+    {:else if games.length && mode !== 'steam' && mode !== 'here'}
       <button
         onclick={() => shuffle('system')}
         class="expo t-hover micro flex h-10 items-center gap-2 border border-hairline px-3 font-bold text-white transition-colors hover:border-chiral/60"
@@ -486,6 +517,9 @@
   {:else if mode === 'steam'}
     <!-- the Steam cache works whether or not this box has a games folder -->
     <SteamCache {source} />
+  {:else if mode === 'here'}
+    <!-- read from this computer, so it shows with the castle out of reach -->
+    <HereKept shortOf={(id) => systems.find((s) => s.id === id)?.short || id} />
   {:else if loading}
     <p class="micro text-text-faint">READING THE LIBRARY</p>
   {:else if problem === NOT_HOSTED}
@@ -790,10 +824,12 @@
                   <Play class="h-4 w-4 fill-black" strokeWidth={2} />
                   <span class="micro font-bold">PLAY{discs.length > 1 ? ` ${discs[disc]?.label.toUpperCase()}` : ''}</span>
                 </button>
-                <p class="mt-2 text-[12px] text-text-dim">Opens on the machine the box runs on. Streaming to this screen comes later.</p>
-              {:else}
+                <p class="mt-2 text-[12px] text-text-dim">Opens on the machine the box runs on.</p>
+              {:else if !arcadeHere.offers(openSystemId) && !castleOffers}
                 <p class="text-[13px] text-text-dim">{cardSystem?.emulator} is not on this drive, or the box is not on this machine, so this game cannot be started from here.</p>
               {/if}
+              {#if openGame.present}<CastlePlay {source} system={openSystemId} game={openGame} {disc} bind:offered={castleOffers} onplay={(game) => { streamed = game; closeCard(); }} />{/if}
+              {#if openGame.present}<PlayHere {source} system={openSystemId} game={openGame} {disc} name={title.name} />{/if}
             </div>
           </div>
         </div>
@@ -807,6 +843,10 @@
       </p>
     </div>
   </div>
+{/if}
+
+{#if streamed}
+  {#key streamed.id}<CastlePlayer {source} game={streamed} onclose={doneStreaming} />{/key}
 {/if}
 
 <style>

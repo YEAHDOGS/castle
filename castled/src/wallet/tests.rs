@@ -214,6 +214,8 @@ pub(crate) fn test_box(root: &Path) -> Shared {
         network: crate::network::Network::new(),
         system: crate::system::System::new(),
         saves: crate::saves::Saves::new(meta.join("saves")),
+        here: crate::arcade_here::Here::new(meta.join("arcade")),
+        stream: crate::arcade_stream::Stream::open(),
         game_notes: crate::wiki::Shelf::open(meta.join("arcade").join("about.json")),
         host: None,
         drives: crate::drives::Drives::open(meta.join("drives.json"), &root),
