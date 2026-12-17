@@ -23,7 +23,8 @@ const ASCII85_ZERO_RUN = 4;
 const ASCII85_BASE = 85;
 const ASCII85_OFFSET = 33;
 const ASCII85_GROUP = 5;
-const OBJECT_HEADER = /(\d+)[\0\t\n\f\r ]+(\d+)[\0\t\n\f\r ]+obj\b/g;
+// Starts only where a number starts: tried from inside a long run of digits it took time by the square of the run.
+const OBJECT_HEADER = /(?:^|\D)(\d+)[\0\t\n\f\r ]+(\d+)[\0\t\n\f\r ]+obj\b/g;
 const ENDSTREAM = 'endstream';
 const LATIN1 = new TextDecoder('latin1');
 const ASCII = new TextDecoder('ascii');

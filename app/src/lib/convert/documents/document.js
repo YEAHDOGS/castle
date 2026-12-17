@@ -134,6 +134,18 @@ export function parseTxt(text) {
 
 const FENCE = /^\s*(```|~~~)/;
 const LINE_BREAK = '\uE000'; // stands for a line break until the page is made
+
+/**
+ * A line that ends in two spaces or a backslash ends in a line break. Read by hand: a
+ * pattern for it took time by the square of the line's length on a long run of spaces.
+ * @param {string} line
+ */
+function hardBreak(line) {
+  if (line.endsWith('\\')) return line.slice(0, -1) + LINE_BREAK;
+  let end = line.length;
+  while (end > 0 && line[end - 1] === ' ') end--;
+  return line.length - end >= 2 ? line.slice(0, end) + LINE_BREAK : line;
+}
 const PLAIN_LINE = /^\s{0,3}(?![#>|\-*+]|\d+[.)]\s)\S/;
 
 /** The Markdown that lib/markdown.js leaves out, put the way it reads it. */
@@ -149,10 +161,11 @@ function plainerMarkdown(text) {
     } else if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) out.push('');
     else {
       out.push(
-        line
-          .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-          .replace(/(^|[^\w`])(__?)(?=[^\s_])([^_`]*[^\s_])\2(?![\w`])/g, (_, lead, mark, words) => lead + mark.replace(/_/g, '*') + words + mark.replace(/_/g, '*'))
-          .replace(/(?: {2,}|\\)$/, LINE_BREAK),
+        hardBreak(
+          line
+            .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+            .replace(/(^|[^\w`])(__?)(?=[^\s_])([^_`]*[^\s_])\2(?![\w`])/g, (_, lead, mark, words) => lead + mark.replace(/_/g, '*') + words + mark.replace(/_/g, '*')),
+        ),
       );
     }
   }
