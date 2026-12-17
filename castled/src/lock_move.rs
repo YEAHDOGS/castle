@@ -522,7 +522,7 @@ impl Lock {
                     }
                 }
                 Err(LockError::NotFound) => {
-                    let mime = mime_guess::from_path(from).first_or_octet_stream().to_string();
+                    let mime = crate::mime_of(from);
                     file.seek(SeekFrom::Start(0)).map_err(unread)?;
                     let stored = match self.put(pass, &at, &mut file, &mime, seen.modified_ms()) {
                         Ok(stored) => stored,

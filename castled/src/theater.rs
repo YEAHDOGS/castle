@@ -35,7 +35,14 @@ use crate::lookup::{self, Details, Episode};
 pub type TheaterResult<T> = Result<T, String>;
 
 const VIDEO: [&str; 13] = ["mp4", "m4v", "mkv", "webm", "mov", "avi", "wmv", "mpg", "mpeg", "ts", "m2ts", "flv", "3gp"];
-const AUDIO: [&str; 10] = ["mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff"];
+const AUDIO: [&str; 14] = ["mp3", "flac", "m4a", "aac", "ogg", "oga", "opus", "wav", "wma", "aiff", "aif", "amr", "awb", "3ga"];
+/// Sound no browser or phone app plays as it is: a phone's call recordings and voicemails (AMR),
+/// Windows Media and AIFF. The player is handed a copy it can play (AAC in an MP4 file), made
+/// once by ffmpeg and kept in the vault's private folder beside the small pictures, never
+/// beside the file. The file itself is not touched.
+const CONVERTED_AUDIO: [&str; 6] = ["amr", "awb", "3ga", "wma", "aiff", "aif"];
+/// A copy made for playing that nobody asked for in this long is removed when the next is made.
+const HEARD_KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const PHOTO: [&str; 9] = ["jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif", "avif"];
 const SUBTITLE: [&str; 2] = ["srt", "vtt"];
 /// Words a release name carries after the title: everything from the first of these on
@@ -832,9 +839,11 @@ impl Theater {
         if ids.is_empty() {
             return;
         }
-        for entry in std::fs::read_dir(self.dir.join("thumbs")).into_iter().flatten().flatten() {
-            if entry.file_name().to_string_lossy().split_once('-').is_some_and(|(id, _)| ids.contains(id)) {
-                let _ = std::fs::remove_file(entry.path());
+        for kept in ["thumbs", "heard"] {
+            for entry in std::fs::read_dir(self.dir.join(kept)).into_iter().flatten().flatten() {
+                if entry.file_name().to_string_lossy().split_once('-').is_some_and(|(id, _)| ids.contains(id)) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
             }
         }
         if let Ok(mut index) = self.index.lock() {
@@ -864,7 +873,7 @@ impl Theater {
         let Some((ffmpeg, _)) = &self.ffmpeg else {
             // Without ffmpeg a photo is shown as it is; a video has no picture.
             if item.kind == "photo" {
-                let mime = mime_guess::from_path(&source).first_or_octet_stream().to_string();
+                let mime = crate::mime_of(&source);
                 return Ok((source, mime));
             }
             return Err("Install ffmpeg for pictures of videos.".into());
@@ -881,7 +890,7 @@ impl Theater {
         if ok {
             Ok((out, "image/jpeg".into()))
         } else if item.kind == "photo" {
-            let mime = mime_guess::from_path(&source).first_or_octet_stream().to_string();
+            let mime = crate::mime_of(&source);
             Ok((source, mime))
         } else {
             Err("No picture could be taken from this video.".into())
@@ -980,7 +989,42 @@ impl Theater {
             subtitles.push(("English (OpenSubtitles)".into(), fetched));
         }
         let probe = self.probe(&item);
-        self.open_ticket(path, media_type(&item.path), subtitles, probe, owner)
+        let (path, mime) = self.playable(&item)?;
+        self.open_ticket(path, mime, subtitles, probe, owner)
+    }
+
+    /// The file a player is given for an item, and its type: the item's own file, or for sound
+    /// no player reads (CONVERTED_AUDIO) a copy it can, made once and kept.
+    fn playable(&self, item: &Item) -> TheaterResult<(PathBuf, String)> {
+        let source = PathBuf::from(&item.path);
+        if !CONVERTED_AUDIO.contains(&extension(&source).as_str()) {
+            return Ok((source, media_type(&item.path)));
+        }
+        let Some((ffmpeg, _)) = &self.ffmpeg else {
+            return Err("Playing this kind of recording needs ffmpeg on the castle computer.".into());
+        };
+        let dir = self.dir.join("heard");
+        std::fs::create_dir_all(&dir).map_err(|_| "The recording could not be made ready to play.".to_string())?;
+        let out = dir.join(format!("{}-{}.m4a", item.id, item.modified));
+        if !out.is_file() {
+            // Old copies go as new ones come, so the folder never holds every recording there is.
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age > HEARD_KEPT));
+                if old {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+            let tmp = dir.join(format!(".{}.m4a", crate::random_hex(6)));
+            let mut cmd = quiet(crate::service_paths::command(ffmpeg));
+            // 44.1 kHz whatever came in: a call recording is 8 kHz, which the encoder takes badly.
+            cmd.args(["-v", "error", "-y", "-i"]).arg(&source).args(["-vn", "-c:a", "aac", "-ar", "44100", "-b:a", "96k", "-movflags", "+faststart", "-f", "mp4"]).arg(&tmp);
+            let made = self.gate.run(|| cmd.status()).is_ok_and(|s| s.success()) && std::fs::metadata(&tmp).is_ok_and(|m| m.len() > 0);
+            if !made || std::fs::rename(&tmp, &out).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                return Err("That recording could not be read.".into());
+            }
+        }
+        Ok((out, "audio/mp4".into()))
     }
 
     /// A link that plays any file the caller was allowed to read: one in Storage, which is
@@ -988,7 +1032,8 @@ impl Theater {
     pub fn play_file(&self, path: PathBuf, owner: &str) -> TheaterResult<PlayLink> {
         let item = file_item(&path);
         let probe = self.probe(&item);
-        self.open_ticket(path, media_type(&item.path), Vec::new(), probe, owner)
+        let (path, mime) = self.playable(&item)?;
+        self.open_ticket(path, mime, Vec::new(), probe, owner)
     }
 
     fn open_ticket(&self, path: PathBuf, mime: String, mut subtitles: Vec<(String, PathBuf)>, probe: Option<Probe>, owner: &str) -> TheaterResult<PlayLink> {
@@ -1143,7 +1188,7 @@ pub fn media_type(path: &str) -> String {
     match extension(Path::new(path)).as_str() {
         "mkv" => "video/webm".into(),
         "m4a" => "audio/mp4".into(),
-        _ => mime_guess::from_path(path).first_or_octet_stream().to_string(),
+        _ => crate::mime_of(path),
     }
 }
 
@@ -1537,6 +1582,34 @@ mod tests {
         assert!(admin_search.songs.iter().any(|s| s.path.contains("/mnt/")));
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A call recording is a song to the apps, and the player is never handed the file itself.
+    #[test]
+    fn sound_no_player_reads_is_handed_over_as_a_copy_it_can() {
+        for name in ["voicemail.amr", "call.awb", "memo.3ga", "old.wma", "take.aiff", "take.aif"] {
+            assert!(has_picture(Path::new(name)) && file_item(Path::new(name)).kind == "track", "{name}");
+        }
+        for name in ["voicemail.amr", "old.wma", "take.aiff"] {
+            assert!(crate::mime_of(name).starts_with("audio/"), "{name} is shown as sound");
+        }
+        let dir = std::env::temp_dir().join(format!("castled-heard-{}", crate::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut theater = Theater::open(dir.join("theater"));
+        // A file players read goes as it is.
+        std::fs::write(dir.join("song.mp3"), b"x").unwrap();
+        let (path, mime) = theater.playable(&file_item(&dir.join("song.mp3"))).unwrap();
+        assert_eq!((path, mime.as_str()), (dir.join("song.mp3"), "audio/mpeg"));
+        // Not a recording at all: said so, and nothing is kept.
+        std::fs::write(dir.join("broken.amr"), b"not a recording").unwrap();
+        if theater.ffmpeg.is_some() {
+            assert!(theater.playable(&file_item(&dir.join("broken.amr"))).is_err());
+            assert_eq!(std::fs::read_dir(dir.join("theater/heard")).unwrap().count(), 0);
+        }
+        // Without ffmpeg it says what is needed.
+        theater.ffmpeg = None;
+        assert!(theater.playable(&file_item(&dir.join("broken.amr"))).unwrap_err().contains("ffmpeg"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

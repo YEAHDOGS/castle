@@ -306,7 +306,7 @@ impl Comms {
         if !path.is_file() {
             return Err("no such file".into());
         }
-        Ok((path, mime_guess::from_path(name).first_or_octet_stream().to_string()))
+        Ok((path, crate::mime_of(name)))
     }
 
     /// Marks an import as started; refused while another is going.
@@ -618,7 +618,7 @@ impl Batch {
         }
         let digest = Sha256::digest(bytes);
         let hash: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
-        let mime = if mime.is_empty() || mime == "application/octet-stream" { mime_guess::from_path(name).first_or_octet_stream().to_string() } else { mime.to_lowercase() };
+        let mime = if mime.is_empty() || mime == "application/octet-stream" { crate::mime_of(name) } else { mime.to_lowercase() };
         let ext = extension_for(name, &mime);
         let file = format!("{hash}.{ext}");
         let path = self.files.join(&file);
@@ -1243,7 +1243,7 @@ fn read_recording(name: &str, bytes: &[u8], batch: &mut Batch) -> CommsResult<()
     let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name);
     let (number, at) = recording_name(stem);
     let at = at.map(|local| (local + batch.offset_ms).max(0) as u64);
-    let mime = mime_guess::from_path(name).first_or_octet_stream().to_string();
+    let mime = crate::mime_of(name);
     let Some(attachment) = batch.keep(name, &mime, bytes) else { return Err("that recording is empty or too big".into()) };
     batch.report.attachments -= 1; // counted as a recording instead
     batch.recordings.push(Recording { number, at, name: stem.to_string(), attachment });

@@ -194,7 +194,7 @@ pub fn search(candidates: impl IntoIterator<Item = Candidate>, words: &[String],
             answer.more = true;
             continue;
         }
-        let mime = mime_guess::from_path(&c.name).first_or_octet_stream().to_string();
+        let mime = crate::mime_of(&c.name);
         answer.results.push(Hit { path: c.path, name: c.name, mime, size: c.size, modified: c.modified, lines });
     }
     answer

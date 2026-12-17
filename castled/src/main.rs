@@ -539,7 +539,7 @@ fn describe_node(id: &str, meta: &std::fs::Metadata, rule: rules::Kind) -> Node 
         mime: if is_dir {
             String::new()
         } else {
-            mime_guess::from_path(name_of(id)).first_or_octet_stream().to_string()
+            crate::mime_of(name_of(id))
         },
         size: if is_dir { 0 } else { meta.len() },
         modified: meta.modified().map(millis).unwrap_or(0),
@@ -1490,7 +1490,7 @@ async fn file(State(st): State<Shared>, Extension(who): Extension<Who>, Query(q)
     if !std::fs::symlink_metadata(&path)?.is_file() {
         return Err(ApiError::not_found());
     }
-    let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
+    let mime = crate::mime_of(&path);
     match key.filter(|_| space::is_sealed_file(&path)) {
         Some(key) => Ok(stream::sealed(&path, key, headers.get(header::RANGE), &mime, stream::Offer::Download).await?),
         None => Ok(stream::file(&path, headers.get(header::RANGE), &mime, stream::Offer::Download).await?),
@@ -1929,7 +1929,7 @@ async fn download_get(State(st): State<Shared>, UrlPath(ticket): UrlPath<String>
     };
     let res = if !zip {
         let path = items[0].path.clone();
-        let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
+        let mime = crate::mime_of(&path);
         let res = match items[0].key.filter(|_| space::is_sealed_file(&path)) {
             Some(key) => stream::sealed(&path, key, headers.get(header::RANGE), &mime, stream::Offer::Download).await?,
             None => stream::file(&path, headers.get(header::RANGE), &mime, stream::Offer::Download).await?,
@@ -2021,7 +2021,7 @@ async fn host_stat(State(st): State<Shared>, Extension(who): Extension<Who>, Que
 
 async fn host_file(State(st): State<Shared>, Query(q): Query<PathQuery>, headers: HeaderMap) -> ApiResult<Response> {
     let path = host_call(st, move |_, host| host.readable_file(&host::parse(&q.path)?)).await?;
-    let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
+    let mime = crate::mime_of(&path);
     Ok(stream::file(&path, headers.get(header::RANGE), &mime, stream::Offer::Download).await?)
 }
 
@@ -2629,7 +2629,7 @@ const SEALED_PICTURE_MAX: u64 = 16 * 1024 * 1024;
 /// A photo in an encrypted space: opened in memory and sent whole, never made small on disk
 /// (a thumbnail kept in the cache would be the photo, readable). Not for videos.
 async fn sealed_picture(path: PathBuf, key: space::Key) -> ApiResult<Response> {
-    let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
+    let mime = crate::mime_of(&path);
     if !mime.starts_with("image/") {
         return Err(ApiError::not_found());
     }
@@ -3977,6 +3977,19 @@ where
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
+}
+
+/// A file's type by its name. A few kinds of sound the usual list does not know (a phone's
+/// call recordings and voicemails) are sound here too, so the apps offer to play them; the
+/// player is then handed a copy it can read (theater.rs CONVERTED_AUDIO).
+pub(crate) fn mime_of(path: impl AsRef<Path>) -> String {
+    let path = path.as_ref();
+    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("amr") => "audio/amr".into(),
+        Some("awb") => "audio/amr-wb".into(),
+        Some("3ga") => "audio/3gpp".into(),
+        _ => mime_guess::from_path(path).first_or_octet_stream().to_string(),
+    }
 }
 
 /// Where the box art Castle fetches itself is kept: the vault's private folder (arcade.rs).
@@ -6242,7 +6255,7 @@ async fn share_open(State(st): State<Shared>, UrlPath(token): UrlPath<String>, h
     if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) || space::is_sealed_file(&path) {
         return Err(ApiError::not_found());
     }
-    let mime = mime_guess::from_path(&path).first_or_octet_stream().to_string();
+    let mime = crate::mime_of(&path);
     // Photos, films and songs open in the browser; anything else is saved, never shown as a page.
     let shown = mime.starts_with("image/") || mime.starts_with("video/") || mime.starts_with("audio/");
     let mut res = stream::file(&path, headers.get(header::RANGE), &mime, if shown { stream::Offer::Inline } else { stream::Offer::Download }).await?;

@@ -470,7 +470,7 @@ impl Config {
             name: name_of(key).to_string(),
             kind: "file",
             parent_id: parent_of(key).to_string(),
-            mime: mime_guess::from_path(name_of(key)).first_or_octet_stream().to_string(),
+            mime: crate::mime_of(name_of(key)),
             size,
             modified,
             url: self.public(key),
@@ -847,7 +847,7 @@ impl Bucket {
         let key = free.ok_or_else(|| Fail::Conflict(NAME_TAKEN.into()))?;
         let mut call = Call::new(reqwest::Method::PUT, checked(&key)?);
         call.plain.push((header::CONTENT_LENGTH, length.to_string()));
-        call.plain.push((header::CONTENT_TYPE, mime_guess::from_path(name).first_or_octet_stream().to_string()));
+        call.plain.push((header::CONTENT_TYPE, crate::mime_of(name)));
         let sending = self.request(&config, call).body(reqwest::Body::wrap_stream(body.into_data_stream()));
         self.send(sending).await?;
         self.forget_usage();
@@ -861,7 +861,7 @@ impl Bucket {
             return Err(bad("invalid name"));
         }
         let mut call = Call::new(reqwest::Method::PUT, key);
-        call.plain.push((header::CONTENT_TYPE, mime_guess::from_path(name_of(key)).first_or_octet_stream().to_string()));
+        call.plain.push((header::CONTENT_TYPE, crate::mime_of(name_of(key))));
         self.send(self.request(&config, call).timeout(CALL_TIMEOUT).body(bytes)).await?;
         self.forget_usage();
         self.stat_with(&config, key).await

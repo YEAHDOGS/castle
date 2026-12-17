@@ -540,7 +540,7 @@ impl Host {
             id,
             kind: if is_dir { "folder" } else { "file" },
             parent_id: path.parent().map(text_of).unwrap_or_default(),
-            mime: if is_dir { String::new() } else { mime_guess::from_path(path).first_or_octet_stream().to_string() },
+            mime: if is_dir { String::new() } else { crate::mime_of(path) },
             size: if is_dir { 0 } else { shown.len() },
             modified: shown.modified().map(millis).unwrap_or(0),
             hidden: hidden(&name, meta),
