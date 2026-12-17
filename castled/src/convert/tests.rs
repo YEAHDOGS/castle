@@ -446,8 +446,8 @@ fn probe_capture_enforces_byte_cap_and_timeout() {
         c.args(["/C", "ping -n 10 127.0.0.1 >nul"]);
         c
     } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", "sleep 10"]);
+        let mut c = Command::new("sleep");
+        c.arg("10");
         c
     };
     let started = Instant::now();
@@ -475,8 +475,8 @@ fn stalled_conversion_is_killed_and_fails() {
                     c.args(["/C", "ping -n 10 127.0.0.1 >nul"]);
                     c
                 } else {
-                    let mut c = Command::new("sh");
-                    c.args(["-c", "sleep 10"]);
+                    let mut c = Command::new("sleep");
+                    c.arg("10");
                     c
                 };
                 run_monitored(&mut cmd, &tmp2, job, Duration::from_millis(200), Duration::from_millis(25)).map(|()| "hang.webm".into())

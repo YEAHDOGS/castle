@@ -295,11 +295,16 @@ fn run_capture(cmd: &mut Command, timeout: Duration, max_bytes: usize) -> Option
             }
         }
     };
+    let status = match status {
+        Some(s) if s.success() && !overflowed.load(Ordering::Relaxed) => s,
+        _ => return None,
+    };
     let out = reader.join().ok()?;
     if overflowed.load(Ordering::Relaxed) {
         return None;
     }
-    status.filter(|s| s.success()).map(|_| out)
+    let _ = status;
+    Some(out)
 }
 
 fn probe(ffprobe: &Path, file: &Path, how: Vec<OsString>) -> Option<Probe> {
@@ -762,13 +767,19 @@ fn run_monitored(cmd: &mut Command, tmp: &Path, job: &jobs::Working, stall: Dura
         job.progress(d);
         std::thread::sleep(poll);
     };
-    let _ = progress.join();
-    let said = complaint.join().unwrap_or_default();
     match status {
         None if stalled => Err(halt("the conversion stalled and was stopped")),
         None if job.stopped() => Err(None),
-        Some(s) if s.success() => Ok(()),
-        _ => Err(halt(plain_why(&said))),
+        Some(s) if s.success() => {
+            let _ = progress.join();
+            let _ = complaint.join();
+            Ok(())
+        }
+        _ => {
+            let _ = progress.join();
+            let said = complaint.join().unwrap_or_default();
+            Err(halt(plain_why(&said)))
+        }
     }
 }
 
