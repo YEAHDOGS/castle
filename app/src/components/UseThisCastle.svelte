@@ -4,7 +4,7 @@
      without Name: Save restarts the box with the new choices.
 
      The box on this computer keeps the choices (setup.json) and enforces them itself (castled
-     setup.rs); the desktop app moves the vault and keeps the computer awake (host_here.rs);
+     setup.rs); the desktop app sets where a new castle lives and keeps the computer awake (host_here.rs);
      castle.dogs.red names the castle (castled door/pair.rs, approved with this device's account). -->
 <script>
   import { onMount } from 'svelte';
@@ -58,11 +58,12 @@
       const box = await localBox();
       api = boxApi(box);
       const [listed, saved, state, paired] = await Promise.all([api.get('/host/drives'), api.get('/setup'), invoke('host_state'), api.get('/door/pair').catch(() => null)]);
-      if (mode === 'new' && paired?.state === 'paired') {
+      if (mode === 'new' && paired?.state === 'paired' && !paired.problem && !paired.restart) {
         made = paired.castle;
         step = 'done';
         return;
       }
+      if (paired?.problem) error = paired.problem;
       drives = usableDrives(listed.drives);
       separator = listed.separator || '/';
       host = state;
@@ -131,8 +132,9 @@
     working = 'fix';
     error = '';
     try {
-      // The vault first, so Windows' service is installed with it and asks only once.
-      if (mode === 'new') await placeVault();
+      // Set the new vault with the first Windows service install so a cancelled prompt rolls back cleanly.
+      const installWithVault = host.os === 'windows' && !host.service;
+      if (mode === 'new') await placeVault(installWithVault);
       if (host.os === 'windows' && !host.service) working = 'Windows asks once. Setting up';
       host = await invoke('host_here', { on: true });
     } catch (e) {
@@ -145,21 +147,35 @@
     await openLink(url);
   }
 
-  /** Moves the vault when its place changed: the box starts again there. */
-  async function placeVault() {
+  /** Sets where a new castle lives when its place changed (never moves existing files). */
+  async function placeVault(install = false) {
     if (vaultPath === host.vault) return;
-    working = 'Moving to ' + vaultPath;
-    const box = await invoke('set_vault', { path: vaultPath });
+    working = install ? 'Windows asks once. Setting up' : 'Setting castle folder to ' + vaultPath;
+    const box = await invoke('set_vault', { path: vaultPath, install });
     api = boxApi(box);
     host = { ...host, vault: vaultPath };
   }
 
   async function backAgain() {
-    return waitFor(async () => {
+    let pairProblem = '';
+    let pairFailed = false;
+    const ok = await waitFor(async () => {
       api = boxApi(await localBox());
       const said = await api.get('/door/pair');
-      return mode === 'settings' || (said.state === 'paired' && !said.restart);
+      if (said?.problem) {
+        pairProblem = said.problem;
+        error = said.problem;
+      }
+      if (mode === 'settings') return true;
+      if (said?.state === 'expired') {
+        pairFailed = true;
+        return true;
+      }
+      return said?.state === 'paired' && !said.restart && !said.problem;
     });
+    if (pairFailed) throw new Error(pairProblem || 'Pairing ended before this computer saved it. Try again.');
+    if (!ok) throw new Error(pairProblem || 'The box did not come back. Open Castle again in a minute.');
+    return true;
   }
 
   async function save() {
@@ -171,6 +187,7 @@
       working = 'Restarting';
       await new Promise((r) => setTimeout(r, 2500));
       await backAgain();
+      error = '';
       step = 'done';
     } catch (e) {
       error = e?.message || String(e);
@@ -187,18 +204,20 @@
     try {
       const token = tokens.read()?.token;
       if (!token) throw new Error('Sign in first.');
-      // The vault first: on Windows the service is installed with it (host_here).
-      await placeVault();
+      // Set the new vault with the first Windows service install so a cancelled prompt rolls back cleanly.
+      await placeVault(host.os === 'windows' && !host.service);
       if (!hostReady(host)) host = await invoke('host_here', { on: true });
       working = 'Saving your choices';
       await api.put('/setup', { setup: finalSetup, restart: false });
       working = 'Linking to your account';
       const started = await api.post('/door/pair', { publicKey: (await deviceKey()).publicKey });
+      if (started?.problem) throw new Error(started.problem);
       if (!started?.code) throw new Error('castle.dogs.red gave no code. Try again.');
       const done = await createCloud().pair(token, { code: started.code, name: slug.name, title: title.trim() || slug.name });
       made = done.castle || slug.name;
       working = 'Starting your castle';
-      if (!(await backAgain())) throw new Error('The box did not come back. Open Castle again in a minute.');
+      await backAgain();
+      error = '';
       step = 'done';
     } catch (e) {
       error = e?.message || String(e);
@@ -273,7 +292,11 @@
       {/each}
     </ul>
     {#if vaultPath !== host?.vault}
-      <p class="mt-3 text-[12px] text-text-faint">Starts fresh there. Nothing is moved.</p>
+      <p class="mt-3 text-[12px] text-text-faint">
+        {mode === 'settings'
+          ? 'Sets where a new castle lives; existing files are not moved. If this castle already has files, keep its current Main drive and add extra drives instead.'
+          : 'Sets where this new castle will live. Existing files are not moved.'}
+      </p>
     {/if}
     <button class="primary expo t-hover mt-5" onclick={next} disabled={!mainDrive}>Next</button>
   {:else if step === 'access'}

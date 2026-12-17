@@ -23,6 +23,7 @@ function box(over = {}) {
     upload: note('upload', [{ name: 'a (2).jpg' }]),
     convertReplace: note('replace', { name: 'a.jpg' }),
     convertStart: note('start', { id: 'job1' }),
+    jobStop: note('stop', undefined),
     ...over,
   };
 }
@@ -110,4 +111,37 @@ test('the folder of a file, on every side', () => {
   assert.equal(folderOf({ id: 'core:Music/mine/a.mp3' }), 'core:Music/mine');
   assert.equal(folderOf({ id: 'host:C:\\Things\\a.png' }), 'host:C:\\Things');
   assert.equal(folderOf({ id: 'host:/home/a.png' }), 'host:/home');
+});
+
+test('stopped while castle start is in flight cancels the returned job and never completes Replace', async () => {
+  const stopper = new AbortController();
+  let seenSignal = null;
+  const adapter = box({
+    convertStart: async (id, payload, opts) => {
+      adapter.asked.push(['start', id, payload, opts]);
+      seenSignal = opts?.signal ?? null;
+      // Simulate the user pressing Stop before the start response returns.
+      stopper.abort();
+      return { id: 'job-replace-42' };
+    },
+  });
+  await assert.rejects(
+    convertFile({ adapter, node, look, offer: { to: 'mp4', where: 'castle' }, lines: 720, replace: true, make, signal: stopper.signal }),
+    (err) => err.stopped === true,
+  );
+  assert.equal(seenSignal, stopper.signal, 'signal is passed through to convertStart');
+  assert.deepEqual(adapter.names(), ['start', 'stop']);
+  assert.equal(adapter.asked[1][1], 'job-replace-42', 'returned job is immediately cancelled');
+  assert.ok(!adapter.names().includes('replace'));
+});
+
+test('already stopped before castle start never calls the server', async () => {
+  const stopper = new AbortController();
+  stopper.abort();
+  const adapter = box();
+  await assert.rejects(
+    convertFile({ adapter, node, look, offer: { to: 'mp4', where: 'castle' }, replace: true, make, signal: stopper.signal }),
+    (err) => err.stopped === true,
+  );
+  assert.deepEqual(adapter.names(), []);
 });

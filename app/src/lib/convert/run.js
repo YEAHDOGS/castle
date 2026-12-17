@@ -34,9 +34,24 @@ export const stopped = () => Object.assign(new Error('Stopped'), { stopped: true
  * @returns {Promise<{ job: object } | { name: string }>} the castle's job to follow, or the new file's name
  */
 export async function convertFile({ adapter, node, look, offer, lines = 0, replace, make, onStep = () => {}, signal }) {
-  const byCastle = async () => ({ job: await adapter.convertStart(node.id, { to: offer.to, lines, replace, modified: look.modified }) });
   const unlessStopped = () => {
     if (signal?.aborted) throw stopped();
+  };
+  const byCastle = async () => {
+    unlessStopped();
+    const payload = { to: offer.to, lines, replace, modified: look.modified };
+    let job;
+    try {
+      job = signal ? await adapter.convertStart(node.id, payload, { signal }) : await adapter.convertStart(node.id, payload);
+    } catch (err) {
+      unlessStopped();
+      throw err;
+    }
+    if (signal?.aborted) {
+      if (job?.id && adapter.jobStop) await adapter.jobStop(job.id).catch(() => {});
+      throw stopped();
+    }
+    return { job };
   };
   if (offer.where === 'castle') return byCastle();
 

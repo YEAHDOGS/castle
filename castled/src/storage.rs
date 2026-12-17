@@ -304,6 +304,35 @@ impl Files {
         self.save(&kept)
     }
 
+    /// Prepares and validates the layout and writability of `root` before committing it as the
+    /// first storage root. On any failure, the previous configuration remains untouched.
+    pub fn set_first_root(&self, root: PathBuf, people: &[(String, String)]) -> Result<(), String> {
+        let mut kept = self.write();
+        let mut next = kept.clone();
+        next.root = Some(root.clone());
+        next.moving_to = None;
+        next.carry_from = None;
+        next.old.retain(|p| *p != root);
+        prepare_layout(&root, &mut next, people)?;
+        self.save(&next)?;
+        *kept = next;
+        self.set_ready(true);
+        Ok(())
+    }
+
+    /// Re-validates and completes any unfinished layout setup for the active storage root,
+    /// marking it ready again once everything is in place.
+    pub fn repair_root(&self, people: &[(String, String)]) -> Result<(), String> {
+        let mut kept = self.write();
+        let Some(root) = kept.root.clone() else { return Ok(()) };
+        let mut next = kept.clone();
+        prepare_layout(&root, &mut next, people)?;
+        self.save(&next)?;
+        *kept = next;
+        self.set_ready(true);
+        Ok(())
+    }
+
     /// Makes `root` the storage root. `old`, the root before it (after a move), is kept in
     /// the list of old copies.
     pub fn set_root(&self, root: PathBuf, old: Option<PathBuf>) -> Result<(), String> {
@@ -503,6 +532,33 @@ fn make_dir(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Verifies `root` can be written to, creates `shared/` and every person's folders without
+/// following links, and records any new folder assignments in `next`.
+fn prepare_layout(root: &Path, next: &mut Kept, people: &[(String, String)]) -> Result<(), String> {
+    std::fs::create_dir_all(root).map_err(|e| format!("that folder could not be made: {e}"))?;
+    let probe = root.join(format!(".castle-write-check-{}", crate::random_hex(8)));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+        }
+        Err(e) => return Err(format!("{} cannot be written to: {e}", root.display())),
+    }
+    make_shared(root)?;
+    for (id, name) in people {
+        let folder = match next.folders.get(id) {
+            Some(existing) => existing.clone(),
+            None => {
+                let picked = pick(next, id, name)?;
+                next.folders.insert(id.clone(), picked.clone());
+                picked
+            }
+        };
+        make_person(root, &folder)?;
+    }
+    Ok(())
+}
+
 /// `shared/` and its eight folders.
 pub fn make_shared(root: &Path) -> Result<(), String> {
     make_dir(root)?;
@@ -540,6 +596,15 @@ pub fn move_path(from: &Path, to: &Path) -> io::Result<()> {
 
 /// `move_path`, with the rename given (a test makes it fail as a move across drives does).
 pub fn move_path_with(from: &Path, to: &Path, rename: impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
+    move_path_impl(from, to, rename, || ())
+}
+
+#[cfg(test)]
+pub(crate) fn move_path_with_after_copy(from: &Path, to: &Path, rename: impl Fn(&Path, &Path) -> io::Result<()>, after_copy: impl FnOnce()) -> io::Result<()> {
+    move_path_impl(from, to, rename, after_copy)
+}
+
+fn move_path_impl(from: &Path, to: &Path, rename: impl Fn(&Path, &Path) -> io::Result<()>, after_copy: impl FnOnce()) -> io::Result<()> {
     if std::fs::symlink_metadata(to).is_ok() {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "that name is already taken"));
     }
@@ -561,6 +626,7 @@ pub fn move_path_with(from: &Path, to: &Path, rename: impl Fn(&Path, &Path) -> i
                 }
                 return Err(e);
             }
+            after_copy();
             remove_copied(from, &before)
         }
         Err(e) => Err(e),
@@ -574,6 +640,9 @@ type Stamp = (u64, Option<std::time::SystemTime>);
 fn stamps(path: &Path) -> io::Result<BTreeMap<PathBuf, Stamp>> {
     fn walk(path: &Path, out: &mut BTreeMap<PathBuf, Stamp>) -> io::Result<()> {
         let meta = std::fs::symlink_metadata(path)?;
+        if crate::storage_link(&meta) {
+            return Ok(());
+        }
         if meta.is_dir() {
             for entry in std::fs::read_dir(path)? {
                 walk(&entry?.path(), out)?;
@@ -593,6 +662,9 @@ fn stamps(path: &Path) -> io::Result<BTreeMap<PathBuf, Stamp>> {
 /// put there meanwhile stops it with an error, kept (its copy is whole too).
 fn remove_copied(path: &Path, before: &BTreeMap<PathBuf, Stamp>) -> io::Result<()> {
     let meta = std::fs::symlink_metadata(path)?;
+    if crate::storage_link(&meta) {
+        return Err(io::Error::other(format!("{} changed while it was copied, so it was kept", path.display())));
+    }
     if meta.is_dir() {
         for entry in std::fs::read_dir(path)? {
             remove_copied(&entry?.path(), before)?;
@@ -683,7 +755,7 @@ pub struct Contents {
 /// empty.
 pub fn contents(path: &Path) -> io::Result<Contents> {
     let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
+    if crate::storage_link(&meta) {
         return Ok(Contents { links: 1, ..Contents::default() });
     }
     if !meta.is_dir() {
@@ -747,7 +819,7 @@ pub fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 /// `copy_tree`; `made` is set once `to` was made by this copy (never one that was there).
 fn copy_tree_made(from: &Path, to: &Path, made: &mut bool) -> io::Result<()> {
     let meta = std::fs::symlink_metadata(from)?;
-    if meta.file_type().is_symlink() {
+    if crate::storage_link(&meta) {
         return Ok(());
     }
     if meta.is_dir() {
@@ -788,7 +860,7 @@ pub fn inventory(dir: &Path) -> io::Result<BTreeMap<String, Option<u64>>> {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
             let meta = std::fs::symlink_metadata(entry.path())?;
-            if meta.file_type().is_symlink() {
+            if crate::storage_link(&meta) {
                 continue;
             }
             let rel = entry.path().strip_prefix(base).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
@@ -2082,6 +2154,50 @@ mod tests {
         let list = inventory(&dir).unwrap();
         assert_eq!(list.get("a"), Some(&None));
         assert_eq!(list.get("a/b/c.txt"), Some(&Some(3)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn first_root_layout_failure_leaves_no_active_root_and_retry_succeeds() {
+        let dir = scratch("first-root-fail");
+        let state = dir.join(STATE_FILE);
+        let target = dir.join("Storage");
+        std::fs::create_dir_all(&target).unwrap();
+        // Put a regular file where `shared` must be a folder, forcing layout creation to fail.
+        std::fs::write(target.join(SHARED_DIR), b"blocking file").unwrap();
+
+        let files = Files::open(state.clone(), None).unwrap();
+        let people = vec![("owner".to_string(), "Owner".to_string()), ("sam".to_string(), "Sam".to_string())];
+        assert!(files.set_first_root(target.clone(), &people).is_err());
+        assert!(files.root().is_none(), "failed setup must not leave the broken root active");
+        assert!(Files::load(state.clone(), None).unwrap().root().is_none(), "failed setup must not persist the broken root");
+
+        // Remove the blocker and retry with the exact same path: succeeds cleanly.
+        std::fs::remove_file(target.join(SHARED_DIR)).unwrap();
+        files.set_first_root(target.clone(), &people).unwrap();
+        assert_eq!(files.root().as_deref(), Some(target.as_path()));
+        assert!(files.is_ready());
+        assert!(target.join(SHARED_DIR).join("Documents").is_dir());
+        assert!(target.join(USER_DIR).join("sam").join("Documents").is_dir());
+        assert_eq!(Files::load(state, None).unwrap().root().as_deref(), Some(target.as_path()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn repair_root_completes_unfinished_layout_and_marks_ready() {
+        let dir = scratch("repair-root");
+        let state = dir.join(STATE_FILE);
+        let target = dir.join("Storage");
+        std::fs::create_dir_all(&target).unwrap();
+        let files = Files::open(state.clone(), None).unwrap();
+        files.set_root(target.clone(), None).unwrap();
+        files.set_ready(false);
+        let people = vec![("owner".to_string(), "Owner".to_string())];
+        assert!(!files.is_ready());
+        files.repair_root(&people).unwrap();
+        assert!(files.is_ready());
+        assert!(target.join(SHARED_DIR).join("Pictures").is_dir());
+        assert!(target.join(USER_DIR).join("owner").join("Pictures").is_dir());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

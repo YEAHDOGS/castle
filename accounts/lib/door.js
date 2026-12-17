@@ -18,7 +18,7 @@ import {
   validHandle,
 } from './util.js';
 import { mintTicket } from './box.js';
-import { approvePair, consumeClaim, lookupClaim, pairByCode, undoPair } from './sessions.js';
+import { reservePair, consumeClaim, lookupClaim, pairByCode, undoPair } from './sessions.js';
 
 export const HANDLE_REDIRECT_DAYS = 30;
 export const MAX_INVITE_SECONDS = 90 * DAY_SECONDS;
@@ -299,47 +299,27 @@ export async function liveInvite(db, castle, key, personId = null, at = now()) {
 }
 
 /**
- * Uses an invite for a person: counts one use and binds `one_person` atomically in a single
- * conditional SQLite UPDATE so concurrent requests can never exceed `max_uses` or let a second
- * person claim a one-person invite.
- * @returns {Promise<string>} the membership status, or '' when the invite cannot be used
+ * D1 runs both statements in one transaction. Only a new request (or a fresh invite
+ * after a refusal) changes a member. SQLite's changes() counts that statement alone.
  */
 export async function useInvite(db, invite, castle, person, at = now()) {
-  const had = await membership(db, castle, person);
-  const again = had?.status === 'denied' && invite.created > (had.decided || 0);
-  if (had && !again) return had.status;
-
-  // One atomic UPDATE decides expiry, max_uses, revocation, and one_person binding.
-  const used = await db
-    .prepare(
-      `UPDATE invites
-       SET uses = uses + 1,
-           bound_person = CASE WHEN one_person = 1 AND bound_person IS NULL THEN ? ELSE bound_person END
-       WHERE id = ?
-         AND castle = ?
-         AND revoked = 0
-         AND (expires IS NULL OR expires > ?)
-         AND (max_uses IS NULL OR uses < max_uses)
-         AND (one_person = 0 OR bound_person IS NULL OR bound_person = ?)
-       RETURNING id`,
-    )
-    .bind(person, invite.id, castle, at, person)
-    .first();
-  if (!used) return '';
-
-  if (again) {
-    await db
-      .prepare("UPDATE members SET status = 'pending', role = 'member', invite = ?, asked = ?, decided = NULL WHERE castle = ? AND person = ? AND status = 'denied'")
-      .bind(invite.id, at, castle, person)
-      .run();
-  } else {
-    await db
-      .prepare("INSERT OR IGNORE INTO members (castle, person, status, role, invite, asked) VALUES (?, ?, 'pending', 'member', ?, ?)")
-      .bind(castle, person, invite.id, at)
-      .run();
-  }
-  await note(db, castle, person, 'invite.used', invite.id);
-  return (await membership(db, castle, person))?.status || 'pending';
+  const [joined] = await db.batch([
+    db.prepare(`INSERT INTO members (castle, person, status, role, invite, asked)
+      SELECT castle, ?, 'pending', 'member', id, ? FROM invites
+      WHERE id = ? AND castle = ? AND revoked = 0
+        AND (expires IS NULL OR expires > ?)
+        AND (max_uses IS NULL OR uses < max_uses)
+        AND (one_person = 0 OR bound_person IS NULL OR bound_person = ?)
+      ON CONFLICT(castle, person) DO UPDATE SET
+        status = 'pending', role = 'member', invite = excluded.invite, asked = excluded.asked, decided = NULL
+      WHERE members.status = 'denied' AND ? > COALESCE(members.decided, 0)`)
+      .bind(person, at, invite.id, castle, at, person, invite.created),
+    db.prepare(`UPDATE invites SET uses = uses + 1,
+      bound_person = CASE WHEN one_person = 1 THEN COALESCE(bound_person, ?) ELSE bound_person END
+      WHERE id = ? AND castle = ? AND changes() = 1`).bind(person, invite.id, castle),
+  ]);
+  if (joined.meta?.changes || joined.changes) await note(db, castle, person, 'invite.used', invite.id);
+  return (await membership(db, castle, person))?.status || '';
 }
 
 /** Asks to join a castle whose page offers it (no invite). Only for someone with no request yet. */
@@ -613,7 +593,8 @@ export async function pairCastle(env, db, code, person, { name, title } = {}) {
   const waiting = await pairByCode(env, code);
   if (!waiting || waiting.approved) return { error: 'ended' };
   const shown = cleanText(String(title || ''), MAX_TITLE) || wanted;
-  const key = await approvePair(env, code, { castle: wanted, title: shown, person: person.id, personName: person.name || '' });
+  // Reserve the code. The Worker checks this exact owner and key in D1 before answering approved.
+  const key = await reservePair(env, code, { castle: wanted, title: shown, person: person.id, personName: person.name || '' });
   if (!key || !/^[0-9a-f]{64}$/.test(key)) return { error: 'ended' };
   const at = now();
   try {

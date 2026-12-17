@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 
+const SEALED_WAITING_FILE: &str = "lock-waiting.cstl";
+/// Legacy plaintext queue file, migrated to `SEALED_WAITING_FILE` and deleted once Lock opens.
 const WAITING_FILE: &str = "lock-waiting.json";
 const MAX_WAITING_FILE: u64 = 1 << 20;
 const MAX_ASKED: usize = 100;
@@ -93,7 +95,9 @@ pub struct MovingNow {
 
 pub(super) struct Mover {
     file: PathBuf,
+    legacy_file: PathBuf,
     list: Mutex<Vec<Waits>>,
+    loaded: AtomicBool,
     now: Mutex<Option<MovingNow>>,
     running: AtomicBool,
 }
@@ -102,47 +106,116 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|broken| broken.into_inner())
 }
 
+fn seal_waiting(list: &[Waits], key: &ZeroizingKey) -> Result<Vec<u8>> {
+    let mut plain = Plain(vec![0u8; 8]);
+    serde_json::to_writer(&mut plain.0, list).map_err(|_| LockError::Storage)?;
+    let json = (plain.0.len() - 8) as u64;
+    plain.0[..8].copy_from_slice(&json.to_le_bytes());
+    let padded = plain.0.len().next_multiple_of(PAD);
+    if padded > MAX_WAITING_FILE as usize {
+        return Err(LockError::BadInput("too much is waiting to be moved in"));
+    }
+    plain.0.resize(padded, 0);
+    seal(key, WAITING, &plain.0)
+}
+
+fn open_waiting(sealed: &[u8], key: &ZeroizingKey) -> Option<Vec<Waits>> {
+    let plain = open(key, WAITING, sealed)?;
+    let (len, rest) = plain.0.split_first_chunk::<8>()?;
+    let json = usize::try_from(u64::from_le_bytes(*len)).ok().and_then(|len| rest.get(..len))?;
+    serde_json::from_slice(json).ok()
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(storage(e)),
+        _ => Ok(()),
+    }
+}
+
 impl Mover {
     pub(super) fn open(keys: &Path) -> Self {
-        let file = keys.join(WAITING_FILE);
-        let list: Vec<Waits> = read_whole(&file, MAX_WAITING_FILE).ok().flatten().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+        let file = keys.join(SEALED_WAITING_FILE);
+        let legacy_file = keys.join(WAITING_FILE);
+        // Sealed queue stays opaque on disk until Lock is unlocked with the master key.
+        if file.symlink_metadata().is_ok() {
+            return Self { file, legacy_file, list: Mutex::default(), loaded: AtomicBool::new(false), now: Mutex::default(), running: AtomicBool::new(false) };
+        }
+        let list: Vec<Waits> = read_whole(&legacy_file, MAX_WAITING_FILE).ok().flatten().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
         keep_quiet(&list);
-        Self { file, list: Mutex::new(list), now: Mutex::default(), running: AtomicBool::new(false) }
+        Self { file, legacy_file, list: Mutex::new(list), loaded: AtomicBool::new(true), now: Mutex::default(), running: AtomicBool::new(false) }
+    }
+
+    /// Decrypts the sealed queue on first unlock, and migrates/removes any legacy plaintext queue.
+    pub(super) fn ensure_loaded(&self, key: &ZeroizingKey) -> Result<()> {
+        if !self.loaded.load(Ordering::SeqCst) {
+            let mut list = held(&self.list);
+            if !self.loaded.load(Ordering::SeqCst) {
+                let max = MAX_WAITING_FILE + (NONCE + TAG) as u64;
+                if let Some(raw) = read_whole(&self.file, max)? {
+                    if let Some(items) = open_waiting(&raw, key) {
+                        keep_quiet(&items);
+                        *list = items;
+                    }
+                }
+                self.loaded.store(true, Ordering::SeqCst);
+            }
+            drop(list);
+            let _ = remove_if_present(&self.legacy_file);
+            return Ok(());
+        }
+        if self.legacy_file.symlink_metadata().is_ok() {
+            self.save(key)?;
+        }
+        Ok(())
     }
 
     pub(super) fn waiting(&self, open: bool) -> Option<WaitingNow> {
+        if !open {
+            return None;
+        }
         let list: Vec<Waits> = held(&self.list).iter().filter(|w| w.from.symlink_metadata().is_ok()).cloned().collect();
         (!list.is_empty()).then(|| WaitingNow {
             things: list.len() as u64,
             files: list.iter().map(|w| w.files).sum(),
             bytes: list.iter().map(|w| w.bytes).sum(),
-            names: if open { list.into_iter().map(|w| w.to).collect() } else { Vec::new() },
+            names: list.into_iter().map(|w| w.to).collect(),
         })
     }
 
     pub(super) fn moving(&self, open: bool) -> Option<MovingNow> {
-        let mut now = held(&self.now).clone()?;
         if !open {
-            now.left.clear();
+            return None;
         }
-        Some(now)
+        held(&self.now).clone()
     }
 
-    fn save(&self) -> Result<()> {
+    fn save(&self, key: &ZeroizingKey) -> Result<()> {
         let list = held(&self.list);
         if list.is_empty() {
-            return match std::fs::remove_file(&self.file) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(storage(e)),
-                _ => Ok(()),
-            };
+            remove_if_present(&self.file)?;
+            remove_if_present(&self.legacy_file)?;
+            return Ok(());
         }
-        write_atomic(&self.file, &serde_json::to_vec(&*list).map_err(|_| LockError::Storage)?)
+        write_atomic(&self.file, &seal_waiting(&list, key)?)?;
+        let _ = remove_if_present(&self.legacy_file);
+        Ok(())
     }
 
     fn note(&self, change: impl FnOnce(&mut MovingNow)) {
         if let Some(now) = held(&self.now).as_mut() {
             change(now);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn tag_of(&self, from: &Path) -> Option<String> {
+        held(&self.list).iter().find(|w| w.from == from).map(|w| w.tag.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
     }
 }
 
@@ -174,7 +247,9 @@ impl Tree {
     fn walk(&mut self, top: &Path, at: PathBuf, drive: Option<u64>, going: &str) {
         let path = if at.as_os_str().is_empty() { top.to_path_buf() } else { top.join(&at) };
         let Ok(meta) = path.symlink_metadata() else { return self.left.push((at, "it could not be read")) };
-        if drive_of(&meta) != drive {
+        if crate::storage_link(&meta) {
+            self.left.push((at, "it is a link, not a file"));
+        } else if drive_of(&meta) != drive {
             self.left.push((at, "another drive is mounted there"));
         } else if meta.is_dir() && path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(META_DIR)) {
             self.left.push((at, "it is a private folder of Castle's"));
@@ -188,14 +263,75 @@ impl Tree {
             }
         } else if !meta.is_file() {
             self.left.push((at, "it is a link, not a file"));
-        } else if has_second_name(&meta) {
-            // Writing over it would take it from the other place as well.
-            self.left.push((at, "it has a second name somewhere else on the drive"));
         } else if path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(going)) {
             self.going.push(at);
         } else {
-            self.files.push((at, meta.len()));
+            match link_count_at(&path, &meta) {
+                None => self.left.push((at, "its identity could not be checked")),
+                Some(n) if n > 1 => {
+                    // Writing over it would take it from the other place as well.
+                    self.left.push((at, "it has a second name somewhere else on the drive"));
+                }
+                Some(_) => self.files.push((at, meta.len())),
+            }
         }
+    }
+}
+
+#[cfg(windows)]
+mod win_file {
+    use std::fs::File;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(h_file: *mut std::ffi::c_void, lp_file_information: *mut ByHandleFileInformation) -> i32;
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct WinId {
+        pub volume_serial: u32,
+        pub file_index_high: u32,
+        pub file_index_low: u32,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct WinInfo {
+        pub id: WinId,
+        pub links: u32,
+    }
+
+    pub(super) fn info(file: &File) -> Option<WinInfo> {
+        let mut out = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), out.as_mut_ptr()) };
+        if ok == 0 {
+            return None;
+        }
+        let info = unsafe { out.assume_init() };
+        Some(WinInfo {
+            id: WinId { volume_serial: info.volume_serial_number, file_index_high: info.file_index_high, file_index_low: info.file_index_low },
+            links: info.number_of_links,
+        })
     }
 }
 
@@ -212,19 +348,64 @@ pub(super) struct Seen {
     len: u64,
     modified: Option<SystemTime>,
     /// The drive, the file's number on it, and when anything about it last changed.
+    #[cfg(unix)]
     unix: Option<(u64, u64, i64, i64)>,
+    #[cfg(windows)]
+    win: Option<win_file::WinId>,
 }
 
 impl Seen {
-    pub(super) fn of(meta: &std::fs::Metadata) -> Self {
+    pub(super) fn of_file(file: &File, meta: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
         let unix = {
+            let _ = file;
             use std::os::unix::fs::MetadataExt;
             Some((meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
         };
-        #[cfg(not(unix))]
-        let unix = None;
-        Self { len: meta.len(), modified: meta.modified().ok(), unix }
+        #[cfg(windows)]
+        let win = win_file::info(file).map(|i| i.id);
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            unix,
+            #[cfg(windows)]
+            win,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn of_path(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        Ok(Self::of_file(&file, &meta))
+    }
+
+    fn has_identity(&self) -> bool {
+        #[cfg(unix)]
+        return self.unix.is_some();
+        #[cfg(windows)]
+        return self.win.is_some();
+        #[cfg(not(any(unix, windows)))]
+        return false;
+    }
+
+    fn same_identity(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        return match (self.unix, other.unix) {
+            (Some((d1, i1, ..)), Some((d2, i2, ..))) => (d1, i1) == (d2, i2),
+            _ => false,
+        };
+        #[cfg(windows)]
+        return match (self.win, other.win) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        };
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = other;
+            false
+        }
     }
 
     fn modified_ms(&self) -> u64 {
@@ -232,11 +413,41 @@ impl Seen {
     }
 }
 
-fn has_second_name(_meta: &std::fs::Metadata) -> bool {
+fn link_count_of(file: &File, meta: &std::fs::Metadata) -> Option<u64> {
     #[cfg(unix)]
-    return std::os::unix::fs::MetadataExt::nlink(_meta) > 1;
-    #[cfg(not(unix))]
-    false
+    {
+        let _ = file;
+        Some(std::os::unix::fs::MetadataExt::nlink(meta))
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        win_file::info(file).map(|i| u64::from(i.links))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, meta);
+        None
+    }
+}
+
+fn link_count_at(path: &Path, meta: &std::fs::Metadata) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        Some(std::os::unix::fs::MetadataExt::nlink(meta))
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        let file = patiently(|| File::open(path)).ok()?;
+        win_file::info(&file).map(|i| u64::from(i.links))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, meta);
+        None
+    }
 }
 
 /// `at` under `to`, as a path in Lock. None for a name that is not text.
@@ -261,18 +472,58 @@ fn numbered(path: &str, n: usize) -> String {
 }
 
 /// The first half of removing an original: a name that says nothing. Only the very file that
-/// was read, unchanged; one that may not be written to keeps its name and contents.
+/// was read, unchanged, with a single link and verified identity; one that may not be written to
+/// keeps its name and contents.
 pub(super) fn take_name(path: &Path, seen: &Seen, going: &str) -> std::result::Result<(File, PathBuf), Stays> {
+    if !seen.has_identity() {
+        return Err(Stays::Left("its identity could not be checked".into()));
+    }
     let stuck = |_: io::Error| Stays::Left("a locked copy is in, but the original could not be removed".into());
+    if !path.symlink_metadata().is_ok_and(|meta| !crate::storage_link(&meta) && meta.is_file()) {
+        return Err(Stays::Left(CHANGED.into()));
+    }
     let file = patiently(|| std::fs::OpenOptions::new().write(true).open(path)).map_err(stuck)?;
-    if Seen::of(&file.metadata().map_err(stuck)?) != *seen {
+    let meta = file.metadata().map_err(stuck)?;
+    match link_count_of(&file, &meta) {
+        None => return Err(Stays::Left("its identity could not be checked".into())),
+        Some(n) if n > 1 => return Err(Stays::Left("it has a second name somewhere else on the drive".into())),
+        Some(_) => {}
+    }
+    if Seen::of_file(&file, &meta) != *seen {
         return Err(Stays::Left(CHANGED.into()));
     }
     let gone = path.with_file_name(format!("{going}{}", random_hex(8)));
     patiently(|| std::fs::rename(path, &gone)).map_err(stuck)?;
     // Another file put in its place in between: it gets its name back, if that is still free.
-    let same = |meta: &std::fs::Metadata| Seen::of(meta).unix.map(|(drive, number, ..)| (drive, number)) == seen.unix.map(|(drive, number, ..)| (drive, number));
-    if !gone.symlink_metadata().is_ok_and(|meta| same(&meta) && meta.len() == seen.len) {
+    let verified = gone.symlink_metadata().ok().filter(|meta| !crate::storage_link(meta) && meta.is_file() && meta.len() == seen.len).is_some_and(|meta| {
+        #[cfg(unix)]
+        {
+            let after = Seen::of_file(&file, &meta);
+            let _ = &after;
+            use std::os::unix::fs::MetadataExt;
+            let same_id = match seen.unix {
+                Some((d, i, ..)) => (meta.dev(), meta.ino()) == (d, i),
+                None => false,
+            };
+            same_id && meta.nlink() == 1
+        }
+        #[cfg(windows)]
+        {
+            let _ = meta;
+            patiently(|| File::open(&gone)).ok().and_then(|f| {
+                let fmeta = f.metadata().ok()?;
+                let after = Seen::of_file(&f, &fmeta);
+                let links = link_count_of(&f, &fmeta)?;
+                Some(seen.same_identity(&after) && fmeta.len() == seen.len && links == 1)
+            }).unwrap_or(false)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = meta;
+            false
+        }
+    });
+    if !verified {
         if path.symlink_metadata().is_err() {
             let _ = std::fs::rename(&gone, path);
         }
@@ -343,9 +594,11 @@ fn unread(_: io::Error) -> Stays {
 
 impl Lock {
     /// Says what is to be moved in, in place of what was said before; nothing, for none. The
-    /// caller has checked that each may go.
+    /// caller has checked that each may go. Requires Lock to be open so the queue is sealed.
     pub(super) fn set_waiting(&self, person_id: &str, session_id: &str, asked: Vec<Asked>) -> Result<()> {
-        Self::owner(person_id, session_id)?;
+        let pass = self.enter(person_id, session_id)?;
+        let key = self.with_master(&pass, waiting_key)?;
+        self.mover.ensure_loaded(&key)?;
         if self.mover.running.load(Ordering::SeqCst) {
             return Err(LockError::BadInput("files are being moved in now: wait for that to finish"));
         }
@@ -373,13 +626,15 @@ impl Lock {
         keep_quiet(&list);
         *held(&self.mover.list) = list;
         *held(&self.mover.now) = None;
-        self.mover.save()
+        self.mover.save(&key)
     }
 
     /// Starts moving what waits. `forget` is told which originals are gone, for what else Castle
     /// kept about them. It goes on until it is done or this session's Lock is shut.
     pub fn move_in(self: &Arc<Self>, person_id: &str, session_id: &str, forget: impl Fn(&[PathBuf]) + Send + 'static) -> Result<()> {
         let pass = self.enter(person_id, session_id)?;
+        let save_key = self.with_master(&pass, waiting_key)?;
+        self.mover.ensure_loaded(&save_key)?;
         let list = held(&self.mover.list).clone();
         if list.iter().all(|w| w.from.symlink_metadata().is_err()) {
             return Err(LockError::BadInput("nothing is waiting to be moved in"));
@@ -407,7 +662,7 @@ impl Lock {
                 held(&ends.0.mover.list).retain(|w| w.from.symlink_metadata().is_ok());
             }
             std::thread::sleep(KEEP_LIST);
-            let _ = lock.mover.save();
+            let _ = lock.mover.save(&save_key);
         });
         Ok(())
     }
@@ -497,12 +752,23 @@ impl Lock {
     }
 
     pub(super) fn move_one(&self, pass: &Pass, from: &Path, to: &str, going: &str) -> std::result::Result<(), Stays> {
+        if !from.symlink_metadata().is_ok_and(|meta| !crate::storage_link(&meta) && meta.is_file()) {
+            return Err(Stays::Left(CHANGED.into()));
+        }
         // Read through one handle, so what is hashed, copied and checked is one and the same file.
         let mut file = File::open(from).map_err(unread)?;
         let meta = file.metadata().map_err(unread)?;
-        let seen = Seen::of(&meta);
         if !meta.is_file() {
             return Err(Stays::Left(CHANGED.into()));
+        }
+        match link_count_of(&file, &meta) {
+            None => return Err(Stays::Left("its identity could not be checked".into())),
+            Some(n) if n > 1 => return Err(Stays::Left("it has a second name somewhere else on the drive".into())),
+            Some(_) => {}
+        }
+        let seen = Seen::of_file(&file, &meta);
+        if !seen.has_identity() {
+            return Err(Stays::Left("its identity could not be checked".into()));
         }
         let mut own_sha: Option<String> = None;
         let mut kept = None;

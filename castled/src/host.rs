@@ -755,6 +755,14 @@ impl Host {
 
     /// Moves an item into another folder, on the same drive or another one.
     pub fn move_to(&self, path: &Path, target: &Path) -> ApiResult<HostNode> {
+        self.move_to_with(path, target, |a, b| std::fs::rename(a, b))
+    }
+
+    fn move_to_with(&self, path: &Path, target: &Path, rename: impl Fn(&Path, &Path) -> std::io::Result<()>) -> ApiResult<HostNode> {
+        self.move_to_impl(path, target, |from, dst| crate::storage::move_path_with(from, dst, rename))
+    }
+
+    fn move_to_impl(&self, path: &Path, target: &Path, mover: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> ApiResult<HostNode> {
         self.guard_structure(path, false)?;
         self.guard(target)?;
         self.rules.may_change(path)?;
@@ -770,18 +778,10 @@ impl Host {
         if std::fs::symlink_metadata(&dst).is_ok() {
             return Err(ApiError::conflict("that name is already taken"));
         }
-        match std::fs::rename(path, &dst) {
-            Ok(()) => {}
-            // To another drive: copy it whole, and remove the original only once it is there.
-            Err(e) if e.kind() == ErrorKind::CrossesDevices => {
-                if let Err(e) = copy_tree(path, &dst) {
-                    let _ = remove(&dst);
-                    return Err(e.into());
-                }
-                remove(path)?;
-            }
-            Err(e) => return Err(e.into()),
-        }
+        mover(path, &dst).map_err(|e| match e.kind() {
+            ErrorKind::Other => ApiError::conflict(&e.to_string()),
+            _ => e.into(),
+        })?;
         self.stat(&dst)
     }
 
@@ -835,24 +835,6 @@ fn remove(path: &Path) -> std::io::Result<()> {
         std::fs::remove_dir_all(path)
     } else {
         std::fs::remove_file(path)
-    }
-}
-
-/// Copies a file or a whole folder. Links inside are not followed, and are left out.
-fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    let meta = std::fs::symlink_metadata(from)?;
-    if meta.is_dir() {
-        std::fs::create_dir(to)?;
-        for entry in std::fs::read_dir(from)? {
-            let entry = entry?;
-            if entry.file_type()?.is_symlink() {
-                continue;
-            }
-            copy_tree(&entry.path(), &to.join(entry.file_name()))?;
-        }
-        Ok(())
-    } else {
-        std::fs::copy(from, to).map(|_| ())
     }
 }
 
@@ -1162,12 +1144,79 @@ mod tests {
     }
 
     #[test]
-    fn copying_a_folder_copies_everything_in_it() {
+    fn cross_drive_move_copies_and_verifies_folder_contents() {
         let dir = scratch();
-        std::fs::create_dir_all(dir.join("src").join("deep")).unwrap();
-        std::fs::write(dir.join("src").join("deep").join("f.bin"), b"123").unwrap();
-        copy_tree(&dir.join("src"), &dir.join("dst")).unwrap();
-        assert_eq!(std::fs::read(dir.join("dst").join("deep").join("f.bin")).unwrap(), b"123");
+        let host = host_at(&dir);
+        std::fs::create_dir_all(dir.join("src/deep")).unwrap();
+        std::fs::create_dir_all(dir.join("dest")).unwrap();
+        std::fs::write(dir.join("src/deep/f.bin"), b"123").unwrap();
+        let exdev = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(if cfg!(windows) { 17 } else { 18 }));
+        let moved = host.move_to_with(&dir.join("src"), &dir.join("dest"), exdev).unwrap();
+        assert_eq!(moved.name, "src");
+        assert!(!dir.join("src").exists());
+        assert_eq!(std::fs::read(dir.join("dest/src/deep/f.bin")).unwrap(), b"123");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cross_drive_move_refuses_a_folder_containing_a_link() {
+        let dir = scratch();
+        let host = host_at(&dir);
+        let src = dir.join("src");
+        let dest = dir.join("dest");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(src.join("keep.txt"), b"important").unwrap();
+        std::fs::write(outside.join("target.txt"), b"external").unwrap();
+        let link_path = src.join("linked");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link_path)
+                .arg(&outside)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J should create a directory junction");
+        }
+        let exdev = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(if cfg!(windows) { 17 } else { 18 }));
+        let err = host.move_to_with(&src, &dest, exdev).unwrap_err();
+        assert!(err.1.contains("link"), "unexpected error: {}", err.1);
+        assert!(src.join("keep.txt").is_file(), "original folder must remain intact");
+        assert!(std::fs::symlink_metadata(&link_path).is_ok(), "link must not be discarded");
+        assert!(!dest.join("src").exists(), "destination must not exist");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cross_drive_move_preserves_files_added_or_changed_mid_move() {
+        let dir = scratch();
+        let host = host_at(&dir);
+        let src = dir.join("src");
+        let dest = dir.join("dest");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(src.join("a.txt"), b"original").unwrap();
+        let exdev = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(if cfg!(windows) { 17 } else { 18 }));
+
+        // Deterministically add a brand-new file and modify an existing file after the copy is
+        // verified and right before originals are removed: neither may be discarded.
+        let src_hook = src.clone();
+        let err = host
+            .move_to_impl(&src, &dest, |from, to| {
+                crate::storage::move_path_with_after_copy(from, to, exdev, || {
+                    std::fs::write(src_hook.join("arrived-late.txt"), b"brand new data").unwrap();
+                    std::fs::write(src_hook.join("a.txt"), b"changed while copying!").unwrap();
+                })
+            })
+            .unwrap_err();
+        assert!(err.1.contains("changed"), "unexpected error: {}", err.1);
+        assert_eq!(std::fs::read(src.join("arrived-late.txt")).unwrap(), b"brand new data");
+        assert_eq!(std::fs::read(src.join("a.txt")).unwrap(), b"changed while copying!");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

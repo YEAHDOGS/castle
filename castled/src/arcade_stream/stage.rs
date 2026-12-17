@@ -18,6 +18,198 @@
 //! it sees (picture.rs), RetroArch's sound read from a pipe (sound.rs), and its "remote pad"
 //! for the buttons (feeder.rs).
 
+use std::time::{Duration, Instant};
+
+/// No new picture for this long (a paused game): the encoder is closed until there is one. Some
+/// graphics cards go to sleep after five idle seconds, and an AMD card that has to with an
+/// encoder still open fails at it and answers nobody again until the computer is restarted.
+const RESTS_AFTER: Duration = Duration::from_secs(2);
+/// How long a restarted encoder has to produce a picture once frames are offered to it.
+const RECOVER_WITHIN: Duration = Duration::from_secs(5);
+
+const NO_VIDEO: &str = "The castle computer could not make a video of the game.";
+const PICTURE_STOPPED: &str = "The game's picture stopped on the castle. What the game saved is kept.";
+const PICTURE_RETRY_SAID: &str = "The picture stopped. Trying to bring it back.";
+const PICTURE_STOPPING_SAID: &str = "The picture stopped. Closing the game so its save is kept.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// Encoder exited before any picture had ever been produced.
+    NeverStarted,
+    /// Encoder exited after the game was already showing pictures.
+    MidSession,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Ok,
+    /// Open a fresh encoder at the current level. `say`: tell the player video is restarting.
+    Restart { say: bool },
+    /// Video cannot start or could not resume: end the game cleanly with these words.
+    Stop(&'static str),
+}
+
+/// Lifecycle of the video encoder(s), separate from process I/O so every transition is tested.
+struct PictureState {
+    level: usize,
+    made: u64,
+    /// The encoder whose pictures are currently sent (0 until the first keyframe arrives).
+    current: u64,
+    /// True once at least one picture has been sent during this game.
+    ever_worked: bool,
+    /// The graphics card's encoder did not work (or there is no card): the processor does it.
+    by_processor: bool,
+    /// True once our single mid-session restart has been attempted.
+    restarted: bool,
+    /// Waiting for restarted encoder `id` to produce a picture. `since` starts once a frame is
+    /// offered to it, so a paused/static screen never times out recovery.
+    recovering: Option<(u64, Option<Instant>)>,
+    /// Unexpected exit noticed from an encoder callback or failed spawn.
+    failed: Option<Failure>,
+    /// When the last desktop frame came; None while encoders are resting.
+    last_shot: Option<Instant>,
+    closed: bool,
+}
+
+impl PictureState {
+    fn new(has_card: bool, now: Instant) -> Self {
+        Self {
+            level: 0,
+            made: 0,
+            current: 0,
+            ever_worked: false,
+            by_processor: !has_card,
+            restarted: false,
+            recovering: None,
+            failed: None,
+            last_shot: Some(now),
+            closed: false,
+        }
+    }
+
+    fn set_level(&mut self, level: usize) -> bool {
+        self.level = level;
+        !self.closed && self.last_shot.is_some()
+    }
+
+    fn begin_open(&mut self, recovering_since: Option<Option<Instant>>) -> (u64, usize, bool) {
+        self.made += 1;
+        let mine = self.made;
+        if let Some(since) = recovering_since {
+            self.recovering = Some((mine, since));
+        }
+        (mine, self.level, !self.by_processor)
+    }
+
+    /// Returns `(send_config, send_picture)`.
+    fn on_picture(&mut self, mine: u64, key: bool) -> (bool, bool) {
+        if self.closed {
+            return (false, false);
+        }
+        let send_config = key && mine > self.current;
+        if send_config {
+            self.current = mine;
+        }
+        let send_picture = self.current == mine;
+        if send_picture {
+            self.ever_worked = true;
+            if self.recovering.is_some_and(|(id, _)| id <= mine) {
+                self.recovering = None;
+            }
+        }
+        (send_config, send_picture)
+    }
+
+    /// Called when an encoder exits or fails to spawn. `retired` is true for encoders closed on
+    /// purpose (resting, replaced by a newer encoder, or stage shutdown).
+    fn on_exit(&mut self, mine: u64, retired: bool) {
+        if self.closed || retired || self.current > mine || self.last_shot.is_none() {
+            return;
+        }
+        self.failed = Some(if self.ever_worked { Failure::MidSession } else { Failure::NeverStarted });
+    }
+
+    fn decide(&mut self, now: Instant) -> Outcome {
+        if self.closed {
+            return Outcome::Ok;
+        }
+        if let Some(failure) = self.failed.take() {
+            return match failure {
+                Failure::NeverStarted => {
+                    if !self.by_processor {
+                        self.by_processor = true;
+                        Outcome::Restart { say: false }
+                    } else {
+                        Outcome::Stop(NO_VIDEO)
+                    }
+                }
+                Failure::MidSession => {
+                    if !self.restarted {
+                        self.restarted = true;
+                        self.by_processor = true;
+                        Outcome::Restart { say: true }
+                    } else {
+                        self.recovering = None;
+                        Outcome::Stop(PICTURE_STOPPED)
+                    }
+                }
+            };
+        }
+        if let Some((_, Some(since))) = self.recovering
+            && now.saturating_duration_since(since) > RECOVER_WITHIN
+        {
+            self.recovering = None;
+            return Outcome::Stop(PICTURE_STOPPED);
+        }
+        Outcome::Ok
+    }
+
+    /// Called when a desktop frame arrives. Returns `(woke_from_rest, outcome)`.
+    fn on_shot(&mut self, now: Instant) -> (bool, Outcome) {
+        if self.closed {
+            return (false, Outcome::Ok);
+        }
+        let rested = self.last_shot.replace(now).is_none();
+        if rested {
+            self.failed = None;
+            return (true, Outcome::Ok);
+        }
+        if let Some((_, since @ None)) = &mut self.recovering {
+            *since = Some(now);
+        }
+        (false, self.decide(now))
+    }
+
+    /// Called periodically while the game runs. Returns `(should_rest, outcome)`.
+    fn poll(&mut self, now: Instant) -> (bool, Outcome) {
+        if self.closed {
+            return (false, Outcome::Ok);
+        }
+        // Check encoder failure / recovery timeout before resting so a crash is never masked.
+        let outcome = self.decide(now);
+        if outcome != Outcome::Ok {
+            return (false, outcome);
+        }
+        if self.last_shot.is_some_and(|last| now.saturating_duration_since(last) > RESTS_AFTER) {
+            self.last_shot = None;
+            self.recovering = None;
+            return (true, Outcome::Ok);
+        }
+        (false, Outcome::Ok)
+    }
+
+    fn close(&mut self) {
+        self.closed = true;
+        self.recovering = None;
+        self.failed = None;
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::serve;
+
+#[cfg(target_os = "linux")]
+mod linux {
 use std::{
     fs::{self, File},
     io::{Read, Write},
@@ -26,12 +218,15 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
 
 use super::{
+    NO_VIDEO, Outcome, PICTURE_RETRY_SAID, PICTURE_STOPPED, PICTURE_STOPPING_SAID, PictureState,
+};
+use super::super::{
     cores::{self, FIRST_OPTIONS, OPTIONS_FILE, Settings},
     feeder::{self, Feeder, Next},
     picture::{Encoder, Tag, nv12},
@@ -43,10 +238,6 @@ use super::{
 /// How often the stage's desktop may draw, in pictures a second: far more than a game makes,
 /// so a new one is seen within a few milliseconds.
 const REFRESH: u32 = 240;
-/// No new picture for this long (a paused game): the encoder is closed until there is one. Some
-/// graphics cards go to sleep after five idle seconds, and an AMD card that has to with an
-/// encoder still open fails at it and answers nobody again until the computer is restarted.
-const RESTS_AFTER: Duration = Duration::from_secs(2);
 const QUIT_WITHIN: Duration = Duration::from_secs(10);
 const SAVED_WITHIN: Duration = Duration::from_secs(8);
 
@@ -92,111 +283,174 @@ impl Out {
     }
 }
 
+struct LiveEncoder {
+    id: u64,
+    retired: Arc<AtomicBool>,
+    encoder: Encoder,
+}
+
 /// The encoder at work, and the one about to take its place when the level changes: the old
 /// one goes on until the new one has made a picture to start from.
 struct Pictures {
     out: Arc<Out>,
     card: Option<String>,
     size: (u32, u32),
-    encoders: Mutex<Vec<(u64, Encoder)>>,
-    made: AtomicU64,
-    /// The encoder whose pictures are sent.
-    current: Arc<AtomicU64>,
-    /// The graphics card's encoder did not work: the processor's is used.
-    by_processor: AtomicBool,
-    failed: Arc<AtomicBool>,
-    level: AtomicU64,
-    /// When the last picture came; None once the encoders were closed for want of one.
-    last: Mutex<Option<Instant>>,
+    encoders: Mutex<Vec<LiveEncoder>>,
+    state: Arc<Mutex<PictureState>>,
 }
 
 impl Pictures {
     fn new(out: Arc<Out>, card: Option<String>, size: (u32, u32)) -> Self {
-        let by_processor = AtomicBool::new(card.is_none());
-        Self { out, card, size, encoders: Mutex::default(), made: AtomicU64::new(0), current: Arc::default(), by_processor, failed: Arc::default(), level: AtomicU64::new(0), last: Mutex::new(Some(Instant::now())) }
+        let state = Arc::new(Mutex::new(PictureState::new(card.is_some(), Instant::now())));
+        Self { out, card, size, encoders: Mutex::default(), state }
     }
 
     fn set_level(&self, level: usize) {
         let level = level.min(LEVELS.len() - 1);
-        self.level.store(level as u64, Ordering::SeqCst);
-        // Closed: the next picture opens one, with this level.
-        if self.last.lock().is_ok_and(|last| last.is_some()) {
-            self.open(level);
+        let active = self.state.lock().is_ok_and(|mut st| st.set_level(level));
+        // Closed or resting: the next picture opens one, with this level.
+        if active {
+            self.open(None);
         }
     }
 
-    /// Closes the encoders when no picture has come for a while (RESTS_AFTER).
-    fn rest(&self) {
-        let Ok(mut last) = self.last.lock() else { return };
-        if last.is_some_and(|last| last.elapsed() > RESTS_AFTER) {
-            *last = None;
-            // None of them is the current one any more, so their end is no failure.
-            self.current.store(self.made.load(Ordering::SeqCst), Ordering::SeqCst);
-            if let Ok(mut encoders) = self.encoders.lock() {
-                encoders.clear();
+    fn retire_all(&self) {
+        let dropped: Vec<LiveEncoder> = match self.encoders.lock() {
+            Ok(mut encoders) => {
+                for live in encoders.iter() {
+                    live.retired.store(true, Ordering::SeqCst);
+                }
+                std::mem::take(&mut *encoders)
             }
-        }
+            Err(_) => return,
+        };
+        drop(dropped);
     }
 
-    fn open(&self, level: usize) {
+    fn close(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.close();
+        }
+        self.retire_all();
+    }
+
+    fn open(&self, recovering_since: Option<Option<Instant>>) {
+        let (mine, level, use_card) = {
+            let Ok(mut st) = self.state.lock() else { return };
+            if st.closed {
+                return;
+            }
+            st.begin_open(recovering_since)
+        };
         let (kbps, half) = LEVELS[level];
-        let mine = self.made.fetch_add(1, Ordering::SeqCst) + 1;
-        let card = self.card.as_deref().filter(|_| !self.by_processor.load(Ordering::SeqCst));
-        let (out, current, failed) = (self.out.clone(), self.current.clone(), self.failed.clone());
+        let card = self.card.as_deref().filter(|_| use_card);
+        let (out, state) = (self.out.clone(), self.state.clone());
+        let retired = Arc::new(AtomicBool::new(false));
+        let seen_retired = retired.clone();
         let mut config = Vec::new();
-        let mut worked = false;
         let started = Encoder::start(card, self.size, kbps, half, move |made| match made {
             Some((Tag::Config(bytes), _)) => config = bytes,
             Some((Tag::Picture { key, bytes }, stamp)) => {
-                worked = true;
-                if key && current.fetch_max(mine, Ordering::SeqCst) < mine {
+                let (send_config, send_picture) = match state.lock() {
+                    Ok(mut st) => st.on_picture(mine, key),
+                    Err(_) => return,
+                };
+                if send_config {
                     out.send(wire::CONFIG, 0, stamp, &config);
                 }
-                if current.load(Ordering::SeqCst) == mine {
+                if send_picture {
                     out.send(wire::PICTURE, if key { wire::KEY } else { 0 }, stamp, &bytes);
                 }
             }
-            // One that is taken down before its first picture was replaced, not broken.
             None => {
-                if !worked && current.load(Ordering::SeqCst) < mine {
-                    failed.store(true, Ordering::SeqCst);
+                if let Ok(mut st) = state.lock() {
+                    st.on_exit(mine, seen_retired.load(Ordering::SeqCst));
                 }
             }
         });
         match started {
             Ok(encoder) => {
-                if let Ok(mut encoders) = self.encoders.lock() {
-                    encoders.push((mine, encoder));
+                let keep = self.state.lock().is_ok_and(|st| !st.closed && st.last_shot.is_some());
+                if keep && let Ok(mut encoders) = self.encoders.lock() {
+                    encoders.push(LiveEncoder { id: mine, retired, encoder });
+                } else {
+                    retired.store(true, Ordering::SeqCst);
+                    drop(encoder);
                 }
             }
             Err(err) => {
                 eprintln!("[castle-arcade] ffmpeg: {err}");
-                self.failed.store(true, Ordering::SeqCst);
+                if let Ok(mut st) = self.state.lock() {
+                    st.on_exit(mine, false);
+                }
             }
         }
     }
 
-    /// One picture of the desktop, to whoever encodes. False: no video can be made here.
-    fn show(&self, shot: &super::wayland::Shot) -> bool {
-        let rested = self.last.lock().is_ok_and(|mut last| last.replace(Instant::now()).is_none());
-        if rested {
-            self.open(self.level.load(Ordering::SeqCst) as usize);
-        }
-        if self.failed.swap(false, Ordering::SeqCst) {
-            if self.by_processor.swap(true, Ordering::SeqCst) {
-                return false;
+    fn apply(&self, outcome: Outcome, offered_at: Option<Instant>) -> Result<(), &'static str> {
+        match outcome {
+            Outcome::Ok => Ok(()),
+            Outcome::Restart { say } => {
+                self.retire_all();
+                if say {
+                    eprintln!("[castle-arcade] the picture encoder stopped; trying to restart it");
+                    self.out.state("said", PICTURE_RETRY_SAID);
+                    self.open(Some(offered_at));
+                } else {
+                    eprintln!("[castle-arcade] the graphics card made no video; the processor does it");
+                    self.open(None);
+                }
+                Ok(())
             }
-            eprintln!("[castle-arcade] the graphics card made no video; the processor does it");
-            self.set_level(self.level.load(Ordering::SeqCst) as usize);
+            Outcome::Stop(words) => Err(words),
         }
+    }
+
+    /// Checks encoder health and closes encoders when no picture has come for RESTS_AFTER.
+    fn poll(&self) -> Result<(), &'static str> {
+        let now = Instant::now();
+        let (should_rest, outcome) = {
+            let Ok(mut st) = self.state.lock() else { return Ok(()) };
+            st.poll(now)
+        };
+        if should_rest {
+            self.retire_all();
+        }
+        self.apply(outcome, None)
+    }
+
+    /// One picture of the desktop, to whoever encodes. Err: video cannot start or stopped.
+    fn show(&self, shot: &super::super::wayland::Shot) -> Result<(), &'static str> {
+        let now = Instant::now();
+        let (rested, outcome) = {
+            let Ok(mut st) = self.state.lock() else { return Err(NO_VIDEO) };
+            st.on_shot(now)
+        };
+        if rested {
+            self.open(None);
+        }
+        self.apply(outcome, Some(now))?;
         let stamp = self.out.now();
-        let current = self.current.load(Ordering::SeqCst);
-        let Ok(mut encoders) = self.encoders.lock() else { return false };
-        encoders.retain(|(made, _)| *made >= current);
-        for (_, encoder) in encoders.iter() {
-            encoder.offer(stamp, |to| nv12(shot.bytes, (shot.width, shot.height), shot.stride, shot.red_first, encoder.half, to));
+        let current = self.state.lock().map(|st| st.current).unwrap_or(0);
+        let mut stale = Vec::new();
+        {
+            let Ok(mut encoders) = self.encoders.lock() else { return Err(NO_VIDEO) };
+            let mut i = 0;
+            while i < encoders.len() {
+                if encoders[i].id < current {
+                    let old = encoders.swap_remove(i);
+                    old.retired.store(true, Ordering::SeqCst);
+                    stale.push(old);
+                } else {
+                    i += 1;
+                }
+            }
+            for live in encoders.iter() {
+                live.encoder.offer(stamp, |to| nv12(shot.bytes, (shot.width, shot.height), shot.stride, shot.red_first, live.encoder.half, to));
+            }
         }
-        true
+        drop(stale);
+        Ok(())
     }
 }
 
@@ -303,6 +557,9 @@ impl Stage {
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
+        if words == PICTURE_STOPPED {
+            self.out.state("said", PICTURE_STOPPING_SAID);
+        }
         let often = Duration::from_millis(30);
         if !self.gone() {
             self.tell_game(SIGCONT);
@@ -319,9 +576,7 @@ impl Stage {
             }
         }
         self.out.json(wire::END, serde_json::json!({ "words": words }));
-        if let Ok(mut encoders) = self.pictures.encoders.lock() {
-            encoders.clear();
-        }
+        self.pictures.close();
         if let Ok(mut desktop) = self.desktop.lock() {
             signal(desktop.id(), SIGTERM);
             if !until(Duration::from_secs(2), often, || !matches!(desktop.try_wait(), Ok(None))) {
@@ -573,17 +828,20 @@ fn start(out: &Arc<Out>, order: &Order) -> Result<Arc<Stage>, String> {
 
     let watching = stage.clone();
     std::thread::spawn(move || {
-        let mut could = true;
-        let end = screen.watch(|shot| {
-            could = watching.pictures.show(&shot);
-            could
+        let mut stop_words: Option<&'static str> = None;
+        let end = screen.watch(|shot| match watching.pictures.show(&shot) {
+            Ok(()) => true,
+            Err(words) => {
+                stop_words = Some(words);
+                false
+            }
         });
         if let Err(err) = &end
             && !watching.ended.load(Ordering::SeqCst)
         {
             eprintln!("[castle-arcade] the desktop: {err}");
         }
-        watching.end(if could { "The game's screen on the castle closed." } else { "The castle computer could not make a video of the game." });
+        watching.end(stop_words.unwrap_or("The game's screen on the castle closed."));
     });
     let feeding = stage.clone();
     std::thread::spawn(move || feeding.feed());
@@ -614,7 +872,9 @@ fn start(out: &Arc<Out>, order: &Order) -> Result<Arc<Stage>, String> {
                 since = Some(Instant::now());
                 waiting.out.state("playing", "");
             }
-            waiting.pictures.rest();
+            if let Err(words) = waiting.pictures.poll() {
+                waiting.end(words);
+            }
             std::thread::sleep(Duration::from_millis(100));
         }
     });
@@ -668,4 +928,120 @@ pub fn serve() -> i32 {
     }
     stage.end("The game was stopped.");
     0
+}
+} // mod linux
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_failure_before_first_picture_falls_back_to_processor_then_stops() {
+        let t0 = Instant::now();
+        let mut state = PictureState::new(true, t0);
+        let (first, _, use_card) = state.begin_open(None);
+        assert!(use_card);
+
+        state.on_exit(first, false);
+        assert_eq!(state.on_shot(t0 + Duration::from_millis(16)), (false, Outcome::Restart { say: false }));
+
+        let (second, _, use_card) = state.begin_open(None);
+        assert!(!use_card, "falls back to the processor");
+        state.on_exit(second, false);
+        assert_eq!(state.on_shot(t0 + Duration::from_millis(32)), (false, Outcome::Stop(NO_VIDEO)));
+    }
+
+    #[test]
+    fn encoder_exit_after_first_picture_restarts_once_then_ends_cleanly() {
+        let t0 = Instant::now();
+        let mut state = PictureState::new(true, t0);
+        let (first, _, use_card) = state.begin_open(None);
+        assert!(use_card);
+        assert_eq!(state.on_picture(first, true), (true, true));
+        assert_eq!(state.on_picture(first, false), (false, true));
+
+        // Encoder dies mid-session after already producing pictures.
+        state.on_exit(first, false);
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(state.on_shot(t1), (false, Outcome::Restart { say: true }));
+
+        // Restart opens a fresh encoder on the processor and expects video to resume.
+        let (second, _, use_card) = state.begin_open(Some(Some(t1)));
+        assert!(!use_card);
+        assert_eq!(state.on_picture(second, true), (true, true));
+        assert_eq!(state.on_shot(t1 + RECOVER_WITHIN + Duration::from_secs(1)), (false, Outcome::Ok), "resumed video clears recovery deadline");
+
+        // A second mid-session exit ends the game cleanly instead of looping forever.
+        state.on_exit(second, false);
+        let t2 = t1 + RECOVER_WITHIN + Duration::from_secs(2);
+        assert_eq!(state.on_shot(t2), (false, Outcome::Stop(PICTURE_STOPPED)));
+    }
+
+    #[test]
+    fn encoder_exit_mid_session_is_also_caught_by_poll_without_new_shots() {
+        let t0 = Instant::now();
+        let mut state = PictureState::new(false, t0);
+        let (first, _, _) = state.begin_open(None);
+        assert_eq!(state.on_picture(first, true), (true, true));
+
+        state.on_exit(first, false);
+        let t1 = t0 + Duration::from_millis(100);
+        assert_eq!(state.poll(t1), (false, Outcome::Restart { say: true }));
+
+        // Restarted encoder exits before producing a picture: ends immediately on poll.
+        let (second, _, _) = state.begin_open(Some(None));
+        state.on_exit(second, false);
+        assert_eq!(state.poll(t1 + Duration::from_millis(100)), (false, Outcome::Stop(PICTURE_STOPPED)));
+    }
+
+    #[test]
+    fn restarted_encoder_that_hangs_after_frames_are_offered_ends_the_game() {
+        let t0 = Instant::now();
+        let mut state = PictureState::new(false, t0);
+        let (first, _, _) = state.begin_open(None);
+        assert_eq!(state.on_picture(first, true), (true, true));
+
+        state.on_exit(first, false);
+        let t1 = t0 + Duration::from_secs(1);
+        assert_eq!(state.poll(t1), (false, Outcome::Restart { say: true }));
+        let (_second, _, _) = state.begin_open(Some(None));
+
+        // While no frame has been offered yet, recovery has not started timing out.
+        assert_eq!(state.poll(t1 + Duration::from_millis(500)), (false, Outcome::Ok));
+
+        // Once frames are offered, if no picture comes back within RECOVER_WITHIN, stop cleanly.
+        let t2 = t1 + Duration::from_millis(600);
+        assert_eq!(state.on_shot(t2), (false, Outcome::Ok));
+        assert_eq!(state.on_shot(t2 + RECOVER_WITHIN), (false, Outcome::Ok));
+        assert_eq!(state.on_shot(t2 + RECOVER_WITHIN + Duration::from_millis(1)), (false, Outcome::Stop(PICTURE_STOPPED)));
+    }
+
+    #[test]
+    fn resting_and_level_replacement_never_count_as_failures() {
+        let t0 = Instant::now();
+        let mut state = PictureState::new(true, t0);
+        let (first, _, _) = state.begin_open(None);
+        assert_eq!(state.on_picture(first, true), (true, true));
+
+        // Level change: second encoder takes over, first is retired and exits.
+        assert!(state.set_level(2));
+        let (second, level, _) = state.begin_open(None);
+        assert_eq!(level, 2);
+        assert_eq!(state.on_picture(second, true), (true, true));
+        state.on_exit(first, false); // even before retired flag, current > first ignores it
+        assert_eq!(state.poll(t0 + Duration::from_millis(500)), (false, Outcome::Ok));
+
+        // Resting after RESTS_AFTER (paused game): retires second encoder cleanly.
+        let t_rest = t0 + RESTS_AFTER + Duration::from_millis(100);
+        assert_eq!(state.poll(t_rest), (true, Outcome::Ok));
+        state.on_exit(second, true);
+        assert_eq!(state.poll(t_rest + Duration::from_secs(5)), (false, Outcome::Ok));
+
+        // Waking from rest opens a fresh encoder; if it crashes, mid-session recovery kicks in.
+        let t_wake = t_rest + Duration::from_secs(6);
+        assert_eq!(state.on_shot(t_wake), (true, Outcome::Ok));
+        let (third, _, _) = state.begin_open(None);
+        state.on_exit(third, false);
+        assert_eq!(state.on_shot(t_wake + Duration::from_millis(16)), (false, Outcome::Restart { say: true }));
+    }
 }

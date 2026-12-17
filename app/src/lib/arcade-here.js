@@ -113,11 +113,11 @@ export function keptOf(kept, plan, set) {
 
 /**
  * Whether a set need not be fetched. An emulator is fetched once: its copy here has settings
- * of its own by then. A game is fetched again only when it is not the same size any more.
+ * of its own by then. A game is fetched again when its files change.
  */
 export function isHere(kept, plan, set) {
   const own = keptOf(kept, plan, set);
-  return !!own?.whole && (set.kind !== 'game' || own.bytes === set.bytes);
+  return !!own?.whole && (set.kind !== 'game' || (own.bytes === set.bytes && own.stamp === set.stamp));
 }
 
 /** Fetches one set, or the rest of it. `onHave(bytes)` hears how much of it is here. */
@@ -125,7 +125,8 @@ export async function fetchSet({ box, laptop, castle, about, signal, onHave = ()
   const { id, stamp } = about;
   const list = await patiently((s) => box.arcadeHereFiles(id, stamp, s), { signal, ...patience });
   if (signal?.aborted) throw stopped();
-  const need = await laptop.begin(castle, about, list.files);
+  if (list.stamp !== stamp) throw Object.assign(new Error('The files changed on your castle.'), { status: 412 });
+  const need = await laptop.begin(castle, { ...about, hash: list.hash || '' }, list.files);
   onHave(need.have);
   const pieces = piecesOf(need.runs, piece);
   // Leaving early, for whatever reason, lets go of the pieces still on their way.
@@ -177,26 +178,38 @@ export const wordsOf = (err) => (typeof err === 'string' ? err : err?.message ||
 /**
  * Sends every save on this computer the castle does not have. `choose(save)` is asked when the
  * castle's own copy changed too: true keeps this computer's as the one to play from, false the
- * castle's. Resolves to { sent, refused: [{ save, why }] }; a castle that cannot be reached throws.
+ * castle's. Resolves to { sent, aside, refused: [{ save, why }] }; a castle that cannot be reached throws.
  */
 export async function sendSaves({ box, laptop, castle, choose = async () => false, signal, ...patience }) {
-  const done = { sent: 0, refused: [] };
+  const done = { sent: 0, aside: 0, refused: [] };
   for (const emulator of Object.keys(EMULATORS)) {
     for (const save of await laptop.saves(castle, emulator)) {
       if (!save.changed) continue;
       const { place, hash, base } = save;
       const bytes = await laptop.saveRead(castle, emulator, place);
       const put = (replace) => patiently((s) => box.arcadeHereSavePut({ emulator, place, hash, base, replace }, bytes, s), { signal, ...patience });
+      let aside = false;
       try {
-        // Set aside: both are versions on the castle now. Taking the castle's is only letting go of this one.
-        if ((await put(false)).kept === 'aside' && (await choose(save))) await put(true);
+        let answer = await put(false);
+        if (answer.kept === 'aside' && !answer.playing) {
+          if (await choose(save)) answer = await put(true);
+          else aside = true;
+        }
+        if (!aside && answer.kept !== 'current' && answer.kept !== 'same') {
+          const why = answer.kept === 'aside'
+            ? 'Your castle kept this save as a version. It could not make it current. Try again when the game is closed.'
+            : 'Your castle did not confirm the save. Try again.';
+          done.refused.push({ save, why, playing: answer.playing });
+          continue;
+        }
       } catch (err) {
         if (err?.status !== 409) throw err;
         done.refused.push({ save, why: wordsOf(err) }); // one save it will not take does not hold up the rest
         continue;
       }
       await laptop.saveSent(castle, emulator, place, hash);
-      done.sent += 1;
+      if (aside) done.aside += 1;
+      else done.sent += 1;
     }
   }
   return done;
@@ -257,10 +270,15 @@ export async function planFor({ box, kept, signal, ...patience }) {
 export async function playHere({ box, laptop, plan: ask, choose, on = () => {}, signal, ...patience }) {
   on({ step: 'looking' });
   let plan = await ask(signal);
+  const { castle, key } = plan;
+  const refresh = async () => {
+    const next = await ask(signal);
+    if (next.castle !== castle || next.key !== key) throw new Error('The game changed on your castle. Choose it again.');
+    return next;
+  };
   on({ step: 'sending' });
-  // What was played here and never sent goes first, so the castle's newest are the newest of all.
-  const { sent } = await sendSaves({ box, laptop, castle: plan.castle, choose, signal, ...patience });
-  if (sent) plan = await ask(signal);
+  const { refused } = await sendSaves({ box, laptop, castle, choose, signal, ...patience });
+  if (refused.length) throw new Error(`${saveName(refused[0].save.place)}: ${refused[0].why}`);
   for (let again = 0; ; again++) {
     try {
       const { kept } = await laptop.state(plan.castle);
@@ -273,11 +291,16 @@ export async function playHere({ box, laptop, plan: ask, choose, on = () => {}, 
         await fetchSet({ box, laptop, castle: plan.castle, about: aboutSet(plan, set), signal, onHave: (have) => on({ step: 'fetching', name, have: before + have, bytes }), ...patience });
         before += set.bytes;
       }
-      break;
     } catch (err) {
       if (!isChanged(err) || again >= BEGIN_AGAIN) throw err;
-      plan = await ask(signal);
+      plan = await refresh();
+      continue;
     }
+    // A large game may have taken hours. Check its files and take the saves from now.
+    plan = await refresh();
+    const { kept } = await laptop.state(castle);
+    if (plan.sets.every((set) => isHere(kept, plan, set))) break;
+    if (again >= BEGIN_AGAIN) throw new Error('The game keeps changing on your castle. Try again later.');
   }
   on({ step: 'saves' });
   await fetchSaves({ box, laptop, plan, signal, ...patience });

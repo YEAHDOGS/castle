@@ -64,6 +64,8 @@ struct Waiting {
     url: String,
     state: &'static str,
     castle: String,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    problem: &'static str,
 }
 
 pub fn set_key_dir(dir: PathBuf) {
@@ -223,8 +225,22 @@ pub async fn poll(cloud: &str, pair_code: &str) -> Result<Polled, String> {
     Ok(read_poll(&said))
 }
 
-/// Asks until the code is approved, runs out, or `limit` passes. Writes `door-pair.json` when approved.
-async fn wait(dir: &Path, cloud: &str, started: &Started) -> Result<Option<Paired>, String> {
+/// Only the app on this computer supplies a device. Save it before publishing the pairing:
+/// a restart must never skip the step that lets the Owner in.
+fn save_pair(dir: &Path, paired: &Paired, device: Option<(&crate::AppState, &str)>) -> Result<(), &'static str> {
+    if let Some((st, key)) = device {
+        super::devices::pair_here(st, key.to_string()).map_err(|_| "Castle could not save this device. Check that the vault drive is connected and has free space.")?;
+    }
+    write(dir, paired).map_err(|_| "Castle could not save the pairing. Check that the drive is connected and has free space.")
+}
+
+/// A lost acknowledgement is harmless: the code also expires by itself.
+async fn saved(cloud: &str, code: &str) {
+    let body = serde_json::json!({ "pair_code": code, "saved": true });
+    let _ = tokio::time::timeout(POLL_FLOOR, call(&client(cloud), format!("{cloud}/api/door/pair/poll"), body)).await;
+}
+
+async fn wait(dir: &Path, cloud: &str, started: &Started, device: Option<(&crate::AppState, &str)>) -> Result<Option<Paired>, String> {
     let every = Duration::from_secs(started.interval).max(POLL_FLOOR);
     let until = std::time::Instant::now() + Duration::from_secs(started.expires_in);
     let mut misses = 0;
@@ -234,7 +250,19 @@ async fn wait(dir: &Path, cloud: &str, started: &Started) -> Result<Option<Paire
             Ok(Polled::Pending) => misses = 0,
             Ok(Polled::Expired) => return Ok(None),
             Ok(Polled::Approved(paired)) => {
-                write(dir, &paired)?;
+                if let Err(problem) = save_pair(dir, &paired, device) {
+                    if device.is_none() {
+                        return Err(problem.into());
+                    }
+                    if let Ok(mut slot) = WAITING.lock() {
+                        if let Some(w) = slot.as_mut() {
+                            w.problem = problem;
+                        }
+                    }
+                    // Keep trying while the code is live, even if the wizard was closed.
+                    continue;
+                }
+                saved(cloud, &started.pair_code).await;
                 return Ok(Some(paired));
             }
             Err(why) => {
@@ -300,7 +328,7 @@ pub async fn run_cli(mut args: impl Iterator<Item = String>) -> i32 {
         println!("  Or in the Castle app: Create one > Host my own > code  {}", started.user_code);
         println!();
         println!("  Waiting… (Ctrl+C to stop; run `sudo castle-pair` to start again)");
-        match wait(&dir, &cloud, &started).await {
+        match wait(&dir, &cloud, &started, None).await {
             Ok(Some(paired)) => {
                 println!();
                 println!("  Done: {}/{} is yours.", cloud, paired.castle);
@@ -359,9 +387,8 @@ pub fn run_unpair_cli(mut args: impl Iterator<Item = String>) -> i32 {
 pub async fn status(State(st): State<Shared>, Extension(who): Extension<crate::Who>) -> ApiResult<Json<serde_json::Value>> {
     super::owner_only(&who)?;
     if let Some(door) = &st.door {
-        // `online`: castle.dogs.red reaches the box down its uplink right now (the host's Health line).
-        let online = door.uplinked.load(std::sync::atomic::Ordering::Relaxed);
-        return Ok(Json(serde_json::json!({ "state": "paired", "castle": door.config.name, "uplink": door.config.uplink, "online": online })));
+        let (listener, online) = door.health();
+        return Ok(Json(serde_json::json!({ "state": "paired", "castle": door.config.name, "uplink": door.config.uplink, "listener": listener, "online": online })));
     }
     if let Some(paired) = key_dir().and_then(read) {
         return Ok(Json(serde_json::json!({ "state": "paired", "castle": paired.castle, "restart": true })));
@@ -391,24 +418,22 @@ pub async fn begin(State(st): State<Shared>, Extension(who): Extension<crate::Wh
     let key_dir = dir.clone();
     let key = tokio::task::spawn_blocking(move || ensure_key(&key_dir)).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let started = start(&cloud, &key, &host_name()).await.map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e))?;
-    let waiting = Waiting { code: started.user_code.clone(), url: started.url.clone(), state: "waiting", castle: String::new() };
+    let waiting = Waiting { code: started.user_code.clone(), url: started.url.clone(), state: "waiting", castle: String::new(), problem: "" };
     if let Ok(mut slot) = WAITING.lock() {
         *slot = Some(waiting.clone());
     }
     st.global.note("door.pair", &format!("{} started making this computer a castle", who.person));
     let st2 = st.clone();
     tokio::spawn(async move {
-        let done = wait(&dir, &cloud, &started).await;
+        let done = wait(&dir, &cloud, &started, Some((&st2, &device.public_key))).await;
         let state = if matches!(done, Ok(Some(_))) { "paired" } else { "expired" };
         let castle = done.as_ref().ok().and_then(|p| p.as_ref()).map(|p| p.castle.clone()).unwrap_or_default();
         if let Ok(mut slot) = WAITING.lock() {
-            *slot = Some(Waiting { state, castle, ..waiting });
+            let problem = if state == "paired" { "" } else { slot.as_ref().map(|w| w.problem).unwrap_or("") };
+            *slot = Some(Waiting { state, castle, problem, ..waiting });
         }
         match done {
             Ok(Some(paired)) => {
-                if super::devices::pair_here(&st2, device.public_key).is_err() {
-                    st2.global.note("door.device-failed", "Approve the device on this computer");
-                }
                 st2.global.note("door.paired", &format!("this computer is now the castle {} (castle.dogs.red/{}); restarting to open its door", paired.title, paired.castle));
                 // A moment for the app to hear "paired" before the box goes.
                 tokio::time::sleep(Duration::from_secs(2)).await;
@@ -478,6 +503,24 @@ pub fn adopt_owner(st: &crate::AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unsaved_device_leaves_the_pairing_for_retry() {
+        let dir = crate::wallet::tests::scratch();
+        let st = crate::wallet::tests::test_box(&dir.join("vault"));
+        let key = super::super::devices::tests::Client::new().key();
+        let paired = Paired { castle: "new-home".into(), title: String::new(), owner: "p_1".into(), owner_name: String::new() };
+        let devices = st.root.join(crate::META_DIR).join(super::super::MEMBERS_FILE);
+        std::fs::write(&devices, b"{").unwrap();
+        assert!(save_pair(&dir, &paired, Some((&st, &key))).is_err());
+        assert!(read(&dir).is_none());
+        std::fs::remove_file(&devices).unwrap();
+        save_pair(&dir, &paired, Some((&st, &key))).unwrap();
+        assert_eq!(read(&dir), Some(paired));
+        assert!(std::fs::read_to_string(devices).unwrap().contains(&key));
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn a_poll_reads_as_pending_expired_or_a_castle() {

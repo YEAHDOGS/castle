@@ -358,3 +358,140 @@ async fn the_owners_own_token_reaches_the_computers_files_only_with_master() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_replace_does_not_trash_the_original() {
+    let (dir, st, root, sam) = home().await;
+    let videos = root.join("user/sam/Videos");
+    let orig = videos.join("clip.mov");
+    let made = videos.join("clip.mp4");
+    std::fs::write(&orig, b"original video bytes").unwrap();
+    std::fs::write(&made, b"converted video bytes").unwrap();
+    let was = seen(&orig).unwrap();
+    let spot = Spot {
+        path: orig.clone(),
+        dir: videos.clone(),
+        vault_id: Some("user/sam/Videos/clip.mov".into()),
+        host: false,
+        sealed: false,
+        add: true,
+        change: true,
+    };
+    let who = Who {
+        person: "sam".into(),
+        admin: false,
+        sealed: false,
+        space: None,
+        first: false,
+        spaces: Vec::new(),
+        master: false,
+        shut: None,
+        grants: None,
+        door: false,
+        mode: grants::Mode::Change,
+        folder: Some("sam".into()),
+        on_root: true,
+        removed: Vec::new(),
+    };
+    let ready = Arc::new(AtomicBool::new(false));
+    let go = Arc::new(AtomicBool::new(false));
+    let (r2, g2, st2) = (ready.clone(), go.clone(), st.clone());
+    let view = st
+        .jobs
+        .run_work(
+            "clip.mov".into(),
+            "clip.mp4".into(),
+            1000,
+            true,
+            "sam",
+            Box::new(move |job| {
+                r2.store(true, Ordering::SeqCst);
+                while !g2.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                finish_replace(&st2, &who, &spot, "clip.mp4", was, job)
+            }),
+        )
+        .unwrap();
+    while !ready.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(st.jobs.stop(&view.id, "sam"));
+    go.store(true, Ordering::SeqCst);
+    let done = ended(&st, &sam, &view.id).await;
+    assert_eq!(done["state"], "stopped", "{done}");
+    assert!(orig.exists(), "cancelled Replace must never move the original to Trash");
+    assert_eq!(std::fs::read(&orig).unwrap(), b"original video bytes");
+    assert!(trashed(&st, &sam).await.is_empty(), "Trash must remain empty");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn probe_capture_enforces_byte_cap_and_timeout() {
+    // Byte cap: process writes far more than 64 bytes and must be rejected.
+    let mut noisy = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "for /L %i in (1,1,50) do @echo 12345678901234567890"]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", "i=0; while [ $i -lt 50 ]; do echo 12345678901234567890; i=$((i+1)); done"]);
+        c
+    };
+    assert!(run_capture(&mut noisy, Duration::from_secs(5), 64).is_none(), "output over byte cap must be rejected");
+
+    // Wall-clock timeout: hung process must be killed quickly and return None.
+    let mut slow = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "ping -n 10 127.0.0.1 >nul"]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", "sleep 10"]);
+        c
+    };
+    let started = Instant::now();
+    assert!(run_capture(&mut slow, Duration::from_millis(150), 1024).is_none(), "timed-out probe must return None");
+    assert!(started.elapsed() < Duration::from_secs(5), "probe timeout took too long: {:?}", started.elapsed());
+}
+
+#[test]
+fn stalled_conversion_is_killed_and_fails() {
+    let dir = scratch();
+    let tmp = dir.join("stalled.part");
+    let jobs = jobs::Jobs::default();
+    let tmp2 = tmp.clone();
+    let started = Instant::now();
+    let view = jobs
+        .run_work(
+            "hang.mp4".into(),
+            "hang.webm".into(),
+            1000,
+            false,
+            "owner",
+            Box::new(move |job| {
+                let mut cmd = if cfg!(windows) {
+                    let mut c = Command::new("cmd");
+                    c.args(["/C", "ping -n 10 127.0.0.1 >nul"]);
+                    c
+                } else {
+                    let mut c = Command::new("sh");
+                    c.args(["-c", "sleep 10"]);
+                    c
+                };
+                run_monitored(&mut cmd, &tmp2, job, Duration::from_millis(200), Duration::from_millis(25)).map(|()| "hang.webm".into())
+            }),
+        )
+        .unwrap();
+    let done = loop {
+        let found = jobs.list("owner").into_iter().find(|j| j.id == view.id).unwrap();
+        if found.state != "running" {
+            break found;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(done.state, "failed", "{done:?}");
+    assert!(done.error.contains("stalled"), "{done:?}");
+    assert!(started.elapsed() < Duration::from_secs(5), "stalled conversion took too long: {:?}", started.elapsed());
+    let _ = std::fs::remove_dir_all(dir);
+}

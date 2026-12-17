@@ -17,6 +17,10 @@ const MOST_UNDECODED = 70;
 const RETRY_MS = [300, 1000, 2000, 4000, 8000];
 /** Nothing at all for this long while playing: the line is dead, whatever it says. */
 const SILENT_MS = 6000;
+/** No new picture for this long while playing (even while sound keeps coming): video stalled. */
+const VIDEO_STALL_MS = 6000;
+/** Reconnect tries to recover a stalled picture before ending cleanly. */
+const MAX_VIDEO_STALLS = 2;
 
 /** Why this app cannot show a game, in words; '' when it can. */
 export function cannotPlay() {
@@ -36,7 +40,7 @@ const json = (data) => {
 
 /**
  * @typedef {{
- *   state?: (state: 'connecting' | 'starting' | 'playing' | 'paused' | 'lost') => void,
+ *   state?: (state: 'connecting' | 'starting' | 'playing' | 'paused' | 'lost' | 'stalled') => void,
  *   said?: (words: string) => void,
  *   size?: (size: { width: number, height: number }) => void,
  *   sound?: (has: boolean) => void,
@@ -55,6 +59,15 @@ export class Player {
   #closed = false;
   #tries = 0;
   #heard = 0;
+  #lastPicture = 0;
+  #lastPictureStamp = -1;
+  #videoStalls = 0;
+  #stalled = false;
+  #now;
+  #tickMs;
+  #silentMs;
+  #videoStallMs;
+  #retryMs;
   #video = null;
   #config = null;
   #waitKey = true;
@@ -74,33 +87,54 @@ export class Player {
    * @param {string} id the game, as arcadeStreamStart answered it
    * @param {HTMLCanvasElement} canvas
    * @param {Hears} on
+   * @param {{ now?: () => number, tickMs?: number, silentMs?: number, videoStallMs?: number, retryMs?: number[] }} [timing]
    */
-  constructor(source, id, canvas, on) {
+  constructor(source, id, canvas, on, { now = () => performance.now(), tickMs = TICK_MS, silentMs = SILENT_MS, videoStallMs = VIDEO_STALL_MS, retryMs = RETRY_MS } = {}) {
     this.#source = source;
     this.#id = id;
     this.#canvas = canvas;
     this.#on = on;
+    this.#now = now;
+    this.#tickMs = tickMs;
+    this.#silentMs = silentMs;
+    this.#videoStallMs = videoStallMs;
+    this.#retryMs = retryMs;
     this.#draw = canvas.getContext('2d', { alpha: false, desynchronized: true });
     this.#sender = new Sender({
       gap: source.door ? GAP_DOOR_MS : GAP_NEAR_MS,
       send: (body) => source.arcadeStreamIn(id, body),
       lost: (err) => err?.status === 409 && this.#over(err.message),
+      now,
     });
   }
 
   start() {
     this.#read();
-    let since = performance.now();
+    let since = this.#now();
     this.#ticks = setInterval(() => {
       this.#sender.tick();
-      const now = performance.now();
+      const now = this.#now();
       if (now - since > 1000) {
         this.stats.kbps = Math.round((this.#bytes * 8) / (now - since));
         this.#bytes = 0;
         since = now;
       }
-      if (this.#reading && this.playing && now - this.#heard > SILENT_MS) this.#reading.abort();
-    }, TICK_MS);
+      if (!this.#reading || !this.playing) return;
+      if (now - this.#heard > this.#silentMs) {
+        this.#stalled = false;
+        this.#reading.abort();
+      } else if (now - this.#lastPicture > this.#videoStallMs) {
+        this.#videoStalls++;
+        if (this.#videoStalls > MAX_VIDEO_STALLS) {
+          this.#over('The game’s picture stopped, though sound was still coming. Close this and stop or restart the game; what you saved is kept.');
+          return;
+        }
+        this.#stalled = true;
+        this.#on.state?.('stalled');
+        this.#on.said?.('The picture stopped. Trying to bring it back.');
+        this.#reading.abort();
+      }
+    }, this.#tickMs);
   }
 
   /** The game is running (not starting, not paused). */
@@ -146,7 +180,7 @@ export class Player {
 
   async #read() {
     while (!this.#closed) {
-      this.#on.state?.(this.#tries ? 'lost' : 'connecting');
+      this.#on.state?.(this.#stalled ? 'stalled' : this.#tries ? 'lost' : 'connecting');
       this.#reading = new AbortController();
       try {
         const res = await this.#source.arcadeStreamOut(this.#id, AbortSignal.any([this.#stop.signal, this.#reading.signal]));
@@ -154,13 +188,14 @@ export class Player {
         const frames = new Frames();
         this.#waitKey = true;
         this.#config = null;
-        this.#heard = performance.now();
+        this.#heard = this.#now();
+        this.#lastPicture = this.#now();
         if (this.#tries) this.#sender.again();
         for (;;) {
           const { value, done } = await reader.read();
           if (done) break;
           this.#tries = 0;
-          this.#heard = performance.now();
+          this.#heard = this.#now();
           this.#bytes += value.length;
           for (const frame of frames.push(value)) this.#take(frame);
           if (this.#closed) return;
@@ -169,13 +204,14 @@ export class Player {
         if (this.#closed) return;
         // The castle answered: the game is over, or is not this device's.
         if (err?.status && err.status < 500) return this.#over(err.message);
-        if (this.#tries >= RETRY_MS.length) return this.#over('The castle cannot be reached. The game ends by itself in a minute; what you saved is kept.');
+        if (this.#tries >= this.#retryMs.length) return this.#over('The castle cannot be reached. The game ends by itself in a minute; what you saved is kept.');
       } finally {
         this.#reading = null;
       }
       this.playing = false;
-      if (this.#tries) this.#on.state?.('lost');
-      await new Promise((resolve) => setTimeout(resolve, RETRY_MS[Math.min(this.#tries, RETRY_MS.length - 1)]));
+      if (this.#stalled) this.#on.state?.('stalled');
+      else if (this.#tries) this.#on.state?.('lost');
+      await new Promise((resolve) => setTimeout(resolve, this.#retryMs[Math.min(this.#tries, this.#retryMs.length - 1)]));
       this.#tries++;
     }
   }
@@ -187,20 +223,24 @@ export class Player {
     else if (kind === KIND.ECHO) {
       const took = this.#sender.echo(new DataView(data.buffer, data.byteOffset).getUint32(0));
       // A button pressed before a pause is answered after it: that wait says nothing.
-      if (took !== null && this.playing && performance.now() - took > this.#playingSince) this.stats.delay = this.stats.delay === null ? took : this.stats.delay * 0.8 + took * 0.2;
+      if (took !== null && this.playing && this.#now() - took > this.#playingSince) this.stats.delay = this.stats.delay === null ? took : this.stats.delay * 0.8 + took * 0.2;
     } else if (kind === KIND.HELLO) {
       const { width, height, sound } = json(data);
       this.#on.size?.({ width, height });
       this.#hasSound = !!sound && this.#openSound();
       this.#on.sound?.(this.#hasSound);
-      this.#on.state?.('starting');
+      if (!this.#stalled) this.#on.state?.('starting');
     } else if (kind === KIND.STATE) {
       const { state, words } = json(data);
       if (state === 'said') this.#on.said?.(words);
       else {
-        if (state === 'playing' && !this.playing) this.#playingSince = performance.now();
+        if (state === 'playing' && !this.playing) {
+          const now = this.#now();
+          this.#playingSince = now;
+          this.#lastPicture = now;
+        }
         this.playing = state === 'playing';
-        this.#on.state?.(state);
+        this.#on.state?.(state === 'playing' && this.#stalled ? 'stalled' : state);
       }
     } else if (kind === KIND.END) this.#over(json(data).words || '');
   }
@@ -235,6 +275,16 @@ export class Player {
   }
 
   #picture(key, stamp, data) {
+    // Only a newer picture resets the stall timer; replayed frames after a reconnect do not.
+    if (this.#lastPictureStamp < 0 || stamp > this.#lastPictureStamp) {
+      this.#lastPictureStamp = stamp;
+      this.#lastPicture = this.#now();
+      this.#videoStalls = 0;
+      if (this.#stalled) {
+        this.#stalled = false;
+        if (this.playing) this.#on.state?.('playing');
+      }
+    }
     this.#sender.stamp = stamp;
     if (!key && (this.#waitKey || !this.#video || this.#video.decodeQueueSize > MOST_UNDECODED)) {
       this.#waitKey = true;

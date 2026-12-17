@@ -214,7 +214,7 @@ test('files that changed on the castle midway are planned again', async () => {
     return now;
   };
   await playHere({ box, laptop, plan, wait });
-  assert.equal(plans, 2);
+  assert.equal(plans, 3);
   assert.equal(laptop.played.length, 1);
 });
 
@@ -224,7 +224,7 @@ test('a save played here goes back as the newest', async () => {
   laptop.saves_.set(PLACE, { text: 'two', base: sha(bytesOf('one')) });
   laptop.saves_.set('states/mGBA/Small Game.state1', { text: 'new', base: '' });
   const done = await sendSaves({ box, laptop, castle: CASTLE, choose: () => assert.fail('nothing to choose'), wait });
-  assert.deepEqual(done, { sent: 2, refused: [] });
+  assert.deepEqual(done, { sent: 2, aside: 0, refused: [] });
   assert.equal(box.drive[PLACE], 'two');
   assert.ok((await laptop.saves(CASTLE, 'retroarch')).every((s) => !s.changed));
 });
@@ -278,4 +278,53 @@ test('a game plays without the castle only with all it needs', () => {
   assert.ok(isHere([game], plan, { kind: 'game', bytes: 5 }) && !isHere([game], plan, { kind: 'game', bytes: 6 }));
   assert.equal(saveName('states/mGBA/Small Game (USA).state1'), 'Small Game (USA)');
   assert.equal(saveName(PLACE), 'Small Game');
+});
+
+test('a second aside leaves this computer’s choice open', async () => {
+  const box = fakeBox(SETS, { [PLACE]: 'castle' });
+  const laptop = fakeLaptop();
+  laptop.saves_.set(PLACE, { text: 'mine', base: 'old' });
+  const put = box.arcadeHereSavePut;
+  box.arcadeHereSavePut = (q, bytes) => put({ ...q, replace: false }, bytes);
+  const choose = () => true;
+  const done = await sendSaves({ box, laptop, castle: CASTLE, choose });
+  assert.equal(done.sent, 0);
+  assert.match(done.refused[0].why, /version/);
+  assert.ok((await laptop.saves(CASTLE, 'retroarch'))[0].changed);
+  await assert.rejects(playHere({ box, laptop, plan: box.planNow, choose }), /version/);
+  assert.equal(laptop.played.length, 0);
+  assert.equal(laptop.saves_.get(PLACE).text, 'mine');
+});
+
+test('a save written during the download is the one played', async () => {
+  const box = fakeBox(SETS, { [PLACE]: 'old' });
+  const laptop = fakeLaptop();
+  box.trouble = (what) => {
+    if (what === 'piece') {
+      box.drive[PLACE] = 'new';
+      box.versions.set(sha(bytesOf('new')), bytesOf('new'));
+    }
+  };
+  await playHere({ box, laptop, plan: box.planNow });
+  assert.equal(laptop.saves_.get(PLACE).text, 'new');
+});
+
+test('a different game at the same number never supplies saves', async () => {
+  const box = fakeBox(SETS, { [PLACE]: 'old' });
+  const laptop = fakeLaptop();
+  const plan = () => ({ ...box.planNow(), key: box.asked.length ? 'b'.repeat(32) : KEY });
+  await assert.rejects(playHere({ box, laptop, plan }), /game/i);
+  assert.equal(laptop.saves_.size, 0);
+  assert.equal(laptop.played.length, 0);
+});
+
+test('a corrected game of the same size is fetched again', async () => {
+  const sets = structuredClone(SETS);
+  const box = fakeBox(sets);
+  const laptop = fakeLaptop();
+  await playHere({ box, laptop, plan: box.planNow });
+  box.stamp = 'two';
+  sets[`game:${SYSTEM}:3:0`][0][1] = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  await playHere({ box, laptop, plan: box.planNow });
+  assert.equal(laptop.text(`game-${KEY}`), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ');
 });

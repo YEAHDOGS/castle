@@ -18,9 +18,13 @@ from DOGS at the keyboard. Part 1 to 4 are for that person. Part 5 is where this
 2. Run it. Windows says "Windows protected your PC" (the installer is not signed yet):
    **More info** > **Run anyway**. It installs for you alone, with no permission prompt.
 3. Castle opens. **Sign in** (your browser opens; sign in there and come back).
-4. **No castles yet. Create one?** > **Use this as a Castle**.
-5. **Storage**: pick the drive. The biggest one that is not `C:` is offered. Castle makes a
-   `Castle` folder on it. **Next**.
+4. **No castles yet. Create one?** > **Use this as a Castle**. If your Castle account already
+   belongs to another castle, click **+ NEW CASTLE** under your castle list, then **Use this as a
+   Castle**.
+5. **Storage**: pick the drive where this new castle will live. The biggest one that is not `C:`
+   is offered, and Castle makes a `Castle` folder on it (existing files are not moved). **Next**.
+   After setup, you can also pick a **Storage root** in **Settings > Storage > Storage root** if
+   you want everyone's folders and Shared spaces in a specific folder on a drive.
 6. **Access**: leave it as it is unless you know you want something else. **Next**.
 7. **Checks**: press **FIX**. Windows asks once: **Yes**. Both lines turn green:
    "Runs with nobody signed in, after restarts too" and "Never sleeps on power, lid closed too".
@@ -56,7 +60,8 @@ In `box.log`, after "Make it", look for:
 
 - good: `public door for <name> on 127.0.0.1:8788, published at https://castle.dogs.red/<name>`
 - bad: `the public door could not listen on 127.0.0.1:8788`. Restart the computer (step 11).
-  Health still says "Online" when this happens, so this line is the one to trust.
+  Builds up to windows-123 still showed "Online" in Health when this happened; newer builds show
+  **Public door could not start** instead.
 
 ## 4. Automation Stable
 

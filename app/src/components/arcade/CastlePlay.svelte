@@ -57,7 +57,7 @@
   async function stop() {
     trouble = '';
     try {
-      await source.arcadeStreamStop();
+      await source.arcadeStreamStop(playing.stopId);
     } catch (err) {
       trouble = err?.message || 'It could not be stopped.';
     }

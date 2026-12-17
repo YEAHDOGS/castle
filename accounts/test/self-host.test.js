@@ -29,7 +29,7 @@ function edgeWithUplink(db, uplinkFetch) {
   return makeEdge({ db, uplinkFetch: uplinkFetch || (async () => Response.json({ via: 'uplink' })) });
 }
 
-test('a box pairs itself: code, named castle, owner approved, secret in D1, box learns it all once', async () => {
+test('a box pairs itself: code, named castle, owner approved, secret in D1, box can retry until saved', async () => {
   const db = makeD1();
   const env = makeEnv(db, { EDGE: edgeWithUplink(db) });
   const { person, headers } = await signedIn(env, db);
@@ -69,11 +69,15 @@ test('a box pairs itself: code, named castle, owner approved, secret in D1, box 
   assert.equal((await db.prepare('SELECT key FROM box_keys WHERE castle = ?').bind('sams-place').first()).key, PAIRED_KEY);
   assert.deepEqual(await db.prepare('SELECT status, role FROM members WHERE castle = ? AND person = ?').bind('sams-place', person.id).first(), { status: 'approved', role: 'owner' });
 
-  // Used once: a second approval fails, the box hears exactly once.
+  // Used once: a second approval fails, the box can lose an answer and ask again.
   assert.equal((await api(env, 'pair', { method: 'POST', headers, body: { code: begun.user_code, name: 'other-name' } })).status, 410);
   const heard = await (await api(env, 'pair/poll', { method: 'POST', body: { pair_code: begun.pair_code } })).json();
   assert.deepEqual(heard, { status: 'approved', castle: 'sams-place', title: "Sam's Place", door: `${SITE}/sams-place`, owner: { id: person.id, name: 'Sam' } });
-  assert.equal((await (await api(env, 'pair/poll', { method: 'POST', body: { pair_code: begun.pair_code } })).json()).status, 'expired');
+  const poll = async (saved = false) => (await api(env, 'pair/poll', { method: 'POST', body: { pair_code: begun.pair_code, saved } })).json();
+  assert.deepEqual(await poll(), heard);
+  assert.equal((await poll(true)).status, 'saved');
+  assert.equal((await poll(true)).status, 'saved');
+  assert.equal((await poll()).status, 'expired');
 
   // The box's secret from D1 now signs its calls, and tickets are minted with it.
   const ping = await doorApi({ request: await boxReq(`${SITE}/api/door/box/ping`, { method: 'GET', castle: 'sams-place', secretHex: PAIRED_KEY }), env, params: { path: ['box', 'ping'] } });
@@ -450,4 +454,27 @@ test('frames round-trip', () => {
   assert.deepEqual([...f.payload], [1, 2, 3]);
   assert.equal(parseFrame(new Uint8Array([9, 0, 0, 0, 1])), null);
   assert.equal(parseFrame(new Uint8Array([1, 0])), null);
+});
+
+test('a poll cannot see the approval during a failed D1 batch', async () => {
+  const db = makeD1();
+  const env = makeEnv(db, { EDGE: edgeWithUplink(db) });
+  const { headers } = await signedIn(env, db);
+  const begun = await (await api(env, 'pair/start', { method: 'POST', body: { key: PAIRED_KEY, host: 'pc' } })).json();
+  const poll = async () => (await api(env, 'pair/poll', { method: 'POST', body: { pair_code: begun.pair_code } })).json();
+  const approve = () => api(env, 'pair', { method: 'POST', headers, body: { code: begun.user_code, name: 'new-home' } });
+  const batch = db.batch;
+  let during;
+  db.batch = async () => {
+    during = await poll();
+    throw new Error('write failed');
+  };
+  assert.notEqual((await approve()).status, 200);
+  assert.equal(during.status, 'pending');
+  assert.equal((await poll()).status, 'pending');
+  db.batch = batch;
+  assert.equal((await approve()).status, 200);
+  assert.equal((await poll()).status, 'approved');
+  for (const sql of env.EDGE.sessions.dbs.values()) sql.exec('UPDATE pair_codes SET expires = 0');
+  assert.equal((await poll()).status, 'expired');
 });

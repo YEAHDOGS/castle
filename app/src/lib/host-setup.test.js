@@ -1,7 +1,7 @@
 // node --test src/lib/host-setup.test.js
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { recommendDrive, castleFolderOn, startingSetup, flip, isOn, summary, castleName, boxApi, waitFor, isSystemDrive, healthParts, wayInStep } from './host-setup.js';
+import { recommendDrive, castleFolderOn, startingSetup, flip, isOn, summary, castleName, boxApi, waitFor, isSystemDrive, healthParts, healthSettling, wayInStep } from './host-setup.js';
 
 const drive = (path, free, extra = {}) => ({ path, free, total: free * 2, kind: 'fixed', removable: false, readOnly: false, ...extra });
 
@@ -81,6 +81,38 @@ test('the Health line says plainly what works', () => {
   assert.deepEqual(healthParts({ updates: { key: true, auto: true, ready: { tag: 'box-12' } } }).map((p) => p.text), ['Update ready: box-12']);
   assert.deepEqual(healthParts({ health: { service: 'none', awake: null } }), [], 'Linux and macOS: nothing it cannot tell');
   assert.deepEqual(healthParts(), []);
+});
+
+test('public door listener readiness is counted in Health and keeps polling while settling', () => {
+  // Listener listening + online = Online (settled).
+  const ready = healthParts({ pair: { state: 'paired', uplink: true, listener: 'listening', online: true } });
+  assert.deepEqual(ready, [{ ok: true, text: 'Online' }]);
+  assert.equal(healthSettling({ health: { service: 'running' }, pair: { state: 'paired', uplink: true, listener: 'listening', online: true } }), false);
+
+  // Listener failed: distinct failure message, never Online even if online were true, and not settling.
+  const failed = healthParts({ pair: { state: 'paired', uplink: true, listener: 'failed', online: false } });
+  assert.deepEqual(failed, [{ ok: false, text: 'Public door could not start' }]);
+  assert.deepEqual(healthParts({ pair: { state: 'paired', uplink: true, listener: 'failed', online: true } }), [{ ok: false, text: 'Public door could not start' }]);
+  assert.equal(healthSettling({ health: { service: 'running' }, pair: { state: 'paired', uplink: true, listener: 'failed', online: false } }), false);
+
+  // Listener starting or restarting: not Online, keeps settling.
+  assert.deepEqual(healthParts({ pair: { state: 'paired', uplink: true, listener: 'starting', online: false } }), [{ ok: false, text: 'Starting public door' }]);
+  assert.equal(healthSettling({ health: { service: 'running' }, pair: { state: 'paired', uplink: true, listener: 'starting', online: false } }), true);
+  assert.deepEqual(healthParts({ pair: { state: 'paired', restart: true } }), [{ ok: false, text: 'Restarting public door' }]);
+  assert.equal(healthSettling({ health: { service: 'running' }, pair: { state: 'paired', restart: true } }), true);
+
+  // Listener listening but uplink offline: distinct from listener failure, keeps settling briefly.
+  assert.deepEqual(healthParts({ pair: { state: 'paired', uplink: true, listener: 'listening', online: false } }), [{ ok: false, text: 'castle.dogs.red can’t reach it' }]);
+  assert.equal(healthSettling({ health: { service: 'running' }, pair: { state: 'paired', uplink: true, listener: 'listening', online: false } }), true);
+
+  // Older boxes that do not send `listener` stay backward compatible.
+  assert.deepEqual(healthParts({ pair: { state: 'paired', uplink: true, online: true } }), [{ ok: true, text: 'Online' }]);
+  assert.deepEqual(healthParts({ pair: { state: 'paired', uplink: true, online: false } }), [{ ok: false, text: 'castle.dogs.red can’t reach it' }]);
+
+  // Service starting or box momentarily unreachable while service runs: keeps settling.
+  assert.equal(healthSettling({ health: { service: 'starting' }, pair: null }), true);
+  assert.equal(healthSettling({ health: { service: 'running' }, pair: null }), true);
+  assert.equal(healthSettling({ health: { service: 'stopped' }, pair: null }), false);
 });
 
 test('the backup way in goes install, sign in, serve', () => {

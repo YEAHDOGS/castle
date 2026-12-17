@@ -17,9 +17,9 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::*;
 
@@ -30,6 +30,11 @@ mod tests;
 const POLL: Duration = Duration::from_millis(150);
 /// How long ffmpeg has to end by itself when it is stopped.
 const QUIT_WITHIN: Duration = Duration::from_secs(5);
+/// Wall-clock timeout and stdout byte cap for `ffprobe` and capability checks.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_PROBE_BYTES: usize = 2 * 1024 * 1024;
+/// Kill a stalled conversion if neither output time nor output size advances for this long.
+const STALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// A moving picture (GIF) made of a video longer than this is enormous: not offered.
 const GIF_MAX_MS: u64 = 60_000;
 /// A replacement may run this much shorter than the original, and no more: the larger of two
@@ -248,6 +253,55 @@ fn tool(program: &Path) -> Command {
     cmd
 }
 
+/// Runs `cmd` and captures up to `max_bytes` of stdout within `timeout`, discarding stderr.
+/// Kills the process and returns `None` if it times out, exceeds `max_bytes`, or exits non-zero.
+fn run_capture(cmd: &mut Command, timeout: Duration, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let overflowed = Arc::new(AtomicBool::new(false));
+    let over = overflowed.clone();
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 8192];
+        let mut reader = stdout;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len().saturating_add(n) > max_bytes {
+                        over.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    out.extend_from_slice(&buf[..n]);
+                }
+                Err(_) => break,
+            }
+        }
+        out
+    });
+    let started = Instant::now();
+    let status = loop {
+        if overflowed.load(Ordering::Relaxed) || started.elapsed() >= timeout {
+            end_child(&mut child, false);
+            break None;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
+                end_child(&mut child, false);
+                break None;
+            }
+        }
+    };
+    let out = reader.join().ok()?;
+    if overflowed.load(Ordering::Relaxed) {
+        return None;
+    }
+    status.filter(|s| s.success()).map(|_| out)
+}
+
 fn probe(ffprobe: &Path, file: &Path, how: Vec<OsString>) -> Option<Probe> {
     #[derive(Deserialize, Default)]
     #[serde(default)]
@@ -260,8 +314,10 @@ fn probe(ffprobe: &Path, file: &Path, how: Vec<OsString>) -> Option<Probe> {
         streams: Vec<Stream>,
         format: Format,
     }
-    let out = tool(ffprobe).args(["-v", "error", "-show_streams", "-show_format", "-of", "json"]).args(how).arg(file).stderr(Stdio::null()).output().ok()?;
-    let said: Said = serde_json::from_slice(&out.stdout).ok()?;
+    let mut cmd = tool(ffprobe);
+    cmd.args(["-v", "error", "-show_streams", "-show_format", "-of", "json"]).args(how).arg(file);
+    let out = run_capture(&mut cmd, PROBE_TIMEOUT, MAX_PROBE_BYTES)?;
+    let said: Said = serde_json::from_slice(&out).ok()?;
     let duration_ms = said.format.duration.parse::<f64>().map_or(0, |s| (s * 1000.0) as u64);
     (!said.streams.is_empty()).then_some(Probe { streams: said.streams, duration_ms })
 }
@@ -275,9 +331,11 @@ fn abilities(ffmpeg: &Path) -> Arc<HashSet<String>> {
     }
     let mut found = HashSet::new();
     for (ask, kind) in [("-encoders", ""), ("-muxers", "muxer:")] {
-        let Ok(out) = tool(ffmpeg).args(["-hide_banner", ask]).stderr(Stdio::null()).output() else { continue };
+        let mut cmd = tool(ffmpeg);
+        cmd.args(["-hide_banner", ask]);
+        let Some(out) = run_capture(&mut cmd, PROBE_TIMEOUT, MAX_PROBE_BYTES) else { continue };
         // " V....D libx264   H.264 ...": the flags, then the name.
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
+        for line in String::from_utf8_lossy(&out).lines() {
             if let Some(names) = line.split_whitespace().nth(1) {
                 found.extend(names.split(',').map(|n| format!("{kind}{n}")));
             }
@@ -615,11 +673,11 @@ fn turn<'a>(lane: &'a Mutex<()>, job: &jobs::Working) -> Result<std::sync::Mutex
 /// starts the real one (Chocolatey and Scoop put such there): killed, it leaves the real one
 /// working to the end of the film. Asked with a `q`, ffmpeg itself stops; if it does not,
 /// all of it is killed.
-fn end(child: &mut std::process::Child) {
+fn end_child(child: &mut std::process::Child, graceful: bool) {
     use std::io::Write;
-    if let Some(mut stdin) = child.stdin.take() {
+    if graceful && let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(b"q\n");
-        let asked = std::time::Instant::now();
+        let asked = Instant::now();
         while asked.elapsed() < QUIT_WITHIN {
             if !matches!(child.try_wait(), Ok(None)) {
                 return;
@@ -636,28 +694,32 @@ fn end(child: &mut std::process::Child) {
 }
 
 fn run_ffmpeg(ffmpeg: &Path, source: &Path, way: &[String], tmp: &Path, job: &jobs::Working) -> Result<(), Halt> {
-    use std::io::{BufRead, BufReader, Read};
-    let mut child = tool(ffmpeg)
-        .args(["-hide_banner", "-nostats", "-v", "error", "-y"])
+    let mut cmd = tool(ffmpeg);
+    cmd.args(["-hide_banner", "-nostats", "-v", "error", "-y"])
         .args(reading(source))
         .arg("-i")
         .arg(source)
         .args(way)
         .args(["-progress", "pipe:1"])
-        .arg(tmp)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| halt("ffmpeg could not be started"))?;
+        .arg(tmp);
+    run_monitored(&mut cmd, tmp, job, STALL_TIMEOUT, POLL)
+}
+
+fn run_monitored(cmd: &mut Command, tmp: &Path, job: &jobs::Working, stall: Duration, poll: Duration) -> Result<(), Halt> {
+    use std::io::{BufRead, BufReader, Read};
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|_| halt("ffmpeg could not be started"))?;
     // ffmpeg says how far it is on its standard output, and what is wrong on the other.
     let done = Arc::new(AtomicU64::new(0));
+    let out_bytes = Arc::new(AtomicU64::new(0));
     let counter = done.clone();
+    let bytes_counter = out_bytes.clone();
     let stdout = child.stdout.take();
     let progress = std::thread::spawn(move || {
         for line in stdout.into_iter().flat_map(|o| BufReader::new(o).lines().map_while(Result::ok)) {
             if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<u64>().ok()) {
                 counter.store(us / 1000, Ordering::Relaxed);
+            } else if let Some(sz) = line.strip_prefix("total_size=").and_then(|v| v.trim().parse::<u64>().ok()) {
+                bytes_counter.store(sz, Ordering::Relaxed);
             }
         }
     });
@@ -674,21 +736,36 @@ fn run_ffmpeg(ffmpeg: &Path, source: &Path, way: &[String], tmp: &Path, job: &jo
         }
         String::from_utf8_lossy(&said).into_owned()
     });
+    let mut last_progress = Instant::now();
+    let mut prev = (0u64, 0u64, 0u64);
+    let mut stalled = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if !job.stopped() => {}
             _ => {
-                end(&mut child);
+                end_child(&mut child, job.stopped());
                 break None;
             }
         }
-        job.progress(done.load(Ordering::Relaxed));
-        std::thread::sleep(POLL);
+        let d = done.load(Ordering::Relaxed);
+        let b = out_bytes.load(Ordering::Relaxed);
+        let file_len = std::fs::metadata(tmp).map(|m| m.len()).unwrap_or(0);
+        if (d, b, file_len) != prev {
+            prev = (d, b, file_len);
+            last_progress = Instant::now();
+        } else if last_progress.elapsed() >= stall {
+            stalled = true;
+            end_child(&mut child, false);
+            break None;
+        }
+        job.progress(d);
+        std::thread::sleep(poll);
     };
     let _ = progress.join();
     let said = complaint.join().unwrap_or_default();
     match status {
+        None if stalled => Err(halt("the conversion stalled and was stopped")),
         None if job.stopped() => Err(None),
         Some(s) if s.success() => Ok(()),
         _ => Err(halt(plain_why(&said))),
@@ -727,30 +804,11 @@ fn check(ffprobe: &Path, source: &Probe, tmp: &Path, kind: Kind, to: &str, stric
     Ok(())
 }
 
-/// Gives a finished file its name in `dir`: `name`, or "name (2)" when that is taken. The name
-/// is claimed with an empty file first, so two conversions can never land on one another.
+/// Gives a finished file its name in `dir`: `name`, or "name (2)" when that is taken,
+/// atomically without ever replacing an existing file.
 fn publish(tmp: &Path, dir: &Path, name: &str) -> std::io::Result<String> {
-    const TRIES: usize = 100;
-    for _ in 0..TRIES {
-        let free = free_name(dir, name);
-        let path = dir.join(&free);
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-        return match std::fs::rename(tmp, &path) {
-            Ok(()) => Ok(free),
-            Err(e) => {
-                // Only the empty claim is taken away.
-                if std::fs::metadata(&path).is_ok_and(|m| m.len() == 0) {
-                    let _ = std::fs::remove_file(&path);
-                }
-                Err(e)
-            }
-        };
-    }
-    Err(std::io::ErrorKind::AlreadyExists.into())
+    let path = crate::landing::publish(tmp, dir, name)?;
+    Ok(path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.to_string()))
 }
 
 /// "holiday.mov" as an mp3: "holiday.mp3".
@@ -827,7 +885,17 @@ struct Plan {
     was: Seen,
 }
 
+fn finish_replace(st: &AppState, who: &Who, spot: &Spot, made: &str, was: Seen, job: &jobs::Working) -> Result<String, Halt> {
+    if job.stopped() {
+        return Err(None);
+    }
+    put_away(st, who, spot, made, was).map_err(|why| halt(kept_both(spot, made, &why)))
+}
+
 fn work(st: &AppState, who: &Who, spot: &Spot, plan: &Plan, job: &jobs::Working) -> Result<String, Halt> {
+    if job.stopped() {
+        return Err(None);
+    }
     let tmp = spot.dir.join(format!(".castle-convert-{}.part", random_hex(8)));
     let made = make(spot, plan, &tmp, job).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -835,7 +903,7 @@ fn work(st: &AppState, who: &Who, spot: &Spot, plan: &Plan, job: &jobs::Working)
     if !plan.replace {
         return Ok(made);
     }
-    put_away(st, who, spot, &made, plan.was).map_err(|why| halt(kept_both(spot, &made, &why)))
+    finish_replace(st, who, spot, &made, plan.was, job)
 }
 
 /// Makes the new file at `tmp`, checks it, and gives it its name, which is answered.
@@ -849,11 +917,22 @@ fn make(spot: &Spot, plan: &Plan, tmp: &Path, job: &jobs::Working) -> Result<Str
     let unsaved = |e: std::io::Error| halt(format!("the new file could not be saved: {}", ApiError::from(e).1));
     let mut last = halt("ffmpeg could not convert this file");
     for way in ways(&spot.path, probe, to, *lines) {
-        let tried = run_ffmpeg(ffmpeg, &spot.path, &way, tmp, job).and_then(|()| check(ffprobe, probe, tmp, kind, to, plan.replace).map_err(halt));
+        if job.stopped() {
+            return Err(None);
+        }
+        let tried = run_ffmpeg(ffmpeg, &spot.path, &way, tmp, job).and_then(|()| {
+            if job.stopped() {
+                return Err(None);
+            }
+            check(ffprobe, probe, tmp, kind, to, plan.replace).map_err(halt)
+        });
         match tried {
             Ok(()) => {
                 // On the drive, not only on its way there, before an original goes.
                 std::fs::OpenOptions::new().write(true).open(tmp).and_then(|f| f.sync_all()).map_err(unsaved)?;
+                if job.stopped() {
+                    return Err(None);
+                }
                 return publish(tmp, &spot.dir, &named(&spot.name(), to)).map_err(unsaved);
             }
             Err(None) => return Err(None),
@@ -945,7 +1024,9 @@ pub async fn start(State(st): State<Shared>, Extension(who): Extension<Who>, Jso
         let becomes = free_name(&spot.dir, &wanted);
         let plan = Plan { ffmpeg, ffprobe, to: b.to, lines: b.lines, replace: b.replace, was, probe };
         let (st2, owner) = (st.clone(), who.person.clone());
-        Ok(st.jobs.run_work(spot.name(), becomes, plan.probe.duration_ms, plan.replace, &owner, Box::new(move |job| work(&st2, &who, &spot, &plan, job))))
+        st.jobs
+            .run_work(spot.name(), becomes, plan.probe.duration_ms, plan.replace, &owner, Box::new(move |job| work(&st2, &who, &spot, &plan, job)))
+            .map_err(|msg| ApiError(StatusCode::TOO_MANY_REQUESTS, msg.into()))
     })
     .await
 }

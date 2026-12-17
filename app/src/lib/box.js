@@ -2446,8 +2446,9 @@ export class HttpAdapter extends StorageAdapter {
   }
 
   /** Ends the game the castle is playing. */
-  async arcadeStreamStop() {
-    await this.post('/arcade/stream/stop', {});
+  async arcadeStreamStop(id) {
+    if (!id) throw new Error('Update your castle before stopping this game.');
+    await this.post('/arcade/stream/stop', { id });
   }
 
   // ---- Arcade on this computer: what a laptop needs to play a game itself, and its saves back

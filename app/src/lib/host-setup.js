@@ -168,8 +168,18 @@ export function healthParts({ health, pair, updates } = {}) {
   else if (service === 'missing') parts.push({ ok: false, text: 'Runs only while signed in', fix: 'service' });
   if (health?.awake === true) parts.push({ ok: true, text: 'Never sleeps' });
   else if (health?.awake === false) parts.push({ ok: false, text: 'May sleep', fix: 'awake' });
-  if (pair?.state === 'paired' && pair.uplink) {
-    parts.push(pair.online === false ? { ok: false, text: 'castle.dogs.red can’t reach it' } : { ok: true, text: 'Online' });
+  if (pair?.state === 'paired') {
+    if (pair.restart) {
+      parts.push({ ok: false, text: 'Restarting public door' });
+    } else if (pair.listener === 'failed') {
+      parts.push({ ok: false, text: 'Public door could not start' });
+    } else if (pair.listener === 'starting') {
+      parts.push({ ok: false, text: 'Starting public door' });
+    } else if (pair.uplink) {
+      // Older boxes do not send `listener`: treat omitted `listener` as ready when `online` is not false.
+      const ready = (pair.listener === undefined || pair.listener === 'listening') && pair.online !== false;
+      parts.push(ready ? { ok: true, text: 'Online' } : { ok: false, text: 'castle.dogs.red can’t reach it' });
+    }
   }
   const way = health?.wayIn;
   if (way) {
@@ -182,6 +192,17 @@ export function healthParts({ health, pair, updates } = {}) {
     else if (!updates.auto) parts.push({ ok: true, text: 'Updates off' });
   }
   return parts;
+}
+
+/** Whether host startup is still settling and Health should keep refreshing. */
+export function healthSettling({ health, pair } = {}) {
+  if (health?.service === 'starting') return true;
+  if (pair?.state === 'paired') {
+    if (pair.restart || pair.listener === 'starting') return true;
+    if (pair.uplink && pair.listener !== 'failed' && pair.online === false) return true;
+  }
+  if (!pair && (health?.service === 'running' || health?.service === 'starting')) return true;
+  return false;
 }
 
 /** What the backup way in step says the person should do next: install, signin, wait, serve, done. */

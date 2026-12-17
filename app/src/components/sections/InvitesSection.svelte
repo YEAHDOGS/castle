@@ -57,7 +57,10 @@
   let grants = $state(presetGrants(DEFAULT_PRESET));
   let showCustomGrants = $state(false);
   let formError = $state('');
-  let created = $state(null); // { id, url, label }
+  let created = $state(null); // { id, url, label, attemptedEmail, emailed, emailExists, emailError, draft }
+  let resendEmail = $state('');
+  let resendError = $state('');
+  let resending = $state(false);
 
   // ---- Per-invite UI state ----
   let showingLink = $state(''); // invite id whose Copy/Share/QR drawer is open
@@ -138,25 +141,84 @@
   async function createInvite(event) {
     event.preventDefault();
     formError = '';
+    resendError = '';
+    const wantedEmail = email.trim();
+    const draft = {
+      label,
+      expiryMode,
+      customDate,
+      maxUses: Number(maxUses),
+      onePerson,
+      note,
+      grants: cleanGrants(grants),
+    };
     try {
-      const answer = await door.invite({
-        label,
-        email,
-        expiryMode,
-        customDate,
-        maxUses: Number(maxUses),
-        onePerson,
-        note,
-        grants,
-      });
-      created = { id: answer?.invite?.id || '', url: answer.url, label: label.trim(), emailed: answer?.emailed ? email.trim() : '', emailError: answer?.emailError || '' };
-      if (created.emailed) store.toast(`Invitation emailed to ${created.emailed}`);
-      label = '';
-      email = '';
-      note = '';
+      const answer = await door.invite({ ...draft, email: wantedEmail });
+      const emailSent = answer?.emailed === true;
+      const emailExists = answer?.emailExists === true || /already have a Castle account/i.test(answer?.emailError || '');
+      const emailError = !emailSent && wantedEmail ? answer?.emailError || 'The invitation email could not be sent.' : '';
+      created = {
+        id: answer?.invite?.id || '',
+        url: answer.url,
+        label: label.trim(),
+        attemptedEmail: wantedEmail,
+        emailed: emailSent ? wantedEmail : '',
+        emailExists,
+        emailError,
+        draft,
+      };
+      resendEmail = wantedEmail;
+      if (emailSent) store.toast(`Invitation emailed to ${wantedEmail}`);
+      else if (wantedEmail && !emailExists) store.toast('Invite created, but the email failed to send');
+      if (!wantedEmail || emailSent || emailExists) {
+        label = '';
+        email = '';
+        note = '';
+      }
       if (view === 'new') view = 'overview';
     } catch (err) {
       formError = err?.message || 'The invite could not be made';
+    }
+  }
+
+  async function resendInviteEmail(event) {
+    event?.preventDefault();
+    if (!created?.draft || resending) return;
+    const target = resendEmail.trim();
+    if (!target) {
+      resendError = 'Enter an email address to send the invitation.';
+      return;
+    }
+    resendError = '';
+    resending = true;
+    const previousId = created.id;
+    try {
+      const answer = await door.invite({ ...created.draft, email: target });
+      const emailSent = answer?.emailed === true;
+      const emailExists = answer?.emailExists === true || /already have a Castle account/i.test(answer?.emailError || '');
+      const emailError = !emailSent ? answer?.emailError || 'The invitation email could not be sent.' : '';
+      created = {
+        ...created,
+        id: answer?.invite?.id || '',
+        url: answer.url,
+        attemptedEmail: target,
+        emailed: emailSent ? target : '',
+        emailExists,
+        emailError,
+      };
+      if (previousId && previousId !== created.id) {
+        await door.revoke(previousId);
+      }
+      if (emailSent) {
+        store.toast(`Invitation emailed to ${target}`);
+        label = '';
+        email = '';
+        note = '';
+      }
+    } catch (err) {
+      resendError = err?.message || 'The invitation email could not be resent.';
+    } finally {
+      resending = false;
     }
   }
 
@@ -507,16 +569,62 @@
 
           {#if created?.url}
             {#if created.emailed}
-              <p class="mt-4 text-[13px] text-text-dim">Invitation emailed to <span class="text-white">{created.emailed}</span>. The link below works too.</p>
+              <div class="mt-4 border border-live/40 bg-white/[0.02] p-3.5 text-[13px] leading-relaxed text-text-dim">
+                <p><span class="micro mr-2 border border-live/60 px-1.5 py-0.5 text-live">EMAIL SENT</span>Invitation emailed to <span class="text-white">{created.emailed}</span>.</p>
+                <p class="mt-1">They should open the link in that email to create their Castle account and join. If they already have a Castle account, the link below works too.</p>
+                <form class="mt-2.5 flex flex-wrap items-center gap-2" onsubmit={resendInviteEmail}>
+                  <input
+                    type="email"
+                    bind:value={resendEmail}
+                    autocomplete="off"
+                    aria-label="Email address to resend invitation"
+                    class="h-8 min-w-[200px] flex-1 border border-hairline bg-white/[0.03] px-2.5 text-[12px] text-white focus:border-chiral/60 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={resending || door.busy === 'invite'}
+                    class="micro expo t-hover h-8 border border-hairline px-3 text-text-dim hover:border-chiral/60 hover:text-white disabled:opacity-40"
+                  >
+                    {resending ? 'SENDING…' : 'RESEND EMAIL'}
+                  </button>
+                </form>
+                {#if resendError}<p class="mt-1.5 text-[12px] text-red-400" role="alert">{resendError}</p>{/if}
+              </div>
+            {:else if created.emailExists}
+              <div class="mt-4 border border-hairline bg-white/[0.02] p-3.5 text-[13px] leading-relaxed text-text-dim">
+                <p><span class="micro mr-2 border border-hairline px-1.5 py-0.5 text-white">EXISTING ACCOUNT</span>No new-account email was sent: <span class="text-white">{created.attemptedEmail}</span> already has a Castle account. Send them the link below to join.</p>
+              </div>
             {:else if created.emailError}
-              <p class="mt-4 text-[13px] text-red-400" role="alert">The invite is made, but the email did not go: {created.emailError}. Send them the link below.</p>
+              <div class="mt-4 border border-red-400/50 bg-red-400/[0.06] p-3.5 text-[13px] leading-relaxed" role="alert">
+                <p class="text-red-400"><span class="micro mr-2 border border-red-400/60 px-1.5 py-0.5 text-red-400">EMAIL NOT SENT</span>Could not email <span class="text-white">{created.attemptedEmail}</span>: {created.emailError}</p>
+                <p class="mt-1 text-text-dim">If they do not have a Castle account yet, the link below alone is not enough — they need the invitation email to create an account. Fix the address or resend below (this replaces the invite above).</p>
+                <form class="mt-2.5 flex flex-wrap items-center gap-2" onsubmit={resendInviteEmail}>
+                  <input
+                    type="email"
+                    bind:value={resendEmail}
+                    autocomplete="off"
+                    aria-label="Email address to resend invitation"
+                    class="h-9 min-w-[200px] flex-1 border border-hairline bg-white/[0.03] px-3 text-[13px] text-white focus:border-chiral/60 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={resending || door.busy === 'invite'}
+                    class="micro expo t-hover h-9 bg-chiral px-4 font-bold text-black disabled:opacity-40"
+                  >
+                    {resending ? 'SENDING…' : 'RESEND EMAIL'}
+                  </button>
+                </form>
+                {#if resendError}<p class="mt-1.5 text-[12px] text-red-400">{resendError}</p>{/if}
+              </div>
+            {:else}
+              <p class="mt-4 text-[12px] text-text-faint">For someone who already has a Castle account. If they still need to create an account, enter their email above so Castle emails them an account invitation.</p>
             {/if}
             <div class="mt-4">
               <LinkOut
                 url={created.url}
                 caption={JOIN_CAPTION}
                 shareTitle="Join my castle"
-                note={`${created.label ? `For ${created.label}. ` : ''}Copy, share, or let them scan the code. Only a hash of this key is stored on the server.`}
+                note={`${created.label ? `For ${created.label}. ` : ''}${created.emailed || created.emailError ? 'For someone who already has a Castle account (new accounts must use the invitation email). ' : 'Copy, share, or let them scan the code. '}Only a hash of this key is stored on the server.`}
               />
             </div>
           {/if}

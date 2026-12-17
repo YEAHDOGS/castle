@@ -54,6 +54,11 @@ const BOXARTS: &str = "Named_Boxarts";
 const SNAPS: &str = "Named_Snaps";
 /// A picture larger than this is not one.
 const MAX_ART_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum size of a remote catalogue tree JSON response.
+const MAX_LIST_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum accepted PNG dimensions (guards against decompression bombs).
+const MAX_ART_DIM: u32 = 8192;
+const MAX_ART_PIXELS: u64 = 32_000_000;
 /// A game the server had no picture for is not asked about again for this long.
 const ASK_AGAIN_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// Requests in a row that got no answer at all before the fetch gives up: the box is offline.
@@ -509,14 +514,50 @@ fn art_repo(system: &str) -> String {
     system.replace(' ', "_")
 }
 
-/// What the collection has for `system`. None when it could not be asked.
-fn art_list(http: &reqwest::blocking::Client, system: &str) -> Option<ArtList> {
-    let url = format!("{ART_LISTS}{}/git/trees/master?recursive=1", art_repo(system));
+fn read_limited(mut reader: impl std::io::Read, max: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(Some(out));
+        }
+        if out.len().saturating_add(n) > max {
+            return Ok(None);
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+fn read_response_limited(mut answer: reqwest::blocking::Response, max: usize) -> Result<Option<Vec<u8>>, ()> {
+    if answer.content_length().is_some_and(|n| n > max as u64) {
+        return Ok(None);
+    }
+    read_limited(&mut answer, max).map_err(|_| ())
+}
+
+/// Validates PNG magic bytes and IHDR dimensions without decompressing pixel data.
+fn valid_png(bytes: &[u8]) -> bool {
+    if bytes.len() < 24 || !bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return false;
+    }
+    if &bytes[8..16] != [0, 0, 0, 13, b'I', b'H', b'D', b'R'] {
+        return false;
+    }
+    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    w > 0 && h > 0 && w <= MAX_ART_DIM && h <= MAX_ART_DIM && u64::from(w) * u64::from(h) <= MAX_ART_PIXELS
+}
+
+/// What the collection has for `system`. None when it could not be asked or exceeded `max_bytes`.
+fn art_list_from(http: &reqwest::blocking::Client, lists_base: &str, system: &str, max_bytes: usize) -> Option<ArtList> {
+    let url = format!("{lists_base}{}/git/trees/master?recursive=1", art_repo(system));
     let answer = http.get(url).header("accept", "application/vnd.github+json").send().ok()?;
     if !answer.status().is_success() {
         return None;
     }
-    let json: serde_json::Value = answer.json().ok()?;
+    let raw = read_response_limited(answer, max_bytes).ok()??;
+    let json: serde_json::Value = serde_json::from_slice(&raw).ok()?;
     let mut names: HashMap<&'static str, Vec<String>> = HashMap::new();
     for entry in json["tree"].as_array()? {
         let Some(path) = entry["path"].as_str() else { continue };
@@ -531,10 +572,10 @@ fn art_list(http: &reqwest::blocking::Client, system: &str) -> Option<ArtList> {
     Some(ArtList { names, cut_short: json["truncated"].as_bool().unwrap_or(false) })
 }
 
-/// One picture from the collection. Ok(None): it has none under that name. Err: no answer.
-fn fetch_picture(http: &reqwest::blocking::Client, system: &str, folder: &str, name: &str) -> Result<Option<Vec<u8>>, ()> {
+/// One picture from the collection. Ok(None): it has none under that name (or it failed validation/size cap). Err: no answer.
+fn fetch_picture_from(http: &reqwest::blocking::Client, files_base: &str, system: &str, folder: &str, name: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, ()> {
     let get = |name: &str| -> Result<Option<Vec<u8>>, ()> {
-        let mut url = reqwest::Url::parse(ART_FILES).map_err(|_| ())?;
+        let mut url = reqwest::Url::parse(files_base).map_err(|_| ())?;
         url.path_segments_mut().map_err(|_| ())?.pop_if_empty().extend([art_repo(system).as_str(), "master", folder, &format!("{name}.png")]);
         let answer = http.get(url).send().map_err(|_| ())?;
         if answer.status() == reqwest::StatusCode::NOT_FOUND {
@@ -543,19 +584,17 @@ fn fetch_picture(http: &reqwest::blocking::Client, system: &str, folder: &str, n
         if !answer.status().is_success() {
             return Err(());
         }
-        let bytes = answer.bytes().map_err(|_| ())?;
-        Ok((bytes.len() <= MAX_ART_BYTES).then(|| bytes.to_vec()))
+        read_response_limited(answer, max_bytes)
     };
-    let is_png = |bytes: &[u8]| bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
     let Some(bytes) = get(name)? else { return Ok(None) };
-    if is_png(&bytes) {
+    if valid_png(&bytes) {
         return Ok(Some(bytes));
     }
     // The collection files one picture under several names by a link: a short line naming
     // the file beside it that is the picture. Followed once, and never out of the folder.
     let other = std::str::from_utf8(&bytes).ok().map(str::trim).and_then(|link| link.strip_suffix(".png")).filter(|link| bytes.len() < 512 && !link.contains(['/', '\\']));
     match other {
-        Some(other) => Ok(get(other)?.filter(|bytes| is_png(bytes))),
+        Some(other) => Ok(get(other)?.filter(|bytes| valid_png(bytes))),
         None => Ok(None),
     }
 }
@@ -791,6 +830,10 @@ impl Arcade {
 
     fn fetch_all(&self, dir: &Path, wanted: Vec<Wanted>, again: bool) -> ArcadeResult<()> {
         let http = crate::wiki::client()?;
+        self.fetch_all_from(dir, wanted, again, &http, ART_LISTS, ART_FILES)
+    }
+
+    fn fetch_all_from(&self, dir: &Path, wanted: Vec<Wanted>, again: bool, http: &reqwest::blocking::Client, lists_base: &str, files_base: &str) -> ArcadeResult<()> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let misses_file = dir.join(MISSES_FILE);
         let mut misses: std::collections::BTreeMap<String, u64> = std::fs::read(&misses_file).ok().and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
@@ -805,25 +848,36 @@ impl Arcade {
             let key = format!("{}/{}", want.system, want.keep_as);
             let mut found = false;
             if !misses.contains_key(&key) {
-                let list = lists.entry(want.system.clone()).or_insert_with(|| art_list(&http, &want.system));
-                // By the list when there is one; by the game's own name when there is none, or
-                // the list was cut short.
-                let boxart = match list {
-                    Some(list) => list.pick(BOXARTS, &want.names).or_else(|| list.cut_short.then(|| want.names[0].clone())),
-                    None => Some(want.names[0].clone()),
+                let list = lists.entry(want.system.clone()).or_insert_with(|| art_list_from(http, lists_base, &want.system, MAX_LIST_BYTES));
+                // Only ever fetch names that came from the remote catalogue listing; never fall
+                // back to requesting local game filenames directly when the listing failed or was
+                // truncated.
+                let Some(list) = list.as_ref() else {
+                    unanswered += 1;
+                    if unanswered >= GIVE_UP_AFTER {
+                        keep_misses(&misses);
+                        return Err("the box art collection could not be reached from this castle".into());
+                    }
+                    if let Ok(mut fetch) = self.fetch.lock() {
+                        fetch.missing += 1;
+                    }
+                    continue;
                 };
-                match boxart.as_deref().map(|name| fetch_picture(&http, &want.system, BOXARTS, name)) {
+                let boxart = list.pick(BOXARTS, &want.names);
+                match boxart.as_deref().map(|name| fetch_picture_from(http, files_base, &want.system, BOXARTS, name, MAX_ART_BYTES)) {
                     Some(Ok(Some(bytes))) => {
                         keep_picture(&dir.join(&want.system).join(BOXARTS), &want.keep_as, &bytes)?;
                         // A screenshot of the same game, when there is one. Not having one is no miss.
-                        let snap = list.as_ref().map_or_else(|| boxart.clone(), |list| list.pick(SNAPS, &want.names));
-                        if let Some(Ok(Some(bytes))) = snap.as_deref().map(|name| fetch_picture(&http, &want.system, SNAPS, name)) {
+                        let snap = list.pick(SNAPS, &want.names);
+                        if let Some(Ok(Some(bytes))) = snap.as_deref().map(|name| fetch_picture_from(http, files_base, &want.system, SNAPS, name, MAX_ART_BYTES)) {
                             let _ = keep_picture(&dir.join(&want.system).join(SNAPS), &want.keep_as, &bytes);
                         }
                         (found, unanswered) = (true, 0);
                     }
                     Some(Ok(None)) | None => {
-                        misses.insert(key, now);
+                        if !list.cut_short {
+                            misses.insert(key, now);
+                        }
                         unanswered = 0;
                     }
                     Some(Err(())) => {
@@ -1122,6 +1176,116 @@ mod tests {
             "E:\\Games\\Roms\\\\x.gba",
         ] {
             assert!(reroot(root, bad).is_none(), "{bad:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn oversized_response_is_rejected_before_full_read_and_png_dimensions_are_checked() {
+        // 1. Incremental reader stops immediately once cap is exceeded without draining the rest.
+        struct CountingReader {
+            read_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            limit: usize,
+        }
+        impl std::io::Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let done = self.read_total.load(std::sync::atomic::Ordering::SeqCst);
+                if done >= self.limit {
+                    return Ok(0);
+                }
+                let take = buf.len().min(self.limit - done);
+                buf[..take].fill(b'A');
+                self.read_total.fetch_add(take, std::sync::atomic::Ordering::SeqCst);
+                Ok(take)
+            }
+        }
+        let read_total = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reader = CountingReader { read_total: read_total.clone(), limit: 10 * 1024 * 1024 };
+        let res = read_limited(reader, 64 * 1024).unwrap();
+        assert!(res.is_none(), "response over cap must return None");
+        assert!(read_total.load(std::sync::atomic::Ordering::SeqCst) <= 96 * 1024, "must stop reading immediately after exceeding cap");
+
+        // 2. HTTP picture fetch rejects oversized streamed body without buffering it all.
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+            let chunk = vec![b'X'; 32 * 1024];
+            let header = format!("{:x}\r\n", chunk.len());
+            for _ in 0..40 {
+                if stream.write_all(header.as_bytes()).is_err() || stream.write_all(&chunk).is_err() || stream.write_all(b"\r\n").is_err() {
+                    break;
+                }
+            }
+            let _ = stream.write_all(b"0\r\n\r\n");
+        });
+        let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build().unwrap();
+        let base = format!("http://{addr}/");
+        let got = fetch_picture_from(&http, &base, "NES", BOXARTS, "Big", 64 * 1024).unwrap();
+        assert!(got.is_none(), "oversized picture must be rejected");
+        let _ = server.join();
+
+        // 3. PNG IHDR dimension validation rejects decompression bombs and accepts valid sizes.
+        let make_png = |w: u32, h: u32| {
+            let mut b = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+            b.extend_from_slice(&w.to_be_bytes());
+            b.extend_from_slice(&h.to_be_bytes());
+            b
+        };
+        assert!(valid_png(&make_png(512, 512)));
+        assert!(!valid_png(&make_png(0, 512)));
+        assert!(!valid_png(&make_png(65535, 65535)));
+        assert!(!valid_png(&make_png(8192, 8192))); // 67M pixels > MAX_ART_PIXELS
+    }
+
+    #[test]
+    fn failed_or_truncated_catalogue_never_requests_local_game_filenames() {
+        use std::io::{Read, Write};
+        for mode in ["fail", "truncated"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen_paths = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+            let seen2 = seen_paths.clone();
+            let mode_str = mode.to_string();
+            let server = std::thread::spawn(move || {
+                listener.set_nonblocking(false).unwrap();
+                // Expect only 1 request (the catalogue tree). Use a short accept timeout if a second were attempted.
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req = [0u8; 2048];
+                    let n = stream.read(&mut req).unwrap_or(0);
+                    let line = String::from_utf8_lossy(&req[..n]).lines().next().unwrap_or("").to_string();
+                    seen2.lock().unwrap().push(line);
+                    let resp = if mode_str == "fail" {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else {
+                        let body = r#"{"tree":[{"path":"Named_Boxarts/Other Game (USA).png"}],"truncated":true}"#;
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            let dir = std::env::temp_dir().join(format!("castled-arcade-leak-{mode}-{}", crate::random_hex(6)));
+            std::fs::create_dir_all(&dir).unwrap();
+            let arcade = Arcade::new(dir.clone(), true).with_art(dir.join("art"));
+            let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(2)).build().unwrap();
+            let base = format!("http://{addr}/");
+            let wanted = vec![Wanted {
+                system: "Nintendo - Nintendo Entertainment System".into(),
+                names: vec!["Secret Local Prototype Dump (Private)".into()],
+                keep_as: "Secret Local Prototype Dump (Private)".into(),
+            }];
+            let _ = arcade.fetch_all_from(&dir.join("art"), wanted, true, &http, &base, &base);
+            let _ = server.join();
+            let paths = seen_paths.lock().unwrap();
+            assert_eq!(paths.len(), 1, "{mode}: only the catalogue listing should be requested, got {paths:?}");
+            assert!(
+                paths.iter().all(|p| !p.contains("Secret") && !p.contains("Prototype")),
+                "{mode}: local game filename must never be requested: {paths:?}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }

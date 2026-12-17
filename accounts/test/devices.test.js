@@ -10,9 +10,10 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { castleApp, castleDoorProxy, castleHome } from '../lib/routes.js';
+import { doorApi } from '../lib/api.js';
 import { startSession } from '../lib/sessions.js';
 import { signs, clientOf, openedFrom } from '../lib/device-worker.js';
-import { entryNext } from '../lib/door-next.js';
+import { createJoinRegistrar, entryNext } from '../lib/door-next.js';
 import { plainScript, signingWorker } from '../lib/worker-build.js';
 import { addCastle, addPerson, makeD1, makeEnv, nextFn, req, ticketClaims } from './helpers.js';
 
@@ -232,4 +233,156 @@ test('the entry page goes on only to this castle\'s page or an app\'s front page
   assert.equal(entryNext('home', 'https://evil.example/home/', O), null);
   assert.equal(entryNext('home', '//evil.example/home/', O), null);
   assert.equal(entryNext('home', 'javascript:alert(1)', O), null);
+});
+
+test('waiting page offers a Retry button and POST /api/door/join-ticket mints a fresh join ticket only for pending members', async () => {
+  const { env, cookie, person } = await world({ status: 'pending' });
+  const page = await castleHome({ request: req(`${SITE}/home`, { headers: { Cookie: cookie } }), env, params: { name: 'home' }, next: nextFn });
+  const html = await page.text();
+  assert.match(html, /id="device-again"[^>]*hidden/);
+
+  const fresh = await doorApi({
+    request: req(`${SITE}/api/door/join-ticket`, { method: 'POST', headers: { Origin: SITE, Cookie: cookie }, body: { castle: 'home' } }),
+    env,
+    params: { path: ['join-ticket'] },
+  });
+  assert.equal(fresh.status, 200);
+  const body = await fresh.json();
+  assert.equal(body.status, 'pending');
+  assert.ok(body.ticket);
+  const claims = ticketClaims(body.ticket);
+  assert.deepEqual([claims.c, claims.p, claims.a], ['home', person.id, 'join']);
+
+  // Signed-out caller is refused.
+  const anon = await doorApi({
+    request: req(`${SITE}/api/door/join-ticket`, { method: 'POST', headers: { Origin: SITE }, body: { castle: 'home' } }),
+    env,
+    params: { path: ['join-ticket'] },
+  });
+  assert.equal(anon.status, 401);
+
+  // Approved member gets status: approved without minting a join ticket.
+  const approved = await world({ status: 'approved' });
+  const approvedRes = await doorApi({
+    request: req(`${SITE}/api/door/join-ticket`, { method: 'POST', headers: { Origin: SITE, Cookie: approved.cookie }, body: { castle: 'home' } }),
+    env: approved.env,
+    params: { path: ['join-ticket'] },
+  });
+  assert.equal(approvedRes.status, 200);
+  assert.deepEqual(await approvedRes.json(), { status: 'approved' });
+
+  // Pending owner link gets no join ticket.
+  const owner = await world({ status: 'pending', role: 'owner' });
+  const ownerRes = await doorApi({
+    request: req(`${SITE}/api/door/join-ticket`, { method: 'POST', headers: { Origin: SITE, Cookie: owner.cookie }, body: { castle: 'home' } }),
+    env: owner.env,
+    params: { path: ['join-ticket'] },
+  });
+  assert.equal(ownerRes.status, 200);
+  assert.deepEqual(await ownerRes.json(), { status: 'pending' });
+});
+
+test('device registration failure surfaces Retry, requests a fresh ticket on retry/reconnect, and stays compatible with older boxes', async () => {
+  let shown = '';
+  let warn = false;
+  let retryVisible = false;
+  let retryDisabled = false;
+  let reloaded = 0;
+  const ticketsUsed = [];
+  let freshCount = 0;
+  let attempts = 0;
+
+  const registrar = createJoinRegistrar({
+    castle: 'home',
+    base: `${SITE}/home`,
+    initialTicket: 'tkt_initial',
+    canKeepKey: () => true,
+    proveDevice: async (_base, fields) => {
+      ticketsUsed.push(fields.t);
+      attempts += 1;
+      if (attempts === 1) throw new Error('network down');
+      return { pending: true, code: '482-910' };
+    },
+    post: async () => ({}),
+    fetchJoinTicket: async () => ({ status: 'pending', ticket: `tkt_fresh_${++freshCount}` }),
+    say: (text) => { shown = text; },
+    setWarn: (on) => { warn = on; },
+    setRetry: (vis, dis = false) => { retryVisible = vis; retryDisabled = dis; },
+    onReload: () => { reloaded += 1; },
+  });
+
+  // 1. Initial registration fails: explicit error shown, warn flag set, Retry button visible.
+  assert.equal(await registrar.start(), false);
+  assert.deepEqual(ticketsUsed, ['tkt_initial']);
+  assert.equal(warn, true);
+  assert.equal(retryVisible, true);
+  assert.equal(retryDisabled, false);
+  assert.match(shown, /Could not register this device/);
+
+  // 2. Clicking Retry requests a fresh join ticket and succeeds.
+  assert.equal(await registrar.retry(), true);
+  assert.deepEqual(ticketsUsed, ['tkt_initial', 'tkt_fresh_1']);
+  assert.equal(warn, false);
+  assert.equal(retryVisible, false);
+  assert.equal(shown, 'This device \u00b7 code 482-910');
+  assert.equal(registrar.state.done, true);
+
+  // 3. Automatic retry on connectivity return (`onOnline`) fetches a fresh ticket and recovers.
+  let onlineAttempts = 0;
+  const seenOnline = [];
+  let onlineText = '';
+  const auto = createJoinRegistrar({
+    castle: 'home',
+    base: `${SITE}/home`,
+    initialTicket: 'tkt_first',
+    canKeepKey: () => true,
+    proveDevice: async (_base, fields) => {
+      seenOnline.push(fields.t);
+      onlineAttempts += 1;
+      if (onlineAttempts === 1) throw Object.assign(new Error('offline'), { status: 503 });
+      return { pending: true, code: '111-222' };
+    },
+    post: async () => ({}),
+    fetchJoinTicket: async () => ({ status: 'pending', ticket: 'tkt_after_online' }),
+    say: (text) => { onlineText = text; },
+  });
+  assert.equal(await auto.start(), false);
+  assert.equal(auto.state.failed, true);
+  assert.equal(await auto.onOnline(), true);
+  assert.deepEqual(seenOnline, ['tkt_first', 'tkt_after_online']);
+  assert.equal(onlineText, 'This device \u00b7 code 111-222');
+
+  // 4. Backward compatibility: an older box without Devices header completes silently.
+  let oldText = 'before';
+  let oldRetry = true;
+  const legacy = createJoinRegistrar({
+    castle: 'home',
+    base: `${SITE}/home`,
+    initialTicket: 'tkt_old',
+    canKeepKey: () => true,
+    proveDevice: async () => { throw Object.assign(new Error('refused'), { status: 404, old: true }); },
+    post: async () => ({}),
+    fetchJoinTicket: async () => { throw new Error('should not fetch'); },
+    say: (text) => { oldText = text; },
+    setRetry: (vis) => { oldRetry = vis; },
+  });
+  assert.equal(await legacy.start(), true);
+  assert.equal(oldText, '');
+  assert.equal(oldRetry, false);
+  assert.equal(legacy.state.done, true);
+
+  // 5. If the request was already approved before retry, reload straight into the castle.
+  const approvedReg = createJoinRegistrar({
+    castle: 'home',
+    base: `${SITE}/home`,
+    initialTicket: '',
+    canKeepKey: () => true,
+    proveDevice: async () => { throw new Error('should not prove'); },
+    post: async () => ({}),
+    fetchJoinTicket: async () => ({ status: 'approved' }),
+    say: () => {},
+    onReload: () => { reloaded += 1; },
+  });
+  assert.equal(await approvedReg.start(), true);
+  assert.equal(reloaded, 1);
 });

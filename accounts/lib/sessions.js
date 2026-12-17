@@ -261,8 +261,8 @@ export async function pairByCode(env, given) {
   return res?.found ? { code: res.code, host: res.host, place: res.place || '', approved: !!res.approved } : null;
 }
 
-/** Marks the code approved for `castle` and hands back the box's secret (hex), or null. */
-export async function approvePair(env, given, { castle, title, person, personName }) {
+/** Reserves the code for `castle` and hands back the box's secret (hex), or null. */
+export async function reservePair(env, given, { castle, title, person, personName }) {
   const code = tidyUserCode(given);
   if (!code) return null;
   const res = await rpc(env, 'pair/approve', { code, castle, title, person, personName });
@@ -276,9 +276,9 @@ export async function undoPair(env, given) {
 }
 
 /** The box asks how its pairing went: pending, expired, or approved with its castle and owner. */
-export async function pollPair(env, pairCode) {
+export async function pollPair(env, pairCode, saved = false) {
   if (typeof pairCode !== 'string' || !pairCode || pairCode.length > MAX_KEY_CHARS) return { status: 'expired' };
-  return rpc(env, 'pair/poll', { pairCode });
+  return rpc(env, 'pair/poll', { pairCode, saved });
 }
 
 /** Tells a castle's box, over its uplink, to look for join requests now. Never throws. */

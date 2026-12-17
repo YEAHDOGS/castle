@@ -245,6 +245,7 @@ export function doneUrl(ctx) {
   if (ctx.claim) q.set('claim', ctx.claim);
   if (ctx.to) q.set('to', ctx.to);
   if (ctx.account) q.set('account', '1');
+  if (ctx.confirm) q.set('confirm', '1');
   const text = q.toString();
   return `/sso-callback${text ? `?${text}` : ''}`;
 }
@@ -311,12 +312,53 @@ function signInScript(cfg) {
     say('Opening ' + cfg.providerName + '\\u2026');
     Clerk.client.signIn.authenticateWithRedirect({ strategy: 'oauth_' + cfg.provider, redirectUrl: location.origin + cfg.here + '#/sso-callback', redirectUrlComplete: location.origin + cfg.done }).catch(mount);
   }
+  function showSignedInChoice() {
+    say('');
+    box.textContent = '';
+    var u = Clerk.user || {};
+    var label = u.fullName || u.username || (u.primaryEmailAddress && u.primaryEmailAddress.emailAddress) || 'another account';
+    var h = document.createElement('h3');
+    h.textContent = 'Already signed in as ' + label;
+    var p = document.createElement('p');
+    p.textContent = 'This browser already has a Castle account signed in. Sign out first to create a new account from your email, or continue to review this invite as ' + label + '.';
+    var actions = document.createElement('div');
+    actions.className = 'actions';
+    var freshBtn = document.createElement('button');
+    freshBtn.type = 'button';
+    freshBtn.className = 'btn primary';
+    freshBtn.textContent = 'Sign out and create new account';
+    freshBtn.addEventListener('click', function () {
+      freshBtn.disabled = true;
+      keepBtn.disabled = true;
+      say('One moment\\u2026');
+      Clerk.signOut(function () {}).then(mount, mount);
+    });
+    var keepBtn = document.createElement('button');
+    keepBtn.type = 'button';
+    keepBtn.className = 'btn';
+    keepBtn.textContent = 'Continue as ' + label;
+    keepBtn.addEventListener('click', function () {
+      freshBtn.disabled = true;
+      keepBtn.disabled = true;
+      location.assign(cfg.confirmDone);
+    });
+    actions.appendChild(freshBtn);
+    actions.appendChild(keepBtn);
+    box.appendChild(h);
+    box.appendChild(p);
+    box.appendChild(actions);
+  }
   function start() {
     var midway = location.hash.indexOf('#/') === 0;
     if (Clerk.session && !midway) {
       if (cfg.again) {
         say('One moment\\u2026');
         Clerk.signOut(function () {}).then(mount, mount);
+        return;
+      }
+      if (cfg.confirmDone) {
+        if (newcomer) { showSignedInChoice(); return; }
+        location.assign(cfg.confirmDone);
         return;
       }
       location.assign(cfg.done);
@@ -339,6 +381,7 @@ export function signInBlock({ clerk, ctx, here, title, subtitle = '', provider =
   const start = { title, titleCombined: title, subtitle, subtitleCombined: subtitle };
   const cfg = {
     done: doneUrl(ctx),
+    confirmDone: ctx?.castle && ctx?.invite ? doneUrl({ ...ctx, confirm: true }) : '',
     here,
     again: Boolean(ctx?.account),
     provider: PROVIDER_NAMES[provider] ? provider : '',
@@ -685,8 +728,9 @@ export function castlePage({ castle, page: doc, state, person = null, role = 'me
       script = signIn.script;
     }
   } else if (state === 'join') {
-    panel = `${details}<h3>Join as ${who}</h3><p>${e(title)}'s owner is asked to let you in. You get in as soon as they say yes.</p>
-<form method="post" action="/api/door/join" class="actions"><input type="hidden" name="castle" value="${e(castle.name)}"><input type="hidden" name="k" value="${e(invite)}"><button class="btn primary" type="submit">Ask to join</button></form>`;
+    const handleTag = person?.handle ? ` <span class="handle">@${e(person.handle)}</span>` : '';
+    panel = `${details}<h3>Join as ${who}${handleTag}</h3><p>You are signed in as <b>${who}</b>. ${e(title)}'s owner will be asked to let this account in. This invite is not used until you continue.</p>
+<form method="post" action="/api/door/join" class="actions"><input type="hidden" name="castle" value="${e(castle.name)}"><input type="hidden" name="k" value="${e(invite)}"><button class="btn primary" type="submit">Join as ${who}</button></form>`;
   } else if (state === 'ended') {
     if (signIn) {
       // Signed out: whoever this invite let in comes back by the same link (the one in their
@@ -702,7 +746,10 @@ export function castlePage({ castle, page: doc, state, person = null, role = 'me
         ? `<h3><span class="pulse" aria-hidden="true"></span>Waiting for ${e(title)} to confirm</h3><p>Open the Castle app at home and approve this link. This page opens the castle as soon as that is done.</p>`
         : `<h3><span class="pulse" aria-hidden="true"></span>Waiting for approval</h3><p>${e(title)}'s owner has been asked to let you in. Keep this page open: it opens the castle as soon as they say yes.</p>`;
     panel += '<p class="note" id="said" aria-live="polite"></p>';
-    if (join?.ticket && role !== 'owner') panel += `<p class="note" id="device-entry" data-castle="${e(castle.name)}" data-join="1" data-t="${e(join.ticket)}" aria-live="polite"></p>`;
+    if (join?.ticket && role !== 'owner') {
+      panel += `<p class="note" id="device-entry" data-castle="${e(castle.name)}" data-join="1" data-t="${e(join.ticket)}" aria-live="polite">Registering this device…</p>`;
+      panel += '<button class="btn" id="device-again" type="button" hidden>Retry registering this device</button>';
+    }
     script = poll(castle.name, title);
   } else if (state === 'denied') {
     panel = `<h3>${e(title)} did not let you in</h3><p>Its owner said no to this request. If that is a mistake, ask them for a new invite.</p>`;

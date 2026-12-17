@@ -6,10 +6,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DAY_SECONDS } from '../lib/util.js';
 import { doorApi } from '../lib/api.js';
-import { castleHome, castleInvite } from '../lib/routes.js';
+import { castleHome, castleInvite, signInContext, ssoCallback } from '../lib/routes.js';
 import { createInvite, liveInvite, useInvite } from '../lib/door.js';
 import { startSession } from '../lib/sessions.js';
-import { addCastle, addPerson, boxReq, makeD1, makeEnv, nextFn, req } from './helpers.js';
+import { forgetKeys } from '../lib/clerk.js';
+import { addCastle, addPerson, boxReq, extractCookie, fakeClerkFetch, makeD1, makeEnv, makeKeys, makeToken, nextFn, req } from './helpers.js';
 
 test('POST box/invites validates bounds (max 90d, maxUses 1..50, onePerson default true) and POST box/invites/edit is box-signed only', async () => {
   const db = makeD1();
@@ -204,10 +205,12 @@ test('POST box/invites with an email has Clerk send the invitation to the invite
     const already = await make({ expiresIn: DAY_SECONDS, email: 'has@example.com' });
     assert.equal(already.status, 200, 'the invite is still made');
     assert.equal(already.body.emailed, false);
+    assert.equal(already.body.emailExists, true);
     assert.match(already.body.emailError, /already have a Castle account/);
 
     const bad = await make({ expiresIn: DAY_SECONDS, email: 'not an address' });
     assert.equal(bad.body.emailed, false);
+    assert.equal(bad.body.emailExists, false);
     assert.equal(sent.length, 2, 'a bad address never reaches Clerk');
 
     const plain = await make({ expiresIn: DAY_SECONDS });
@@ -220,5 +223,114 @@ test('POST box/invites with an email has Clerk send the invitation to the invite
   for (const table of tables) {
     const rows = (await db.prepare(`SELECT * FROM "${table}"`).all()).results;
     assert.ok(!JSON.stringify(rows).includes('example.com'), `${table} keeps no address`);
+  }
+});
+
+test('a failed join costs no use, and simultaneous retries by one person cost just one', async () => {
+  const db = makeD1();
+  await addCastle(db, 'home', 'Home');
+  const { id } = await addPerson(db, { id: 'p_1', name: 'One', handle: 'one' });
+  const invite = await createInvite(db, 'home', { expiresIn: 3600 });
+  const join = () => useInvite(db, invite, 'home', id);
+  db.sql.exec("CREATE TRIGGER fail BEFORE INSERT ON members BEGIN SELECT RAISE(ABORT, 'full'); END");
+  await assert.rejects(join, /full/);
+  assert.ok(await liveInvite(db, 'home', invite.key, id));
+  db.sql.exec('DROP TRIGGER fail');
+  assert.deepEqual(await Promise.all([join(), join()]), ['pending', 'pending']);
+  assert.equal(await join(), 'pending');
+  assert.equal(db.sql.prepare('SELECT uses FROM invites').get().uses, 1);
+  db.sql.exec("UPDATE members SET status = 'denied', decided = 1");
+  const fresh = await createInvite(db, 'home', { expiresIn: 3600, maxUses: 3 });
+  const retry = () => useInvite(db, fresh, 'home', id);
+  assert.deepEqual(await Promise.all([retry(), retry()]), ['pending', 'pending']);
+  assert.equal(db.sql.prepare('SELECT uses FROM invites WHERE id = ?').get(fresh.id).uses, 1);
+});
+
+test('an already-signed-in browser sees which account will join before a one-use invite is spent', async () => {
+  const db = makeD1();
+  const env = makeEnv(db);
+  await addCastle(db, 'home', 'Home');
+  const inv = await createInvite(db, 'home', { expiresIn: 3600, maxUses: 1, onePerson: true });
+
+  // 1. Signed-out invite page gives an already-signed-in Clerk browser confirm=1 (never silently spends).
+  const anonPage = await castleInvite({
+    request: req(`https://castle.dogs.red/home/invite?k=${inv.key}`),
+    env,
+    params: { name: 'home' },
+    next: nextFn,
+  });
+  assert.equal(anonPage.status, 200);
+  const anonHtml = await anonPage.text();
+  assert.ok(anonHtml.includes(`confirmDone`), 'invite sign-in script includes confirmDone path');
+  assert.ok(anonHtml.includes(`confirm=1`), 'confirmDone routes through confirm=1');
+  assert.ok(anonHtml.includes('Sign out and create new account'), 'newcomer ticket offers sign-out choice if Clerk already has a session');
+
+  // 2. /sso-callback?castle=home&k=...&confirm=1 parses confirm: true.
+  const parsed = signInContext(new URL(`https://castle.dogs.red/sso-callback?castle=home&k=${inv.key}&confirm=1`).searchParams);
+  assert.deepEqual(parsed, { castle: 'home', invite: inv.key, confirm: true });
+  const cb = await ssoCallback({ request: req(`https://castle.dogs.red/sso-callback?castle=home&k=${inv.key}&confirm=1`), env });
+  assert.equal(cb.status, 200);
+  assert.match(await cb.text(), /"confirm":true/);
+
+  // 3. Trading an existing Clerk session with confirm: true creates the Castle session WITHOUT spending the invite.
+  const keys = await makeKeys();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = fakeClerkFetch(keys, {
+    user_alice: { id: 'user_alice', username: 'alice', first_name: 'Alice', last_name: null, password_enabled: true, external_accounts: [] },
+  });
+  forgetKeys();
+  try {
+    const signed = await doorApi({
+      request: req('https://castle.dogs.red/api/door/session', {
+        method: 'POST',
+        headers: { Origin: 'https://castle.dogs.red', Authorization: `Bearer ${await makeToken(keys, { sub: 'user_alice' })}` },
+        body: { castle: 'home', invite: inv.key, confirm: true },
+      }),
+      env,
+      params: { path: ['session'] },
+    });
+    assert.equal(signed.status, 200);
+    const { next } = await signed.json();
+    assert.equal(next, `/home/invite?k=${inv.key}`);
+    const cookie = extractCookie(signed);
+    assert.ok(cookie);
+    assert.equal(db.sql.prepare('SELECT uses FROM invites WHERE id = ?').get(inv.id).uses, 0, 'invite is NOT spent before confirmation');
+    assert.equal(db.sql.prepare('SELECT COUNT(*) AS n FROM members WHERE castle = ?').get('home').n, 0);
+
+    // 4. Landing on the invite page signed in shows clearly which account will join, still without spending the invite.
+    const confirmPage = await castleInvite({
+      request: req(`https://castle.dogs.red/home/invite?k=${inv.key}`, { headers: { Cookie: cookie } }),
+      env,
+      params: { name: 'home' },
+      next: nextFn,
+    });
+    assert.equal(confirmPage.status, 200);
+    const confirmHtml = await confirmPage.text();
+    assert.match(confirmHtml, /Join as Alice/);
+    assert.match(confirmHtml, /@alice/);
+    assert.match(confirmHtml, /action="\/api\/door\/join"/);
+    assert.equal(db.sql.prepare('SELECT uses FROM invites WHERE id = ?').get(inv.id).uses, 0, 'GET confirm page never spends the invite');
+
+    // 5. Submitting the explicit Join confirmation spends the invite once and creates the pending request.
+    const joined = await doorApi({
+      request: new Request('https://castle.dogs.red/api/door/join', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://castle.dogs.red',
+          Cookie: cookie,
+          'CF-Connecting-IP': '203.0.113.9',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({ castle: 'home', k: inv.key }).toString(),
+      }),
+      env,
+      params: { path: ['join'] },
+    });
+    assert.equal(joined.status, 303);
+    assert.equal(db.sql.prepare('SELECT uses FROM invites WHERE id = ?').get(inv.id).uses, 1);
+    assert.equal(db.sql.prepare('SELECT status FROM members WHERE castle = ?').get('home').status, 'pending');
+  } finally {
+    globalThis.fetch = realFetch;
+    forgetKeys();
   }
 });

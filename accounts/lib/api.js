@@ -23,6 +23,7 @@ import {
   createInvite,
   decide,
   editInvite,
+  joinTicket,
   listInvites,
   listRequests,
   liveInvite,
@@ -135,8 +136,10 @@ export async function nextAfterSignIn(db, person, fields, { askName = false, env
   else if (pair) next = `/pair?code=${pair}`;
   else if (claimCode) next = `/claim?code=${encodeURIComponent(claimCode)}`;
   else if (castle && invite) {
-    const live = await liveInvite(db, castle.name, invite, person.id);
-    if (live && (await useInvite(db, live, castle.name, person.id)) === 'pending' && env) await nudgeBox(env, castle.name);
+    if (!fields.confirm) {
+      const live = await liveInvite(db, castle.name, invite, person.id);
+      if (live && (await useInvite(db, live, castle.name, person.id)) === 'pending' && env) await nudgeBox(env, castle.name);
+    }
     next = `/${castle.name}/invite?k=${encodeURIComponent(invite)}`;
   } else if (to && castle && isCastlePath(to, castle.name)) next = to;
   else if (castle) next = `/${castle.name}`;
@@ -229,6 +232,27 @@ async function status(env, request, caller) {
   const castle = new URL(request.url).searchParams.get('castle') || '';
   const row = validCastleName(castle) ? await membership(env.DB, castle, caller.person.id) : null;
   return json({ status: row?.status || 'none' });
+}
+
+/**
+ * Mints a fresh short-lived join-only ticket so a waiting phone can retry registering its
+ * device after a transient network error or expired ticket. Only for pending non-owners.
+ */
+async function joinTicketCall(env, request, caller) {
+  if (!(await allow(env.DB, 'status', clientIp(request)))) return json({ error: 'slow down' }, 429);
+  if (!caller.person) return json({ status: 'signed-out' }, 401);
+  if (caller.kind !== 'browser') return json({ error: 'browser session required' }, 403);
+  const body = await readBody(request, 2048);
+  const name = String(body?.fields.castle || '');
+  const castle = validCastleName(name) ? await castleByName(env.DB, name) : null;
+  if (!castle) return json({ error: 'no such castle' }, 404);
+  const row = await membership(env.DB, castle.name, caller.person.id);
+  if (!row || row.status !== 'pending' || row.role === 'owner') {
+    return json({ status: row?.status || 'none' });
+  }
+  const ticket = await joinTicket(env, castle, caller.person);
+  if (!ticket) return json({ error: 'this castle is not ready' }, 503);
+  return json({ status: 'pending', ticket });
 }
 
 // ---- Apps and TVs signing in (the device flow, backed by SessionStore DO) ----
@@ -467,7 +491,13 @@ async function boxCall(env, request, rest) {
     if (typeof fields.email === 'string' && fields.email.trim()) {
       const sent = await inviteToClerk(clerkConfig(env), fields.email, url);
       if (sent.ok) return json({ invite, url, emailed: true });
-      return json({ invite, url, emailed: false, emailError: sent.exists ? 'they already have a Castle account, so send them the link' : sent.why });
+      return json({
+        invite,
+        url,
+        emailed: false,
+        emailExists: !!sent.exists,
+        emailError: sent.exists ? 'they already have a Castle account, so send them the link' : sent.why,
+      });
     }
     return json({ invite, url });
   }
@@ -529,7 +559,7 @@ async function pairPoll(env, request) {
   if (!env.EDGE) return json({ error: 'Session store is not connected yet.' }, 503);
   if (!(await allow(env.DB, 'poll', clientIp(request)))) return slow();
   const body = await readBody(request, 2048);
-  const res = await pollPair(env, String(body?.fields.pair_code || ''));
+  const res = await pollPair(env, String(body?.fields.pair_code || ''), body?.fields.saved === true);
   if (res?.status !== 'approved') return json({ status: res?.status || 'expired' });
   return json({ status: 'approved', castle: res.castle, title: res.title, door: castleDoorUrl(env, res.castle), owner: { id: res.person, name: res.personName || '' } });
 }
@@ -676,6 +706,7 @@ export async function doorApi({ request, env, params }) {
       'POST name',
       'POST sync',
       'POST join',
+      'POST join-ticket',
       'POST ask',
       'POST sessions/revoke',
       'POST sessions/revoke-all',
@@ -701,6 +732,7 @@ export async function doorApi({ request, env, params }) {
     if (route === 'POST name') return answer(await nameCall(env, request, caller), caller);
     if (route === 'POST sync') return answer(await syncCall(env, request, caller), caller);
     if (route === 'POST join') return answer(await joinCall(env, request, caller), caller);
+    if (route === 'POST join-ticket') return answer(await joinTicketCall(env, request, caller), caller);
     if (route === 'POST ask') return answer(await askCall(env, request, caller), caller);
     if (route === 'POST sessions/revoke') return answer(await revokeSessionCall(env, request, caller), caller);
     if (route === 'POST sessions/revoke-all') return answer(await revokeAllSessionsCall(env, request, caller));

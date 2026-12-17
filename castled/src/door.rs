@@ -25,7 +25,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -444,6 +444,7 @@ pub struct Door {
     pub nudge: tokio::sync::Notify,
     /// The uplink is open, so nudges come: join requests are looked for far less often.
     pub uplinked: AtomicBool,
+    listener: AtomicU8,
     /// The sealed channel (door/seal.rs): the box's identity key and the apps' sessions.
     pub seal: seal::Seal,
 }
@@ -480,6 +481,7 @@ impl Door {
             told_castle: AtomicBool::new(false),
             nudge: tokio::sync::Notify::new(),
             uplinked: AtomicBool::new(false),
+            listener: AtomicU8::new(STARTING),
             // Beside the door's secret (the state folder, or the vault's own folder).
             seal: seal::Seal::open(pair::key_dir().unwrap_or(meta)),
         }
@@ -2054,6 +2056,20 @@ pub fn router(st: Shared) -> Router {
     routes(st.clone()).layer(middleware::from_fn_with_state(st.clone(), guard)).layer(middleware::from_fn_with_state(st, devices::audit))
 }
 
+const STARTING: u8 = 0;
+const LISTENING: u8 = 1;
+const FAILED: u8 = 2;
+
+impl Door {
+    fn health(&self) -> (&'static str, bool) {
+        match self.listener.load(Ordering::Relaxed) {
+            LISTENING => ("listening", self.uplinked.load(Ordering::Relaxed)),
+            FAILED => ("failed", false),
+            _ => ("starting", false),
+        }
+    }
+}
+
 /// Listens on the door's address until the box stops.
 pub async fn serve(st: Shared, stopping: tokio::sync::watch::Receiver<bool>) {
     let Some(door) = st.door.clone() else { return };
@@ -2061,6 +2077,7 @@ pub async fn serve(st: Shared, stopping: tokio::sync::watch::Receiver<bool>) {
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(l) => l,
         Err(e) => {
+            door.listener.store(FAILED, Ordering::Relaxed);
             eprintln!("[castled] the public door could not listen on {addr}: {e}");
             return;
         }
@@ -2068,11 +2085,13 @@ pub async fn serve(st: Shared, stopping: tokio::sync::watch::Receiver<bool>) {
     eprintln!("[castled] public door for {} on {addr}, published at {}", door.config.name, door.config.url);
     let app = router(st).into_make_service_with_connect_info::<SocketAddr>();
     let mut stopping = stopping;
+    door.listener.store(LISTENING, Ordering::Relaxed);
     let _ = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = stopping.wait_for(|s| *s).await;
         })
         .await;
+    door.listener.store(FAILED, Ordering::Relaxed);
 }
 
 pub(crate) fn b64url_encode(bytes: &[u8]) -> String {
@@ -2135,6 +2154,33 @@ mod tests {
             door.remember(cloud, Some(local)).unwrap();
         }
         (door, dir)
+    }
+
+    #[tokio::test]
+    async fn an_uplink_without_a_listener_is_not_online() {
+        let dir = crate::wallet::tests::scratch();
+        let (mut st, _) = crate::tests::test_box_with_door(&dir.join("vault"), DEFAULT_CLOUD, None);
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let door = std::sync::Arc::get_mut(std::sync::Arc::get_mut(&mut st).unwrap().door.as_mut().unwrap()).unwrap();
+        door.config.bind = busy.local_addr().unwrap();
+        door.uplinked.store(true, Ordering::Relaxed);
+        assert_eq!(door.health(), ("starting", false));
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        serve(st.clone(), rx.clone()).await;
+        let door = st.door.as_ref().unwrap();
+        assert_eq!(door.health(), ("failed", false));
+        drop(busy);
+        let serving = tokio::spawn(serve(st.clone(), rx));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !door.health().1 {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        _tx.send(true).unwrap();
+        serving.await.unwrap();
+        assert!(!door.health().1);
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // A door member taken off the box: the door no longer leads to them, and someone let in

@@ -366,6 +366,7 @@ export function signInContext(q) {
   const to = localPath(q.get('to') || '');
   if (to) ctx.to = to;
   if (q.get('account') === '1') ctx.account = true;
+  if (q.get('confirm') === '1') ctx.confirm = true;
   return ctx;
 }
 

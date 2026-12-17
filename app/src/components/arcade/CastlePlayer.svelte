@@ -24,6 +24,7 @@
     connecting: 'REACHING YOUR CASTLE',
     starting: 'STARTING THE GAME',
     lost: 'THE LINE TO YOUR CASTLE DROPPED. TRYING AGAIN',
+    stalled: 'THE PICTURE STOPPED. TRYING TO BRING IT BACK',
   };
 
   const pad = $derived(padOf(game.system));
@@ -140,7 +141,7 @@
   async function quit() {
     busy = true;
     try {
-      await source.arcadeStreamStop();
+      await source.arcadeStreamStop(game.id);
     } catch {
       // Out of reach: with nobody watching, the castle ends it by itself in a minute.
     }

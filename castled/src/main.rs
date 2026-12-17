@@ -1461,32 +1461,31 @@ async fn upload_into_vault(st: &AppState, body: Body, dir: &Path, key: Option<sp
         return Err(error);
     }
     let dir = dir.to_path_buf();
-
-    let name = free_name(&dir, &q.name);
-    let target = dir.join(&name);
+    let wanted = q.name.clone();
     let sealed = key.is_some();
-    let kept = name.clone();
-    // The holding folder is in the vault, so this is a rename. A folder on another drive
-    // (one mounted inside the vault) cannot take a rename: there the file is copied, read
-    // back and checked like an upload to a box folder. A sealed file is checked as it lies
-    // on the disk, which is all the copy can be compared with.
-    let moved = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        match std::fs::rename(&tmp, &target) {
-            Ok(()) => Ok(()),
+    // The holding folder is in the vault, so this publishes atomically without ever replacing
+    // an existing file. A folder on another drive (one mounted inside the vault) cannot take
+    // a hard link or rename: there the file is copied, read back and checked like an upload to
+    // a box folder. A sealed file is checked as it lies on the disk, which is all the copy can
+    // be compared with.
+    let moved = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+        let path = match landing::publish(&tmp, &dir, &wanted) {
+            Ok(path) => Ok(path),
             Err(e) if is_other_drive(&e) => {
                 let on_disk = if sealed { landing::measure(&tmp)? } else { landed };
                 let part = format!(".castle-upload-{}.part", random_hex(16));
-                landing::commit(&tmp, &on_disk, &dir, &part, &name).map(|_| ())
+                landing::commit(&tmp, &on_disk, &dir, &part, &wanted)
             }
             Err(e) => Err(e),
         }
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&tmp);
-        })
+        })?;
+        Ok(path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(wanted))
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
-    moved?;
+    let kept = moved?;
     Ok(kept)
 }
 
@@ -1666,7 +1665,9 @@ async fn convert_start(State(st): State<Shared>, Extension(who): Extension<Who>,
         };
         let out = dir.join(free_name(&dir, &name));
         let duration = theater::duration_ms(&ffprobe, &source);
-        Ok(st2.jobs.convert(ffmpeg, source, out, height, duration, &who.person))
+        st2.jobs
+            .convert(ffmpeg, source, out, height, duration, &who.person)
+            .map_err(|msg| ApiError(StatusCode::TOO_MANY_REQUESTS, msg.into()))
     })
     .await
     .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
@@ -2210,9 +2211,8 @@ async fn host_upload_land(st: Shared, ready: HostUpload, q: UploadQuery, body: B
         let left = staged.clone();
         let name = q.name.clone();
         let added = host_call(st.clone(), move |_, host| {
-            let final_name = free_name(&dir, &name);
             let part = format!(".castle-upload-{}.part", random_hex(16));
-            let path = landing::commit(&staged, &landed, &dir, &part, &final_name)?;
+            let path = landing::commit(&staged, &landed, &dir, &part, &name)?;
             host.stat(&path)
         })
         .await;
@@ -4631,13 +4631,8 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
             return Err(ApiError::conflict(&format!("{} already holds {other}: pick an empty folder, or a new one such as {}", disk_text(&new), disk_text(&new.join("Castle")))));
         }
         let Some(old) = st.files.root() else {
-            std::fs::create_dir_all(&new).map_err(|e| ApiError::conflict(&format!("that folder could not be made: {e}")))?;
-            st.files.set_root(new.clone(), None).map_err(|why| ApiError::conflict(&why))?;
+            st.files.set_first_root(new.clone(), &people).map_err(|why| ApiError::conflict(&why))?;
             sync_host_roots(&st);
-            if let Err(why) = st.files.ensure_all(&people) {
-                st.files.set_ready(false);
-                return Err(ApiError::conflict(&why));
-            }
             refresh_homes(&st, true);
             let moved = st.grants.move_to_shared().map_err(|why| ApiError::conflict(&why))?;
             drop(change);
@@ -4645,7 +4640,14 @@ async fn storage_root_set(State(st): State<Shared>, Extension(who): Extension<Wh
             return Ok(serde_json::json!({ "root": storage_root_view(&st, &who) }));
         };
         if drives::is_within(&new, &old) && drives::is_within(&old, &new) {
+            st.files.repair_root(&people).map_err(|why| ApiError::conflict(&why))?;
+            sync_host_roots(&st);
+            refresh_homes(&st, true);
+            let moved = st.grants.move_to_shared().map_err(|why| ApiError::conflict(&why))?;
             drop(change);
+            if moved > 0 {
+                st.global.note("storage.root-set", &format!("Everyone's files now live in {} ({moved} people's folder grants now name its shared folder).", disk_text(&old)));
+            }
             return Ok(serde_json::json!({ "root": storage_root_view(&st, &who) }));
         }
         if st.files.old().iter().any(|retired| drives::is_within(&new, retired) || drives::is_within(retired, &new)) {
@@ -9957,5 +9959,70 @@ break"))] {
 
         cloud_task.abort();
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn first_time_storage_root_failure_leaves_no_active_root_and_retry_finishes_cleanly() {
+        use tower::ServiceExt;
+        let dir = std::env::temp_dir().join(format!("castled-first-root-{}", random_hex(6)));
+        let vault = dir.join("vault");
+        let target = dir.join("Storage");
+        std::fs::create_dir_all(&target).unwrap();
+        // Put a regular file at `target/shared` so layout creation fails during first-time setup.
+        std::fs::write(target.join(storage::SHARED_DIR), b"in the way").unwrap();
+
+        let st = crate::wallet::tests::test_box(&vault);
+        let owner_token = st.token.read().unwrap().clone();
+        // Give a member a Shared/Photos grant to confirm grant migration runs once retry succeeds.
+        let sam = st.people.add("Sam", "strong-pass-1234", "member").unwrap();
+        let mut sam_grants = grants::Grants::default();
+        sam_grants.storage.folders.push(grants::Folder { path: "Shared/Photos".into(), mode: grants::Level::Read });
+        st.grants.set(&sam.id, sam_grants).unwrap();
+
+        let post_root = |path: &Path| {
+            let st = st.clone();
+            let token = owner_token.clone();
+            let path_str = path.to_string_lossy().into_owned();
+            async move {
+                router(st, None)
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/v1/storage/root")
+                            .header(header::HOST, "127.0.0.1")
+                            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(serde_json::json!({ "path": path_str }).to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let failed = post_root(&target).await;
+        assert_eq!(failed.status(), StatusCode::CONFLICT, "broken layout must fail");
+        assert!(st.files.root().is_none(), "failed first-time setup must NOT leave the broken root active");
+
+        // Fix the blocker and retry with the exact same path.
+        std::fs::remove_file(target.join(storage::SHARED_DIR)).unwrap();
+        let ok = post_root(&target).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert!(st.files.root().is_some() && st.files.is_ready());
+        assert!(target.join(storage::SHARED_DIR).join("Pictures").is_dir());
+        assert_eq!(st.grants.kept(&sam.id).unwrap().storage.folders[0].path, "shared/Photos");
+
+        // Even if a root was previously marked unready with an unmigrated grant, retrying the same
+        // path completes setup and grant migration instead of short-circuiting.
+        let mut stale = grants::Grants::default();
+        stale.storage.folders.push(grants::Folder { path: "Shared/Docs".into(), mode: grants::Level::Read });
+        st.grants.set(&sam.id, stale).unwrap();
+        st.files.set_ready(false);
+        let retry = post_root(&target).await;
+        assert_eq!(retry.status(), StatusCode::OK);
+        assert!(st.files.is_ready());
+        assert_eq!(st.grants.kept(&sam.id).unwrap().storage.folders[0].path, "shared/Docs");
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

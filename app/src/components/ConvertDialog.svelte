@@ -103,6 +103,10 @@
         },
       });
       if (adapter !== store.adapter) return; // another account now
+      if (mine !== run || stopper?.signal?.aborted) {
+        if (made?.job?.id && adapter.jobStop) adapter.jobStop(made.job.id).catch(() => {});
+        return;
+      }
       if (made.job) {
         store.jobs = [made.job, ...store.jobs.filter((j) => j.id !== made.job.id)];
         store.followJobs();
@@ -111,7 +115,7 @@
         store.toast(replace ? `${made.name} is ready. The original is in ${bin}` : `${made.name} is ready`);
         await showMade(made.name);
       }
-      if (mine === run) shut();
+      shut();
     } catch (err) {
       if (mine !== run) return;
       untouched = step !== 'replacing'; // from there the box's own words say what is where

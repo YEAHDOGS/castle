@@ -8,7 +8,7 @@
 // when this device is one it was told to allow; a new device waits, and is told who allows it.
 
 import { proveDevice, rememberDevice, knownSession, canKeepKey, DEVICES_HEADER, LEGACY } from './device-key.js';
-import { entryNext } from './door-next.js';
+import { createJoinRegistrar, entryNext } from './door-next.js';
 
 const panel = document.getElementById('device-entry');
 const again = document.getElementById('device-again');
@@ -69,15 +69,55 @@ async function keptFromBefore() {
   }
 }
 
+async function fetchJoinTicket(castleName) {
+  const reply = await fetch('/api/door/join-ticket', {
+    method: 'POST',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ castle: castleName }),
+  });
+  let body = {};
+  try {
+    body = await reply.json();
+  } catch {
+    /* ignore */
+  }
+  if (!reply.ok) throw Object.assign(new Error(body?.error || 'ticket refused'), { status: reply.status });
+  return { ...body, httpStatus: reply.status };
+}
+
 async function open() {
-  if (!ticket) return stop('This link has ended.');
-  if (!canKeepKey()) return stop('This browser cannot keep a key for this device. Use the Castle app, or another browser.');
   if (join) {
     // Nothing opens yet: the owner sees this device, with this code, beside the request.
-    const shown = await proveDevice(base, fields, post);
-    if (shown.pending) say(`This device · code ${shown.code}`);
+    // Surface registration failures with a Retry button and auto-retry when back online.
+    const registrar = createJoinRegistrar({
+      castle,
+      base,
+      initialTicket: ticket,
+      canKeepKey,
+      proveDevice,
+      post,
+      fetchJoinTicket,
+      say,
+      setWarn: (on) => panel.classList.toggle('warn', !!on),
+      setRetry: (visible, disabled = false) => {
+        if (!again) return;
+        again.hidden = !visible;
+        again.disabled = !!disabled;
+      },
+      onReload: () => location.reload(),
+    });
+    if (again) again.addEventListener('click', () => registrar.retry());
+    window.addEventListener('online', () => registrar.onOnline());
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) registrar.onVisible();
+    });
+    await registrar.start();
     return;
   }
+  if (!ticket) return stop('This link has ended.');
+  if (!canKeepKey()) return stop('This browser cannot keep a key for this device. Use the Castle app, or another browser.');
   let result = await keptFromBefore();
   if (result) result.next = fields.next;
   else {
@@ -119,6 +159,5 @@ async function open() {
 }
 
 open().catch((error) => {
-  if (join) return;
   stop(error?.status === 429 ? 'Too many tries. Wait a minute.' : 'This device could not sign in. Try again.');
 });

@@ -30,7 +30,7 @@
 //! before the computer lost its power, is found the next time.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -103,6 +103,7 @@ pub struct About {
   label: String,
   rom: String,
   stamp: String,
+  hash: String,
   bytes: u64,
 }
 
@@ -143,7 +144,7 @@ pub struct Needed {
 struct SaveNote {
   /// The castle's version this save goes back to; "" when the castle has none.
   base: String,
-  /// The file as it was last read, so it is not read again while it is the same.
+  /// The file as it was last read. A memory card can change without its size or time changing.
   hash: String,
   size: u64,
   modified: u64,
@@ -473,6 +474,26 @@ impl Shelf {
       self.forget(&slot);
       return Err(format!("{} is not as large as it should be. Try again: it is fetched from the start.", short.path));
     }
+    let about = &fetch.record.about;
+    if about.kind == "game" && !about.hash.is_empty() {
+      let mut sum = ring::digest::Context::new(&ring::digest::SHA256);
+      let mut buffer = vec![0; 1024 * 1024];
+      for line in &fetch.record.files {
+        let mut file = std::fs::File::open(under(&dir, &line.path)).map_err(|_| "Could not check the game.")?;
+        loop {
+          let n = file.read(&mut buffer).map_err(|_| "Could not check the game.")?;
+          if n == 0 {
+            break;
+          }
+          sum.update(&buffer[..n]);
+        }
+      }
+      let hash: String = sum.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
+      if hash != about.hash {
+        self.forget(&slot);
+        return Err("The game did not arrive whole. Try again to fetch it from the start.".into());
+      }
+    }
     fetch.record.whole = true;
     fetch.record.at = now_ms();
     self.write_record(&slot, &fetch.record)
@@ -498,8 +519,25 @@ impl Shelf {
       }
     }
     self.forget(slot);
-    remove_tree(&self.emulator_dir(emulator.id))?;
-    let _ = std::fs::remove_file(self.notes_file(emulator));
+    // Even a save we cannot list or send must survive removal. Keep its notes too.
+    let dir = self.emulator_dir(emulator.id);
+    if !dir.try_exists().map_err(disk_words)? {
+      return Ok(());
+    }
+    for entry in std::fs::read_dir(&dir).map_err(disk_words)? {
+      let entry = entry.map_err(disk_words)?;
+      let name = entry.file_name();
+      if name.eq_ignore_ascii_case(emulator.saves) || name.eq_ignore_ascii_case(emulator.states) {
+        continue;
+      }
+      if entry.file_type().map_err(disk_words)?.is_dir() {
+        remove_tree(&entry.path())?;
+      } else {
+        std::fs::remove_file(entry.path()).map_err(disk_words)?;
+      }
+    }
+    // Only succeeds when there are no save folders.
+    let _ = std::fs::remove_dir(dir);
     Ok(())
   }
 
@@ -541,9 +579,10 @@ impl Shelf {
         continue;
       }
       let note = notes.entry(place.clone()).or_default();
-      if note.hash.is_empty() || note.size != meta.len() || note.modified != millis(&meta) {
-        let bytes = std::fs::read(&file).map_err(|_| format!("{place} could not be read. Is the emulator still open?"))?;
-        *note = SaveNote { base: std::mem::take(&mut note.base), hash: fingerprint(&bytes), size: bytes.len() as u64, modified: millis(&meta) };
+      let bytes = std::fs::read(&file).map_err(|_| format!("{place} could not be read. Is the emulator still open?"))?;
+      let hash = fingerprint(&bytes);
+      if note.hash != hash {
+        *note = SaveNote { base: std::mem::take(&mut note.base), hash, size: bytes.len() as u64, modified: millis(&meta) };
         noted = true;
       }
       out.push(LocalSave { emulator: emulator.id, changed: note.hash != note.base, hash: note.hash.clone(), base: note.base.clone(), size: note.size, place });
@@ -561,8 +600,14 @@ impl Shelf {
     if fingerprint(bytes) != hash {
       return Err("the save did not arrive as the castle sent it".into());
     }
-    if !over && self.saves(emulator)?.iter().any(|s| s.place.eq_ignore_ascii_case(place) && s.changed) {
-      return Err("this computer has a save of its own there that was not sent yet".into());
+    // Check this exact file even if it was too large or too deep for the inventory.
+    if !over && file.try_exists().map_err(|_| "Could not check the save on this computer.")? {
+      let notes = self.notes(emulator);
+      let base = notes.iter().find(|(name, _)| name.eq_ignore_ascii_case(place)).map(|(_, note)| &note.base);
+      let meta = std::fs::metadata(&file).map_err(|_| "Could not check the save on this computer.")?;
+      if meta.len() > MAX_SAVE || base != Some(&fingerprint(&self.read_save(emulator, place)?)) {
+        return Err("this computer has a save of its own there that was not sent yet".into());
+      }
     }
     write_whole(&file, bytes).map_err(disk_words)?;
     let modified = std::fs::metadata(&file).map(|m| millis(&m)).unwrap_or(0);
@@ -1050,3 +1095,36 @@ pub fn here_play(app: tauri::AppHandle, castle: String, emulator: String, core: 
 #[cfg(test)]
 #[path = "arcade_here_tests.rs"]
 mod tests;
+
+#[test]
+fn removing_a_program_keeps_even_saves_the_inventory_cannot_send() {
+  let dir = std::env::temp_dir().join(format!("castle-keep-saves-{}", std::process::id()));
+  let shelf = Shelf { dir: dir.clone() };
+  let home = shelf.emulator_dir(PCSX2);
+  let card = home.join("memcards/Big.ps2");
+  let other = home.join("sstates/other/layout");
+  write_whole(&other, b"progress").unwrap();
+  write_whole(&card, b"x").unwrap();
+  std::fs::File::options().write(true).open(&card).unwrap().set_len(MAX_SAVE + 1).unwrap();
+  write_whole(&home.join("pcsx2-qt.exe"), b"program").unwrap();
+  shelf.remove("emulator-pcsx2").unwrap();
+  let kept = card.exists() && other.exists() && !home.join("pcsx2-qt.exe").exists();
+  std::fs::remove_dir_all(dir).unwrap();
+  assert!(kept);
+}
+
+#[test]
+fn a_damaged_game_of_the_right_length_is_not_playable() {
+  let dir = std::env::temp_dir().join(format!("castle-check-game-{}", std::process::id()));
+  let shelf = Shelf { dir: dir.clone() };
+  let about = About { kind: "game".into(), key: "a".repeat(32), rom: "Game.bin".into(), bytes: 4, hash: fingerprint(b"game"), ..About::default() };
+  let file = shelf.game_dir(&about.key).join(&about.rom);
+  let line = FileLine { path: about.rom.clone(), size: 4, modified: 1 };
+  let mut fetch = shelf.begin(about, vec![line]).unwrap();
+  shelf.piece(&mut fetch, 0, &fingerprint(b"game"), b"game").unwrap();
+  std::fs::write(file, b"oops").unwrap();
+  let result = shelf.finish(&mut fetch);
+  let kept = shelf.kept();
+  std::fs::remove_dir_all(dir).unwrap();
+  assert!(result.is_err() && kept.is_empty());
+}

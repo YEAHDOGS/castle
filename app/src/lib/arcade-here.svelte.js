@@ -154,10 +154,14 @@ class ArcadeHere {
     this.sending = true;
     const castle = this.castle;
     try {
-      const { sent, refused } = await sendSaves({ box: this.#box, laptop, castle, choose, tries: 4 });
-      if (sent) this.sentRun += 1;
+      const { sent, aside, refused } = await sendSaves({ box: this.#box, laptop, castle, choose, tries: 4 });
+      if (sent || aside) this.sentRun += 1;
       if (sent) this.#toast(sent === 1 ? 'Your save is on your castle' : `${sent} saves are on your castle`);
-      if (refused.length) this.#toast(`Your castle did not take ${saveName(refused[0].save.place)}: ${refused[0].why}. It stays on this computer.`, 12000);
+      if (aside) this.#toast('Your castle kept this computer’s progress as a version. The castle’s save is current.');
+      if (refused.length) {
+        this.#toast(`${saveName(refused[0].save.place)}: ${refused[0].why} It stays on this computer.`, 12000);
+        if (refused.some(({ playing }) => playing)) this.#later();
+      }
     } catch (err) {
       if (asked || !isUnreachable(err)) this.#toast(isSpent(err) ? wordsOf(err) : `Your saves could not be sent: ${wordsOf(err)} They stay on this computer until they are.`, 9000);
       if (isUnreachable(err) && !isSpent(err)) this.#later();

@@ -19,7 +19,7 @@
 //! back (Windows' defaults only if nothing was kept). On Linux a `systemd-inhibit` child blocks sleep and the lid switch while
 //! the app runs; on macOS `caffeinate`. Both end with the app.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 
@@ -118,7 +118,9 @@ fn set_service(app: &tauri::AppHandle, on: bool) -> Result<(), String> {
   if change == Change::Start && crate::host_service::start().is_ok() {
     return crate::start_box(app).map(|_| ());
   }
-  install_service(app, &castled, &dir, &config)
+  let installed = install_service(app, &castled, &dir, &config);
+  let started = crate::start_box(app);
+  installed.and(started.map(|_| ()))
 }
 
 fn install_service(app: &tauri::AppHandle, castled: &std::path::Path, dir: &std::path::Path, config: &crate::BoxConfig) -> Result<(), String> {
@@ -128,13 +130,7 @@ fn install_service(app: &tauri::AppHandle, castled: &std::path::Path, dir: &std:
   let profile = app.path().home_dir().ok();
   let clonewars = crate::clonewars_folder(app, config);
   crate::stop_box(app);
-  let result = crate::host_service::install(castled, dir, &data, port, profile.as_deref(), config.arcade.as_deref(), clonewars.as_deref());
-  if let Err(e) = result {
-    // No service: the app runs the box again, as before.
-    let _ = crate::start_box(app);
-    return Err(e);
-  }
-  crate::start_box(app).map(|_| ())
+  crate::host_service::install(castled, dir, &data, port, profile.as_deref(), config.arcade.as_deref(), clonewars.as_deref())
 }
 
 /// What works on this host, for the Health line (the page adds castle.dogs.red and updates).
@@ -191,36 +187,90 @@ fn set_awake_setting(app: &tauri::AppHandle, on: bool) {
   }
 }
 
-/// Where the box keeps its files: written to `box.json` (its other settings kept), then the box
-/// is started again there. A folder with a box already in it is used as it is.
+/// A fresh box already has empty folders, a token and logs. Never follow a link
+/// out of the vault, or leave behind a paired castle, a storage root or trash.
+fn empty_vault(root: &Path) -> std::io::Result<bool> {
+  let meta = root.join(".castle");
+  let mut todo = vec![root.to_path_buf()];
+  while let Some(dir) = todo.pop() {
+    for entry in std::fs::read_dir(&dir)? {
+      let entry = entry?;
+      let path = entry.path();
+      if dir == meta && !matches!(entry.file_name().to_str(), Some("door-pair.json" | "storage.json" | "trash" | "tmp")) {
+        continue;
+      }
+      let info = entry.metadata()?;
+      #[cfg(windows)]
+      {
+        use std::os::windows::fs::MetadataExt;
+        if info.file_attributes() & 0x400 != 0 { // reparse point, including junctions
+          return Ok(false);
+        }
+      }
+      if !info.is_dir() {
+        return Ok(false);
+      }
+      todo.push(path);
+    }
+  }
+  Ok(true)
+}
+
+/// Keep the exact old settings (including an absent box.json) until Windows accepts the change.
+fn change_vault(file: &Path, folder: &Path, install: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+  let before = match std::fs::read(file) {
+    Ok(bytes) => Some(bytes),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+    Err(e) => return Err(format!("Can't read {}: {e}", file.display())),
+  };
+  let mut raw: serde_json::Value = serde_json::from_slice(before.as_deref().unwrap_or(b"{}")).map_err(|e| e.to_string())?;
+  raw["data"] = serde_json::Value::String(folder.to_string_lossy().to_string());
+  let bytes = serde_json::to_vec_pretty(&raw).map_err(|e| e.to_string())?;
+  std::fs::write(file, bytes).map_err(|e| format!("Can't save {}: {e}", file.display()))?;
+  if let Err(why) = install() {
+    match before {
+      Some(bytes) => std::fs::write(file, bytes),
+      None => std::fs::remove_file(file),
+    }.map_err(|e| format!("{why} Could not restore {}: {e}", file.display()))?;
+    return Err(why);
+  }
+  Ok(())
+}
+
 #[tauri::command(async)]
-pub(crate) fn set_vault(app: tauri::AppHandle, path: String) -> Result<crate::LocalBox, String> {
+pub(crate) fn set_vault(app: tauri::AppHandle, path: String, install: Option<bool>) -> Result<crate::LocalBox, String> {
   let folder = PathBuf::from(path.trim());
   if !folder.is_absolute() {
     return Err("Pick a whole folder".into());
   }
-  std::fs::create_dir_all(&folder).map_err(|e| format!("Can't use {}: {e}", folder.display()))?;
-  let (dir, config) = crate::read_config(&app)?;
+  let (dir, mut config) = crate::read_config(&app)?;
   if config.tunnel.is_some() {
     return Err("This Castle connects to a box elsewhere".into());
   }
-  if crate::vault_folder(&app, &config)? != folder {
-    let file = dir.join(crate::CONFIG_FILE);
-    let mut raw: serde_json::Value = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| serde_json::json!({}));
-    if !raw.is_object() {
-      raw = serde_json::json!({});
+  let old = crate::vault_folder(&app, &config)?;
+  if old != folder {
+    match empty_vault(&old) {
+      Ok(true) => {}
+      Ok(false) => return Err(format!("Castle already uses {}. Your files stay there. Keep that drive as Main.", old.display())),
+      Err(e) => return Err(format!("Can't check {}. Connect that drive and try again. {e}", old.display())),
     }
-    raw["data"] = serde_json::Value::String(folder.to_string_lossy().to_string());
-    let bytes = serde_json::to_vec_pretty(&raw).map_err(|e| e.to_string())?;
-    std::fs::write(&file, bytes).map_err(|e| format!("Can't save {}: {e}", file.display()))?;
-    // A Windows host: the service is told the new place (one permission prompt) and restarts there.
-    if crate::host_service::installed() {
-      let castled = crate::daemon_path().ok_or("This build of Castle has no box inside it")?;
-      let (dir, config) = crate::read_config(&app)?;
-      install_service(&app, &castled, &dir, &config)?;
-      return crate::start_box(&app);
-    }
-    crate::stop_box(&app);
+    std::fs::create_dir_all(&folder).map_err(|e| format!("Can't use {}: {e}", folder.display()))?;
+    config.data = Some(folder.clone());
+    // Include the wizard's first service install in the same rollback as a reinstall.
+    let service = cfg!(windows) && (install.unwrap_or(false) || crate::host_service::installed());
+    let changed = change_vault(&dir.join(crate::CONFIG_FILE), &folder, || {
+      if service {
+        let castled = crate::daemon_path().ok_or("This build of Castle has no box inside it")?;
+        install_service(&app, &castled, &dir, &config)
+      } else {
+        crate::stop_box(&app);
+        Ok(())
+      }
+    });
+    // On failure, restart only after the old settings are back.
+    let started = crate::start_box(&app);
+    changed?;
+    return started;
   }
   crate::start_box(&app)
 }
@@ -286,7 +336,32 @@ fn keep_awake(_app: &tauri::AppHandle, _on: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-  use super::ac_value;
+  use super::{ac_value, change_vault, empty_vault};
+
+  #[test]
+  fn only_a_fresh_vault_can_change_drives_and_a_failed_install_restores_settings() {
+    let root = std::env::temp_dir().join(format!("castle-vault-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let old = root.join("old");
+    let file = root.join("box.json");
+    std::fs::create_dir_all(old.join(".castle/trash")).unwrap();
+    std::fs::write(old.join(".castle/token"), "token").unwrap();
+    std::fs::create_dir_all(old.join("People/owner/Documents")).unwrap();
+    assert!(empty_vault(&old).unwrap());
+    for name in ["People/owner/Documents/note", ".hidden", ".castle/trash/photo", ".castle/storage.json", ".castle/door-pair.json"] {
+      std::fs::write(old.join(name), "mine").unwrap();
+      assert!(!empty_vault(&old).unwrap());
+      std::fs::remove_file(old.join(name)).unwrap();
+    }
+    let fail = || change_vault(&file, &root.join("new"), || Err("cancelled".into()));
+    assert!(fail().is_err());
+    assert!(!file.exists());
+    let original = br#"{ "port": 1234, "data": "old" }"#;
+    std::fs::write(&file, original).unwrap();
+    assert!(fail().is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), original);
+    std::fs::remove_dir_all(root).unwrap();
+  }
 
   #[test]
   fn the_on_power_value_is_read_whatever_the_language() {

@@ -67,8 +67,8 @@
 //! - anything about what already left: a file saved, a page still showing one, a picture of
 //!   the screen, the few chunks already on their way when it was shut;
 //! - that nobody knows it is there. The drive shows how many files, how long and when; a
-//!   shut Lock tells the Owner's other devices that it is set up and how much waits to be
-//!   moved, and until that is moved its folder names are in `lock-waiting.json`, readable;
+//!   shut Lock tells the Owner's other devices only that it is set up (nothing about any
+//!   queued or active import, and any waiting queue on disk is sealed under the Lock key);
 //! - that a new PIN undoes an old leak. `change` and `recover` seal the same master key again,
 //!   and the recovery key stays the one shown at set-up. Whoever has an older `header.json`
 //!   with `lock.key` and the older PIN, or the recovery key and any `header.json`, still opens
@@ -138,6 +138,8 @@ const AAD_RECOVERY: &[u8] = b"castle-lock-v1:wrap:recovery";
 const INFO_RECOVERY: &[u8] = b"castle-lock-v1:kek:recovery";
 /// The manifest key's label, and the manifest's associated data.
 const MANIFEST: &[u8] = b"castle-lock-v1:manifest";
+/// The move-in queue key's label, and its associated data.
+const WAITING: &[u8] = b"castle-lock-v1:waiting";
 const INFO_FILE: &[u8] = b"castle-lock-v1:file:";
 const AAD_CHUNK: &[u8] = b"castle-lock-v1:chunk:";
 const FINGERPRINT: &[u8] = b"castle-lock-v1:recovery-fingerprint:";
@@ -358,6 +360,10 @@ fn derive(key: &ZeroizingKey, info: &[&[u8]]) -> ZeroizingKey {
 
 fn manifest_key(master: &ZeroizingKey) -> ZeroizingKey {
     derive(master, &[MANIFEST])
+}
+
+fn waiting_key(master: &ZeroizingKey) -> ZeroizingKey {
+    derive(master, &[WAITING])
 }
 
 fn file_key(master: &ZeroizingKey, blob_id: &str) -> ZeroizingKey {
@@ -1047,7 +1053,10 @@ pub struct Status {
     /// Only while open here.
     pub holds: Option<Holds>,
     /// What is to be moved in from the box's drives (lock_move.rs), and how that is going.
+    /// Only while open here.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting: Option<WaitingNow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub moving: Option<MovingNow>,
 }
 
@@ -1513,9 +1522,12 @@ impl Lock {
             // Locked or signed out while the passphrase was being worked out.
             return Err(LockError::Locked);
         }
+        let wkey = waiting_key(&master);
         // Given again while open, it starts the hour again and what is under way goes on.
         let nth = memory.open.get(session_id).map_or(nth, |open| open.nth);
         memory.open.insert(session_id.to_string(), Open { master, nth, since: Moment::now(), used: Moment::now() });
+        drop(memory);
+        let _ = self.mover.ensure_loaded(&wkey);
         Ok(())
     }
 
@@ -1594,11 +1606,11 @@ impl Lock {
         let header = self.header()?;
         let tries = header.as_ref().map(|h| self.tries(h)).unwrap_or_default();
         let recovery_only = header.as_ref().is_some_and(|h| Self::pin_off(h, tries) || matches!(self.device_of(h), Err(LockError::Damaged(_))));
-        let (left, key) = {
+        let (left, key, wkey) = {
             let memory = self.live();
             let open = memory.open.get(session_id);
             let left = open.map(|o| (self.set.idle.saturating_sub(o.used.age()), self.set.longest.saturating_sub(o.since.age())));
-            (left, open.map(|o| manifest_key(&o.master)))
+            (left, open.map(|o| manifest_key(&o.master)), open.map(|o| waiting_key(&o.master)))
         };
         // None as well when the manifest does not open: `list` is what says so.
         let holds = key.and_then(|key| self.read_manifest(&key).ok()).map(|manifest| {
@@ -1606,6 +1618,9 @@ impl Lock {
             Holds { files: files.len() as u64, folders: manifest.root.count_folders(), bytes: files.iter().map(|(_, e)| e.size).sum() }
         });
         let open = left.is_some();
+        if let Some(wkey) = wkey.as_ref() {
+            let _ = self.mover.ensure_loaded(wkey);
+        }
         Ok(Status {
             set_up: header.is_some(),
             unlocked: open,
@@ -1617,8 +1632,8 @@ impl Lock {
             idle_left_secs: left.map(|(idle, _)| idle.as_secs()),
             longest_left_secs: left.map(|(_, longest)| longest.as_secs()),
             holds,
-            waiting: self.mover.waiting(open),
-            moving: self.mover.moving(open),
+            waiting: if open { self.mover.waiting(true) } else { None },
+            moving: if open { self.mover.moving(true) } else { None },
         })
     }
 

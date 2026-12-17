@@ -28,6 +28,11 @@ pub const UNWATCHED_FOR: Duration = Duration::from_secs(60);
 pub const IDLE_FOR: Duration = Duration::from_secs(60 * 60);
 /// Frames on their way to a player before the line counts as full: about two seconds.
 const MOST_WAITING: usize = 400;
+/// Longer than the stage's normal quit and desktop cleanup.
+#[cfg(not(test))]
+const STOP_WITHIN: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const STOP_WITHIN: Duration = Duration::from_millis(500);
 
 /// Who started which game.
 #[derive(Clone)]
@@ -73,6 +78,7 @@ pub struct Session {
     began: Instant,
     live: Mutex<Live>,
     ended: Notify,
+    stopping: Notify,
 }
 
 const OVER: &str = "That game is over.";
@@ -103,9 +109,9 @@ impl Session {
             pace: Pace::new(level, 0),
             over: false,
         };
-        let session = Arc::new(Self { started, began: now, live: Mutex::new(live), ended: Notify::new() });
+        let session = Arc::new(Self { started, began: now, live: Mutex::new(live), ended: Notify::new(), stopping: Notify::new() });
         // When the last sender goes, so does the connection's writing half: the stage ends.
-        tokio::spawn(async move {
+        let writer = tokio::spawn(async move {
             while let Some(frame) = sending.recv().await {
                 if to.write_all(&frame).await.is_err() {
                     break;
@@ -115,7 +121,21 @@ impl Session {
         });
         let reading = session.clone();
         tokio::spawn(async move {
-            reading.read(from).await;
+            // Keep reading during a normal quit so the stage can flush its saves and say
+            // why it ended. A stuck stage cannot keep the next game waiting forever.
+            let deadline = async {
+                reading.stopping.notified().await;
+                tokio::time::sleep(STOP_WITHIN).await;
+            };
+            tokio::select! {
+                _ = reading.read(from) => {}
+                _ = deadline => {
+                    let words = br#"{"words":"The game took too long to close. Check its last save."}"#;
+                    reading.pass(wire::END, 0, 0, wire::frame(wire::END, 0, 0, words).into());
+                }
+            }
+            writer.abort();
+            reading.stop();
             let _ = tokio::task::spawn_blocking(after).await;
             let mut live = reading.live();
             (live.over, live.viewer, live.stage) = (true, None, None);
@@ -170,16 +190,27 @@ impl Session {
         }
     }
 
+    pub fn stop_if(&self, id: &str) -> Result<(), &'static str> {
+        if self.started.id != id && crate::saves::fingerprint(self.started.id.as_bytes()) != id {
+            return Err(OVER);
+        }
+        self.stop();
+        Ok(())
+    }
+
     pub fn stop(&self) {
-        self.live().stage = None;
+        if self.live().stage.take().is_some() {
+            self.stopping.notify_one();
+        }
     }
 
     /// Ends what nobody watches or plays.
     fn look(&self, now: Instant) {
-        let mut live = self.live();
+        let live = self.live();
         let long = |since: Instant, most: Duration| now.saturating_duration_since(since) > most;
         if live.unwatched.is_some_and(|since| long(since, UNWATCHED_FOR)) || long(live.pressed, IDLE_FOR) {
-            live.stage = None;
+            drop(live);
+            self.stop();
         }
     }
 
@@ -528,12 +559,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_old_stop_cannot_end_a_new_run() {
+        let stage = stage().await;
+        assert!(stage.session.stop_if("earlier").is_err());
+        assert!(!stage.session.stopping());
+        stage.session.stop_if(&crate::saves::fingerprint(b"g1")).unwrap();
+        assert!(stage.session.stopping());
+    }
+
+    #[tokio::test]
+    async fn a_stage_that_never_closes_still_releases_the_saves() {
+        let mut stage = stage().await;
+        let mut watching = stage.session.watch("phone").unwrap();
+        stage.session.stop_if("g1").unwrap();
+        stage.wire.write_all(&[wire::END]).await.unwrap(); // a frame cut short
+        tokio::time::timeout(Duration::from_secs(3), stage.session.gone()).await.unwrap();
+        assert_eq!(*stage.saved.lock().unwrap(), 1);
+        assert_eq!(seen(&mut watching, 1).await[0].0, wire::END);
+        assert!(stage.session.over());
+    }
+
+    #[tokio::test]
     async fn a_stage_that_dies_is_said_so() {
         let stage = stage().await;
         let mut watching = stage.session.watch("phone").unwrap();
         drop(stage.wire);
         assert_eq!(seen(&mut watching, 1).await[0].0, wire::END);
         tokio::time::timeout(Duration::from_secs(5), stage.session.gone()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_picture_failure_mid_game_still_ends_cleanly_and_records_saves() {
+        let mut stage = stage().await;
+        let mut watching = stage.session.watch("phone").unwrap();
+        stage.says(wire::HELLO, 0, 0, br#"{"width":640,"height":480,"sound":true}"#).await;
+        stage.says(wire::STATE, 0, 1, br#"{"state":"playing","words":""}"#).await;
+        stage.says(wire::CONFIG, 0, 2, b"c").await;
+        stage.says(wire::PICTURE, wire::KEY, 3, b"p").await;
+        stage.says(wire::SOUND, 0, 4, b"s").await;
+        assert_eq!(seen(&mut watching, 5).await.len(), 5);
+
+        // Encoder stopped mid-session: stage notifies the viewer, closes the game, and sends END.
+        stage.says(wire::STATE, 0, 5, br#"{"state":"said","words":"The picture stopped. Closing the game so its save is kept."}"#).await;
+        stage.says(wire::END, 0, 6, br#"{"words":"The game's picture stopped on the castle. What the game saved is kept."}"#).await;
+        drop(stage.wire);
+        let tail = seen(&mut watching, 2).await;
+        assert_eq!(tail[0].0, wire::STATE);
+        assert_eq!(tail[1].0, wire::END);
+        tokio::time::timeout(Duration::from_secs(5), stage.session.gone()).await.unwrap();
+        assert_eq!(*stage.saved.lock().unwrap(), 1);
+        assert!(stage.session.over());
     }
 
     #[tokio::test]

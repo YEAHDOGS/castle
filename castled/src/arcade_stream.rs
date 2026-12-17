@@ -31,7 +31,8 @@ mod picture;
 mod session;
 #[cfg(target_os = "linux")]
 mod sound;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod stage;
 #[cfg(target_os = "linux")]
 mod wayland;
@@ -246,6 +247,8 @@ async fn connect(_socket: &Path) -> Result<(tokio::io::Empty, tokio::io::Sink), 
 struct Playing {
     /// Only for the device that started it.
     id: Option<String>,
+    /// Other devices can name this run when stopping it.
+    stop_id: String,
     system: String,
     game: usize,
     disc: usize,
@@ -271,7 +274,7 @@ fn library(st: &AppState) -> ApiResult<Arc<Arcade>> {
 fn shown(session: &Session, caller: &Caller) -> Playing {
     let mine = session.started.session == caller.session();
     let Started { id, system, game, disc, title, .. } = session.started.clone();
-    Playing { id: mine.then_some(id), system, game, disc, title, minutes: session.minutes(), mine }
+    Playing { stop_id: saves::fingerprint(id.as_bytes()), id: mine.then_some(id), system, game, disc, title, minutes: session.minutes(), mine }
 }
 
 async fn overview(State(st): State<Shared>, Extension(caller): Extension<Caller>) -> ApiResult<Json<Overview>> {
@@ -318,18 +321,21 @@ async fn start(State(st): State<Shared>, Extension(caller): Extension<Caller>, E
     let (preparing, games) = (st.clone(), arcade.clone());
     let (system, game, disc) = (b.system.clone(), b.game, b.disc);
     let prepared = tokio::task::spawn_blocking(move || {
-        let order = preparing.stream.order(&games, &system, game, disc, level)?;
-        // What was saved until now is kept, whatever this game does.
-        preparing.saves.record(games.root())?;
-        Ok::<_, String>(order)
+        let (order, title) = preparing.stream.order(&games, &system, game, disc, level)?;
+        let mut folders = vec![order.saves.as_str(), order.states.as_str()];
+        folders.extend(order.cards.as_deref());
+        let held = preparing.saves.hold(&folders)?;
+        preparing.saves.record_game(games.root())?;
+        Ok::<_, String>((order, title, held))
     });
-    let (order, title) = prepared.await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?.map_err(|msg| ApiError(StatusCode::CONFLICT, msg))?;
+    let (order, title, held) = prepared.await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?.map_err(|msg| ApiError(StatusCode::CONFLICT, msg))?;
     let order = serde_json::to_vec(&order).map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
     let (from, to) = connect(&st.stream.socket).await.map_err(|msg| ApiError(StatusCode::CONFLICT, msg))?;
     let started = Started { id: crate::random_hex(24), session: caller.session().to_string(), person: who.person, system: b.system, game: b.game, disc: b.disc, title };
     let ended = st.clone();
     let session = Session::begin(started, order, level, from, to, move || {
-        if let Err(why) = ended.saves.record(arcade.root()) {
+        let _held = held;
+        if let Err(why) = ended.saves.record_game(arcade.root()) {
             eprintln!("[castled] the saves of a game played here were not recorded: {why}");
         }
     });
@@ -371,14 +377,13 @@ async fn act(State(st): State<Shared>, Extension(caller): Extension<Caller>, Jso
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Stops the game there is: its own player, the same person on another device, or an admin.
-async fn stop(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>) -> ApiResult<StatusCode> {
-    if let Some(now) = st.stream.now() {
-        if now.started.session != caller.session() && now.started.person != who.person && !who.admin {
-            return Err(ApiError(StatusCode::FORBIDDEN, "Someone else is playing that.".into()));
-        }
-        now.stop();
+/// Stops just the run the player saw, even if another run of the same game has started.
+async fn stop(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Json(b): Json<IdQuery>) -> ApiResult<StatusCode> {
+    let now = st.stream.now().ok_or_else(|| ApiError::conflict("That game is over."))?;
+    if now.started.session != caller.session() && now.started.person != who.person && !who.admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "Someone else is playing that.".into()));
     }
+    now.stop_if(&b.id).map_err(ApiError::conflict)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

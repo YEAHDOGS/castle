@@ -179,6 +179,8 @@ pub struct ListedFile {
 #[derive(Serialize)]
 pub struct Listing {
     stamp: String,
+    /// The whole game in listing order, including files a resumed download skips.
+    hash: Option<String>,
     bytes: u64,
     files: Vec<ListedFile>,
 }
@@ -288,6 +290,17 @@ impl Set {
             sum.update(format!("{}\t{}\t{}\n", f.path, f.size, f.modified).as_bytes());
         }
         Set { stamp: hex(&sum.finalize()), bytes: files.iter().map(|f| f.size).sum(), files }
+    }
+
+    fn game_hash(&self) -> Result<String, Refused> {
+        let mut sum = Sha256::new();
+        let mut at = 0;
+        while at < self.bytes {
+            let piece = self.read(at, MAX_PIECE)?;
+            at += piece.len() as u64;
+            sum.update(piece);
+        }
+        Ok(hex(&sum.finalize()))
     }
 
     /// `size` bytes of the set from `at` on. Every file they come from must still be the one listed.
@@ -664,7 +677,8 @@ impl Here {
     /// The files of a set, in the order its bytes come.
     pub fn files(&self, arcade: &Arcade, id: &str, stamp: &str) -> Result<Listing, Refused> {
         let set = self.set(arcade, id, Some(stamp))?;
-        Ok(Listing { stamp: set.stamp.clone(), bytes: set.bytes, files: set.files.iter().map(|f| ListedFile { path: f.path.clone(), size: f.size, modified: f.modified }).collect() })
+        let hash = if id.starts_with("game:") { Some(set.game_hash()?) } else { None };
+        Ok(Listing { stamp: set.stamp.clone(), hash, bytes: set.bytes, files: set.files.iter().map(|f| ListedFile { path: f.path.clone(), size: f.size, modified: f.modified }).collect() })
     }
 
     /// A piece of a set and its SHA-256.
@@ -800,6 +814,9 @@ struct TakeBackQuery {
 async fn save_put(State(st): State<Shared>, Query(q): Query<TakeBackQuery>, body: Bytes) -> ApiResult<Json<serde_json::Value>> {
     let sent = SentSave { hash: q.hash, base: q.base, replace: q.replace };
     let kept = here_call(st, move |st, arcade| Ok(st.here.take_back(arcade, &st.saves, &q.emulator, &q.place, &sent, &body)?)).await?;
+    if kept == Received::Playing {
+        return Ok(Json(serde_json::json!({ "kept": "aside", "playing": true })));
+    }
     Ok(Json(serde_json::json!({ "kept": kept })))
 }
 

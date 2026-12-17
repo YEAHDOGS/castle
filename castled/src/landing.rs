@@ -68,9 +68,74 @@ pub fn check(landed: &Landed, size: Option<u64>, sha256: Option<&str>) -> Result
     Ok(())
 }
 
+fn candidate_name(name: &str, n: usize) -> String {
+    if n <= 1 {
+        return name.to_string();
+    }
+    match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => format!("{s} ({n}).{e}"),
+        _ => format!("{name} ({n})"),
+    }
+}
+
+/// Atomically publishes `src` at `dst` without ever replacing an existing entry.
+/// Uses `hard_link` + `remove_file` on filesystems that support hard links, and falls back to
+/// exclusive `create_new` reservation + `rename` where hard links are unsupported (e.g. FAT/exFAT).
+fn try_publish_once(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(src, dst) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(src);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists || e.kind() == std::io::ErrorKind::NotFound || crate::is_other_drive(&e) => Err(e),
+        Err(_) => {
+            std::fs::symlink_metadata(src)?;
+            {
+                let _claim = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+            }
+            match std::fs::rename(src, dst) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    if std::fs::metadata(dst).is_ok_and(|m| m.len() == 0) {
+                        let _ = std::fs::remove_file(dst);
+                    }
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+/// Atomically publishes a staged file `src` into `dir` under `name`, or `"name (2)"`, `"name (3)"`,
+/// ... on collision, without ever replacing an existing file. Answers the final path.
+pub fn publish(src: &Path, dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    const MAX_COLLISIONS: usize = 256;
+    let mut collisions = 0;
+    let mut n = 1usize;
+    loop {
+        let candidate = candidate_name(name, n);
+        n += 1;
+        let dst = dir.join(&candidate);
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            continue;
+        }
+        match try_publish_once(src, &dst) {
+            Ok(()) => return Ok(dst),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                collisions += 1;
+                if collisions >= MAX_COLLISIONS {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Copies a landed file into `dir` under `part` (a hidden name), reads the copy back, and
-/// renames it to `name` only when it matches what landed. The landed file is removed once the
-/// copy is in place. On any failure the partial copy is removed and nothing is added.
+/// publishes it under `name` (or a numbered name if taken) only when it matches what landed.
+/// The landed file is removed once the copy is in place. On any failure the partial copy is
+/// removed and nothing is added.
 pub fn commit(staged: &Path, landed: &Landed, dir: &Path, part: &str, name: &str) -> std::io::Result<PathBuf> {
     let part_path = dir.join(part);
     let done = (|| {
@@ -85,9 +150,7 @@ pub fn commit(staged: &Path, landed: &Landed, dir: &Path, part: &str, name: &str
         if &copy != landed {
             return Err(std::io::Error::other("the copy on the drive did not match what arrived; nothing was added"));
         }
-        let final_path = dir.join(name);
-        std::fs::rename(&part_path, &final_path)?;
-        Ok(final_path)
+        publish(&part_path, dir, name)
     })();
     match done {
         Ok(path) => {
@@ -160,6 +223,75 @@ mod tests {
         assert!(err.to_string().contains("did not match"));
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0, "nothing shows up in the folder");
         assert!(staged.exists(), "the landed file stays until the caller clears it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn simultaneous_publishes_with_the_same_name_never_overwrite_each_other() {
+        let dir = scratch("concurrent-publish");
+        let folder = dir.join("Photos");
+        std::fs::create_dir_all(&folder).unwrap();
+        let rounds = 16;
+        for r in 0..rounds {
+            let a_staged = dir.join(format!("staged-a-{r}"));
+            let b_staged = dir.join(format!("staged-b-{r}"));
+            let a_bytes = format!("payload-alpha-{r}").into_bytes();
+            let b_bytes = format!("payload-bravo-{r}").into_bytes();
+            std::fs::write(&a_staged, &a_bytes).unwrap();
+            std::fs::write(&b_staged, &b_bytes).unwrap();
+            let target_name = format!("same-{r}.jpg");
+            let barrier = std::sync::Barrier::new(2);
+            let (pa, pb) = std::thread::scope(|s| {
+                let t1 = s.spawn(|| {
+                    barrier.wait();
+                    publish(&a_staged, &folder, &target_name).unwrap()
+                });
+                let t2 = s.spawn(|| {
+                    barrier.wait();
+                    publish(&b_staged, &folder, &target_name).unwrap()
+                });
+                (t1.join().unwrap(), t2.join().unwrap())
+            });
+            assert_ne!(pa, pb, "both uploads must receive distinct paths");
+            assert_eq!(std::fs::read(&pa).unwrap(), a_bytes);
+            assert_eq!(std::fs::read(&pb).unwrap(), b_bytes);
+            assert!(!a_staged.exists() && !b_staged.exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn simultaneous_commits_with_the_same_name_keep_both_intact() {
+        let dir = scratch("concurrent-commit");
+        let folder = dir.join("Docs");
+        std::fs::create_dir_all(&folder).unwrap();
+        let a_staged = dir.join("staged-a");
+        let b_staged = dir.join("staged-b");
+        std::fs::write(&a_staged, b"first upload contents").unwrap();
+        std::fs::write(&b_staged, b"second upload contents").unwrap();
+        let a_landed = measure(&a_staged).unwrap();
+        let b_landed = measure(&b_staged).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (pa, pb) = std::thread::scope(|s| {
+            let t1 = s.spawn(|| {
+                barrier.wait();
+                commit(&a_staged, &a_landed, &folder, ".castle-upload-a.part", "report.pdf").unwrap()
+            });
+            let t2 = s.spawn(|| {
+                barrier.wait();
+                commit(&b_staged, &b_landed, &folder, ".castle-upload-b.part", "report.pdf").unwrap()
+            });
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+        assert_ne!(pa, pb);
+        let mut names = vec![
+            pa.file_name().unwrap().to_string_lossy().into_owned(),
+            pb.file_name().unwrap().to_string_lossy().into_owned(),
+        ];
+        names.sort();
+        assert_eq!(names, ["report (2).pdf", "report.pdf"]);
+        assert_eq!(std::fs::read(&pa).unwrap(), b"first upload contents");
+        assert_eq!(std::fs::read(&pb).unwrap(), b"second upload contents");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

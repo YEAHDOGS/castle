@@ -24,6 +24,10 @@ use serde::Serialize;
 /// Finished jobs are kept this long so the app can show how they ended.
 const KEPT_MS: u64 = 10 * 60 * 1000;
 const MAX_JOBS: usize = 50;
+/// Maximum conversion jobs allowed to run or wait in the queue at once.
+pub const MAX_CONVERT_QUEUE: usize = 8;
+/// Kill a stalled conversion if neither output time nor output bytes advance for this long.
+const CONVERT_STALL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 const BUFFER_BYTES: usize = 1024 * 1024;
 const RUNNING: &str = "running";
 const DONE: &str = "done";
@@ -312,6 +316,9 @@ impl Job {
                         }
                     })
                 });
+                let mut last_progress = std::time::Instant::now();
+                let mut prev = (0u64, 0u64);
+                let mut stalled = false;
                 let status = loop {
                     if self.stop.load(Ordering::Relaxed) {
                         let _ = child.kill();
@@ -324,6 +331,16 @@ impl Job {
                         Err(_) => break None,
                     }
                     let done = progress.lock().map(|p| *p).unwrap_or(0);
+                    let written = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+                    if (done, written) != prev {
+                        prev = (done, written);
+                        last_progress = std::time::Instant::now();
+                    } else if last_progress.elapsed() >= CONVERT_STALL {
+                        stalled = true;
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
                     self.update(|v| v.bytes = done.min(v.bytes_total.max(done)));
                     std::thread::sleep(CONVERT_POLL);
                 };
@@ -331,11 +348,24 @@ impl Job {
                     let _ = reader.join();
                 }
                 match status {
+                    None if stalled => (FAILED, "the conversion stalled and was stopped".to_string()),
                     None => (STOPPED, String::new()),
-                    Some(s) if s.success() => match std::fs::rename(&tmp, out) {
-                        Ok(()) => (DONE, String::new()),
-                        Err(e) => (FAILED, format!("the copy could not be saved: {}", plain_reason(&e))),
-                    },
+                    Some(s) if s.success() => {
+                        let published = out
+                            .parent()
+                            .zip(out.file_name().and_then(|n| n.to_str()))
+                            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+                            .and_then(|(dir, name)| crate::landing::publish(&tmp, dir, name));
+                        match published {
+                            Ok(path) => {
+                                if let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                                    self.update(|v| v.to = name);
+                                }
+                                (DONE, String::new())
+                            }
+                            Err(e) => (FAILED, format!("the copy could not be saved: {}", plain_reason(&e))),
+                        }
+                    }
                     Some(_) => (FAILED, "ffmpeg could not convert this file".to_string()),
                 }
             }
@@ -440,7 +470,7 @@ impl Jobs {
 
     /// Starts converting `source` into the new file `out` (a name nothing has yet), at
     /// `height` lines or the video's own. Waits its turn behind another conversion.
-    pub fn convert(&self, ffmpeg: PathBuf, source: PathBuf, out: PathBuf, height: Option<u32>, duration_ms: u64, owner: &str) -> JobView {
+    pub fn convert(&self, ffmpeg: PathBuf, source: PathBuf, out: PathBuf, height: Option<u32>, duration_ms: u64, owner: &str) -> Result<JobView, &'static str> {
         let view = JobView {
             id: crate::random_hex(8),
             what: "convert",
@@ -461,15 +491,19 @@ impl Jobs {
         {
             let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
             prune(&mut list);
+            let active = list.iter().filter(|j| j.view.lock().is_ok_and(|v| v.what == "convert" && v.state == RUNNING)).count();
+            if active >= MAX_CONVERT_QUEUE {
+                return Err("too many conversions are already running or queued: wait for one to finish");
+            }
             list.push(job.clone());
         }
         std::thread::spawn(move || job.run_convert(&ffmpeg, &source, &out, height));
-        view
+        Ok(view)
     }
 
     /// Starts work that does its own steps (convert.rs) and is followed and stopped like any
     /// other job. `total` is what its progress counts up to.
-    pub fn run_work(&self, name: String, to: String, total: u64, replaces: bool, owner: &str, work: Work) -> JobView {
+    pub fn run_work(&self, name: String, to: String, total: u64, replaces: bool, owner: &str, work: Work) -> Result<JobView, &'static str> {
         let view = JobView {
             id: crate::random_hex(8),
             what: "convert",
@@ -490,6 +524,10 @@ impl Jobs {
         {
             let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
             prune(&mut list);
+            let active = list.iter().filter(|j| j.view.lock().is_ok_and(|v| v.what == "convert" && v.state == RUNNING)).count();
+            if active >= MAX_CONVERT_QUEUE {
+                return Err("too many conversions are already running or queued: wait for one to finish");
+            }
             list.push(job.clone());
         }
         std::thread::spawn(move || {
@@ -509,7 +547,7 @@ impl Jobs {
                 v.ended = now();
             });
         });
-        view
+        Ok(view)
     }
 
     /// Every job of `owner` that is running or ended a short while ago, the newest first.
@@ -623,5 +661,42 @@ mod tests {
         assert!(!dir.join("nowhere").exists());
         assert!(!jobs.stop("no-such-job", "owner"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn convert_queue_rejects_excess_pending_jobs() {
+        let jobs = Jobs::default();
+        let release = Arc::new(AtomicBool::new(false));
+        let mut ids = Vec::new();
+        for i in 0..MAX_CONVERT_QUEUE {
+            let flag = release.clone();
+            let view = jobs
+                .run_work(
+                    format!("clip-{i}.mp4"),
+                    format!("clip-{i}.webm"),
+                    100,
+                    false,
+                    "owner",
+                    Box::new(move |w| {
+                        while !flag.load(Ordering::Relaxed) && !w.stopped() {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Ok(format!("clip-{i}.webm"))
+                    }),
+                )
+                .unwrap();
+            ids.push(view.id);
+        }
+        // The next conversion over the queue bound must be rejected cleanly without spawning.
+        let rejected = jobs.run_work("overflow.mp4".into(), "overflow.webm".into(), 100, false, "owner", Box::new(|_| Ok("overflow.webm".into())));
+        assert!(rejected.is_err(), "queue over MAX_CONVERT_QUEUE must be rejected");
+
+        // Once one finishes, a new conversion is accepted again.
+        release.store(true, Ordering::Relaxed);
+        for id in &ids {
+            assert_eq!(wait_for(&jobs, id).state, DONE);
+        }
+        let next = jobs.run_work("after.mp4".into(), "after.webm".into(), 100, false, "owner", Box::new(|_| Ok("after.webm".into()))).unwrap();
+        assert_eq!(wait_for(&jobs, &next.id).state, DONE);
     }
 }

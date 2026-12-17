@@ -281,6 +281,15 @@ export class SessionStore {
     return list.length ? list[0] : null;
   }
 
+  // A reserved code is still pending until the whole castle, key and owner batch
+  // has committed. Checking here also works if Pages loses the D1 reply.
+  async paired(row) {
+    if (!row.person) return false;
+    return !!(await this.env.DB.prepare(`SELECT 1 FROM box_keys k JOIN members m ON m.castle = k.castle
+      WHERE k.castle = ? AND k.key = ? AND m.person = ? AND m.role = 'owner' AND m.status = 'approved'`)
+      .bind(row.castle, row.box_key, row.person).first());
+  }
+
   async fetch(request) {
     this.init();
     const url = new URL(request.url);
@@ -553,8 +562,8 @@ export class SessionStore {
     }
 
     if (action === 'pair/lookup') {
-      const row = this.first('SELECT host, place, person FROM pair_codes WHERE user_hash = ? AND expires > ?', body.userHash, at);
-      return row ? json({ found: true, host: row.host, place: row.place || '', approved: !!row.person }) : json({ found: false });
+      const row = this.first('SELECT host, place, castle, box_key, person FROM pair_codes WHERE user_hash = ? AND expires > ?', body.userHash, at);
+      return row ? json({ found: true, host: row.host, place: row.place || '', approved: await this.paired(row) }) : json({ found: false });
     }
 
     if (action === 'pair/approve') {
@@ -571,13 +580,17 @@ export class SessionStore {
     }
 
     if (action === 'pair/poll') {
-      const row = this.first('SELECT hash, castle, title, person, person_name, expires FROM pair_codes WHERE hash = ?', body.hash);
+      // Older boxes never acknowledge. Their result lasts only until the original expiry.
+      if (body.saved) {
+        this.sql.exec('DELETE FROM pair_codes WHERE hash = ? AND person IS NOT NULL', body.hash);
+        return json({ status: 'saved' });
+      }
+      const row = this.first('SELECT hash, box_key, castle, title, person, person_name, expires FROM pair_codes WHERE hash = ?', body.hash);
       if (!row || at >= row.expires) {
         if (row) this.sql.exec('DELETE FROM pair_codes WHERE hash = ?', row.hash);
         return json({ status: 'expired' });
       }
-      if (!row.person) return json({ status: 'pending' });
-      this.sql.exec('DELETE FROM pair_codes WHERE hash = ?', row.hash);
+      if (!(await this.paired(row))) return json({ status: 'pending' });
       return json({ status: 'approved', castle: row.castle, title: row.title, person: row.person, personName: row.person_name || '' });
     }
 
@@ -851,7 +864,7 @@ async function handleSessionRpc(request, env, action) {
   if (action === 'pair/poll') {
     const pairCode = typeof body.pairCode === 'string' ? body.pairCode : '';
     if (!pairCode || pairCode.length > MAX_KEY_CHARS) return json({ status: 'expired' });
-    return json(await doCall(env, 'lookup', 'pair/poll', { hash: await sha256(pairCode), now: at }));
+    return json(await doCall(env, 'lookup', 'pair/poll', { hash: await sha256(pairCode), saved: body.saved === true, now: at }));
   }
 
   if (action === 'nonce/consume') {

@@ -5,7 +5,10 @@
   import { onMount } from 'svelte';
   import { LoaderCircle } from '@lucide/svelte';
   import { localBox } from '../lib/box.js';
-  import { boxApi, healthParts } from '../lib/host-setup.js';
+  import { boxApi, healthParts, healthSettling } from '../lib/host-setup.js';
+
+  const SETTLE_POLL_MS = 2000;
+  const MAX_SETTLE_POLLS = 20;
 
   let { onwayin = () => {} } = $props();
 
@@ -13,18 +16,41 @@
   let updates = $state(null);
   let fixing = $state(false);
   let error = $state('');
+  let timer = null;
+  let alive = true;
+  let polls = 0;
 
   const invoke = async (cmd, args) => (await import('@tauri-apps/api/core')).invoke(cmd, args);
 
-  export async function refresh() {
+  function stopPolling() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  export async function refresh(fromPoll = false) {
+    stopPolling();
+    if (!fromPoll) polls = 0;
     try {
       const api = boxApi(await localBox());
       const [health, pair, said] = await Promise.all([invoke('host_health'), api.get('/door/pair').catch(() => null), api.get('/updates').catch(() => null)]);
+      if (!alive) return;
+      error = '';
       updates = said;
       parts = healthParts({ health, pair, updates: said });
+      if (healthSettling({ health, pair }) && polls < MAX_SETTLE_POLLS) {
+        polls += 1;
+        timer = setTimeout(() => refresh(true), SETTLE_POLL_MS);
+      }
     } catch (e) {
+      if (!alive) return;
       error = e?.message || String(e);
       parts = [];
+      if (polls < MAX_SETTLE_POLLS) {
+        polls += 1;
+        timer = setTimeout(() => refresh(true), SETTLE_POLL_MS);
+      }
     }
   }
 
@@ -41,7 +67,14 @@
     await refresh();
   }
 
-  onMount(refresh);
+  onMount(() => {
+    alive = true;
+    refresh();
+    return () => {
+      alive = false;
+      stopPolling();
+    };
+  });
 </script>
 
 <div class="text-[13px]" aria-label="Health">

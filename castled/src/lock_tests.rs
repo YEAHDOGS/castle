@@ -1399,18 +1399,25 @@ fn folders_move_in_whole_and_nothing_stays_behind() {
     let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000);
     File::options().write(true).open(one.join("zebra one.jpg")).unwrap().set_modified(long_ago).unwrap();
 
-    // Named before it is even set up; nobody else may, and nothing moves.
+    // Nobody else may queue, and Lock must be open so the queue is sealed on disk.
     let all = || vec![asked(&one, ""), asked(&two, "Holiday/Snaps")];
     assert_eq!(lock.set_waiting("mom", A, all()), Err(LockError::Forbidden));
+    assert_eq!(lock.set_waiting(OWNER, B, all()), Err(LockError::Locked));
+    set_up_with(&lock, "4821");
+    lock.unlock(OWNER, B, "4821").unwrap();
     lock.set_waiting(OWNER, B, all()).unwrap();
-    let waiting = lock.status(OWNER, A).unwrap().waiting.unwrap();
-    assert_eq!((waiting.things, waiting.files, waiting.bytes, waiting.names.len()), (2, 4, (14 + 11 + big.len()) as u64, 0), "shut, it names nothing");
+    // Shut on session A: status leaks nothing (neither waiting nor moving).
+    let shut_status = lock.status(OWNER, A).unwrap();
+    assert!(shut_status.waiting.is_none() && shut_status.moving.is_none(), "shut, it reveals nothing");
+    let open_waiting = lock.status(OWNER, B).unwrap().waiting.unwrap();
+    assert_eq!((open_waiting.things, open_waiting.files, open_waiting.bytes), (2, 4, (14 + 11 + big.len()) as u64));
     assert_eq!(lock.move_in(OWNER, A, |_| ()), Err(LockError::Locked));
+    assert!(!holds_text(&it.keys.0, "Snaps"), "persisted queue must be sealed, never plaintext");
     drop(lock);
     let lock = it.lock();
-    set_up_with(&lock, "4821");
+    assert!(lock.status(OWNER, A).unwrap().waiting.is_none(), "after restart while shut, reveals nothing");
     lock.unlock(OWNER, A, "4821").unwrap();
-    assert_eq!(lock.status(OWNER, A).unwrap().waiting.unwrap().names, ["zq", "Holiday/Snaps"], "kept over a restart");
+    assert_eq!(lock.status(OWNER, A).unwrap().waiting.unwrap().names, ["zq", "Holiday/Snaps"], "kept sealed over a restart");
 
     let gone = Arc::new(Mutex::new(Vec::new()));
     let told = gone.clone();
@@ -1434,11 +1441,12 @@ fn folders_move_in_whole_and_nothing_stays_behind() {
     assert!(lock.status(OWNER, A).unwrap().waiting.is_none());
     assert!(matches!(lock.move_in(OWNER, A, |_| ()), Err(LockError::BadInput(_))));
     for _ in 0..200 {
-        if !it.keys.0.join("lock-waiting.json").exists() {
+        if !it.keys.0.join("lock-waiting.cstl").exists() && !it.keys.0.join("lock-waiting.json").exists() {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert!(!it.keys.0.join("lock-waiting.cstl").exists() && !it.keys.0.join("lock-waiting.json").exists());
     assert!(!holds_text(&it.keys.0, "Snaps"), "and the list of them is gone");
 }
 
@@ -1457,8 +1465,9 @@ fn a_move_that_stopped_goes_on_where_it_was() {
     lock.put_file(OWNER, A, "things/a.jpg", &b"in already"[..], "").unwrap();
     lock.put_file(OWNER, A, "things/b.jpg", &b"the first b"[..], "").unwrap();
     lock.set_waiting(OWNER, A, vec![asked(&from, "")]).unwrap();
-    let list: serde_json::Value = serde_json::from_slice(&std::fs::read(it.keys.0.join("lock-waiting.json")).unwrap()).unwrap();
-    let tag = list[0]["tag"].as_str().unwrap().to_string();
+    assert!(!it.keys.0.join("lock-waiting.json").exists(), "legacy plaintext file is never written");
+    assert!(!holds_text(&it.keys.0, "things"), "sealed queue leaks no folder names");
+    let tag = lock.mover.tag_of(&from).unwrap();
     write(&from.join(format!("{GOING}{tag}-00ff")), b"half wiped");
     // Someone else's file that only looks like one of those is a file like any other.
     write(&from.join(format!("{GOING}notes")), b"mine");
@@ -1507,7 +1516,7 @@ fn an_original_never_goes_before_its_copy_is_safe() {
 
     // Changed since it was read, to the same length: it stays, with its new contents.
     write(&file, b"before 1!");
-    let seen = moving::Seen::of(&std::fs::metadata(&file).unwrap());
+    let seen = moving::Seen::of_path(&file).unwrap();
     std::thread::sleep(Duration::from_millis(30));
     write(&file, b"after 22!");
     assert!(moving::take_name(&file, &seen, &going).is_err());
@@ -1549,12 +1558,10 @@ fn what_cannot_be_moved_stays_and_is_named() {
     lock.unlock(OWNER, A, "4821").unwrap();
     let from = it.big().join("things");
     write(&from.join("fine.txt"), b"fine");
+    write(&it.big().join("elsewhere.txt"), b"two names");
+    std::fs::hard_link(it.big().join("elsewhere.txt"), from.join("second.txt")).unwrap();
     #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink("/etc/hostname", from.join("link")).unwrap();
-        write(&it.big().join("elsewhere.txt"), b"two names");
-        std::fs::hard_link(it.big().join("elsewhere.txt"), from.join("second.txt")).unwrap();
-    }
+    std::os::unix::fs::symlink("/etc/hostname", from.join("link")).unwrap();
     for wrong in [it.big(), it.big().join(".castle"), it.big().join("no such"), PathBuf::from("things")] {
         assert!(matches!(lock.set_waiting(OWNER, A, vec![asked(&wrong, "")]), Err(LockError::BadInput(_))), "{wrong:?}");
     }
@@ -1563,13 +1570,156 @@ fn what_cannot_be_moved_stays_and_is_named() {
     lock.move_in(OWNER, A, |_| ()).unwrap();
     let now = moved(&lock);
     assert_eq!((now.files_done, now.stopped.as_str()), (1, ""));
+    assert!(std::fs::read(it.big().join("elsewhere.txt")).unwrap() == b"two names" && from.join("second.txt").exists());
     #[cfg(unix)]
-    {
-        assert_eq!(now.left.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["things/link", "things/second.txt"]);
-        assert!(std::fs::read(it.big().join("elsewhere.txt")).unwrap() == b"two names" && from.join("second.txt").exists());
-        lock.lock_all();
-        assert!(lock.status(OWNER, A).unwrap().moving.unwrap().left.is_empty(), "shut, it names nothing");
-    }
+    assert_eq!(now.left.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["things/link", "things/second.txt"]);
     #[cfg(not(unix))]
-    assert!(now.left.is_empty() && !from.exists());
+    assert_eq!(now.left.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["things/second.txt"]);
+    lock.lock_all();
+    let shut = lock.status(OWNER, A).unwrap();
+    assert!(shut.waiting.is_none() && shut.moving.is_none(), "shut, it reveals neither waiting nor moving");
+}
+
+#[test]
+fn shutting_lock_during_import_hides_all_move_status_and_totals() {
+    let it = Box3::new();
+    let lock = it.lock();
+    set_up_with(&lock, "4821");
+    lock.unlock(OWNER, A, "4821").unwrap();
+    let from = it.big().join("PrivateBatch");
+    for i in 0..8 {
+        write(&from.join(format!("item-{i}.bin")), &synthetic(2 * CHUNK, i + 1));
+    }
+    lock.set_waiting(OWNER, A, vec![asked(&from, "SecretFolder")]).unwrap();
+    lock.move_in(OWNER, A, |_| ()).unwrap();
+    // Shut immediately during the import.
+    lock.lock_all();
+    let shut = lock.status(OWNER, A).unwrap();
+    assert!(!shut.unlocked);
+    assert!(shut.waiting.is_none(), "shut Lock must omit waiting status/totals");
+    assert!(shut.moving.is_none(), "shut Lock must omit moving status/totals");
+    let json = serde_json::to_value(&shut).unwrap();
+    assert!(json.get("waiting").is_none() && json.get("moving").is_none(), "JSON must omit both move-status fields while shut: {json}");
+    // Wait for background worker to settle, then verify shut still hides everything.
+    for _ in 0..200 {
+        if !lock.mover.is_running() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let shut_after = lock.status(OWNER, A).unwrap();
+    assert!(shut_after.waiting.is_none() && shut_after.moving.is_none());
+}
+
+#[test]
+fn restarting_with_unfinished_import_hides_status_seals_queue_and_resumes_on_unlock() {
+    let it = Box3::new();
+    let from = it.big().join("ConfidentialTaxes");
+    write(&from.join("return-2026.pdf"), b"tax payload");
+    write(&from.join("receipt.txt"), b"receipt payload");
+
+    {
+        let lock = it.lock();
+        set_up_with(&lock, "4821");
+        lock.unlock(OWNER, A, "4821").unwrap();
+        lock.set_waiting(OWNER, A, vec![asked(&from, "Taxes2026")]).unwrap();
+        // Verify on-disk queue is encrypted and contains no plaintext paths, names, or totals.
+        let sealed_path = it.keys.0.join("lock-waiting.cstl");
+        assert!(sealed_path.exists(), "sealed queue file must exist");
+        assert!(!it.keys.0.join("lock-waiting.json").exists(), "no plaintext queue file");
+        assert!(!holds_text(&it.keys.0, "ConfidentialTaxes"));
+        assert!(!holds_text(&it.keys.0, "Taxes2026"));
+        assert!(!holds_text(&it.keys.0, "\"files\":2"));
+    }
+
+    // Restart with the unfinished import still on disk.
+    let lock = it.lock();
+    let shut = lock.status(OWNER, A).unwrap();
+    assert!(!shut.unlocked);
+    assert!(shut.waiting.is_none(), "shut status after restart must reveal no waiting queue");
+    assert!(shut.moving.is_none(), "shut status after restart must reveal no moving status");
+    assert!(!holds_text(&it.keys.0, "ConfidentialTaxes"));
+
+    // Unlocking decrypts the sealed queue and resumes cleanly.
+    lock.unlock(OWNER, A, "4821").unwrap();
+    let waiting = lock.status(OWNER, A).unwrap().waiting.expect("waiting queue restored on unlock");
+    assert_eq!(waiting.names, ["Taxes2026"]);
+    assert_eq!(waiting.files, 2);
+
+    lock.move_in(OWNER, A, |_| ()).unwrap();
+    let now = moved(&lock);
+    assert_eq!((now.files_done, now.left_count, now.stopped.as_str()), (2, 0, ""));
+    assert!(!from.exists());
+    assert_eq!(read(&lock, "Taxes2026/return-2026.pdf").unwrap(), b"tax payload");
+    assert_eq!(read(&lock, "Taxes2026/receipt.txt").unwrap(), b"receipt payload");
+    for _ in 0..200 {
+        if !it.keys.0.join("lock-waiting.cstl").exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!it.keys.0.join("lock-waiting.cstl").exists(), "sealed queue removed once done");
+
+    // A legacy plaintext `lock-waiting.json` left by an older version is migrated and removed on unlock.
+    let legacy_dir = it.big().join("LegacyFolder");
+    write(&legacy_dir.join("note.txt"), b"legacy data");
+    let legacy_json = serde_json::json!([{
+        "from": legacy_dir,
+        "to": "LegacyFolder",
+        "files": 1,
+        "bytes": 11,
+        "tag": "legacy01"
+    }]);
+    std::fs::write(it.keys.0.join("lock-waiting.json"), serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+    drop(lock);
+    let lock = it.lock();
+    assert!(lock.status(OWNER, A).unwrap().waiting.is_none(), "legacy queue also stays hidden while shut");
+    lock.unlock(OWNER, A, "4821").unwrap();
+    assert!(!it.keys.0.join("lock-waiting.json").exists(), "legacy plaintext queue file deleted after migration");
+    assert!(it.keys.0.join("lock-waiting.cstl").exists(), "migrated into sealed queue file");
+    assert!(!holds_text(&it.keys.0, "LegacyFolder"), "no plaintext left after migration");
+    assert_eq!(lock.status(OWNER, A).unwrap().waiting.unwrap().names, ["LegacyFolder"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_move_in_refuses_hard_linked_file_and_preserves_both_links() {
+    let it = Box3::new();
+    let lock = it.lock();
+    set_up_with(&lock, "4821");
+    lock.unlock(OWNER, A, "4821").unwrap();
+
+    let from = it.big().join("Folder");
+    let link_a = from.join("shared.bin");
+    let link_b = it.big().join("other-hardlink.bin");
+    write(&link_b, b"precious shared contents");
+    std::fs::create_dir_all(&from).unwrap();
+    std::fs::hard_link(&link_b, &link_a).unwrap();
+
+    // 1. Full move_in refuses the hard-linked file at walk time and keeps both links intact.
+    lock.set_waiting(OWNER, A, vec![asked(&from, "")]).unwrap();
+    lock.move_in(OWNER, A, |_| ()).unwrap();
+    let now = moved(&lock);
+    assert_eq!(now.files_done, 0);
+    assert_eq!(now.left.len(), 1);
+    assert!(now.left[0].why.contains("second name"), "{:?}", now.left);
+    assert_eq!(std::fs::read(&link_a).unwrap(), b"precious shared contents");
+    assert_eq!(std::fs::read(&link_b).unwrap(), b"precious shared contents");
+
+    // 2. Direct move_one also refuses a hard-linked file (e.g. if a link was created after walk).
+    let pass = lock.enter(OWNER, A).unwrap();
+    let going = format!("{GOING}tag-");
+    assert!(matches!(lock.move_one(&pass, &link_a, "Folder/shared.bin", &going), Err(moving::Stays::Left(_))));
+    assert_eq!(std::fs::read(&link_a).unwrap(), b"precious shared contents");
+    assert_eq!(std::fs::read(&link_b).unwrap(), b"precious shared contents");
+
+    // 3. Direct take_name refuses if a hard link is created between read (`Seen`) and wipe.
+    let single = it.big().join("single.bin");
+    write(&single, b"initially one link");
+    let seen = moving::Seen::of_path(&single).unwrap();
+    let late_link = it.big().join("late-link.bin");
+    std::fs::hard_link(&single, &late_link).unwrap();
+    assert!(moving::take_name(&single, &seen, &going).is_err());
+    assert_eq!(std::fs::read(&single).unwrap(), b"initially one link");
+    assert_eq!(std::fs::read(&late_link).unwrap(), b"initially one link");
 }
