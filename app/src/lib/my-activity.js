@@ -161,7 +161,7 @@ export function createMyActivity({ box, account, now = () => Date.now() }) {
    */
   async function load({ limit = DEFAULT_LIMIT, force = false, signal } = {}) {
     const key = keyNow();
-    if (!key) {
+    if (!key || signal?.aborted) {
       reset();
       return [];
     }
@@ -174,7 +174,7 @@ export function createMyActivity({ box, account, now = () => Date.now() }) {
       const res = await box.call(`/my-activity?limit=${want}`, signal ? { signal } : {});
       const items = cleanFeed(await res.json(), want);
       // The account changed while the box was answering: this is the last person's, so it goes.
-      if (mine !== turn || keyNow() !== key) return [];
+      if (signal?.aborted || mine !== turn || keyNow() !== key) return [];
       kept = { key, limit: want, items, at: now() };
       return items.slice();
     })();

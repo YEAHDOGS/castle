@@ -107,6 +107,10 @@ test('Shared in one place: the shared folder, the spaces, the links, then the re
     ['user/sam/Documents/plan.txt', 'link'],
     ['user/sam/Music/marked.mp3', 'marked'],
   ]);
+  assert.equal(got[0].name, 'World');
+  assert.equal(got[0].where, 'Members of this Castle');
+  assert.equal(got[1].where, 'Selected members only');
+  assert.equal(got[2].where, 'Anyone with the link');
   assert.equal(got[1].name, 'Trip', 'a space shows its own name, not its folder\'s');
   assert.ok(got.every((x) => x.shared));
   const shuffled = [...got].reverse().sort((a, b) => sharedRank(a) - sharedRank(b));

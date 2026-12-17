@@ -12,6 +12,8 @@ import {
   clearAllHomePrefs,
   clearHomePrefs,
   homeArtwork,
+  homeDigest,
+  homeTiles,
   homePrefsKey,
   loadHomePrefs,
   sanitizeHomePrefs,
@@ -64,7 +66,8 @@ test('each account on each castle has its own Home', () => {
   // And theirs is still theirs.
   const sam = loadHomePrefs(BOX, 'p_sam', store);
   assert.equal(sam.density, 'advanced');
-  assert.deepEqual(sam.memoriesAlbums, ['Summer 2026']);
+  assert.deepEqual(sam.memoriesAlbums, []);
+  assert.ok(!JSON.stringify([...store.kept]).includes('Summer 2026'));
 
   saveHomePrefs(BOX, 'p_alex', { density: 'simple', showActivity: false }, store);
   assert.equal(loadHomePrefs(BOX, 'p_sam', store).density, 'advanced');
@@ -114,6 +117,30 @@ test('signing out or switching account forgets that account only', () => {
   assert.equal(clearAllHomePrefs(store), 0);
 });
 
+test('layout changes are account-scoped, only rearrange available tiles and do not store names', () => {
+  const store = fakeStorage();
+  const tiles = ['storage', 'calendar', 'settings', 'specs'].map((id) => ({ id }));
+  const approval = homeDigest(BOX, 'Trips') + ':' + homeDigest('Personal.jpg');
+  const prefs = saveHomePrefs(BOX, 'p_sam', {
+    memoriesAlbums: ['Trips', approval, approval, 'Personal.jpg'],
+    tileOrder: ['calendar', 'admin', 'storage', 'calendar'], hiddenTiles: ['specs', 'storage'],
+  }, store);
+  assert.deepEqual(homeTiles(tiles, prefs), [tiles[1], tiles[2]]);
+  assert.deepEqual(homeTiles(tiles, prefs, true), [tiles[1], tiles[0], tiles[2], tiles[3]]);
+  assert.deepEqual(homeTiles(tiles, loadHomePrefs(BOX, 'other', store)), tiles);
+  assert.deepEqual(loadHomePrefs(BOX, 'p_sam', store).memoriesAlbums, [approval]);
+  assert.doesNotMatch(JSON.stringify([...store.kept]), /Personal|Trips|p_sam/);
+});
+
+test('legacy album names are removed without opting into a new source', () => {
+  const store = fakeStorage();
+  const legacy = 'castle-home-prefs-v1:' + encodeURIComponent(BOX) + '|p_sam';
+  store.setItem(legacy, JSON.stringify({ showActivity: false, showMemories: true, memoriesAlbums: ['Summer'] }));
+  assert.deepEqual(loadHomePrefs(BOX, 'p_sam', store), { ...defaults(), showActivity: false });
+  assert.equal(store.getItem(legacy), null);
+  assert.doesNotMatch(JSON.stringify([...store.kept]), /Summer|p_sam/);
+});
+
 test('a patch changes only what it names', () => {
   const store = fakeStorage();
   saveHomePrefs(BOX, 'p_sam', { showBanner: false, sectionOrder: ['recent', 'folders', 'banner', 'memories', 'activity'] }, store);
@@ -144,14 +171,17 @@ test('what was kept is never trusted', () => {
   assert.deepEqual(cleaned, {
     showBanner: true,
     showMemories: false,
-    memoriesAlbums: ['Trips', 'Family'],
+    memoriesAlbums: [],
+    tileOrder: [],
+    hiddenTiles: [],
     showActivity: false,
     sectionOrder: ['recent', 'banner', 'memories', 'activity', 'folders'],
     density: 'standard',
     presentationMode: false,
   });
   assert.equal(Object.keys(cleaned).includes('admin'), false);
-  assert.equal(sanitizeHomePrefs({ memoriesAlbums: Array.from({ length: 200 }, (_, i) => `a${i}`) }).memoriesAlbums.length, MAX_ALBUMS);
+  const tokens = Array.from({ length: 200 }, (_, i) => homeDigest(BOX, 'album') + ':' + homeDigest(i));
+  assert.equal(sanitizeHomePrefs({ memoriesAlbums: tokens }).memoriesAlbums.length, MAX_ALBUMS);
   assert.deepEqual(sanitizeHomePrefs({ memoriesAlbums: 'Trips' }).memoriesAlbums, []);
   for (const density of DENSITIES) assert.equal(sanitizeHomePrefs({ density }).density, density);
   // Broken JSON in storage reads as a new account.
@@ -218,9 +248,11 @@ test('personal things show only when all four are plainly so', () => {
 });
 
 test('a TV or Presentation Mode gets the neutral artwork and no personal section', () => {
-  const mine = { showBanner: true, showMemories: true, memoriesAlbums: ['Family'], showActivity: true };
+  const mine = { showBanner: true, showMemories: true, memoriesAlbums: [homeDigest('Family') + ':' + homeDigest('Portrait')], showActivity: true };
   const here = { tvMode: false, authorized: true };
   assert.equal(homeArtwork(mine, here), 'personal');
+  assert.equal(homeArtwork({ ...mine, memoriesAlbums: ['Family'] }, here), 'neutral');
+  assert.equal(homeArtwork({ ...mine, memoriesAlbums: [] }, here), 'neutral');
   assert.deepEqual(visibleHomeSections(mine, here), ['banner', 'memories', 'activity', 'folders', 'recent']);
 
   for (const where of [{ tvMode: true, authorized: true }, { tvMode: false, authorized: false }, { authorized: true }, { tvMode: false }, {}, undefined]) {

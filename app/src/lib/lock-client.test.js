@@ -478,3 +478,87 @@ test('a bare "not found" from the box is said in words', async () => {
   assert.equal(said.kind, 'not-found');
   assert.equal(said.message, 'That is not in Locked.');
 });
+
+/** A box whose answers wait until they are let go, so something can happen in between. */
+function slowBox(routes) {
+  const waiting = [];
+  const box = fakeBox(Object.fromEntries(Object.entries(routes).map(([call, said]) => [call, () => new Promise((resolve) => waiting.push(() => resolve(said)))])));
+  return { box, answerAll: () => waiting.splice(0).forEach((go) => go()) };
+}
+const NOTHING = { status: null, listings: 0, tickets: 0, pendingSetup: false };
+
+test('an answer that comes after Lock was shut here is not kept', async () => {
+  const items = ITEMS.map((item) => ({ ...item }));
+  const { box, answerAll } = slowBox({
+    'GET /lock': OPEN,
+    'POST /lock/list': items,
+    'POST /lock/ticket': { ticket: 'tkt_1', expiresInSecs: 120 },
+    'POST /lock/setup/begin': { pendingId: 'pend1', recoveryKey: RECOVERY, recoveryFingerprint: 'ab12', expiresInSecs: 600 },
+    'POST /lock/unlock': OPEN,
+    'POST /lock/move-in': OPEN,
+  });
+  const lock = createLockClient({ box });
+  const shut = (err) => err instanceof LockError && err.kind === 'locked';
+  // Names, and "it is open", are refused: the page must not go back to showing them.
+  const refused = [assert.rejects(lock.list(''), shut), assert.rejects(lock.status(), shut)];
+  // These are the caller's to have or let go; nothing of them stays here.
+  const handed = [lock.ticket('will.pdf'), lock.beginSetup(PASSPHRASE), lock.unlock(PASSPHRASE), lock.moveIn()];
+  lock.wipeMemory();
+  answerAll();
+  await Promise.all([...refused, ...handed]);
+  assert.deepEqual(lock.remembered(), NOTHING);
+  assert.equal(lock.cachedList(''), null);
+  assert.equal(items.length, 0, 'the names that came too late are dropped');
+
+  // Asked after it: kept as ever.
+  const again = lock.ticket('will.pdf');
+  answerAll();
+  await again;
+  assert.equal(lock.remembered().tickets, 1);
+});
+
+test('a late "it is shut" is still an answer, and is not kept either', async () => {
+  const { box, answerAll } = slowBox({ 'GET /lock': SHUT });
+  const lock = createLockClient({ box });
+  const asked = lock.status();
+  lock.wipeMemory();
+  answerAll();
+  assert.deepEqual(await asked, SHUT);
+  assert.deepEqual(lock.remembered(), NOTHING);
+});
+
+test('no file opened in Lock keeps an address after it shut', async () => {
+  const live = new Set();
+  let made = 0;
+  const { createObjectURL, revokeObjectURL } = URL;
+  URL.createObjectURL = () => {
+    made += 1;
+    live.add(`blob:castle/${made}`);
+    return `blob:castle/${made}`;
+  };
+  URL.revokeObjectURL = (url) => void live.delete(url);
+  try {
+    // It shut by itself after a change had dropped the listings and tickets.
+    const box = fakeBox({ 'GET /lock/open/t1': () => new Response('synthetic'), 'GET /lock': SHUT });
+    const lock = createLockClient({ box });
+    await lock.openBlob('t1');
+    await lock.mkdir('New');
+    assert.equal(live.size, 1);
+    await lock.status();
+    assert.equal(live.size, 0);
+    assert.deepEqual(lock.remembered().status, SHUT);
+
+    // It was shut while the file was on its way: whoever asked has the bytes, with no address.
+    const slow = slowBox({ 'GET /lock/open/t1': new Response('synthetic') });
+    const other = createLockClient({ box: slow.box });
+    const opening = other.openBlob('t1');
+    other.wipeMemory();
+    slow.answerAll();
+    const late = await opening;
+    assert.equal(late.url, '');
+    assert.equal(await late.blob.text(), 'synthetic');
+    assert.equal(live.size, 0);
+  } finally {
+    Object.assign(URL, { createObjectURL, revokeObjectURL });
+  }
+});

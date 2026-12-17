@@ -33,16 +33,16 @@ export const OWN_SECTIONS = Object.freeze(['home', 'settings']);
 
 /**
  * What someone approved through the public door gets when nothing else is chosen (castled
- * `Grants::door_default`; keep the two the same): their own folder, and Shared to look in and
+ * `Grants::door_default`; keep the two the same): their own folder, and read access to World and
  * save from. Adding to Shared is given on purpose. Theater still filters each library by audience.
  */
 export const DEFAULT_GRANTS = Object.freeze({ storage: { shared: 'read', home: 'write', folders: [] }, apps: ['storage', 'theater', 'comms', 'contacts', 'calendar'] });
 
 /** Ready-made permissions for an invite, most careful first. */
 export const PRESETS = [
-  { id: 'look', label: 'Look only', about: 'See what is in Shared. Cannot add or change anything.', grants: { storage: { shared: 'read', home: 'none', folders: [] }, apps: ['storage'] } },
-  { id: 'shared', label: 'Shared files', about: 'See Shared and add to it: photos, videos, files.', grants: { storage: { shared: 'write', home: 'none', folders: [] }, apps: ['storage'] } },
-  { id: 'member', label: 'Member', about: 'A personal folder, Shared to look in, Theater, Comms, Contacts and Calendar.', grants: DEFAULT_GRANTS },
+  { id: 'look', label: 'Look only', about: 'View files in World. Cannot add or change anything.', grants: { storage: { shared: 'read', home: 'none', folders: [] }, apps: ['storage'] } },
+  { id: 'shared', label: 'World contributor', about: 'View and add files in World for members of this Castle.', grants: { storage: { shared: 'write', home: 'none', folders: [] }, apps: ['storage'] } },
+  { id: 'member', label: 'Member', about: 'A personal folder, read access to World, Theater, Comms, Contacts and Calendar.', grants: DEFAULT_GRANTS },
 ];
 export const DEFAULT_PRESET = 'member';
 
@@ -153,7 +153,7 @@ export function storagePlaces(grants, personId = '', files = null, spaces = []) 
   const places = [];
   const home = files ? files.home : personId ? `${PEOPLE_PATH}/${personId}` : null;
   if (storage.home !== 'none' && home) places.push({ id: home, name: 'My files', mode: storage.home, kind: 'home' });
-  if (storage.shared !== 'none') places.push({ id: files?.shared || SHARED_PATH, name: 'Shared', mode: storage.shared, kind: 'shared' });
+  if (storage.shared !== 'none') places.push({ id: files?.shared || SHARED_PATH, name: 'World', mode: storage.shared, kind: 'shared' });
   const same = (a, b) => a.toLowerCase() === b.toLowerCase();
   for (const space of spaces) {
     const said = storage.folders.find((f) => same(f.path, space.id));
@@ -182,12 +182,12 @@ export const HELD_WORDS = {
   read: 'You can look here. Adding and changing are not part of your access.',
 };
 
-/** A line for a list of people: "Shared: add · own folder · Theater, Calendar · Money24". */
+/** A line for a list of people: "World: add · own folder · Theater, Calendar · Money24". */
 export function grantsLine(grants, sections = [], apps = []) {
   const g = cleanGrants(grants);
   const parts = [];
   const words = { read: 'look', write: 'add' };
-  if (g.storage.shared !== 'none') parts.push(`Shared: ${words[g.storage.shared]}`);
+  if (g.storage.shared !== 'none') parts.push(`World: ${words[g.storage.shared]}`);
   if (g.storage.home !== 'none') parts.push(`own folder${g.storage.home === 'read' ? ' (look)' : ''}`);
   if (g.storage.folders.length) parts.push(`${g.storage.folders.length} more folder${g.storage.folders.length === 1 ? '' : 's'}`);
   const names = grantedSections(g)

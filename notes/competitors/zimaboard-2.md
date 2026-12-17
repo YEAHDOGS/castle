@@ -38,7 +38,7 @@ Saw-through-a-phone cold open under the iCloud caption; the finned board and 2-b
 
 - **Hardware requirement:** ZimaBoard is an appliance you buy ($279+ before drives). Castle runs on hardware the household already owns.
 - **Depth vs breadth:** ZimaOS hosts other people's apps. It has no equivalent of Castle's copy-on-write cloned desktops in ~30 seconds, no version-everything promise (files *and* game saves with rollback), no first-party local AI assistant, and no tamper-evident security record.
-- **Their moat is real:** shipping hardware, strong industrial design, an 800-app store, retail distribution (Amazon + own store), and a community built over years of CasaOS.
+- **Their moat is real:** shipping hardware, strong industrial design, an 800-app store, retail distribution (Amazon + own store), and a worldwide audience built over years of CasaOS.
 
 ## Takeaway
 

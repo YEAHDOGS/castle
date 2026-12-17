@@ -93,7 +93,7 @@
     <h4 class="micro mt-4 text-text-faint">STORAGE</h4>
     <div class="mt-2 grid gap-2 sm:grid-cols-2">
       <label class="grid gap-1">
-        <span class="text-[13px] text-white">Shared</span>
+        <span class="text-[13px] text-white">World</span>
         <select value={g.storage.shared} onchange={(e) => setMode('shared', e.currentTarget.value)} class="h-9 border border-hairline bg-panel-solid px-2 text-[13px] text-white">
           {#each MODES as m (m)}<option value={m}>{MODE_WORDS[m]}</option>{/each}
         </select>

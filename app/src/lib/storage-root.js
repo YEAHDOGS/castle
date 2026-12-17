@@ -14,7 +14,7 @@ export const FOLDERS = ['Documents', 'Music', 'Videos', 'Pictures', 'Games', 'Pr
 const TILES = ['folder', 'backups', 'shared'];
 
 /** The small line under a tile's name. */
-export const TILE_WORDS = { folder: 'FOLDER', backups: 'BACKUPS', shared: 'SHARED WITH EVERYONE' };
+export const TILE_WORDS = { folder: 'FOLDER', backups: 'BACKUPS', shared: 'SHARING' };
 
 /** An id as the box sent it: plain text of a sane length, or null. */
 const cleanId = (v) => (typeof v === 'string' && v.length > 0 && v.length <= 512 ? v : null);
@@ -118,9 +118,9 @@ export function sharedItems(nodes, { shared = null, spaces = [], links = [] } = 
     seen.add(node.id);
     out.push({ ...node, ...extra, shared: true, sharedAs });
   };
-  if (shared) add(live.get(shared), 'folder', { name: 'Shared', tile: 'shared' });
-  for (const s of spaces) add(live.get(s.id), 'space', { name: s.name, where: 'Shared space' });
-  for (const id of links) add(live.get(id), 'link', { where: 'Shared by link' });
+  if (shared) add(live.get(shared), 'folder', { name: 'World', tile: 'shared', where: 'Members of this Castle' });
+  for (const s of spaces) add(live.get(s.id), 'space', { name: s.name, where: 'Selected members only' });
+  for (const id of links) add(live.get(id), 'link', { where: 'Anyone with the link' });
   for (const n of live.values()) if (n.shared) add(n, 'marked');
   return out;
 }

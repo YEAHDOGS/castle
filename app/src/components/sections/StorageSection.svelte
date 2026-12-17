@@ -239,6 +239,13 @@
       </nav>
     {/if}
     {#if !store.atLocked}<Breadcrumbs />{/if}
+    {#if store.view === 'shared' && !store.query && !store.atLocked && !held}
+      <div class="shrink-0 border-b border-hairline-faint px-4 py-3 text-[13px] leading-relaxed text-text-dim md:px-6">
+        <strong class="text-white">World</strong> is for members of this Castle.
+        <strong class="text-white">Shared folders</strong> are for selected people.
+        Anyone with a <strong class="text-white">share link</strong> can open its file.
+      </div>
+    {/if}
     {#if tiles}
       <div class="flex min-h-0 flex-1 flex-col overflow-y-auto p-4 md:p-6">
         <h1 class="sr-only">Storage</h1>

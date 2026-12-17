@@ -2,12 +2,15 @@
   import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
-  import { CalendarDays, House, Server } from '@lucide/svelte';
+  import { CalendarDays, House, Server, SlidersHorizontal } from '@lucide/svelte';
   import { shell } from '../../lib/shell.svelte.js';
   import { store } from '../../lib/store.svelte.js';
   import { tv, setTv } from '../../lib/tv.svelte.js';
   import RemoteIcon from '../RemoteIcon.svelte';
-  import { SECTIONS } from '../../lib/sections.js';
+  import { homeArtwork, homePrefsKey, homeTiles, loadHomePrefs, saveHomePrefs, shouldShowPersonalHomeContent } from '../../lib/home-prefs.js';
+  import { verifiedHome } from '../../lib/home-prefs-media.js';
+  import HomeCustomize from '../home/HomeCustomize.svelte';
+  import MyActivity from '../home/MyActivity.svelte';
   import { fmtSize } from '../../lib/format.js';
   import { today, addDays, weekday, WEEKDAYS, whenOn } from '../../lib/calendar.js';
   import { itemIn } from '../../lib/motion.js';
@@ -69,7 +72,100 @@
   let reports = $state([]); // the box's reports, for the rail (SpecsView fills it in)
   const glance = $derived(view === GLANCE || !shell.isAdmin);
 
-  const source = $derived(shell.boxSource);
+  const source = $derived.by(() => {
+    store.accountRun; // the adapter itself isn't reactive, even on a same-box switch
+    return shell.boxSource;
+  });
+  let active = $state(false);
+  let checked = $state.raw(null);
+  let editing = $state(false);
+  let picker = $state(false);
+  const session = $derived.by(() => {
+    const personId = shell.access?.person?.id;
+    const boxUrl = store.boxUrl;
+    const key = homePrefsKey(boxUrl, personId);
+    store.accountRun;
+    if (!key || !source || store.isDemo || !glance || !shell.peopleKnown || shell.access.unknown ||
+        shell.me?.id !== personId || shell.userMenuOpen || tv.on !== false || !active || problem) return null;
+    return {
+      key, boxUrl, personId, box: source,
+      access: $state.snapshot(shell.access),
+      files: $state.snapshot(store.files),
+    };
+  });
+  const authorized = $derived(!!session && session === checked?.session);
+  let prefs = $derived(loadHomePrefs(session?.boxUrl, session?.personId));
+  const personal = $derived(shouldShowPersonalHomeContent({
+    tvMode: tv.on, presentationMode: prefs.presentationMode, optedIn: true, authorized,
+  }));
+  const root = $derived(personal ? checked.pictures : '');
+  const approvals = $derived(root && homeArtwork(prefs, { tvMode: tv.on, authorized }) === 'personal' ? prefs.memoriesAlbums : null);
+  function save(patch) {
+    if (authorized) prefs = saveHomePrefs(session.boxUrl, session.personId, { ...prefs, ...patch });
+  }
+  function customize(photos = false) {
+    if (!authorized) return;
+    picker = photos;
+    editing = true;
+  }
+  function invalidate(err) {
+    if (err?.unreachable || err?.signedOut || [401, 403].includes(err?.status)) checked = null;
+  }
+
+  $effect(() => {
+    const update = () => { active = navigator.onLine && document.visibilityState === 'visible'; };
+    const changed = (event) => {
+      if (session && (event.key === session.key || event.key === null)) {
+        editing = false;
+        prefs = loadHomePrefs(session.boxUrl, session.personId);
+      }
+    };
+    update();
+    document.addEventListener('visibilitychange', update);
+    window.addEventListener('online', update);
+    window.addEventListener('offline', update);
+    window.addEventListener('storage', changed);
+    return () => {
+      document.removeEventListener('visibilitychange', update);
+      window.removeEventListener('online', update);
+      window.removeEventListener('offline', update);
+      window.removeEventListener('storage', changed);
+    };
+  });
+
+  $effect(() => {
+    if (!authorized) editing = false;
+  });
+
+  $effect(() => {
+    const owner = session;
+    checked = null;
+    showStats = false;
+    if (!owner) return;
+    let stopped = false;
+    let pending = false;
+    let expiry;
+    async function verify() {
+      if (pending || stopped) return;
+      pending = true;
+      try {
+        const me = await owner.box.me();
+        if (stopped || owner !== session) return;
+        const permission = verifiedHome(owner.access, me, owner.files);
+        clearTimeout(expiry);
+        checked = permission && store.checkSession() ? { ...permission, session: owner, at: Date.now() } : null;
+        // Expire independently even if live updates are paused or a request hangs.
+        expiry = setTimeout(() => { checked = null; }, 90_000);
+      } catch {
+        if (!stopped) checked = null;
+      } finally {
+        pending = false;
+      }
+    }
+    untrack(verify);
+    const stop = every('home.permissions', verify, STATUS_MS);
+    return () => { stopped = true; clearTimeout(expiry); stop(); };
+  });
   // The rail: only an admin with a box has Specs; everyone else has the glance alone.
   const items = $derived(
     shell.isAdmin && source
@@ -89,10 +185,7 @@
     if (id !== GLANCE) specsOpen = true;
   }
   const subtitle = $derived(glance ? (shell.isAdmin ? vitals?.host : '') || 'Castle' : SPEC_SUBTITLES[view] || reports.find((r) => r.id === view)?.about || '');
-  const greetingName = $derived.by(() => {
-    const person = shell.access?.person || shell.me;
-    return person?.name || person?.id || '';
-  });
+  const greetingName = $derived(personal ? session.access.person.name || '' : '');
 
   // Another part of the app can open a view of Specs (the monitor window's buttons).
   $effect(() => {
@@ -103,7 +196,12 @@
         shell.focus = null;
       });
   });
-  const tiles = $derived(shell.sections.filter((s) => s.id !== HOME));
+  const available = $derived([
+    ...shell.sections.filter((s) => s.id !== HOME),
+    ...(shell.isAdmin ? [{ id: 'specs', label: 'Specs', icon: Server, tagline: 'Screen, terminal, everything' }] : []),
+  ]);
+  const tiles = $derived(personal ? homeTiles(available, prefs) : available);
+  const canTransfer = $derived(available.some((tile) => tile.id === 'transfers'));
   const gauges = $derived(
     vitals
       ? [
@@ -145,13 +243,14 @@
   const offWhen = (ms) => new Date(ms).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).toUpperCase();
   const since = $derived(vitals ? new Date(vitals.at - uptimeOf(vitals)).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '');
 
-  let reading = false; // a vitals reading is on its way: a slow box is not asked again meanwhile
+  let reading = null; // a vitals reading is on its way: a slow box is not asked again meanwhile
   let misses = 0; // readings in a row the box did not answer
   async function readVitals(from) {
-    if (reading) return;
-    reading = true;
+    if (reading === from) return;
+    reading = from;
     try {
       const reading = await from.system();
+      if (from !== source || !shell.isAdmin) return;
       const base = uptimeOf(reading);
       const now = performance.now();
       if (!clock || Math.abs(clock.base + (now - clock.at) - base) > CLOCK_DRIFT_MS) clock = { base, at: now };
@@ -162,6 +261,7 @@
       firstMiss = 0;
       heardVitals(store.boxUrl, reading, false, shell.isAdmin);
     } catch (err) {
+      if (from !== source || !shell.isAdmin) return;
       problem = err?.message || 'The box did not answer';
       // A box that stops answering for a few readings in a row (one slow reading is not an
       // outage) gets its outage page, if it ever answered on this device.
@@ -171,13 +271,13 @@
       vitals = null;
       outage = lastContact(store.boxUrl, { admin: shell.isAdmin }) || noContact(store.boxUrl, firstMiss);
     } finally {
-      reading = false;
+      if (reading === from) reading = null;
     }
   }
 
   let showStats = $state(false);
   $effect(() => {
-    if (!showStats || !shell.isAdmin || !glance || !source) return;
+    if (!showStats || (personal && !prefs.showBanner) || !shell.isAdmin || !glance || !source) return;
     const tick = () => {
       if (clock) upMs = clock.base + (performance.now() - clock.at);
     };
@@ -187,7 +287,8 @@
   });
 
   /** One short line per section. A section that is off or unreachable keeps its tagline. */
-  async function readStatuses() {
+  async function readStatuses(owner) {
+    let events = [];
     const readers = {
       storage: async () => {
         const stats = await store.adapter.stats();
@@ -223,20 +324,20 @@
         return reading.local?.address || 'Connected';
       },
       contacts: async () => {
-        const list = await shell.contactsSource.contacts(shell.user.id);
+        const list = await shell.contactsSource.contacts(owner.personId);
         return `${list.length} ${list.length === 1 ? 'person' : 'people'}`;
       },
       links: async () => {
-        const list = await shell.linksSource.links(shell.user.id);
+        const list = await shell.linksSource.links(owner.personId);
         return `${list.length} ${list.length === 1 ? 'link' : 'links'}`;
       },
       calendar: async () => {
-        const list = await shell.calendarSource.calendarUpcoming(shell.user.id, 7, 3);
-        upcoming = list;
+        const list = await shell.calendarSource.calendarUpcoming(owner.personId, 7, 3);
+        events = list;
         return list.length ? `Next: ${list[0].title}` : 'Nothing this week';
       },
       comms: async () => {
-        const { conversations } = await shell.commsSource.comms(shell.user.id);
+        const { conversations } = await shell.commsSource.comms(owner.personId);
         return `${conversations.length} ${conversations.length === 1 ? 'thread' : 'threads'}`;
       },
     };
@@ -250,7 +351,10 @@
         }
       }),
     );
-    statuses = next;
+    if (owner === session && personal) {
+      statuses = next;
+      upcoming = events;
+    }
   }
 
   /** Keeps the newest entries of the box's global log on this device, for a later outage page. */
@@ -258,10 +362,12 @@
     if (store.isDemo || !shell.isAdmin || !from?.globalLog) return;
     try {
       const { entries, boot } = await from.globalLog({ limit: LOG_KEPT });
-      heardLog(store.boxUrl, entries, boot, shell.isAdmin);
+      if (from !== source || !shell.isAdmin) return;
+      // Outage history survives offline. Keep event types and times, never private detail.
+      heardLog(store.boxUrl, entries.map(({ at, action }) => ({ at, action })), boot, true);
       // Starts and stops only, so the last time off is found however busy the log is.
       const box = await from.globalLog({ limit: 12, group: 'box' });
-      lastOff = lastDown(box.entries);
+      if (from === source && shell.isAdmin) lastOff = lastDown(box.entries);
     } catch {
       /* not answering: what was kept stays */
     }
@@ -271,7 +377,8 @@
   async function keepSpare(from) {
     if (store.isDemo || !shell.isAdmin || !from?.boxInfo) return;
     try {
-      heardSpare(store.boxUrl, (await from.boxInfo())?.links?.tailscale, shell.isAdmin);
+      const info = await from.boxInfo();
+      if (from === source) heardSpare(store.boxUrl, info?.links?.tailscale, shell.isAdmin);
     } catch {
       /* an older box, or not answering: nothing to keep */
     }
@@ -279,13 +386,16 @@
 
   /** A member's Home has no vitals: a quick question to the box tells whether it answers. */
   async function checkIn() {
+    const from = store.adapter;
     try {
-      await store.adapter.stats();
+      await from.stats();
+      if (from !== source || shell.isAdmin) return;
       problem = '';
       outage = null;
       firstMiss = 0;
       heardFrom(store.boxUrl);
     } catch (err) {
+      if (from !== source || shell.isAdmin) return;
       problem = err?.message || 'The box did not answer';
       firstMiss ||= Date.now();
       outage = lastContact(store.boxUrl, { admin: false }) || noContact(store.boxUrl, firstMiss);
@@ -297,10 +407,13 @@
     // The box's health and the sections' states are an admin's to read; a member's Home is
     // their own tiles only.
     if (!from || !glance) return;
+    problem = '';
+    outage = null;
+    firstMiss = 0;
+    lastOff = null;
     if (!shell.isAdmin) {
       untrack(() => {
         vitals = null;
-        lastOff = null;
         clock = null;
         upMs = null;
         showStats = false;
@@ -311,33 +424,38 @@
     }
     untrack(() => {
       vitals = null;
-      statuses = {};
       clock = null;
       upMs = null;
       misses = 0;
       readVitals(from);
-      readStatuses();
       keepLog(from);
       keepSpare(from);
     });
-    const fast = every('home.vitals', () => readVitals(from), VITALS_MS);
-    const slow = every('home.tiles', () => {
-      if (!vitals) return; // down: the outage page needs no tiles, and the kept log must stay
-      readStatuses();
-      keepLog(from);
+    return every('home.vitals', () => readVitals(from), VITALS_MS);
+  });
+  $effect(() => {
+    const owner = session;
+    upcoming = [];
+    statuses = {};
+    if (!personal || !shell.isAdmin) return;
+    untrack(() => readStatuses(owner));
+    return every('home.tiles', () => {
+      if (owner !== session || !personal) return;
+      keepLog(owner.box);
+      return readStatuses(owner);
     }, STATUS_MS);
-
-    return () => {
-      fast();
-      slow();
-
-    };
   });
 </script>
 
 <SectionFrame title={glance ? 'Home' : 'Specs'} {subtitle} tag={store.isDemo ? 'SAMPLE DATA' : ''} {items} active={view} onselect={pick}>
   {#snippet actions()}
     {#if glance}
+      {#if authorized}
+        <button class="flex h-9 items-center gap-2 rounded-full border border-hairline px-2.5 text-xs hover:border-chiral"
+          aria-label="Customize Home" title="Customize Home" onclick={() => customize()}>
+          <SlidersHorizontal size={16}/><span class="hidden sm:inline">Customize</span>
+        </button>
+      {/if}
       <button class="grid h-9 w-9 place-items-center rounded-full border {tv.on ? 'border-chiral bg-chiral/10 text-chiral' : 'border-hairline text-white hover:border-chiral'}"
         aria-label="TV remote" title={tv.on ? 'TV remote: on' : 'TV remote: off'} aria-pressed={tv.on}
         onclick={() => setTv(!tv.on, tv.on ? 'TV remote off' : 'TV remote on: nudge the cursor to move')}>
@@ -355,7 +473,7 @@
     <UpdatesCard />
   {:else if down && outage && shell.isAdmin}
     <!-- the box answered here before and now does not: Home is the outage page until it answers -->
-    <OutageView record={outage} />
+    <OutageView record={{ ...outage, entries: (outage.entries || []).map(({ at, action }) => ({ at, action })) }} />
     <UpdatesCard />
   {:else if down && !shell.isAdmin}
     <section class="glass mb-3 border border-down/40 px-5 py-4" role="alert" aria-labelledby="member-outage-title">
@@ -369,7 +487,13 @@
       <p class="micro mb-3 border border-chiral/40 bg-chiral-dim px-4 py-3 text-chiral" role="alert">THE BOX THIS DEVICE IS CONNECTED TO IS NOT ANSWERING</p>
       <div class="mb-4"><ConnectPanel down /></div>
     {/if}
-    <HomeBanner admin={shell.isAdmin} handle={greetingName} bind:showStats>
+    {#if authorized && editing}
+      <HomeCustomize bind:picker {prefs} tiles={homeTiles(available, prefs, true)} {save} close={() => editing = false}
+        {root} box={source} accountKey={session.key} {invalidate}/>
+    {/if}
+    {#if !personal || prefs.showBanner}
+      <HomeBanner admin={shell.isAdmin} handle={greetingName} box={source} accountKey={session?.key} {root}
+        {approvals} checkedAt={checked?.at} choose={() => customize(true)} {invalidate} bind:showStats>
     <div class="grid gap-3 md:grid-cols-2">
       {#if up}
         <div class="uptime hud-corners glass flex flex-wrap items-end justify-between gap-x-6 gap-y-2 px-5 py-4">
@@ -412,9 +536,17 @@
         {/each}
       </div>
     </div>
-    </HomeBanner>
+      </HomeBanner>
+    {/if}
 
-    {#if upcoming.length}
+    {#if personal && prefs.showActivity}
+      {#key session}
+        <MyActivity box={source} account={session} checkedAt={checked.at} {invalidate}
+          openTransfers={canTransfer ? () => shell.setSection('transfers') : null}/>
+      {/key}
+    {/if}
+
+    {#if personal && upcoming.length}
       <!-- What is on next, from the calendar: the coming week, three at most. -->
       <button class="glass expo t-ui mb-3 flex w-full flex-wrap items-center gap-x-6 gap-y-2 px-5 py-3 text-left hover:border-chiral/60" onclick={() => shell.setSection('calendar')}>
         <span class="micro flex items-center gap-2 text-text-faint"><CalendarDays class="h-3.5 w-3.5" />COMING UP</span>
@@ -428,37 +560,31 @@
     <!-- The app on this phone: which build, and a newer one to install (Android app only). -->
     <UpdatesCard />
 
+    {#if personal}
+      <div class="mb-3 flex items-center justify-between">
+        <h2 class="micro text-text-dim">FAVORITES</h2>
+        <button class="px-2 py-1 text-xs text-text-dim hover:text-chiral" onclick={() => customize()}>Edit favorites</button>
+      </div>
+    {/if}
     <ul class="grid grid-cols-3 gap-2 sm:grid-cols-4 sm:gap-3 lg:grid-cols-6">
       {#each tiles as tile, i (tile.id)}
+        {@const specs = tile.id === 'specs'}
         <li in:fly={itemIn(i)}>
           <button
-            class="expo t-ui group flex aspect-square w-full flex-col justify-between border border-hairline bg-white/[0.02] p-3 text-left hover:border-chiral/60 hover:bg-white/[0.04] active:scale-[0.97]"
-            onclick={() => shell.setSection(tile.id)}
+            class="expo t-ui group flex aspect-square w-full flex-col justify-between border p-3 text-left active:scale-[0.97] {specs
+              ? 'border-bridge/40 bg-bridge/[0.05] hover:border-bridge hover:bg-bridge/[0.1]'
+              : 'border-hairline bg-white/[0.02] hover:border-chiral/60 hover:bg-white/[0.04]'}"
+            onclick={() => specs ? pick('overview') : shell.setSection(tile.id)}
             data-tour={`tile-${tile.id}`}
           >
-            <tile.icon class="h-7 w-7 text-text-faint transition-colors group-hover:text-chiral" strokeWidth={1.25} />
-            <span class="min-w-0">
+            <tile.icon class="h-7 w-7 transition-colors {specs ? 'text-bridge' : 'text-text-faint group-hover:text-chiral'}" strokeWidth={1.25} />
+            <span class="min-w-0 max-w-full">
               <span class="block truncate text-[14px] font-bold text-white">{tile.label}</span>
-              <span class="mt-0.5 block truncate text-[11px] text-text-dim">{statuses[tile.id] || SHORT[tile.id] || tile.tagline}</span>
+              <span class="mt-0.5 block truncate text-[11px] {specs ? 'text-bridge' : 'text-text-dim'}">{(personal && statuses[tile.id]) || SHORT[tile.id] || tile.tagline}</span>
             </span>
           </button>
         </li>
       {/each}
-      {#if shell.isAdmin}
-        <!-- Not a section: the machine itself, Home's Specs views. -->
-        <li in:fly={itemIn(tiles.length)}>
-          <button
-            class="expo t-ui group flex aspect-square w-full flex-col justify-between border border-bridge/40 bg-bridge/[0.05] p-3 text-left hover:border-bridge hover:bg-bridge/[0.1] active:scale-[0.97]"
-            onclick={() => pick('overview')}
-          >
-            <Server class="h-7 w-7 text-bridge" strokeWidth={1.25} />
-            <span class="min-w-0">
-              <span class="block truncate text-[14px] font-bold text-white">Specs</span>
-              <span class="mt-0.5 block truncate text-[11px] text-bridge">Screen, terminal, everything</span>
-            </span>
-          </button>
-        </li>
-      {/if}
     </ul>
   {/if}
 </SectionFrame>

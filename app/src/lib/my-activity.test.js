@@ -166,6 +166,19 @@ test('an answer that arrives after the account changed is thrown away', async ()
   assert.equal(activity.cached(), null);
 });
 
+test('an aborted Home read cannot refill the cache even if the adapter still answers', async () => {
+  const { box, activity } = world();
+  const controller = new AbortController();
+  box.hold = true;
+  const pending = activity.load({ signal: controller.signal });
+  controller.abort();
+  box.release();
+  assert.deepEqual(await pending, []);
+  assert.equal(activity.cached(), null);
+  assert.deepEqual(await activity.load({ signal: controller.signal }), []);
+  assert.equal(box.asked.length, 1);
+});
+
 test('reset drops everything, at once', async () => {
   const { box, activity } = world();
   await activity.load();

@@ -484,7 +484,7 @@
       <!-- ---------------- the app list ---------------- -->
       <section class="mb-6">
         <h2 class="micro text-white">APPS A FRESH PC GETS</h2>
-        <p class="mt-1 max-w-2xl text-[13px] leading-relaxed text-text-dim">Each is installed with Chocolatey, at its newest version, the first time the new PC starts. Search finds anything in Chocolatey's community list.</p>
+        <p class="mt-1 max-w-2xl text-[13px] leading-relaxed text-text-dim">Each is installed with Chocolatey, at its newest version, the first time the new PC starts. Search finds anything in Chocolatey's public catalog.</p>
 
         <ul class="mt-3 flex flex-wrap gap-1.5">
           {#each apps as app (app)}

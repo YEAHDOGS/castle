@@ -1,14 +1,73 @@
 <script>
-  import { Activity, ChevronLeft, ChevronRight, RotateCcw } from '@lucide/svelte';
+  import { Activity, ChevronLeft, ChevronRight, RotateCcw, Images } from '@lucide/svelte';
 
-  let { admin, handle, showStats = $bindable(false), children } = $props();
+  import { approvedPictures, photoType } from '../../lib/home-prefs-media.js';
+
+  let { admin, handle, box, root, accountKey, approvals, checkedAt, choose, invalidate, showStats = $bindable(false), children } = $props();
   const scenes = [
     ['Sunset', '#262543', '#dc7859', '#ffcf89', '#58394c'],
     ['Moonrise', '#101733', '#455696', '#d7ecff', '#262b59'],
     ['Morning mist', '#154453', '#72b8b4', '#fff5c6', '#285461'],
   ];
   let index = $state(0);
-  const scene = $derived(scenes[index]);
+  let photos = $state.raw([]);
+  let image = $state('');
+  let ready = $state(false);
+  const memoryCount = $derived(root ? Math.max(1, photos.length) : 0);
+  const count = $derived(memoryCount + scenes.length);
+  const current = $derived(index < count ? index : 0);
+  const photo = $derived(photos[current]);
+  const memory = $derived(current < memoryCount);
+  const cover = ['Memories', '#181936', '#b27488', '#ffe6bb', '#463352'];
+  const scene = $derived(memory ? cover : scenes[current - memoryCount]);
+  const label = $derived(photo ? 'Memory ' + (current + 1) + ' / ' + photos.length : scene[0]);
+
+  $effect(() => {
+    // Only keep a photo while this exact account and approval list are current.
+    accountKey;
+    approvals;
+    photos = [];
+    index = 0;
+  });
+
+  $effect(() => {
+    if (!root || !approvals?.length || !checkedAt) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    approvedPictures(box, root, accountKey, approvals, signal).then((next) => {
+      if (signal.aborted) return;
+      if (photos.map((p) => p.token).join() !== next.map((p) => p.token).join()) {
+        photos = next;
+        index = 0;
+      }
+    }).catch((error) => {
+      if (signal.aborted) return;
+      photos = [];
+      invalidate(error);
+    });
+    return () => controller.abort();
+  });
+
+  $effect(() => {
+    image = '';
+    ready = false;
+    if (!photo || !root || !approvals?.includes(photo.token)) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    let url;
+    const path = photo.size <= 8 * 1024 * 1024 ? box.fileUrl(photo.id) : box.thumbUrl(photo.id);
+    box.call(path, { signal, within: 20_000 }).then((response) => response.blob()).then((blob) => {
+      if (!signal.aborted && blob.size && photoType(blob.type)) {
+        url = URL.createObjectURL(blob);
+        image = url;
+      }
+    }).catch((error) => { if (!signal.aborted) invalidate(error); });
+    return () => {
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+    };
+  });
+
   const flipped = $derived(admin && showStats);
 </script>
 
@@ -33,14 +92,22 @@
         <path stroke="var(--sun)" stroke-width="4" d="M676 150v8m31-38v9m36 2v8m-36 21v11"/>
         <path fill="none" stroke="#222234" stroke-width="2" d="M557 84q7-2 12 4 3-7 10-8m-53 22q6-2 10 3 3-6 9-7m35-32q5-1 8 3 3-5 8-6"/>
       </svg>
+      {#if image && root && photo}
+        {#key image}
+          <img class:ready src={image} alt="" onload={() => ready = true} onerror={() => ready = false}/>
+        {/key}
+      {/if}
       <div class="copy">
-        <p class="micro">CASTLE / HOME</p>
+        <p class="micro">{memory ? 'MEMORIES' : 'CASTLE / HOME'}</p>
         <h2>Welcome home{handle ? ', ' + handle : ''}</h2>
+        {#if memory}
+          <button class="choose" onclick={choose}><Images size={15}/>Choose photos or an album</button>
+        {/if}
       </div>
       <div class="scenes">
-        <button aria-label="Previous scene" onclick={() => index = (index + scenes.length - 1) % scenes.length}><ChevronLeft size={17}/></button>
-        <span aria-live="polite">{scene[0]}</span>
-        <button aria-label="Next scene" onclick={() => index = (index + 1) % scenes.length}><ChevronRight size={17}/></button>
+        <button aria-label="Previous scene" onclick={() => index = (current + count - 1) % count}><ChevronLeft size={17}/></button>
+        <span aria-live="polite">{label}</span>
+        <button aria-label="Next scene" onclick={() => index = (current + 1) % count}><ChevronRight size={17}/></button>
       </div>
     </div>
     {#if admin}
@@ -60,6 +127,10 @@
   .flipped { transform:rotateX(180deg) }
   .landscape,.reverse { grid-area:1/1; min-width:0; backface-visibility:hidden; border:1px solid #ffffff18; overflow:hidden }
   .landscape { position:relative; display:flex; align-items:center; min-height:clamp(240px,23cqw,350px); background:linear-gradient(var(--sky),var(--horizon) 70%); }
+  img { position:absolute; inset:0; width:100%; height:100%; object-fit:cover; opacity:0 }
+  img.ready { opacity:1 }
+  .choose { display:flex; align-items:center; gap:8px; margin-top:18px; padding:0 14px; font-size:13px; font-weight:600; border:1px solid #ffffff45; background:#080c17aa }
+  .choose:hover { background:#182132; border-color:#ffffffa0 }
   svg { position:absolute; right:0; height:100%; width:auto; max-width:none }
   .landscape::after { content:''; position:absolute; inset:0; background:linear-gradient(90deg,#090d1af5, #0b1020ad 32%,transparent 70%),linear-gradient(transparent 65%,#070b16aa) }
   .copy { position:relative; z-index:1; width:60%; padding:32px 0 68px 4cqw }
@@ -72,6 +143,8 @@
   button:hover { background:#333c50 }
   .flip { left:4cqw; padding:0 14px }
   @container (max-width:550px) {
+    .copy { width:94%; padding-left:16px; text-shadow:0 2px 8px #060914 }
+    .choose { font-size:12px; padding:0 10px }
     svg { right:-75px; width:auto }
     .scenes span { position:absolute; clip-path:inset(50%); width:1px; height:1px; overflow:hidden }
     .reverse { padding:8px 8px 66px }

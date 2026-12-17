@@ -9,7 +9,9 @@
 //   (lock.rs `routes`), so nothing of it lands in a log or a history.
 // - What Lock showed while it was open (its listing, the recovery key on the set-up page,
 //   tickets to open files) lives in memory only, and wipeMemory() drops all of it: when the
-//   page is left, when Lock is shut, and when the box says it is shut (423).
+//   page is left, when Lock is shut, and when the box says it is shut (423). An answer still on
+//   its way then is not kept when it comes. What the page was handed is the page's to drop, and
+//   a file saved, copied or pictured is out of reach of all of this.
 // - The box's answers are told apart by status, so the page can act on them: 403 (not the
 //   Owner, or a wrong passphrase or recovery key), 423 (Lock is shut on this device), 429 (too
 //   many wrong tries: wait), 409 (set up already, not set up, a name that is taken, damage),
@@ -138,6 +140,7 @@ export function createLockClient({ box, onLocked = null } = {}) {
 
   // What Lock showed while open. Memory only; wipeMemory() drops it all.
   const blobUrls = new Set();
+  let wipes = 0; // how many times it was wiped: what was asked before the last one is not kept
   const memory = {
     status: null,
     listings: new Map(), // path -> items
@@ -147,6 +150,7 @@ export function createLockClient({ box, onLocked = null } = {}) {
 
   /** Drops everything Lock showed: for leaving the page, shutting Lock, and a 423. */
   function wipeMemory() {
+    wipes += 1;
     for (const items of memory.listings.values()) scrub(items);
     memory.listings.clear();
     for (const held of memory.tickets.values()) held.ticket = '';
@@ -190,9 +194,15 @@ export function createLockClient({ box, onLocked = null } = {}) {
    * onBigDrive, recoveryFingerprint, idleLeftSecs, longestLeftSecs, holds, waiting, moving }.
    */
   async function status() {
+    const asked = wipes;
     const said = await read(await ask('/lock', {}));
+    if (asked !== wipes) {
+      // Shut here since it was asked: "open" is no longer so, and must not bring the page back.
+      if (said?.unlocked === true) throw new LockError('locked');
+      return said;
+    }
     memory.status = said;
-    if (said?.unlocked !== true && (memory.listings.size || memory.tickets.size)) {
+    if (said?.unlocked !== true && (memory.listings.size || memory.tickets.size || blobUrls.size)) {
       // It shut by itself (left unused, or its longest time passed).
       wipeMemory();
       memory.status = said;
@@ -206,8 +216,9 @@ export function createLockClient({ box, onLocked = null } = {}) {
    * write down, and typed back to confirmSetup. It is held in memory only until then.
    */
   async function beginSetup(passphrase) {
+    const asked = wipes;
     const said = await read(await post('/lock/setup/begin', { passphrase: needText(passphrase, 'A passphrase') }));
-    memory.pending = said;
+    if (asked === wipes) memory.pending = said;
     return said;
   }
 
@@ -220,8 +231,9 @@ export function createLockClient({ box, onLocked = null } = {}) {
 
   /** Opens Lock on this device. Answers its status. A wrong passphrase is a 403; too many, a 429. */
   async function unlock(passphrase) {
+    const asked = wipes;
     const said = await read(await post('/lock/unlock', { passphrase: needText(passphrase, 'A passphrase') }));
-    memory.status = said;
+    if (asked === wipes) memory.status = said;
     return said;
   }
 
@@ -239,8 +251,9 @@ export function createLockClient({ box, onLocked = null } = {}) {
 
   /** Starts moving in what waits on the castle's own drives. Answers the status; `moving` in it says how it goes. */
   async function moveIn() {
+    const asked = wipes;
     const said = await read(await post('/lock/move-in', {}));
-    memory.status = said;
+    if (asked === wipes) memory.status = said;
     return said;
   }
 
@@ -256,7 +269,13 @@ export function createLockClient({ box, onLocked = null } = {}) {
   /** What is in a folder of Lock ('' is the top): [{ name, path, kind, entryId, mime, size, created, modified }]. */
   async function list(path = '') {
     const where = lockPath(path);
+    const asked = wipes;
     const items = await read(await post('/lock/list', { path: where }));
+    // Names that come after it was shut are neither kept nor shown.
+    if (asked !== wipes) {
+      scrub(items);
+      throw new LockError('locked');
+    }
     if (!Array.isArray(items)) throw new LockError('failed', 'The box gave an answer the app could not read.');
     // Its own copy: wiping what is kept here never empties a list the page was handed.
     memory.listings.set(where, items.slice());
@@ -313,9 +332,10 @@ export function createLockClient({ box, onLocked = null } = {}) {
    */
   async function ticket(path, { download = false } = {}) {
     const where = lockPath(needText(path, 'The file'));
+    const asked = wipes;
     const said = await read(await post('/lock/ticket', { path: where }));
     if (!isText(said?.ticket) || !said.ticket) throw new LockError('failed', 'The box gave no ticket.');
-    memory.tickets.set(where, { ticket: said.ticket, until: Date.now() + (Number(said.expiresInSecs) || 0) * 1000 });
+    if (asked === wipes) memory.tickets.set(where, { ticket: said.ticket, until: Date.now() + (Number(said.expiresInSecs) || 0) * 1000 });
     return { ...said, url: openUrl(said.ticket, { download }) };
   }
 
@@ -328,14 +348,18 @@ export function createLockClient({ box, onLocked = null } = {}) {
     return `${base}/lock/open/${encodeURIComponent(needText(ticketId, 'The ticket'))}${download ? '?download=true' : ''}`;
   }
 
-  /** Opens a ticketed file through box.call (stays inside the E2E sealed channel over the door). */
+  /**
+   * Opens a ticketed file through box.call (stays inside the E2E sealed channel over the door).
+   * `url` is '' when Lock was shut here meanwhile: an address made then would never be revoked.
+   */
   async function openBlob(ticketId, { download = false, signal } = {}) {
     const path = `/lock/open/${encodeURIComponent(needText(ticketId, 'The ticket'))}${download ? '?download=true' : ''}`;
+    const asked = wipes;
     const res = await ask(path, signal ? { signal } : {});
     const blob = await res.blob();
     const mime = res.headers?.get?.('content-type') || blob.type || '';
     let url = '';
-    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    if (asked === wipes && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
       url = URL.createObjectURL(blob);
       blobUrls.add(url);
     }

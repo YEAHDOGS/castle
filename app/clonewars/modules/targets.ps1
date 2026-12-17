@@ -184,7 +184,7 @@ $IsoMatrix = @(
     @{
         Id                    = "debian"
         Name                  = "Debian NetInst"
-        Description           = "Highly stable and community-driven Linux distribution, known as the Universal OS."
+        Description           = "Highly stable and worldwide, contributor-led Linux distribution, known as the Universal OS."
         # Dynamic Resolver Configuration
         ResolverType          = "HtmlDirectory"
         ResolverUrl           = "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/"

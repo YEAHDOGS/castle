@@ -3,15 +3,18 @@
 // this device's own storage and never under a shared name: a second person signing in on the
 // same browser starts from the defaults, not from the first person's choices.
 //
-// Nothing here is a secret, and nothing here is anyone's files: only switches, an order, and
-// the names of the albums a person picked for Memories. Even so it is forgotten when they sign
-// out or the account changes (clearHomePrefs), since album names are theirs.
-//
-// Personal things on Home (a banner of their own photo, Memories, their own activity) are
-// shown only when shouldShowPersonalHomeContent says so: never on a TV, never in Presentation
-// Mode, and never before the person said yes. Everything else gets the neutral artwork.
+// Keep only account-scoped hashes for picture selections. Never write names, paths,
+// image bytes, object URLs or activity to device storage.
+import { Sha256 } from './hashing.js';
 
-const KEY_PREFIX = 'castle-home-prefs-v1:';
+const LEGACY_PREFIX = 'castle-home-prefs-v1:';
+const KEY_PREFIX = 'castle-home-prefs-v2:';
+
+export function homeDigest(...parts) {
+  const hash = new Sha256();
+  hash.update(new TextEncoder().encode(JSON.stringify(parts)));
+  return hash.hex();
+}
 
 /** Home's sections, in the order a new account sees them. */
 export const HOME_SECTIONS = Object.freeze(['banner', 'memories', 'activity', 'folders', 'recent']);
@@ -27,12 +30,14 @@ export const HOME_DEFAULTS = Object.freeze({
   showMemories: false,
   memoriesAlbums: Object.freeze([]),
   showActivity: true,
+  tileOrder: Object.freeze([]),
+  hiddenTiles: Object.freeze([]),
   sectionOrder: HOME_SECTIONS,
   density: 'standard',
   presentationMode: false,
 });
 
-const fresh = () => ({ ...HOME_DEFAULTS, memoriesAlbums: [], sectionOrder: [...HOME_SECTIONS] });
+const fresh = () => sanitizeHomePrefs(null);
 
 function storageOf(given) {
   if (given) return given;
@@ -70,7 +75,11 @@ export function homePrefsKey(boxUrl, personId) {
   const box = cleanBox(boxUrl);
   const person = typeof personId === 'string' ? personId.trim() : '';
   if (!box || !person) return '';
-  return `${KEY_PREFIX}${encodeURIComponent(box)}|${encodeURIComponent(person)}`;
+  return `${KEY_PREFIX}${homeDigest(box, person)}`;
+}
+
+function legacyKey(boxUrl, personId) {
+  return LEGACY_PREFIX + encodeURIComponent(cleanBox(boxUrl)) + '|' + encodeURIComponent(personId.trim());
 }
 
 function cleanOrder(given) {
@@ -83,16 +92,24 @@ function cleanOrder(given) {
   return order;
 }
 
-function cleanAlbums(given) {
-  const albums = [];
-  for (const item of Array.isArray(given) ? given : []) {
-    if (typeof item !== 'string') continue;
-    const name = item.trim();
-    if (!name || name.length > MAX_ALBUM_CHARS || albums.includes(name)) continue;
-    albums.push(name);
-    if (albums.length >= MAX_ALBUMS) break;
+// Each selection contains only a folder digest and the digest of one file revision.
+function uniqueIds(given, pattern, limit) {
+  const ids = new Set();
+  for (const id of Array.isArray(given) ? given : []) {
+    if (typeof id === 'string' && pattern.test(id)) ids.add(id);
+    if (ids.size >= limit) break;
   }
-  return albums;
+  return [...ids];
+}
+
+const tileIds = (given) => uniqueIds(given, /^[a-z]{1,24}$/, 64);
+
+export function homeTiles(available, prefs, includeHidden = false) {
+  const { tileOrder, hiddenTiles } = sanitizeHomePrefs(prefs);
+  const tiles = new Map(available.map((tile) => [tile.id, tile]));
+  return [...new Set([...tileOrder, ...tiles.keys()])]
+    .filter((id) => tiles.has(id) && (includeHidden || !hiddenTiles.includes(id)))
+    .map((id) => tiles.get(id));
 }
 
 /** Whatever was kept or passed in, as a whole set of Home preferences: unknown things dropped, wrong ones replaced by the default. */
@@ -102,7 +119,9 @@ export function sanitizeHomePrefs(raw) {
   return {
     showBanner: flag('showBanner'),
     showMemories: flag('showMemories'),
-    memoriesAlbums: cleanAlbums(given.memoriesAlbums),
+    memoriesAlbums: uniqueIds(given.memoriesAlbums, /^[a-f0-9]{64}:[a-f0-9]{64}$/, MAX_ALBUMS),
+    tileOrder: tileIds(given.tileOrder),
+    hiddenTiles: tileIds(given.hiddenTiles),
     showActivity: flag('showActivity'),
     sectionOrder: cleanOrder(given.sectionOrder),
     density: DENSITIES.includes(given.density) ? given.density : HOME_DEFAULTS.density,
@@ -116,7 +135,17 @@ export function loadHomePrefs(boxUrl, personId, storage) {
   const store = storageOf(storage);
   if (!key || !store) return fresh();
   try {
-    return sanitizeHomePrefs(JSON.parse(store.getItem(key)));
+    // Older builds could store clear-text album names. Keep safe layout choices only.
+    const old = legacyKey(boxUrl, personId);
+    const legacy = store.getItem(old);
+    if (legacy !== null) store.removeItem(old);
+    const saved = store.getItem(key);
+    if (saved === null && legacy !== null) {
+      const migrated = sanitizeHomePrefs({ ...JSON.parse(legacy), showMemories: false, memoriesAlbums: [] });
+      store.setItem(key, JSON.stringify(migrated));
+      return migrated;
+    }
+    return sanitizeHomePrefs(JSON.parse(saved));
   } catch {
     return fresh();
   }
@@ -147,7 +176,9 @@ export function clearHomePrefs(boxUrl, personId, storage) {
   const store = storageOf(storage);
   if (!key || !store) return false;
   try {
-    const had = store.getItem(key) !== null;
+    const old = legacyKey(boxUrl, personId);
+    const had = store.getItem(key) !== null || store.getItem(old) !== null;
+    store.removeItem(old);
     store.removeItem(key);
     return had;
   } catch {
@@ -163,7 +194,7 @@ export function clearAllHomePrefs(storage) {
     const keys = [];
     for (let i = 0; i < store.length; i += 1) {
       const key = store.key(i);
-      if (typeof key === 'string' && key.startsWith(KEY_PREFIX)) keys.push(key);
+      if (typeof key === 'string' && (key.startsWith(KEY_PREFIX) || key.startsWith(LEGACY_PREFIX))) keys.push(key);
     }
     for (const key of keys) store.removeItem(key);
     return keys.length;
@@ -187,7 +218,7 @@ export function shouldShowPersonalHomeContent(about) {
 /** Which banner Home shows: 'personal' (their own picture) only when allowed, else 'neutral'. */
 export function homeArtwork(prefs, { tvMode, authorized } = {}) {
   const home = sanitizeHomePrefs(prefs);
-  const personal = shouldShowPersonalHomeContent({ tvMode, presentationMode: home.presentationMode, optedIn: home.showBanner && home.showMemories, authorized });
+  const personal = shouldShowPersonalHomeContent({ tvMode, presentationMode: home.presentationMode, optedIn: home.showBanner && home.showMemories && home.memoriesAlbums.length > 0, authorized });
   return personal ? 'personal' : 'neutral';
 }
 
@@ -197,7 +228,7 @@ export function homeArtwork(prefs, { tvMode, authorized } = {}) {
  */
 export function visibleHomeSections(prefs, { tvMode, authorized } = {}) {
   const home = sanitizeHomePrefs(prefs);
-  const on = { banner: home.showBanner, memories: home.showMemories, activity: home.showActivity };
+  const on = { banner: home.showBanner, memories: home.showBanner && home.showMemories && home.memoriesAlbums.length > 0, activity: home.showActivity };
   return home.sectionOrder.filter((id) => {
     if (on[id] === false) return false;
     if (!PERSONAL_SECTIONS.includes(id)) return true;
