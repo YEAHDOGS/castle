@@ -1,6 +1,8 @@
 // Pictures, through a canvas: drawn once, written as the format asked for, then opened again
 // to see that what was written is the whole picture.
 
+import { isHeic } from './heic-file.js';
+
 /** An icon is at most this wide: one PNG behind a 22-byte header, which Windows Vista+ and every browser read. */
 const ICO_MOST_PX = 256;
 const ICO_HEADER_BYTES = 22;
@@ -10,14 +12,21 @@ const QUALITY = { 'image/jpeg': 0.92, 'image/webp': 0.9 };
 const MIME = { jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp' };
 const POINTS_PER_PX = 0.75; // a PDF's 72 points to an inch, at a screen's 96 pixels
 
-async function load(blob) {
+/** The picture, ready to draw, and its size. */
+async function load(blob, signal) {
   const url = URL.createObjectURL(blob);
   try {
     const img = new Image();
     img.src = url;
     await img.decode();
-    return img;
+    return { image: img, width: img.naturalWidth, height: img.naturalHeight };
   } catch (err) {
+    // Only Safari reads an iPhone's photos by itself.
+    if (await isHeic(blob)) {
+      const { readHeic } = await import('./heic.js');
+      const image = await readHeic(blob, signal);
+      return { image, width: image.width, height: image.height };
+    }
     throw new Error('This device cannot open that picture. It may be damaged.', { cause: err });
   } finally {
     // The picture is decoded by now; a drawing keeps what it needs of its file.
@@ -99,12 +108,13 @@ export function jpegToPdf(jpeg, width, height) {
 /**
  * @param {Blob} blob the picture's file, with its type
  * @param {string} to 'jpg', 'png', 'webp', 'ico' or 'pdf'
+ * @param {AbortSignal} [signal]
  * @returns {Promise<Blob>}
  */
-export async function convertPicture(blob, to) {
-  const img = await load(blob);
-  let width = img.naturalWidth;
-  let height = img.naturalHeight;
+export async function convertPicture(blob, to, signal) {
+  const loaded = await load(blob, signal);
+  const { image } = loaded;
+  let { width, height } = loaded;
   if (!width || !height) throw new Error('That picture has no size of its own, so it cannot be drawn.');
   const drawing = blob.type === 'image/svg+xml';
   const long = Math.max(width, height);
@@ -118,7 +128,8 @@ export async function convertPicture(blob, to) {
     ctx.fillStyle = '#fff';
     ctx.fillRect(0, 0, width, height);
   }
-  ctx.drawImage(img, 0, 0, width, height);
+  ctx.drawImage(image, 0, 0, width, height);
+  image.close?.(); // a decoded photo's memory, given back at once
   const picture = await write(canvas, flat ? MIME.jpg : MIME[to] || MIME.png);
   canvas.width = 0; // a phone keeps a canvas's memory until it is told
   const made = await createImageBitmap(picture).catch(() => null);
@@ -127,13 +138,4 @@ export async function convertPicture(blob, to) {
   if (!whole) throw new Error('The new picture did not come out whole.');
   if (to === 'ico') return pngToIco(picture, width, height);
   return to === 'pdf' ? jpegToPdf(picture, width, height) : picture;
-}
-
-/** Whether this device draws HEIC photos: Safari does, and says so by having no other word on it. */
-export async function readsHeic() {
-  if (typeof ImageDecoder === 'function' && typeof ImageDecoder.isTypeSupported === 'function') {
-    if (await ImageDecoder.isTypeSupported('image/heic').catch(() => false)) return true;
-  }
-  const ua = typeof navigator === 'undefined' ? '' : navigator.userAgent;
-  return /Version\/(1[7-9]|[2-9]\d)[\d.]* .*Safari\//.test(ua) && !/Chrome|Chromium|Android/.test(ua);
 }

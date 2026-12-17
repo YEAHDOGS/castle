@@ -25,6 +25,8 @@
   "dependencies": {
     "@lucide/svelte": "^1.89.0",
     "@tauri-apps/api": "^2.13.0",
-    "@tauri-apps/plugin-fs": "^2.8.0"
+    "@tauri-apps/plugin-fs": "^2.8.0",
+    "libheif-js": "1.23.7",
+    "wasm-media-encoders": "0.7.0"
   }
 }

@@ -9,7 +9,7 @@
   import { isHostId } from '../lib/computer.js';
   import { reducedMotion } from '../lib/motion.js';
   import { converting } from '../lib/convert/open.svelte.js';
-  import { FORMATS, endingOf, kindOf, nameAs, notes, offers, sizes, whyNothing } from '../lib/convert/rules.js';
+  import { FORMATS, kindOf, nameAs, notes, offers, sizes, whyNothing } from '../lib/convert/rules.js';
   import { convertFile } from '../lib/convert/run.js';
   import { makeHere } from '../lib/convert/make.js';
 
@@ -18,7 +18,6 @@
 
   const node = $derived(converting.node);
   let look = $state(null);
-  let heic = $state(false);
   let error = $state('');
   let untouched = $state(false);
   let to = $state('');
@@ -28,7 +27,7 @@
   let stopper = null;
   let run = 0;
 
-  const offered = $derived(look && look.add !== false ? offers(node?.name || '', look, { heic }) : []);
+  const offered = $derived(look && look.add !== false ? offers(node?.name || '', look) : []);
   // The file's own kind first: a video is most often wanted as another video.
   const kind = $derived(look?.kind || kindOf(node?.name || ''));
   const groups = $derived(
@@ -39,7 +38,7 @@
   );
   const chosen = $derived(node && offered.find((o) => o.to === to));
   const heights = $derived(chosen ? sizes(node.name, to, look) : []);
-  const said = $derived(chosen ? notes(node.name, to, look) : []);
+  const said = $derived(chosen ? notes(node.name, to, look, chosen.where) : []);
   const bin = $derived(node && isHostId(node.id) ? store.binName : 'Trash');
   // Once it is being saved it is seen through: stopping halfway would leave the person guessing.
   const stoppable = $derived(step === 'reading' || step === 'making');
@@ -56,9 +55,8 @@
     error = to = step = '';
     lines = fraction = 0;
     try {
-      const [answer, reads] = await Promise.all([askBox(file), readsHeicHere(file)]);
+      const answer = await askBox(file);
       if (mine !== run) return;
-      heic = reads;
       look = { size: file.size, ...answer };
     } catch (err) {
       if (mine === run) error = err?.message || 'That file could not be read';
@@ -74,10 +72,6 @@
       if (err?.status === 404 && !err.body) return { castle: [], replace: false, old: true };
       throw err;
     }
-  }
-
-  async function readsHeicHere(file) {
-    return ['heic', 'heif'].includes(endingOf(file.name)) && (await import('../lib/convert/picture.js')).readsHeic();
   }
 
   function choose(format) {
@@ -190,7 +184,7 @@
           {#if !look && !error}
             <div class="grid h-40 place-items-center"><LoaderCircle class="h-6 w-6 animate-spin text-text-faint" aria-label="Looking at the file" /></div>
           {:else if look && !offered.length}
-            <p class="text-[14px] leading-relaxed text-text-dim">{whyNothing(node.name, look)}</p>
+            <p class="text-[14px] leading-relaxed text-text-dim">{whyNothing(look)}</p>
           {/if}
           {#each groups as group (group.id)}
             {#if groups.length > 1}<p class="micro mb-2 mt-4 text-text-faint first:mt-0">{group.label}</p>{/if}

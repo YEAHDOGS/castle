@@ -48,6 +48,22 @@ test('a large file goes to the castle, and stays here only when the castle canno
   assert.equal(where(huge, 'pdf'), undefined, 'never past what a device holds');
 });
 
+test('MP3 and OGG are made here, and by the castle when the sound is long or this device fails', () => {
+  const look = { castle: SOUNDS, kind: 'sound', size: 4 * MB, seconds: 180 };
+  for (const to of ['mp3', 'ogg']) {
+    const pick = (over) => offers('a.wav', { ...look, ...over }).find((o) => o.to === to);
+    assert.deepEqual(pick({}), { to, where: 'here', backup: true });
+    assert.deepEqual(pick({ castle: [] }), { to, where: 'here', backup: false }, 'no ffmpeg on the castle');
+    assert.deepEqual(pick({ size: 30 * MB }), { to, where: 'castle', backup: false });
+    assert.deepEqual(pick({ seconds: 7200 }), { to, where: 'castle', backup: false });
+    assert.equal(pick({ castle: [], size: 30 * MB }).where, 'here', 'large, but nobody else can');
+    assert.equal(pick({ castle: [], size: 90 * MB }), undefined, 'never past what a device holds');
+  }
+  assert.equal(where(offers('a.mp3', look), 'mp3'), undefined);
+  assert.equal(where(offers('a.oga', look), 'ogg'), undefined);
+  assert.equal(where(offers('a.aiff', look), 'mp3'), 'castle', 'no browser reads AIFF');
+});
+
 test('sound: long or fine ones go to the castle', () => {
   const look = { castle: SOUNDS, kind: 'sound', size: 4 * MB, seconds: 180 };
   assert.equal(where(offers('a.mp3', look), 'wav'), 'here');
@@ -69,20 +85,26 @@ test('video is always the castle, and what is inside counts over the name', () =
 test('a private space has only what this device makes', () => {
   const list = offers('a.png', { castle: [], private: true, size: MB });
   assert.deepEqual(names(list), ['jpg', 'webp', 'ico', 'pdf']);
+  assert.deepEqual(names(offers('a.wav', { castle: [], private: true, size: MB })), ['mp3', 'ogg', 'amr']);
+  assert.deepEqual(names(offers('a.mov', { castle: [], private: true, size: MB })), []);
 });
 
-test('HEIC is read only where the device can', () => {
-  assert.deepEqual(offers('a.heic', { castle: [], size: MB }), []);
-  assert.equal(where(offers('a.heic', { castle: [], size: MB }, { heic: true }), 'jpg'), 'here');
-  assert.match(whyNothing('a.heic', {}), /HEIC/);
+test('an iPhone photo is made into the usual pictures on any device, in a private space too', () => {
+  for (const name of ['a.heic', 'A.HEIF']) {
+    for (const look of [{ castle: [], kind: null, size: 3 * MB }, { castle: [], private: true, size: 3 * MB }]) {
+      const list = offers(name, look);
+      assert.deepEqual(names(list), ['jpg', 'png', 'webp', 'ico', 'pdf'], name);
+      assert.ok(list.every((o) => o.where === 'here' && !o.backup));
+    }
+  }
 });
 
 test('nothing to offer is explained', () => {
-  assert.match(whyNothing('a.mp4', { add: false }), /this folder/);
-  assert.match(whyNothing('a.mp4', { private: true }), /private space/);
-  assert.match(whyNothing('a.mp4', { ffmpeg: false }), /ffmpeg/);
-  assert.match(whyNothing('a.mp4', { old: true }), /too old/);
-  assert.match(whyNothing('a.mp4', { ffmpeg: true }), /damaged/);
+  assert.match(whyNothing({ add: false }), /this folder/);
+  assert.match(whyNothing({ private: true }), /private space/);
+  assert.match(whyNothing({ ffmpeg: false }), /ffmpeg/);
+  assert.match(whyNothing({ old: true }), /too old/);
+  assert.match(whyNothing({ ffmpeg: true }), /damaged/);
 });
 
 test('every document format but its own', () => {
@@ -108,6 +130,9 @@ test('what is lost is said, and only what is true', () => {
   assert.deepEqual(notes('a.gif', 'mp4'), []);
   assert.ok(notes('a.mp3', 'wav').some((n) => /not sound better/.test(n)));
   assert.deepEqual(notes('a.wav', 'flac'), []);
+  assert.ok(notes('a.flac', 'mp3', { kind: 'sound' }, 'here').some((n) => /title, artist or cover/.test(n)));
+  assert.deepEqual(notes('a.flac', 'mp3', { kind: 'sound' }, 'castle'), [], 'the castle copies them across');
+  assert.deepEqual(notes('a.wav', 'mp3', { kind: 'sound' }, 'here'), []);
   assert.ok(notes('a.mov', 'mp3', { kind: 'video' }).some((n) => /Only the sound/.test(n)));
   assert.ok(notes('a.mkv', 'mp4', { kind: 'video', drawnSubtitles: true }).some((n) => /subtitles/.test(n)));
   assert.deepEqual(notes('a.mkv', 'mp4', { kind: 'video' }), []);

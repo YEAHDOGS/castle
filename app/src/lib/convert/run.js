@@ -28,7 +28,7 @@ export const stopped = () => Object.assign(new Error('Stopped'), { stopped: true
  * @param {{ to: string, where: string, backup: boolean }} job.offer the format chosen (rules.js)
  * @param {number} [job.lines] a video's size; 0 keeps its own
  * @param {boolean} job.replace the original goes to Trash afterwards
- * @param {(blob: Blob, name: string, to: string, onProgress: (f: number) => void) => Promise<Blob>} job.make
+ * @param {(blob: Blob, name: string, to: string, onProgress: (f: number) => void, signal?: AbortSignal) => Promise<Blob>} job.make
  * @param {(step: 'reading'|'making'|'saving'|'replacing', fraction?: number) => void} [job.onStep]
  * @param {AbortSignal} [job.signal]
  * @returns {Promise<{ job: object } | { name: string }>} the castle's job to follow, or the new file's name
@@ -47,7 +47,7 @@ export async function convertFile({ adapter, node, look, offer, lines = 0, repla
     unlessStopped();
     if (look.size && blob.size !== look.size) throw new Error('The file did not arrive whole. Try again.');
     onStep('making', 0);
-    made = await make(blob, node.name, offer.to, (f) => onStep('making', f));
+    made = await make(blob, node.name, offer.to, (f) => onStep('making', f), signal);
     if (!made?.size) throw new Error('The new file came out empty.');
   } catch (err) {
     unlessStopped();

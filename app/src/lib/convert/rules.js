@@ -2,8 +2,9 @@
 // about it first. Plain rules, no page and no box (rules.test.js).
 //
 // Two sides can do the work. This device does what a browser does well and at once: pictures,
-// short sounds, documents. The castle does the rest with ffmpeg (castled/src/convert.rs):
-// video, long sounds, and formats no browser writes. The box says what it can make of a file
+// short sounds, documents, and with the codecs Castle brings along also MP3 and OGG (encode.js)
+// and HEIC photos (heic.js). The castle does the rest with ffmpeg (castled/src/convert.rs):
+// video, long sounds, and formats nothing here writes. The box says what it can make of a file
 // (`look`); this side adds what it can make itself and picks one for each format, so the menu
 // is one list whoever does the work.
 
@@ -11,14 +12,13 @@ const PICTURE = ['jpg', 'jpeg', 'jfif', 'png', 'webp', 'gif', 'bmp', 'avif', 'sv
 const SOUND = ['mp3', 'wav', 'm4a', 'm4b', 'aac', 'flac', 'ogg', 'oga', 'opus', 'wma', 'amr', 'awb', '3ga', 'aif', 'aiff', 'weba', 'mka', 'ac3', 'caf'];
 const VIDEO = ['mp4', 'm4v', 'mov', 'mkv', 'avi', 'wmv', 'asf', 'flv', 'mpg', 'mpeg', 'ts', 'm2ts', 'mts', 'webm', 'vob', 'divx', '3gp', '3g2', 'ogv'];
 const DOCUMENT = ['txt', 'md', 'markdown', 'html', 'htm', 'rtf', 'docx', 'odt', 'doc', 'pdf'];
-const HEIC = ['heic', 'heif'];
 /** A browser cannot draw these, or cannot decode them: only the castle reads them. */
 const CASTLE_ONLY = ['tif', 'tiff', 'wma', 'aif', 'aiff', 'mka', 'ac3', 'caf'];
 
 // What this device can write, by kind.
 const HERE = {
   picture: ['jpg', 'png', 'webp', 'pdf', 'ico'],
-  sound: ['wav', 'amr'],
+  sound: ['mp3', 'wav', 'ogg', 'amr'],
   document: ['pdf', 'docx', 'odt', 'rtf', 'html', 'md', 'txt'],
   video: [],
 };
@@ -99,9 +99,8 @@ export function convertible(node) {
  * `backup` is true when the castle can do it too, should this device fail.
  * @param {string} name
  * @param {{ castle?: string[], kind?: string|null, size?: number, seconds?: number }} look what the box said of the file
- * @param {{ heic?: boolean }} device what this device can read that others cannot
  */
-export function offers(name, look = {}, device = {}) {
+export function offers(name, look = {}) {
   const ext = endingOf(name);
   const own = SAME[ext] || ext;
   // What the box found inside counts over the name: a call recording is often a .3gp.
@@ -109,8 +108,7 @@ export function offers(name, look = {}, device = {}) {
   if (!kind) return [];
   const castle = look.castle || [];
   const size = look.size || 0;
-  const readable = !CASTLE_ONLY.includes(ext) && (!HEIC.includes(ext) || !!device.heic);
-  const here = readable ? HERE[kind] : [];
+  const here = CASTLE_ONLY.includes(ext) ? [] : HERE[kind];
   const easy = size <= EASY_BYTES[kind] && !(kind === 'sound' && look.seconds > EASY_SECONDS);
   return Object.keys(FORMATS).flatMap((to) => {
     // Its own format only for a video, which may be made smaller.
@@ -136,23 +134,24 @@ export function sizes(name, to, look = {}) {
 }
 
 /** Why there is nothing to offer, in words. */
-export function whyNothing(name, look = {}) {
-  const ext = endingOf(name);
+export function whyNothing(look = {}) {
   if (look.add === false) return 'Nothing new can be put in this folder, so there is nowhere for the new file to go.';
   if (look.old) return 'This castle is too old to convert this. Update it first.';
-  if (HEIC.includes(ext)) return 'This device cannot read HEIC photos. Open Castle in Safari, on an iPhone or a Mac, to convert it.';
   if (look.private) return 'This is in your private space, which the castle cannot read, and this device cannot convert it by itself. Copy it out first.';
   if (look.ffmpeg === false) return 'This needs ffmpeg on the castle computer.';
   return 'The castle could not read this file. It may be damaged, or not what its name says.';
 }
 
 const EXACT = ['wav', 'flac', 'aif', 'aiff'];
+/** Recordings, which have no title or cover inside to lose. */
+const NO_TAGS = ['wav', 'amr', 'awb', '3ga', '3gp', '3g2'];
 
 /**
  * What the new file will not have, before anyone chooses Replace. Short lines, only the true
- * ones; [] when nothing is lost worth saying.
+ * ones; [] when nothing is lost worth saying. `where` is the offer's: the castle copies a
+ * song's title and cover across, this device does not.
  */
-export function notes(name, to, look = {}) {
+export function notes(name, to, look = {}, where = 'castle') {
   const ext = endingOf(name);
   const kind = look.kind || kindOf(name);
   const out = [];
@@ -170,6 +169,7 @@ export function notes(name, to, look = {}) {
   }
   if (kind === 'sound' || (kind === 'video' && FORMATS[to]?.group === 'Sound')) {
     if (kind === 'video') out.push('Only the sound is kept, not the picture.');
+    if (where === 'here' && !NO_TAGS.includes(ext)) out.push('A title, artist or cover inside it is not kept.');
     if (to === 'amr') out.push('Phone call quality: fine for a voice, poor for music.');
     else if (EXACT.includes(to) && kind === 'sound' && !EXACT.includes(ext)) out.push('Larger, and it will not sound better than it does now.');
   }

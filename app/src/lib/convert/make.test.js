@@ -3,10 +3,16 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { deflateRawSync, deflateSync, inflateSync as nodeInflate } from 'node:zlib';
 import { wavFile } from './sound.js';
 import { rateIn, soundRate } from './sound-rate.js';
 import { jpegToPdf, pngToIco } from './picture.js';
+import { encoderFor, mp3Bitrate, rateFor } from './encode-rules.js';
+import { decodeHeic } from './heic-decode.js';
+import { colourSpaceOf, isHeic } from './heic-file.js';
+import { withWorker } from './off-page.js';
 import { inflateSync, strToU8, unzipSync, unzlibSync, zipSync, zlib, zlibStored } from './documents/pack.js';
 import { convertDocument, parseDocument, textOf } from './documents/document.js';
 
@@ -38,6 +44,99 @@ test('the rate is found past a song cover, and half-rate AAC is not believed', a
   aac[2] = 0x58; // 24 kHz... the core of a 48 kHz sound
   assert.equal(rateIn(aac), 0);
   assert.equal(rateIn(new Uint8Array(10)), 0);
+});
+
+test('an MP3 is written at a rate that MP3 has, an OGG at its own', () => {
+  assert.deepEqual([96000, 48000, 47000, 44100, 8000].map((r) => rateFor('mp3', r)), [48000, 48000, 44100, 44100, 8000]);
+  assert.equal(rateFor('ogg', 96000), 96000);
+  assert.equal(mp3Bitrate(2, 44100), 256);
+  assert.equal(mp3Bitrate(1, 22050), 80);
+  assert.equal(mp3Bitrate(2, 8000), 64, 'all that such a low rate allows');
+});
+
+test('the encoders themselves: a second of sound comes out as a whole MP3 and OGG', async () => {
+  const { createEncoder } = await import('wasm-media-encoders/esnext');
+  const tone = (rate) => Float32Array.from({ length: rate }, (_, i) => 0.5 * Math.sin((i / rate) * 2 * Math.PI * 440));
+  for (const [to, channels, rate] of [['mp3', 2, 44100], ['mp3', 1, 8000], ['mp3', 2, 11025], ['mp3', 1, 22050], ['ogg', 2, 48000], ['ogg', 1, 8000], ['ogg', 2, 96000]]) {
+    const { mime, settings } = encoderFor(to, channels, rate);
+    const encoder = await createEncoder(mime, await readFile(fileURLToPath(import.meta.resolve(`wasm-media-encoders/wasm/${to}`))));
+    encoder.configure(settings);
+    const bytes = Buffer.concat([encoder.encode(Array(channels).fill(tone(rate))).slice(), encoder.finalize().slice()]);
+    const about = `${to} ${channels} ${rate}`;
+    if (to === 'ogg') assert.equal(textIn(bytes.subarray(0, 4)), 'OggS', about);
+    else {
+      // A steady rate: its length can be told from its size, which is all a player has.
+      const seconds = (bytes.length * 8) / (settings.bitrate * 1000);
+      assert.ok(seconds > 1 && seconds < 1.3, `${about}: ${seconds} s`);
+    }
+    assert.equal(rateIn(new Uint8Array(bytes)), rate, about);
+  }
+});
+
+test('a HEIC photo is known by what is inside, and an iPhone\'s colours by its profile', async () => {
+  const file = (brand) => new Blob([Uint8Array.of(0, 0, 0, 24), `ftyp${brand}`, new Uint8Array(12)]);
+  assert.equal(await isHeic(file('heic')), true);
+  assert.equal(await isHeic(file('mif1')), true);
+  assert.equal(await isHeic(file('avif')), false);
+  assert.equal(await isHeic(new Blob(['a'])), false);
+
+  const note = (kind, body) => {
+    const bytes = new Uint8Array(20 + body.length);
+    bytes.set([...strToU8('c..c'), 0, 0, 0, 12 + body.length, ...strToU8(`colr${kind}`), ...body]);
+    return bytes;
+  };
+  const wide = [...'Display P3'].flatMap((c) => [0, c.charCodeAt(0)]);
+  assert.equal(colourSpaceOf(note('prof', wide)), 'display-p3');
+  assert.equal(colourSpaceOf(note('prof', strToU8('sRGB IEC61966-2.1'))), 'srgb');
+  assert.equal(colourSpaceOf(note('nclx', [0, 12, 0, 13, 0, 6, 128])), 'display-p3');
+  assert.equal(colourSpaceOf(note('nclx', [0, 1, 0, 13, 0, 6, 128])), 'srgb');
+  assert.equal(colourSpaceOf(new Uint8Array(3)), 'srgb');
+});
+
+/** 70 by 50 dots, red above blue, made for this test. */
+const SMALL_HEIC = [
+  'AAAAHGZ0eXBoZWljAAAAAG1pZjFoZWljbWlhZgAAAX1tZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAACJpbG9jAAAAAERAAAEAAQAAAAABoQABAAAAAAAAASYAAAAjaWluZgAAAAAA',
+  'AQAAABVpbmZlAgAAAAABAABodmMxAAAAAA5waXRtAAAAAAABAAAA/WlwcnAAAADdaXBjbwAAAHZodmNDAQNwAAAAkAAAAAAAHvAA/P34+AAADwNgAAEAGEABDAH//wNwAAADAJAAAAMAAAMAHroCQGEAAQAqQgEB',
+  'A3AAAAMAkAAAAwAAAwAeoCSBB15bq5Ka5uAhoMCAAAAMgAAAAwCEYgABAAZEAcFzwYkAAAATY29scm5jbHgAAQANAAaAAAAAFGlzcGUAAAAAAAAARgAAAEAAAAAoY2xhcAAAAEYAAAABAAAAMgAAAAEAAAAAAAAA',
+  'Av////IAAAACAAAAEHBpeGkAAAAAAwgICAAAABhpcG1hAAAAAAAAAAEAAQWBAgMFhAAAAS5tZGF0AAABIigBrwY0Jida97bfzOB///lab6H964qJ0VvxpYhnRiTmzobtThH5xAeW593+aDf1erVsJua+14MBs6fh',
+  'fbXzG8JHRUe5SXRoERhHWVHoYjjMykkQU3GUiHYiODm5PST2l3ZJiIkaz285JwacjZy79zLqViBnh1IhYHkfpZXYPRJE6qudwZuUtBFxYzjdijQdksv963IG6wj6L6kCnqwKKuXFbmsFpC8g8ScV3dKYBbdVLe6h',
+  'C1qvIaMMEuRmGEnUt7pGNw/DDfV825gU9UymFOrM8RZW6F3XW3yKUE2/zWW3DGa8rV/OVXo00X18IgGEkh6Dk82Tc6EZnVBTAFj4zoPPAubYb87CXJK6G1h3FpKvFdaGHsZNQU04S+Bk0lA6nw+Y',
+].join('');
+
+test('a HEIC photo is read whole, and one that is cut short is refused', async () => {
+  const wasm = await readFile(fileURLToPath(import.meta.resolve('libheif-js/libheif-wasm/libheif.wasm')));
+  const file = new Uint8Array(Buffer.from(SMALL_HEIC, 'base64'));
+  assert.equal(await isHeic(new Blob([file])), true);
+  const { width, height, data } = await decodeHeic(wasm, file);
+  assert.deepEqual([width, height, data.length], [70, 50, 70 * 50 * 4]);
+  const dot = (x, y) => [...data.subarray((y * width + x) * 4, (y * width + x) * 4 + 4)].map((v) => Math.round(v / 255));
+  assert.deepEqual([dot(69, 2), dot(0, 47)], [[1, 0, 0, 1], [0, 0, 1, 1]]);
+  await assert.rejects(decodeHeic(wasm, file.slice(0, file.length - 60)), /damaged/);
+  await assert.rejects(decodeHeic(wasm, file.slice(0, 40)), /damaged/);
+});
+
+test('a codec off the page is ended whatever happens, and at once when it is stopped', async () => {
+  const worker = (onAsk) => ({
+    ended: 0,
+    postMessage(message) {
+      queueMicrotask(() => onAsk(this, message));
+    },
+    terminate() {
+      this.ended++;
+    },
+  });
+  const fine = worker((w, message) => w.onmessage({ data: { twice: message.n * 2 } }));
+  assert.equal(await withWorker(fine, undefined, async (ask) => (await ask({ n: 2 })).twice + (await ask({ n: 3 })).twice), 10);
+  assert.equal(fine.ended, 1);
+
+  const refuses = worker((w) => w.onmessage({ data: { error: 'no such sound' } }));
+  await assert.rejects(withWorker(refuses, undefined, (ask) => ask({})), /no such sound/);
+  const dead = worker((w) => w.onerror({}));
+  await assert.rejects(withWorker(dead, undefined, (ask) => ask({})), /did not start/);
+  const stopper = new AbortController();
+  const slow = worker(() => stopper.abort());
+  await assert.rejects(withWorker(slow, stopper.signal, (ask) => ask({})), (err) => err.stopped === true);
+  assert.deepEqual([refuses.ended, dead.ended, slow.ended], [1, 1, 1]);
 });
 
 test('an icon and a picture PDF point at exactly where their picture is', async () => {
