@@ -451,9 +451,9 @@
   {#snippet actions()}
     {#if glance}
       {#if authorized}
-        <button class="flex h-9 items-center gap-2 rounded-full border border-hairline px-2.5 text-xs hover:border-chiral"
+        <button class="grid h-9 w-9 place-items-center rounded-full border border-hairline text-white hover:border-chiral"
           aria-label="Customize Home" title="Customize Home" onclick={() => customize()}>
-          <SlidersHorizontal size={16}/><span class="hidden sm:inline">Customize</span>
+          <SlidersHorizontal size={16}/>
         </button>
       {/if}
       <button class="grid h-9 w-9 place-items-center rounded-full border {tv.on ? 'border-chiral bg-chiral/10 text-chiral' : 'border-hairline text-white hover:border-chiral'}"
