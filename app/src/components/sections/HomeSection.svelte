@@ -539,13 +539,6 @@
       </HomeBanner>
     {/if}
 
-    {#if personal && prefs.showActivity}
-      {#key session}
-        <MyActivity box={source} account={session} checkedAt={checked.at} {invalidate}
-          openTransfers={canTransfer ? () => shell.setSection('transfers') : null}/>
-      {/key}
-    {/if}
-
     {#if personal && upcoming.length}
       <!-- What is on next, from the calendar: the coming week, three at most. -->
       <button class="glass expo t-ui mb-3 flex w-full flex-wrap items-center gap-x-6 gap-y-2 px-5 py-3 text-left hover:border-chiral/60" onclick={() => shell.setSection('calendar')}>
@@ -556,9 +549,6 @@
         {/each}
       </button>
     {/if}
-
-    <!-- The app on this phone: which build, and a newer one to install (Android app only). -->
-    <UpdatesCard />
 
     {#if personal}
       <div class="mb-3 flex items-center justify-between">
@@ -586,6 +576,19 @@
         </li>
       {/each}
     </ul>
+
+    <!-- Under the tiles, so the way into each part of Castle comes first. -->
+    <div class="mt-3">
+      {#if personal && prefs.showActivity}
+        {#key session}
+          <MyActivity box={source} account={session} checkedAt={checked.at} {invalidate}
+            openTransfers={canTransfer ? () => shell.setSection('transfers') : null}/>
+        {/key}
+      {/if}
+
+      <!-- The app on this phone: which build, and a newer one to install (Android app only). -->
+      <UpdatesCard />
+    </div>
   {/if}
 </SectionFrame>
 
