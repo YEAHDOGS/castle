@@ -10,7 +10,7 @@
 //! - the cleaner: a scan that deletes nothing and lists what each rule would free, then a
 //!   run of only the rules a person picked, on this computer or on an Android phone on USB;
 //! - the app list: Chocolatey packages to install on a fresh machine, searched in the
-//!   community feed, and the hardening choices;
+//!   public feed, and the hardening choices;
 //! - the two things made from that list: a set-up script to run by hand, and a Windows
 //!   answer file that runs it at the first logon.
 //!
@@ -364,7 +364,7 @@ impl Phoenix {
         self.setup()
     }
 
-    /// Chocolatey's community feed, or Phoenix's catalog when the feed cannot be reached.
+    /// Chocolatey's public feed, or Phoenix's catalog when the feed cannot be reached.
     pub fn search(&self, query: &str) -> PhoenixResult<Value> {
         let query = query.trim();
         if query.len() > 80 {

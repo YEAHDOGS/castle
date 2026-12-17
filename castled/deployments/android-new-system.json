@@ -37,7 +37,7 @@
       "id": "choose",
       "kind": "person",
       "title": "Choose the system",
-      "text": "1. Look for the exact model on [LineageOS's device list](https://wiki.lineageos.org/devices/). If it is there, use that build and its install guide.\n2. If not, choose a generic system image for this phone's chip type (almost always *arm64*), with or without Google apps as you prefer. Android's own [generic system images page](https://developer.android.com/topic/generic-system-image) explains them, and the Treble community's *GSI list* names the main ones.\n3. Read the chosen system's install guide to the end before going on.",
+      "text": "1. Look for the exact model on [LineageOS's device list](https://wiki.lineageos.org/devices/). If it is there, use that build and its install guide.\n2. If not, choose a generic system image for this phone's chip type (almost always *arm64*), with or without Google apps as you prefer. Android's own [generic system images page](https://developer.android.com/topic/generic-system-image) explains them, and the Treble project's *GSI list* names the main ones.\n3. Read the chosen system's install guide to the end before going on.",
       "ask": "Which system and which file did you choose?"
     },
     {

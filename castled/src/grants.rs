@@ -27,7 +27,7 @@
 //! shared spaces they are a member of and their folder grants, nothing else.
 //!
 //! Defaults, for a person with nothing kept here:
-//! - a person the door let in (an invite): Shared (the Community folder) to look and download,
+//! - a person the door let in (an invite): Shared (the World folder) to look and download,
 //!   their own space write, no folders, and the sections that hold only what is theirs: storage,
 //!   comms, contacts, calendar; and Theater, which shows the libraries for their kind of person.
 //!   Adding to Shared is the Owner's to give;

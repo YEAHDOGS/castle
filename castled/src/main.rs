@@ -625,7 +625,7 @@ fn root_tiles(st: &AppState, who: &Who, root: &Path, every: bool) -> ApiResult<V
         let mut node = node_from(st, &id, &meta);
         node.name = name.to_string();
         node.parent_id = String::new();
-        node.place = Some(disk_text(&path));
+        node.place = (!who.door || who.admin).then(|| disk_text(&path));
         node.tile = Some(kind);
         out.push(node);
         Ok(())
@@ -6077,8 +6077,11 @@ struct SpaceBody {
 /// Anyone signed in makes a shared space and picks its members; its folder is made with it.
 async fn spaces_add(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<SpaceBody>) -> ApiResult<Json<spaces::Space>> {
     // Someone the door let in reaches only what they were given (grants.rs): a space is made
-    // by a person whose grants reach Spaces.
-    if !granted(&who, &format!("{SPACES_DIR}/{}", people::slug(&b.name)), grants::Mode::Change) {
+    // by a person whose grants explicitly reach Spaces (never merely by being a member of an
+    // existing space of the same name).
+    let target = format!("{SPACES_DIR}/{}", people::slug(&b.name));
+    let may_create = who.grants.as_ref().is_none_or(|g| grants::allows_for(g, &who.person, who.on_root, who.folder.as_deref(), &[], &target, grants::Mode::Change, who.door));
+    if !may_create {
         return Err(ApiError(StatusCode::FORBIDDEN, NOT_GRANTED.into()));
     }
     let done = st.clone();
@@ -6116,14 +6119,19 @@ async fn spaces_members(State(st): State<Shared>, Extension(who): Extension<Who>
 }
 
 /// Its maker deletes a space once its folder is empty: nothing in it is lost this way.
+/// Anyone else is refused before checking the folder so non-members cannot probe space names.
 async fn spaces_remove(State(st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<SpaceBody>) -> ApiResult<StatusCode> {
+    let Some(space) = st.spaces.get(&b.id).filter(|s| s.made_by == who.person) else {
+        return Err(ApiError(StatusCode::FORBIDDEN, "only the person who made a shared space can delete it".into()));
+    };
     let done = st.clone();
+    let id = space.id;
     let _ = security_call(st, move |st| {
-        let dir = st.root.join(SPACES_DIR).join(crate::people::slug(&b.id));
+        let dir = st.root.join(SPACES_DIR).join(&id);
         if std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
             return Err("empty the space first: deleting it never deletes what is in it".to_string());
         }
-        st.spaces.remove(&b.id, &who.person)?;
+        st.spaces.remove(&id, &who.person)?;
         let _ = std::fs::remove_dir(&dir);
         Ok(())
     })
@@ -8286,7 +8294,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         system: system::System::new(),
         saves: saves::Saves::new(root.join(META_DIR).join("saves")),
         game_notes: wiki::Shelf::open(root.join(META_DIR).join("arcade").join("about.json")),
-        host: (addr.ip().is_loopback() || cfg.host_files).then(|| host::Host::new(&root, folder_rules).with_layout(box_layout.clone()).with_setup(&box_setup)),
+        host: (addr.ip().is_loopback() || cfg.host_files).then(|| host::Host::new(&root, folder_rules).with_state(&key_dir).with_layout(box_layout.clone()).with_setup(&box_setup)),
         drives: drives::Drives::open(root.join(META_DIR).join("drives.json"), &root),
         theater: theater::Theater::open(root.join(META_DIR).join("theater")),
         contacts: contacts::Contacts::open(root.join(META_DIR).join("contacts")),

@@ -319,11 +319,19 @@ impl Access {
     }
 
     /// Puts back a device `take` took, when allowing it failed: it waits as it did.
-    fn put_back(&self, device: Device) {
+    pub(super) fn put_back(&self, device: Device) {
         if let Ok(mut waiting) = self.waiting.lock() {
             if !waiting.iter().any(|d| d.person == device.person && d.key == device.key) {
                 waiting.push(device);
             }
+        }
+    }
+
+    /// Drops any waiting devices for `person` (e.g. `"mom"` or `"join:<cloud>"`), used when
+    /// a request is denied or a person is removed so stale devices never linger.
+    pub(super) fn clear_waiting(&self, person: &str) {
+        if let Ok(mut waiting) = self.waiting.lock() {
+            waiting.retain(|d| d.person != person);
         }
     }
 

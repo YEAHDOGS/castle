@@ -22,8 +22,12 @@ use tauri::Manager;
 
 use crate::{ask_to_stop, clonewars_folder, daemon_path, host_service, is_listening, read_config, PROBE_PAUSE, STOP_TIMEOUT};
 
-/// Asked for first; the worker takes another when something has it, and writes down which.
-const PORT: u16 = 8788;
+/// Any port that is free: the worker writes down which (`stable.json`), and the service reads it
+/// there before every call. Never a number of Castle's own. 8788 is the public door's (castled
+/// door.rs, which takes no other), the tunnel's, and DOGS AI's first choice: a worker that held
+/// it when a new castle was paired left that castle shut to castle.dogs.red until the computer
+/// was started again.
+const PORT: u16 = 0;
 const STOP_PATH: &str = "/stable-worker/stop";
 const TOKEN_FILE: &str = "stable.token";
 const PLACE_FILE: &str = "stable.json";
@@ -139,9 +143,7 @@ fn start(app: &tauri::AppHandle, fresh: bool) -> Result<Child, String> {
     .append(!fresh)
     .open(config_dir.join(LOG_FILE))
     .map_err(|e| e.to_string())?;
-  // The tunnel's door is on the same port, and cannot move.
-  let port = if config.tunnel.is_some() { 0 } else { PORT };
-  command(&exe, &folder, &clonewars, port)
+  command(&exe, &folder, &clonewars, PORT)
     .stdout(log.try_clone().map_err(|e| e.to_string())?)
     .stderr(log)
     .spawn()
@@ -246,7 +248,16 @@ mod tests {
     assert_eq!(folder, home.join("AppData").join("Local").join("Castle"));
     let args: Vec<String> = arguments(&folder, Path::new("cw"), PORT).iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let (token, data) = (folder.join("stable.token"), folder.join("stable"));
-    assert_eq!(args, ["--stable-worker", "--port", "8788", "--token-file", &token.to_string_lossy(), "--clonewars", "cw", "--data", &data.to_string_lossy()]);
+    assert_eq!(args, ["--stable-worker", "--port", "0", "--token-file", &token.to_string_lossy(), "--clonewars", "cw", "--data", &data.to_string_lossy()]);
+  }
+
+  #[test]
+  fn the_worker_never_asks_for_a_port_of_castles_own() {
+    // The box, the public door (and the tunnel's door, and DOGS AI), a second copy's door.
+    for taken in [crate::DEFAULT_PORT, crate::TUNNEL_PORT, crate::server::DOOR_PORT] {
+      assert_ne!(PORT, taken);
+    }
+    assert_eq!(PORT, 0, "any free port, which the worker writes down");
   }
 
   #[test]

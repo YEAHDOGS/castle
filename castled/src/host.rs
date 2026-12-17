@@ -155,6 +155,9 @@ pub struct Host {
     /// The vault, and its private folder, as the system resolves them.
     vault: PathBuf,
     keep_out: PathBuf,
+    /// The castle's state folder, when it is not the vault's own private one: the door's secret
+    /// and Lock's part of the key are in it (door/pair.rs, lock.rs). As given and as it leads.
+    state: Vec<PathBuf>,
     /// The vault's People folder: each person's private space, opened only through the
     /// vault's own calls, where the box knows who is asking. Never from here.
     people: PathBuf,
@@ -307,6 +310,7 @@ impl Host {
         let people = crate::plain_path(&vault.join("People"));
         Self {
             keep_out,
+            state: Vec::new(),
             people,
             vault: crate::plain_path(&vault),
             names: Arc::default(),
@@ -317,6 +321,18 @@ impl Host {
             removable: std::sync::RwLock::default(),
             roots: Default::default(),
         }
+    }
+
+    /// Keeps the castle's state folder closed from here, as its own private folder is.
+    pub fn with_state(mut self, state: &Path) -> Self {
+        let plain = crate::plain_path(state);
+        self.state = vec![Self::real(&plain), plain];
+        self.state.dedup();
+        self
+    }
+
+    fn is_state(&self, path: &Path) -> bool {
+        self.state.iter().any(|closed| is_within(path, closed))
     }
 
     /// Castle setup (setup.rs): what this view may reach. `places` are (name, folder).
@@ -422,7 +438,7 @@ impl Host {
                 return Err(refused("USB drives are off in Castle setup."));
             }
         }
-        if is_within(path, &self.keep_out) || is_within(&Self::real(path), &self.keep_out) || is_castles_own(path) || is_castles_own(&Self::real(path)) {
+        if is_within(path, &self.keep_out) || is_within(&Self::real(path), &self.keep_out) || is_castles_own(path) || is_castles_own(&Self::real(path)) || self.is_state(path) || self.is_state(&Self::real(path)) {
             return Err(refused("Castle's own private folder cannot be opened from here."));
         }
         if is_within(path, &self.people) || is_within(&Self::real(path), &self.people) {
@@ -447,6 +463,7 @@ impl Host {
     fn holds_closed(&self, path: &Path) -> bool {
         let real = Self::real(path);
         let mut closed = vec![self.keep_out.clone(), self.people.clone()];
+        closed.extend(self.state.iter().cloned());
         for root in self.roots() {
             closed.push(root.join(crate::storage::USER_DIR));
             closed.push(root.join(crate::storage::TRASH_DIR));
@@ -590,7 +607,7 @@ impl Host {
                 break;
             }
             let child = entry.path();
-            if entry.file_name().to_str().is_none() || is_castles_own(&child) || is_within(&child, &self.keep_out) || is_within(&Self::real(&child), &self.keep_out) {
+            if entry.file_name().to_str().is_none() || is_castles_own(&child) || self.is_state(&child) || self.is_state(&Self::real(&child)) || is_within(&child, &self.keep_out) || is_within(&Self::real(&child), &self.keep_out) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else { continue };
@@ -881,6 +898,27 @@ mod tests {
     /// A host with no folder types file: everything is open.
     fn host_at(dir: &Path) -> Host {
         Host::new(&dir.join("vault"), Arc::new(Rules::open(None, &dir.join("vault"))))
+    }
+
+    /// The state folder (the door's secret, Lock's part of the key) is closed like the vault's
+    /// own private folder: not listed, read, searched, or carried off inside what holds it.
+    #[test]
+    fn the_state_folder_is_closed() {
+        let dir = scratch().canonicalize().map(|d| crate::plain_path(&d)).unwrap();
+        std::fs::create_dir_all(dir.join("var/state")).unwrap();
+        std::fs::write(dir.join("var/state/lock.key"), "secret words").unwrap();
+        std::fs::write(dir.join("var/notes.txt"), "plain words").unwrap();
+        let open = host_at(&dir);
+        assert!(open.readable_file(&dir.join("var/state/lock.key")).is_ok(), "without it, nothing says so");
+        let host = host_at(&dir).with_state(&dir.join("var/state"));
+        assert!(host.readable_file(&dir.join("var/state/lock.key")).is_err());
+        assert!(host.stat(&dir.join("var/state")).is_err() && host.list(&dir.join("var/state")).is_err());
+        let names: Vec<String> = host.list(&dir.join("var")).unwrap().into_iter().map(|n| n.name).collect();
+        assert_eq!(names, ["notes.txt"]);
+        assert!(host.holds_closed(&dir.join("var")) && !host.holds_closed(&dir.join("vault/x")));
+        assert!(host.search_text(&dir.join("var"), "secret").unwrap().results.is_empty());
+        assert_eq!(host.search_text(&dir.join("var"), "plain").unwrap().results.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Castle setup with the rest of the computer off: the vault and the chosen folders open,

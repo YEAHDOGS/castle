@@ -156,6 +156,10 @@ impl Spaces {
         if id.is_empty() || name.chars().count() > MAX_NAME {
             return Err("a shared space needs a name of up to 60 letters".into());
         }
+        let mut kept = self.lock()?;
+        if kept.spaces.iter().any(|s| s.id == id) {
+            return Err(format!("there is already a space called {name}"));
+        }
         let mut all: Vec<String> = vec![maker.to_string()];
         for m in members {
             if !known(m) {
@@ -164,10 +168,6 @@ impl Spaces {
             if !all.contains(m) {
                 all.push(m.clone());
             }
-        }
-        let mut kept = self.lock()?;
-        if kept.spaces.iter().any(|s| s.id == id) {
-            return Err(format!("there is already a space called {name}"));
         }
         let space = Space {
             id,
@@ -186,7 +186,7 @@ impl Spaces {
     /// add or remove anyone.
     pub fn set_members(&self, id: &str, asker: &str, members: &[String], known: &dyn Fn(&str) -> bool) -> Result<Space, String> {
         let mut kept = self.lock()?;
-        let space = kept.spaces.iter_mut().find(|s| s.id == id).ok_or("no such space")?;
+        let space = kept.spaces.iter_mut().find(|s| s.id.eq_ignore_ascii_case(id)).ok_or("no such space")?;
         space.normalize_managers();
         if !space.is_manager(asker) {
             return Err("only a space manager can change its members".into());
@@ -238,11 +238,11 @@ impl Spaces {
     /// Takes a space off the list, when its folder is empty (checked by the caller).
     pub fn remove(&self, id: &str, asker: &str) -> Result<(), String> {
         let mut kept = self.lock()?;
-        let space = kept.spaces.iter().find(|s| s.id == id).ok_or("no such space")?;
+        let space = kept.spaces.iter().find(|s| s.id.eq_ignore_ascii_case(id)).ok_or("no such space")?;
         if space.made_by != asker {
             return Err("only the person who made a space can delete it".into());
         }
-        kept.spaces.retain(|s| s.id != id);
+        kept.spaces.retain(|s| !s.id.eq_ignore_ascii_case(id));
         self.save(&kept)
     }
 

@@ -284,10 +284,10 @@ async fn a_shared_space_is_its_members_and_its_managers_alone() {
     assert_eq!(get(st, key, "/me", &c.mom).await.status, StatusCode::UNAUTHORIZED);
 }
 
-// ---- 3. Community (Shared) ----
+// ---- 3. World (Shared) ----
 
 #[tokio::test(flavor = "multi_thread")]
-async fn community_is_to_look_in_until_more_is_given() {
+async fn world_is_to_look_in_until_more_is_given() {
     let c = Castle::new().await;
     let (st, key) = (&c.st, &c.key[..]);
     for who in [&c.mom, &c.third, &c.guest] {
@@ -327,7 +327,7 @@ async fn what_is_taken_back_closes_the_links_made_with_it() {
     let st = &c.st;
     let at_home = home(st, "mom");
     let link = link_for(st, &at_home, "Shared/list.txt").await;
-    // Only what they may change is theirs to share by link: their own file, not Community's.
+    // Only what they may change is theirs to share by link: their own file, not World's.
     let refused = call(st, "POST", "/share", &at_home, Some(json!({ "id": "Shared/list.txt" }))).await;
     assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.text);
     std::fs::write(st.root.join("People/mom/note.txt"), "mom's note").unwrap();
@@ -570,4 +570,426 @@ async fn only_a_session_that_ran_out_is_said_to_have_expired() {
     assert_eq!(c.own("POST", "/people/remove", Some(json!({ "id": "guest" }))).await.status, StatusCode::NO_CONTENT);
     let taken = get(st, key, "/me", &c.guest).await;
     assert_eq!((taken.status, &taken.body["expired"]), (StatusCode::UNAUTHORIZED, &Value::Null), "{}", taken.text);
+}
+
+// ---- 7. Mom onboarding synthetic acceptance suite ----
+
+fn named_box(root: &Path, castle: &str, key: Vec<u8>, cloud: &str) -> Shared {
+    std::fs::create_dir_all(root).unwrap();
+    let base = crate::wallet::tests::test_box(root);
+    let meta = root.join(META_DIR);
+    let cfg = crate::door::Config {
+        name: castle.into(),
+        url: format!("https://castle.dogs.red/{castle}"),
+        origin: "https://castle.dogs.red".into(),
+        bind: crate::door::DEFAULT_BIND.parse().unwrap(),
+        cloud: cloud.into(),
+        keys: vec![key],
+        apps: None,
+        uplink: false,
+        owner: None,
+        title: None,
+    };
+    let door = std::sync::Arc::new(crate::door::Door::open(cfg, &meta));
+    let mut st = std::sync::Arc::try_unwrap(base).ok().expect("unique test box");
+    st.door = Some(door);
+    std::sync::Arc::new(st)
+}
+
+/// Full approved non-admin onboarding: join device -> Owner decide -> browser cookie sign-in
+/// -> second device approval & revocation -> deny closes sessions, share links, and waiting devices.
+#[tokio::test(flavor = "multi_thread")]
+async fn mom_onboarding_invite_device_signin_and_revocation() {
+    use crate::door::devices::tests::{Client, body as json_body};
+    use crate::tests::edge_req;
+    use axum::{Json as AxumJson, Router, routing::{get as axum_get, post as axum_post}};
+
+    let decisions = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let dec_ref = decisions.clone();
+    let cloud_app = Router::new()
+        .route(
+            "/api/door/box/requests",
+            axum_get(|| async {
+                AxumJson(json!({
+                    "requests": [
+                        { "person": "cloud-mom", "name": "Mom", "handle": "mom", "status": "pending", "role": "member", "invite": "inv-mom" },
+                        { "person": "cloud-stranger", "name": "Stranger", "handle": "stranger", "status": "pending", "role": "member", "invite": "inv-stranger" }
+                    ]
+                }))
+            }),
+        )
+        .route("/api/door/box/invites", axum_get(|| async { AxumJson(json!({ "invites": [] })) }))
+        .route(
+            "/api/door/box/decide",
+            axum_post(move |AxumJson(v): AxumJson<Value>| {
+                let dec_ref = dec_ref.clone();
+                async move {
+                    dec_ref.lock().unwrap().push(v);
+                    AxumJson(json!({ "ok": true }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cloud_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, cloud_app).await.unwrap() });
+
+    let dir = scratch();
+    let (st, key) = test_box_with_door(&dir.join("vault"), &cloud_url, None);
+    let owner = home(&st, people::OWNER);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+
+    // 1. Mom's first device shows itself with a join-only ticket.
+    let phone1 = Client::new();
+    let join_t = crate::door::mint_test_ticket_of(&key, "home", "cloud-mom", &crate::random_hex(8), now + 60, Some("join"));
+    let joined = phone1.enter(&st, &key, "join", &join_t).await;
+    assert_eq!(joined.status(), StatusCode::ACCEPTED);
+    assert!(st.sessions.list(None).iter().all(|s| !s.door), "join ticket never creates a door session");
+
+    // Stranger also shows a joining device, then is denied: their waiting device must be cleared.
+    let stranger_dev = Client::new();
+    let stranger_t = crate::door::mint_test_ticket_of(&key, "home", "cloud-stranger", &crate::random_hex(8), now + 60, Some("join"));
+    assert_eq!(stranger_dev.enter(&st, &key, "join", &stranger_t).await.status(), StatusCode::ACCEPTED);
+    let deny_stranger = call(&st, "POST", "/door/decide", &owner, Some(json!({ "person": "cloud-stranger", "approve": false }))).await;
+    assert_eq!(deny_stranger.status, StatusCode::OK, "{}", deny_stranger.text);
+    let after_deny = call(&st, "GET", "/door", &owner, None).await;
+    let stranger_req = after_deny.body["requests"].as_array().unwrap().iter().find(|r| r["person"] == "cloud-stranger").unwrap();
+    assert!(stranger_req["joiningDevice"].is_null(), "denied joiner's waiting device must be cleared: {stranger_req}");
+
+    // 2. Owner sees Mom's joiningDevice in GET /door; approving without device id is refused 409.
+    let mom_req = after_deny.body["requests"].as_array().unwrap().iter().find(|r| r["person"] == "cloud-mom").unwrap();
+    let device_id = mom_req["joiningDevice"]["id"].as_str().unwrap().to_string();
+    assert_eq!(mom_req["joiningDevice"]["code"], crate::door::devices::code_of(&phone1.key()));
+    let no_dev = call(&st, "POST", "/door/decide", &owner, Some(json!({ "person": "cloud-mom", "approve": true }))).await;
+    assert_eq!(no_dev.status, StatusCode::CONFLICT, "cannot approve unseen device");
+
+    let approved = call(&st, "POST", "/door/decide", &owner, Some(json!({ "person": "cloud-mom", "approve": true, "device": device_id }))).await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.text);
+    assert_eq!(approved.body["person"], "mom");
+
+    // 3. Mom signs in via browser ticket on Phone 1 -> receives __Secure-castle cookie scoped to /home/.
+    let browser_t = crate::door::mint_test_ticket(&key, "home", "cloud-mom", &crate::random_hex(8), now + 60, false);
+    let entered = phone1.enter(&st, &key, "browser", &browser_t).await;
+    assert_eq!(entered.status(), StatusCode::OK);
+    let cookie = entered.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().to_string();
+    assert!(cookie.starts_with("__Secure-castle=") && cookie.contains("Path=/home/") && cookie.contains("HttpOnly") && cookie.contains("Secure") && cookie.contains("SameSite=Strict"), "{cookie}");
+    let cookie_pair = cookie.split(';').next().unwrap().to_string();
+    let enter_body = json_body(entered).await;
+    let sid = enter_body["sessionId"].as_str().unwrap().to_string();
+
+    // Authenticated signed browser call works as non-admin with World read-only and home write.
+    let req_me = edge_req(&key, "GET", "/home/api/v1/me")
+        .header(header::COOKIE, &cookie_pair)
+        .header("castle-proof", phone1.proof(&sid, "GET", "/home/api/v1/me", ""))
+        .body(Body::empty())
+        .unwrap();
+    let res_me = crate::door::router(st.clone()).oneshot(req_me).await.unwrap();
+    assert_eq!(res_me.status(), StatusCode::OK);
+    let me = json_body(res_me).await;
+    assert_eq!((me["admin"].as_bool(), me["door"].as_bool()), (Some(false), Some(true)));
+    assert_eq!((me["grants"]["storage"]["shared"].as_str(), me["grants"]["storage"]["home"].as_str()), (Some("read"), Some("write")));
+
+    // 4. Mom's second unknown device (Phone 2) waits (202) until Owner allows it, then works, then stops on revoke.
+    let phone2 = Client::new();
+    let app_t = crate::door::mint_test_ticket(&key, "home", "cloud-mom", &crate::random_hex(8), now + 60, true);
+    assert_eq!(phone2.enter(&st, &key, "app", &app_t).await.status(), StatusCode::ACCEPTED);
+    let dev_list = call(&st, "GET", "/door/devices", &owner, None).await;
+    let pending2 = dev_list.body["pending"].as_array().unwrap().iter().find(|d| d["person"] == "mom").unwrap();
+    let dev2_id = pending2["id"].as_str().unwrap().to_string();
+    assert_eq!(pending2["code"], crate::door::devices::code_of(&phone2.key()));
+    assert_eq!(call(&st, "POST", "/door/devices", &owner, Some(json!({ "action": "allow", "id": dev2_id, "person": "mom" }))).await.status, StatusCode::OK);
+
+    let app_t2 = crate::door::mint_test_ticket(&key, "home", "cloud-mom", &crate::random_hex(8), now + 60, true);
+    let enter2 = phone2.enter(&st, &key, "app", &app_t2).await;
+    assert_eq!(enter2.status(), StatusCode::OK);
+    let enter2_body = json_body(enter2).await;
+    let tok2 = enter2_body["session"].as_str().unwrap().to_string();
+    let sid2 = enter2_body["sessionId"].as_str().unwrap().to_string();
+    assert_eq!(call(&st, "POST", "/door/devices", &owner, Some(json!({ "action": "revoke", "id": dev2_id, "person": "mom" }))).await.status, StatusCode::OK);
+    let after_rev = edge_req(&key, "GET", "/home/api/v1/me")
+        .header(header::AUTHORIZATION, format!("Bearer {tok2}"))
+        .header("castle-proof", phone2.proof(&sid2, "GET", "/home/api/v1/me", ""))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(crate::door::router(st.clone()).oneshot(after_rev).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+    // 5. Denying Mom via POST /door/decide closes her sessions, external share links, and waiting devices immediately.
+    std::fs::write(st.root.join("People/mom/note.txt"), "mom's note").unwrap();
+    let share_req = edge_req(&key, "POST", "/home/api/v1/share")
+        .header(header::COOKIE, &cookie_pair)
+        .header(header::ORIGIN, "https://castle.dogs.red")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("castle-proof", phone1.proof(&sid, "POST", "/home/api/v1/share", r#"{"id":"People/mom/note.txt"}"#))
+        .body(Body::from(r#"{"id":"People/mom/note.txt"}"#))
+        .unwrap();
+    let share_res = crate::door::router(st.clone()).oneshot(share_req).await.unwrap();
+    assert_eq!(share_res.status(), StatusCode::OK);
+    let share_url = json_body(share_res).await["url"].as_str().unwrap().to_string();
+    assert_eq!(open_link(&st, &share_url).await, (StatusCode::OK, "mom's note".into()));
+
+    // Queue a pending 3rd device before denying Mom.
+    let phone3 = Client::new();
+    let app_t3 = crate::door::mint_test_ticket(&key, "home", "cloud-mom", &crate::random_hex(8), now + 60, true);
+    assert_eq!(phone3.enter(&st, &key, "app", &app_t3).await.status(), StatusCode::ACCEPTED);
+
+    let denied_mom = call(&st, "POST", "/door/decide", &owner, Some(json!({ "person": "cloud-mom", "approve": false }))).await;
+    assert_eq!(denied_mom.status, StatusCode::OK, "{}", denied_mom.text);
+    // Phone 1 cookie session is dead, share link is dead, Phone 3 is purged from pending.
+    let dead_me = edge_req(&key, "GET", "/home/api/v1/me")
+        .header(header::COOKIE, &cookie_pair)
+        .header("castle-proof", phone1.proof(&sid, "GET", "/home/api/v1/me", ""))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(crate::door::router(st.clone()).oneshot(dead_me).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(open_link(&st, &share_url).await.0, StatusCode::NOT_FOUND, "external share link ends when non-admin is denied");
+    let dev_after = call(&st, "GET", "/door/devices", &owner, None).await;
+    assert!(!dev_after.body["pending"].as_array().unwrap().iter().any(|d| d["person"] == "mom"), "waiting devices cleared on deny: {}", dev_after.text);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two-person only Shared Space (Owner + Mom) vs Third member, anti-enumeration oracles, and
+/// complete revocation of Mom from the Shared Space without leaking to Third or breaking World.
+#[tokio::test(flavor = "multi_thread")]
+async fn mom_two_person_shared_space_vs_third_member_and_revocation() {
+    let c = Castle::new().await;
+    let (st, key) = (&c.st, &c.key[..]);
+    let family = c.family().await;
+    let plan = format!("{family}/plan.txt");
+    let plan_q = enc(&plan);
+
+    // Mom works inside two-person Family space: upload, star, download link, trash a draft.
+    assert_eq!(put_file(st, key, &format!("/upload?parent={}&name=draft.txt", enc(&family)), &c.mom, "mom draft").await.status, StatusCode::OK);
+    assert_eq!(post(st, key, "/star", &c.mom, json!({ "id": plan })).await.status, StatusCode::OK);
+    let mom_dl = post(st, key, "/download", &c.mom, json!({ "ids": [plan] })).await;
+    assert_eq!(mom_dl.status, StatusCode::OK, "{}", mom_dl.text);
+    let mom_dl_url = mom_dl.body["url"].as_str().unwrap().to_string();
+    assert_eq!(post(st, key, "/trash", &c.mom, json!({ "id": format!("{family}/draft.txt") })).await.status, StatusCode::NO_CONTENT);
+    let trash_id = get(st, key, "/tree", &c.mom).await.body.as_array().unwrap().iter().find(|n| n["name"] == "draft.txt" && n["trashed"] == true).unwrap()["id"].as_str().unwrap().to_string();
+
+    // Anti-oracle checks:
+    // 1. Third probing POST /spaces/remove on existing non-empty `family` vs nonexistent space gets IDENTICAL 403.
+    let rm_real = post(st, key, "/spaces/remove", &c.third, json!({ "id": "family" })).await;
+    let rm_fake = post(st, key, "/spaces/remove", &c.third, json!({ "id": "no-such-space" })).await;
+    assert_eq!((rm_real.status, &rm_real.text), (StatusCode::FORBIDDEN, &rm_fake.text), "spaces/remove must not leak space existence");
+
+    // 2. Mom (a member of Family) probing POST /spaces/add with name "Family" cannot enumerate whether `third` exists.
+    let add_real = post(st, key, "/spaces/add", &c.mom, json!({ "name": "Family", "members": ["third"] })).await;
+    let add_fake = post(st, key, "/spaces/add", &c.mom, json!({ "name": "Family", "members": ["nobody-here"] })).await;
+    assert_eq!((add_real.status, &add_real.text), (StatusCode::FORBIDDEN, &add_fake.text), "spaces/add must not enumerate box users");
+
+    // 3. Third sees zero trace in /spaces, /me, /people, /tree, /find/text, /stats (even after large upload in Family).
+    let third_stats_before = get(st, key, "/stats", &c.third).await.text;
+    assert_eq!(put_home(st, &c.owner, &family, "big.bin", vec![5; MIB]).await, StatusCode::OK);
+    assert_eq!(get(st, key, "/stats", &c.third).await.text, third_stats_before, "Family uploads do not move Third's stats");
+    assert_eq!(get(st, key, "/spaces", &c.third).await.body, json!([]));
+    assert!(!says(&get(st, key, "/find/text?q=family", &c.third).await.text, "plan.txt"));
+
+    // 4. Owner revokes Mom from Family (back to Owner-only; case-insensitive id works too).
+    let revoke_mom = c.own("POST", "/spaces/members", Some(json!({ "id": "Family", "members": ["owner"] }))).await;
+    assert_eq!(revoke_mom.status, StatusCode::OK, "{}", revoke_mom.text);
+    assert_eq!(revoke_mom.body["members"], json!(["owner"]));
+
+    // Mom immediately loses ALL access: files, listing, download link, trashed item restore/delete, stars, /me, /spaces, /people.
+    assert_eq!(get(st, key, &format!("/file?path={plan_q}"), &c.mom).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(get(st, key, &format!("/list?path={}", enc(&family)), &c.mom).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(put_file(st, key, &format!("/upload?parent={}&name=late.txt", enc(&family)), &c.mom, "late").await.status, StatusCode::FORBIDDEN);
+    assert_eq!(open_link(st, &mom_dl_url).await.0, StatusCode::NOT_FOUND, "download link invalidated on space removal");
+    assert_eq!(post(st, key, "/restore", &c.mom, json!({ "id": trash_id })).await.status, StatusCode::FORBIDDEN, "cannot restore trashed space file after removal");
+    assert_eq!(post(st, key, "/delete", &c.mom, json!({ "id": trash_id })).await.status, StatusCode::FORBIDDEN, "cannot delete trashed space file after removal");
+    assert_eq!(get(st, key, "/me", &c.mom).await.body["spaces"], json!([]));
+    assert_eq!(get(st, key, "/spaces", &c.mom).await.body, json!([]));
+    assert_eq!(get(st, key, "/starred", &c.mom).await.body["vault"], json!([]));
+    assert!(!says(&get(st, key, "/tree", &c.mom).await.text, "plan.txt"));
+    let mom_people: Vec<String> = get(st, key, "/people", &c.mom).await.body["people"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(mom_people, ["mom"], "after removal from Family, Mom sees only herself");
+
+    // Third is STILL completely locked out of Family, while Mom keeps her own folder and World read-only.
+    assert_eq!(get(st, key, &format!("/file?path={plan_q}"), &c.third).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(put_file(st, key, "/upload?parent=People%2Fmom&name=still-mine.txt", &c.mom, "ok").await.status, StatusCode::OK);
+    assert_eq!(get(st, key, "/file?path=Shared%2Flist.txt", &c.mom).await.text, "harbour shopping");
+    assert_eq!(put_file(st, key, "/upload?parent=Shared&name=nope.txt", &c.mom, "nope").await.status, StatusCode::FORBIDDEN);
+}
+
+/// World (legacy Shared root and storage-root `shared/`) stays strictly separate from two-person
+/// Shared Spaces and read-only by default, with no physical box disk paths exposed to door non-admins.
+#[tokio::test(flavor = "multi_thread")]
+async fn world_legacy_shared_root_is_separate_and_read_only_with_storage_root() {
+    let c = Castle::new().await;
+    let (st, key) = (&c.st, &c.key[..]);
+    let family = c.family().await;
+    let root = c.dir.join("storage-root");
+    std::fs::create_dir_all(root.join("shared")).unwrap();
+    std::fs::write(root.join("shared/world-notice.txt"), "world bulletin").unwrap();
+    st.files.set_root(root.canonicalize().unwrap(), None).unwrap();
+    st.files.ensure_all(&st.people.list().into_iter().map(|p| (p.id, p.name)).collect::<Vec<_>>()).unwrap();
+    let mom_folder = st.files.folder_of("mom").unwrap();
+
+    // Door non-admin listing top never sees physical disk paths in `place`.
+    let top = get(st, key, "/list?path=", &c.mom).await;
+    assert_eq!(top.status, StatusCode::OK, "{}", top.text);
+    assert!(!says(&top.text, "storage-root"), "no box disk path exposed to door non-admin: {}", top.text);
+    for tile in top.body.as_array().unwrap() {
+        assert!(tile.get("place").is_none() || tile["place"].is_null(), "door non-admin tile must omit disk place: {tile}");
+    }
+
+    // World (`shared` AND legacy `Shared`) is read-only for Mom and Third; copy out to own folder works.
+    for who in [&c.mom, &c.third] {
+        assert_eq!(get(st, key, "/file?path=shared%2Fworld-notice.txt", who).await.text, "world bulletin");
+        assert_eq!(get(st, key, "/file?path=Shared%2Flist.txt", who).await.text, "harbour shopping");
+        for parent in ["shared", "Shared"] {
+            assert_eq!(put_file(st, key, &format!("/upload?parent={parent}&name=bad.txt"), who, "bad").await.status, StatusCode::FORBIDDEN);
+            assert_eq!(post(st, key, "/mkdir", who, json!({ "parent": parent, "name": "New" })).await.status, StatusCode::FORBIDDEN);
+            assert_eq!(post(st, key, "/upload/parts/start", who, json!({ "parent": parent, "name": "p.bin", "size": 4 })).await.status, StatusCode::FORBIDDEN);
+        }
+        for (path, body) in [
+            ("/rename", json!({ "id": "shared/world-notice.txt", "name": "x.txt" })),
+            ("/move", json!({ "id": "shared/world-notice.txt", "target": format!("user/{mom_folder}/Documents") })),
+            ("/trash", json!({ "id": "shared/world-notice.txt" })),
+            ("/delete", json!({ "id": "shared/world-notice.txt" })),
+            ("/share", json!({ "id": "shared/world-notice.txt" })),
+            ("/star", json!({ "id": "shared/world-notice.txt" })),
+        ] {
+            assert_eq!(post(st, key, path, who, body).await.status, StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+    assert_eq!(post(st, key, "/copy", &c.mom, json!({ "ids": ["shared/world-notice.txt"], "target": format!("user/{mom_folder}/Documents") })).await.status, StatusCode::OK);
+
+    // Two-person Family space stays separate and writable for Mom while World is read-only (and even if World is set to None).
+    assert_eq!(put_file(st, key, &format!("/upload?parent={}&name=private-shared.txt", enc(&family)), &c.mom, "only us").await.status, StatusCode::OK);
+    assert!(!get(st, key, "/list?path=shared", &c.third).await.names().contains(&"private-shared.txt".to_string()));
+    assert!(!get(st, key, "/list?path=Shared", &c.third).await.names().contains(&"private-shared.txt".to_string()));
+
+    let mut no_world = Grants::door_default();
+    no_world.storage.shared = Level::None;
+    st.grants.set("mom", no_world).unwrap();
+    assert_eq!(get(st, key, "/file?path=shared%2Fworld-notice.txt", &c.mom).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(get(st, key, "/file?path=Shared%2Flist.txt", &c.mom).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(get(st, key, &format!("/file?path={}%2Fprivate-shared.txt", enc(&family)), &c.mom).await.text, "only us");
+}
+
+/// No cross-Castle access: two independent castles with distinct keys and vaults refuse each other's
+/// tickets, edge signatures, sessions, device proofs, handoffs, and sealed-channel inner paths.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_cross_castle_access_across_tickets_devices_sessions_and_sealed_channel() {
+    use crate::door::devices::tests::{Client, body as json_body};
+    use crate::tests::edge_req;
+
+    let dir = scratch();
+    let key_a = vec![0x11u8; 32];
+    let key_b = vec![0x22u8; 32];
+    let st_a = named_box(&dir.join("alpha"), "castle-alpha", key_a.clone(), "http://127.0.0.1:9");
+    let st_b = named_box(&dir.join("beta"), "castle-beta", key_b.clone(), "http://127.0.0.1:9");
+
+    // Mom is an approved non-admin member of castle-alpha ONLY.
+    approve(&st_a, "cloud-mom", "Mom", Grants::door_default());
+    let mom_dev = Client::new();
+    mom_dev.trust(&st_a, "mom");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+
+    // Sign Mom into castle-alpha.
+    let t_a = crate::door::mint_test_ticket(&key_a, "castle-alpha", "cloud-mom", &crate::random_hex(8), now + 60, true);
+    let begin_a = edge_req(&key_a, "POST", "/castle-alpha/api/v1/enter")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "mode": "app", "t": t_a, "publicKey": mom_dev.key() }).to_string()))
+        .unwrap();
+    let res_begin = crate::door::router(st_a.clone()).oneshot(begin_a).await.unwrap();
+    assert_eq!(res_begin.status(), StatusCode::OK);
+    let nonce_a = json_body(res_begin).await["nonce"].as_str().unwrap().to_string();
+    let sig_a = mom_dev.sign_in("castle-alpha", "app", &t_a, &nonce_a);
+    let prove_a = edge_req(&key_a, "POST", "/castle-alpha/api/v1/prove")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "nonce": nonce_a, "signature": sig_a }).to_string()))
+        .unwrap();
+    let res_prove = crate::door::router(st_a.clone()).oneshot(prove_a).await.unwrap();
+    assert_eq!(res_prove.status(), StatusCode::OK);
+    let entered_a = json_body(res_prove).await;
+    let tok_a = entered_a["session"].as_str().unwrap().to_string();
+    let sid_a = entered_a["sessionId"].as_str().unwrap().to_string();
+
+    // 1. Ticket minted for castle-alpha is refused by castle-beta (wrong key -> Signature; beta key + alpha name -> OtherCastle).
+    let alpha_t_with_alpha_key = crate::door::mint_test_ticket(&key_a, "castle-alpha", "cloud-mom", &crate::random_hex(8), now + 60, true);
+    let alpha_t_with_beta_key = crate::door::mint_test_ticket(&key_b, "castle-alpha", "cloud-mom", &crate::random_hex(8), now + 60, true);
+    assert_eq!(st_b.door.as_ref().unwrap().check_ticket(&alpha_t_with_alpha_key, crate::door::TicketKind::App), Err(crate::door::Refused::Signature));
+    assert_eq!(st_b.door.as_ref().unwrap().check_ticket(&alpha_t_with_beta_key, crate::door::TicketKind::App), Err(crate::door::Refused::OtherCastle));
+
+    // Even a ticket minted with beta's key for castle-beta naming cloud-mom is refused (NotMember).
+    let beta_t_for_mom = crate::door::mint_test_ticket(&key_b, "castle-beta", "cloud-mom", &crate::random_hex(8), now + 60, true);
+    assert_eq!(st_b.door.as_ref().unwrap().check_ticket(&beta_t_for_mom, crate::door::TicketKind::App), Err(crate::door::Refused::NotMember));
+
+    // 2. Edge request signed with alpha's key or targeting /castle-alpha/... sent to castle-beta is refused.
+    let cross_edge = edge_req(&key_a, "GET", "/castle-beta/api/v1/me").body(Body::empty()).unwrap();
+    assert_eq!(crate::door::router(st_b.clone()).oneshot(cross_edge).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    let cross_path = edge_req(&key_b, "GET", "/castle-alpha/api/v1/me").body(Body::empty()).unwrap();
+    assert_eq!(crate::door::router(st_b.clone()).oneshot(cross_path).await.unwrap().status(), StatusCode::NOT_FOUND);
+
+    // 3. Mom's valid castle-alpha session token + device proof sent to castle-beta is refused 401.
+    let cross_session = edge_req(&key_b, "GET", "/castle-beta/api/v1/me")
+        .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+        .header("castle-proof", mom_dev.proof(&sid_a, "GET", "/castle-beta/api/v1/me", ""))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(crate::door::router(st_b.clone()).oneshot(cross_session).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Handoff on castle-alpha trying to bounce to castle-beta is clamped to /castle-alpha/.
+    let handoff_body = json!({ "next": "/castle-beta/apps/notes/" }).to_string();
+    let handoff_req = edge_req(&key_a, "POST", "/castle-alpha/api/v1/handoff")
+        .header(header::AUTHORIZATION, format!("Bearer {tok_a}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("castle-proof", mom_dev.proof(&sid_a, "POST", "/castle-alpha/api/v1/handoff", &handoff_body))
+        .body(Body::from(handoff_body))
+        .unwrap();
+    let handoff_res = crate::door::router(st_a.clone()).oneshot(handoff_req).await.unwrap();
+    assert_eq!(handoff_res.status(), StatusCode::OK);
+    let handoff_url = json_body(handoff_res).await["url"].as_str().unwrap().to_string();
+    assert!(handoff_url.contains("/castle-alpha/enter?") && handoff_url.contains("next=%2Fcastle-alpha%2F") && !handoff_url.contains("castle-beta"), "{handoff_url}");
+
+    // 5. Sealed channel on castle-alpha cannot dispatch an inner request to /castle-beta/api/v1/me.
+    use ring::{agreement, rand::{SecureRandom, SystemRandom}};
+    let rng = SystemRandom::new();
+    let client_eph = agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &rng).unwrap();
+    let ce = client_eph.compute_public_key().unwrap();
+    let mut cn = [0u8; crate::door::seal::NONCE_LEN];
+    rng.fill(&mut cn).unwrap();
+    let mut hello = Vec::with_capacity(crate::door::seal::HELLO_LEN);
+    hello.push(crate::door::seal::VERSION);
+    hello.extend_from_slice(ce.as_ref());
+    hello.extend_from_slice(&cn);
+    let hello_res = crate::door::router(st_a.clone())
+        .oneshot(edge_req(&key_a, "POST", "/castle-alpha/api/v1/seal/hello").body(Body::from(hello)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(hello_res.status(), StatusCode::OK);
+    let reply = axum::body::to_bytes(hello_res.into_body(), 1 << 20).await.unwrap();
+    let identity = &reply[1..1 + 65];
+    let be = &reply[1 + 65..1 + 130];
+    let sid_bytes = &reply[1 + 130..1 + 130 + 16];
+    let th = crate::door::seal::transcript("castle-alpha", identity, ce.as_ref(), &cn, be, sid_bytes);
+    let shared = agreement::agree_ephemeral(client_eph, &agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, be), |k| k.to_vec()).unwrap();
+    let (c2s, s2c) = crate::door::seal::session_secrets(&shared, &th);
+    let (req_k, req_iv) = crate::door::seal::exchange_key(&c2s, &th, b"req", 1);
+    let (res_k, res_iv) = crate::door::seal::exchange_key(&s2c, &th, b"res", 1);
+    let dev_sig = mom_dev.sign_bytes(&crate::door::seal::device_message(&th));
+    let head = json!({
+        "m": "GET",
+        "p": "/castle-beta/api/v1/me",
+        "h": [["authorization", format!("Bearer {tok_a}")]],
+        "d": { "k": mom_dev.key(), "s": dev_sig }
+    });
+    let mut sealed_body = vec![crate::door::seal::VERSION];
+    sealed_body.extend_from_slice(sid_bytes);
+    sealed_body.extend_from_slice(&1u64.to_be_bytes());
+    sealed_body.extend(crate::door::seal::Sealer::new(&req_k, &req_iv).records(head.to_string().as_bytes(), true));
+    let sealed_res = crate::door::router(st_a.clone())
+        .oneshot(edge_req(&key_a, "POST", "/castle-alpha/api/v1/seal").body(Body::from(sealed_body)).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(sealed_res.status(), StatusCode::OK);
+    let enc_reply = axum::body::to_bytes(sealed_res.into_body(), 1 << 20).await.unwrap();
+    let mut opener = crate::door::seal::Opener::new(&res_k, &res_iv);
+    opener.push(&enc_reply[1..]);
+    let (plain_head, _) = opener.next().unwrap().unwrap();
+    let inner_res: Value = serde_json::from_slice(&plain_head).unwrap();
+    assert_eq!(inner_res["s"], 404, "sealed channel on castle-alpha must refuse /castle-beta/ inner path: {inner_res}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

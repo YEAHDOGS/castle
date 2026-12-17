@@ -568,18 +568,31 @@ impl Door {
     }
 
     pub(crate) fn remember(&self, cloud_person: &str, local: Option<&str>) -> Result<(), String> {
-        let mut kept = self.kept.lock().map_err(|_| "the door's list is busy".to_string())?;
-        match local {
-            Some(id) => kept.members.insert(cloud_person.to_string(), id.to_string()),
-            None => {
-                let removed = kept.members.remove(cloud_person);
-                if let Some(id) = &removed {
-                    kept.devices.retain(|d| &d.person != id);
+        let removed_local = {
+            let mut kept = self.kept.lock().map_err(|_| "the door's list is busy".to_string())?;
+            let removed = match local {
+                Some(id) => {
+                    kept.members.insert(cloud_person.to_string(), id.to_string());
+                    None
                 }
-                removed
-            },
+                None => {
+                    let removed = kept.members.remove(cloud_person);
+                    if let Some(id) = &removed {
+                        kept.devices.retain(|d| &d.person != id);
+                    }
+                    removed
+                }
+            };
+            self.save(&kept)?;
+            removed
         };
-        self.save(&kept)
+        if local.is_none() {
+            self.devices.clear_waiting(&format!("join:{cloud_person}"));
+            if let Some(id) = removed_local {
+                self.devices.clear_waiting(&id);
+            }
+        }
+        Ok(())
     }
 
     /// Forgets every castle.dogs.red account that was the person `local`, when that person is
@@ -588,12 +601,20 @@ impl Door {
     /// are forgotten until the box starts again, and then are no one's (their id is never given
     /// to anyone else, people.rs).
     pub(crate) fn forget_local(&self, local: &str) -> Result<Vec<String>, String> {
-        let mut kept = self.kept.lock().map_err(|_| "the door's list is busy".to_string())?;
-        let gone: Vec<String> = kept.members.iter().filter(|(_, id)| id.as_str() == local).map(|(cloud, _)| cloud.clone()).collect();
-        if !gone.is_empty() {
+        let gone = {
+            let mut kept = self.kept.lock().map_err(|_| "the door's list is busy".to_string())?;
+            let gone: Vec<String> = kept.members.iter().filter(|(_, id)| id.as_str() == local).map(|(cloud, _)| cloud.clone()).collect();
+            let before_devices = kept.devices.len();
             kept.members.retain(|_, id| id.as_str() != local);
             kept.devices.retain(|d| d.person != local);
-            self.save(&kept)?;
+            if !gone.is_empty() || kept.devices.len() != before_devices {
+                self.save(&kept)?;
+            }
+            gone
+        };
+        self.devices.clear_waiting(local);
+        for cloud in &gone {
+            self.devices.clear_waiting(&format!("join:{cloud}"));
         }
         Ok(gone)
     }
@@ -1233,12 +1254,29 @@ pub async fn decide(State(st): State<Shared>, Extension(who): Extension<crate::W
         local = Some(who.person.clone());
     } else if b.approve && local.is_none() {
         let st2 = st.clone();
-        let made = tokio::task::spawn_blocking(move || add_member(&st2, &name)).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
-        let id = made.map_err(|e| ApiError(StatusCode::CONFLICT, e))?;
+        let made = match tokio::task::spawn_blocking(move || add_member(&st2, &name)).await {
+            Ok(Ok(id)) => id,
+            Ok(Err(e)) => {
+                if let Some(device) = joining {
+                    door.devices.put_back(device);
+                }
+                return Err(ApiError(StatusCode::CONFLICT, e));
+            }
+            Err(_) => {
+                if let Some(device) = joining {
+                    door.devices.put_back(device);
+                }
+                return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()));
+            }
+        };
+        let id = made;
         let preset = request.get("invite").and_then(|i| i.as_str()).and_then(|i| door.preset(i)).and_then(|p| p.grants);
         let chosen = override_grants.or(preset).unwrap_or_else(grants::Grants::door_default);
         let joined = st.grants.set(&id, chosen).and_then(|_| door.remember(&b.person, Some(&id)));
         if let Err(why) = joined {
+            if let Some(device) = joining {
+                door.devices.put_back(device);
+            }
             // Not let in after all: the new member is taken off again, their id never used again.
             if let Err(undo) = crate::remove_person(&st, &id) {
                 eprintln!("[castled] door: {id} was made but not let in ({why}), and could not be taken off again: {undo}");
@@ -1258,7 +1296,10 @@ pub async fn decide(State(st): State<Shared>, Extension(who): Extension<crate::W
         }
     }
     if let (Some(device), Some(id)) = (joining, &local) {
-        door.trust(device, id, &who.person)?;
+        if let Err(e) = door.trust(device.clone(), id, &who.person) {
+            door.devices.put_back(device);
+            return Err(e);
+        }
     }
     door.cloud(Method::POST, "/api/door/box/decide", Some(serde_json::json!({ "person": b.person, "approve": b.approve }))).await.map_err(cloud_error)?;
     let shown = local.clone().unwrap_or_else(|| "someone".into());
@@ -1267,13 +1308,18 @@ pub async fn decide(State(st): State<Shared>, Extension(who): Extension<crate::W
     } else if b.approve {
         st.global.note("door.approved", &format!("{shown} may come in through the public door (approved by {})", who.person));
     } else {
+        door.devices.clear_waiting(&format!("join:{}", b.person));
         if let Some(id) = &local {
             let admin = st.people.get(id).is_some_and(|p| p.is_admin());
             let ended = if admin { st.sessions.end_person_door(id) } else { st.sessions.end_person(id) }.unwrap_or_default();
             for session in ended {
                 st.end_links_of(&session);
             }
+            if !admin {
+                let _ = st.spaces.unshare_all_of(id);
+            }
             let _ = door.remember(&b.person, None);
+            door.devices.clear_waiting(id);
             door.prune_approved(&st);
         }
         st.global.note("door.denied", &format!("a request to join was refused for {shown} (by {})", who.person));

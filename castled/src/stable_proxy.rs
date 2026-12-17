@@ -4,7 +4,11 @@
 //! (service_paths.rs). What needs them runs in a second castled, the Stable worker, which the
 //! desktop app starts as the person signed in to Windows, with that person's own rights:
 //!
-//!   castled --stable-worker --port 8788 --token-file <file> --clonewars <dir> --data <dir>
+//!   castled --stable-worker --port 0 --token-file <file> --clonewars <dir> --data <dir>
+//!
+//! Port 0 is any free port, and the default. A worker is never given 8788: that is the public
+//! door's (door.rs), which takes no other, so a worker holding it shuts the castle to
+//! castle.dogs.red.
 //!
 //! The service passes `/clones` and `/docked` calls on to it, after it has checked who asks
 //! (an admin, on a device let in) and what Castle setup allows. Nobody signed in to Windows
@@ -51,7 +55,8 @@ use crate::{ApiError, ApiResult, AppState, Caller, Shared, clones, service_paths
 pub const SIGNED_OUT: &str = "Automation Stable is paused while signed out of Windows. Sign in on this computer to run jobs.";
 const NO_ANSWER: &str = "The Automation Stable did not answer in time. It may still be doing it: look again in a moment.";
 
-const DEFAULT_PORT: u16 = 8788;
+/// Any free port (see the top of this file).
+const DEFAULT_PORT: u16 = 0;
 /// The worker's port and process, beside its token file.
 const PLACE_FILE: &str = "stable.json";
 const TOKEN_FILE: &str = "stable.token";
@@ -695,6 +700,10 @@ pub(crate) mod tests {
         let (worker, rest) = asked_for(&args(&["--stable-worker", "--port", "0", "--token-file", token, "--clonewars", "c", "--data", "d"])).unwrap().unwrap();
         assert!(worker.port != 0);
         assert_eq!(rest, args(&["--clonewars", "c", "--data", "d", "--bind", &format!("127.0.0.1:{}", worker.port)]));
+        // No port named: any free one, never the public door's.
+        let (unnamed, _) = asked_for(&args(&["--stable-worker", "--token-file", token, "--clonewars", "c", "--data", "d"])).unwrap().unwrap();
+        let door: std::net::SocketAddr = crate::door::DEFAULT_BIND.parse().unwrap();
+        assert!(unnamed.port != 0 && unnamed.port != door.port());
         // Another program has the port: the worker takes one that is free.
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let taken = held.local_addr().unwrap().port();

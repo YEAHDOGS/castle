@@ -174,7 +174,7 @@ async fn a_new_member_lands_in_a_folder_of_their_own_with_nothing_asked_first() 
     assert_eq!(up.status, StatusCode::OK, "{}", up.text);
     assert_eq!(get(&st, &key, "/file?path=People%2Fsam%2FPictures%2Fcat.jpg", &sam).await.text, "a cat");
     assert_eq!(std::fs::read(st.root.join("People/sam/Pictures/cat.jpg")).unwrap(), b"a cat");
-    // Shared (Community) is theirs to look in and save from; adding to it is the Owner's to give.
+    // Shared (World) is theirs to look in and save from; adding to it is the Owner's to give.
     assert_eq!(me.body["grants"]["storage"]["shared"], "read");
     assert_eq!(get(&st, &key, "/file?path=Shared%2Flist.txt", &sam).await.text, "harbour shopping");
     assert_eq!(put_file(&st, &key, "/upload?parent=Shared&name=hello.txt", &sam, "hello").await.status, StatusCode::FORBIDDEN);

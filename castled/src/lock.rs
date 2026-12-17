@@ -40,9 +40,39 @@
 //! (`verify_all` counts those), never a name without its contents.
 //!
 //! The PIN. Four to eight digits are few enough to try them all, so a PIN is worth something
-//! only together with `lock.key`: 32 random bytes that stay on the computer's own disk and are
-//! never on the drive Lock is on. Whoever has that drive alone has nothing to guess at. On the
-//! box, ten wrong PINs in a row turn the PIN off until the recovery key sets a new one.
+//! only together with `lock.key`: 32 random bytes in the state folder. With that folder on the
+//! computer's own disk and Lock on another drive, whoever has that drive alone has nothing to
+//! guess at. With Lock in the vault, both may be on one disk, and without `--state` they are in
+//! the same `.castle`: then whoever has that disk can try every PIN, and only a long passphrase
+//! holds. On the box, ten wrong PINs in a row turn the PIN off until the recovery key sets a new one.
+//!
+//! What "the Owner alone" means. Castle can promise that no call opens Lock for anyone else:
+//! not a member, an admin, Master, a share or a grant; and that being the Owner is not enough,
+//! since each signed-in device has to give the PIN or passphrase itself. It can promise that a
+//! device that was shut or signed out gets no more names, no more chunks and no working link
+//! (a session ended some way that does not tell Lock is found within seconds), and that a
+//! set-up, an opening or a new PIN such a device had begun is dropped, up to the moment the new
+//! header is written. It cannot promise:
+//!
+//! - who is holding the device. Whatever acts as a session that has Lock open (a borrowed
+//!   phone, a script in that browser, whoever took its sign-in) is the Owner here until it
+//!   shuts. Whoever can sign a device in as the Owner (the box token does) still needs the PIN,
+//!   but can use up its ten tries, and then only the recovery key helps;
+//! - anything against whoever runs the computer: root, or Castle's own account, can read the
+//!   key from memory while Lock is open, and take `lock.key`, the PIN as it is typed, or
+//!   Castle itself and change it;
+//! - that `lock.key` is the Owner's alone. The host browser closes `.castle`, not a state folder
+//!   elsewhere, so there an admin with Master on can reach it. That opens nothing by itself
+//!   (`header.json` stays closed), but then a PIN is all that guards a drive they also hold;
+//! - anything about what already left: a file saved, a page still showing one, a picture of
+//!   the screen, the few chunks already on their way when it was shut;
+//! - that nobody knows it is there. The drive shows how many files, how long and when; a
+//!   shut Lock tells the Owner's other devices that it is set up and how much waits to be
+//!   moved, and until that is moved its folder names are in `lock-waiting.json`, readable;
+//! - that a new PIN undoes an old leak. `change` and `recover` seal the same master key again,
+//!   and the recovery key stays the one shown at set-up. Whoever has an older `header.json`
+//!   with `lock.key` and the older PIN, or the recovery key and any `header.json`, still opens
+//!   what is there. Only a new Lock, with the files put in again, has new keys.
 //!
 //! What this does not protect against, honestly: root on the box while Lock is open can read
 //! the key from memory, and names and contents that passed through memory are not all wiped
@@ -887,13 +917,20 @@ struct Memory {
     pending: Option<Pending>,
     /// Wrong tries, also when the header could not be written.
     tries: Tries,
-    /// Unlocks whose passphrase is still being worked out, and their sessions. Locking or
-    /// signing out meanwhile takes them out, and then they open nothing.
+    /// Unlocks, set-ups and new PINs that are still being worked out, and their sessions.
+    /// Locking or signing out meanwhile takes them out, and then they open and keep nothing.
     unlocking: HashMap<u64, String>,
     nth: u64,
 }
 
 impl Memory {
+    /// Notes that `session` began something that `shut_now` calls off.
+    fn begin(&mut self, session: &str) -> u64 {
+        self.nth += 1;
+        self.unlocking.insert(self.nth, session.to_string());
+        self.nth
+    }
+
     /// Takes the sessions `goes` says out, with their links. Their keys are wiped here.
     fn shut(&mut self, goes: impl Fn(&str, &Open) -> bool) -> usize {
         let before = self.open.len();
@@ -937,6 +974,26 @@ impl Default for Settings {
             first_wait: Duration::from_secs(60),
             mounted: true,
         }
+    }
+}
+
+/// Something a session began (`Memory::begin`), noted until it is done, however it ends. Not to
+/// be dropped with `memory` held.
+struct Begun<'a> {
+    lock: &'a Lock,
+    nth: u64,
+}
+
+impl Begun<'_> {
+    /// Not called off: its session was neither shut nor signed out since.
+    fn goes_on(&self, memory: &Memory) -> bool {
+        memory.unlocking.contains_key(&self.nth)
+    }
+}
+
+impl Drop for Begun<'_> {
+    fn drop(&mut self) {
+        self.lock.memory().unlocking.remove(&self.nth);
     }
 }
 
@@ -1192,6 +1249,11 @@ impl Lock {
         self.memory.lock().unwrap_or_else(|broken| broken.into_inner())
     }
 
+    fn begin(&self, session_id: &str) -> Begun<'_> {
+        let nth = self.memory().begin(session_id);
+        Begun { lock: self, nth }
+    }
+
     fn gate(&self) -> MutexGuard<'_, ()> {
         self.gate.lock().unwrap_or_else(|broken| broken.into_inner())
     }
@@ -1286,6 +1348,7 @@ impl Lock {
     pub fn begin_setup(&self, person_id: &str, session_id: &str, passphrase: &str) -> Result<PendingSetup> {
         Self::owner(person_id, session_id)?;
         check_passphrase(passphrase)?;
+        let begun = self.begin(session_id);
         let _gate = self.gate();
         if self.header()?.is_some() {
             return Err(LockError::AlreadySetUp);
@@ -1302,7 +1365,12 @@ impl Lock {
             expires_in_secs: self.set.pending.as_secs(),
         };
         // One at a time: a set-up begun again makes the recovery key shown before worthless.
-        self.memory().pending = Some(Pending { id: shown.pending_id.clone(), session: session_id.to_string(), recovery, header, device, manifest, made: Moment::now() });
+        let mut memory = self.memory();
+        if !begun.goes_on(&memory) {
+            // Shut or signed out meanwhile: nobody is there to write the key down.
+            return Err(LockError::SetupExpired);
+        }
+        memory.pending = Some(Pending { id: shown.pending_id.clone(), session: session_id.to_string(), recovery, header, device, manifest, made: Moment::now() });
         Ok(shown)
     }
 
@@ -1311,7 +1379,7 @@ impl Lock {
     pub fn confirm_setup(&self, person_id: &str, session_id: &str, pending_id: &str, recovery_key: &str) -> Result<()> {
         Self::owner(person_id, session_id)?;
         let _gate = self.gate();
-        let pending = {
+        let (nth, pending) = {
             let mut memory = self.live();
             let Some(pending) = memory.pending.take_if(|p| p.session == session_id && bool::from(p.id.as_bytes().ct_eq(pending_id.as_bytes()))) else {
                 return Err(LockError::SetupExpired);
@@ -1320,14 +1388,23 @@ impl Lock {
                 memory.pending = Some(pending);
                 return Err(LockError::WrongRecoveryKey);
             }
-            pending
+            (memory.begin(session_id), pending)
         };
+        let begun = Begun { lock: self, nth };
         let done = self.write_setup(&pending);
         if done == Err(LockError::Storage) {
             // The recovery key was written down already: let them try again with it.
-            self.memory().pending.get_or_insert(pending);
+            self.put_back(&begun, pending);
         }
         done
+    }
+
+    /// Keeps a set-up that could not be written, unless its session ended meanwhile.
+    fn put_back(&self, begun: &Begun, pending: Pending) {
+        let mut memory = self.memory();
+        if begun.goes_on(&memory) {
+            memory.pending.get_or_insert(pending);
+        }
     }
 
     fn write_setup(&self, pending: &Pending) -> Result<()> {
@@ -1355,28 +1432,34 @@ impl Lock {
     /// A forgotten passphrase: the recovery key sets a new one. Every device is locked, and the
     /// old passphrase opens nothing any more. A wrong recovery key changes nothing on disk. It
     /// is not made to wait, nor is a right one because of wrong passphrases: it is 256 random
-    /// bits, which nobody guesses.
+    /// bits, which nobody guesses. The master key and the recovery key stay as they are.
     pub fn recover(&self, person_id: &str, session_id: &str, recovery_key: &str, new_passphrase: &str) -> Result<()> {
         Self::owner(person_id, session_id)?;
         check_passphrase(new_passphrase)?;
+        let begun = self.begin(session_id);
         let _gate = self.gate();
         let mut header = self.header()?.ok_or(LockError::NotSetUp)?;
         let recovery = read_recovery(recovery_key).ok_or(LockError::WrongRecoveryKey)?;
         let master = header.by_recovery(&recovery)?.ok_or(LockError::WrongRecoveryKey)?;
-        let saved = self.rewrap(&mut header, new_passphrase, &master);
-        if saved != Err(LockError::Storage) {
+        let saved = self.rewrap(&begun, &mut header, new_passphrase, &master);
+        if matches!(saved, Ok(()) | Err(LockError::Unsure)) {
             self.memory().tries = Tries::default();
             self.lock_all();
         }
         saved
     }
 
-    /// A new PIN or passphrase over the same keys. With `gate` held.
-    fn rewrap(&self, header: &mut Header, passphrase: &str, master: &ZeroizingKey) -> Result<()> {
+    /// A new PIN or passphrase over the same keys. With `gate` held. `Ok` and `Unsure`: it is
+    /// the one there is now; anything else: the one before still is.
+    fn rewrap(&self, begun: &Begun, header: &mut Header, passphrase: &str, master: &ZeroizingKey) -> Result<()> {
         let device = self.device_or_new()?;
         // On the disk before any header needs it.
         self.keep_device(&device).map_err(|_| LockError::Storage)?;
         header.wrap(passphrase, master, self.set.cost, &device)?;
+        if !begun.goes_on(&self.memory()) {
+            // A device signed out because it was lost sets no new PIN on its way out.
+            return Err(LockError::Locked);
+        }
         self.save_header(header)
     }
 
@@ -1385,11 +1468,12 @@ impl Lock {
     pub fn change(&self, person_id: &str, session_id: &str, passphrase: &str, next: &str) -> Result<()> {
         Self::owner(person_id, session_id)?;
         check_passphrase(next)?;
+        let begun = self.begin(session_id);
         let _gate = self.gate();
         let master = self.try_held(passphrase)?;
         let mut header = self.header()?.ok_or(LockError::NotSetUp)?;
-        let saved = self.rewrap(&mut header, next, &master);
-        if saved != Err(LockError::Storage) {
+        let saved = self.rewrap(&begun, &mut header, next, &master);
+        if matches!(saved, Ok(()) | Err(LockError::Unsure)) {
             self.memory().tries = Tries::default();
             self.memory().shut_now(|session| session != session_id);
         }
@@ -1420,13 +1504,7 @@ impl Lock {
     /// Opens Lock for this session. A wrong passphrase counts, across restarts too.
     pub fn unlock(&self, person_id: &str, session_id: &str, passphrase: &str) -> Result<()> {
         Self::owner(person_id, session_id)?;
-        let nth = {
-            let mut memory = self.memory();
-            memory.nth += 1;
-            let nth = memory.nth;
-            memory.unlocking.insert(nth, session_id.to_string());
-            nth
-        };
+        let nth = self.memory().begin(session_id);
         let master = self.try_passphrase(passphrase);
         let mut memory = self.live();
         let wanted = memory.unlocking.remove(&nth).is_some();
@@ -1515,7 +1593,7 @@ impl Lock {
         Self::owner(person_id, session_id)?;
         let header = self.header()?;
         let tries = header.as_ref().map(|h| self.tries(h)).unwrap_or_default();
-        let recovery_only = header.as_ref().is_some_and(|h| Self::pin_off(h, tries) || self.device_of(h).is_err());
+        let recovery_only = header.as_ref().is_some_and(|h| Self::pin_off(h, tries) || matches!(self.device_of(h), Err(LockError::Damaged(_))));
         let (left, key) = {
             let memory = self.live();
             let open = memory.open.get(session_id);
@@ -1559,7 +1637,10 @@ impl Lock {
     }
 
     fn manifest(&self, pass: &Pass) -> Result<Manifest> {
-        self.read_manifest(&self.with_master(pass, manifest_key)?)
+        let manifest = self.read_manifest(&self.with_master(pass, manifest_key)?)?;
+        // A long list takes a while to read: no name is handed on if it was shut meanwhile.
+        self.still_open(pass)?;
+        Ok(manifest)
     }
 
     /// Changes the manifest: all of `edit` is kept, or, on any error but `Unsure`, none of it.
@@ -2235,3 +2316,5 @@ async fn open_ticket(State(st): State<Shared>, Extension(lock): Engine, UrlPath(
 #[cfg(test)]
 #[path = "lock_tests.rs"]
 mod tests;
+#[cfg(test)]
+mod privacy_tests;

@@ -398,7 +398,7 @@ beside Castle. The app list is the one the standalone Phoenix app keeps
 | `GET /phoenix/devices` | Android phones on USB. |
 | `GET /phoenix/setup` | The app list, Phoenix's catalog, the account names and the hardening choices. |
 | `PUT /phoenix/setup` `{apps, computerName, adminName, userName, harden}` | Saves any of them into the shared config. |
-| `GET /phoenix/choco?q=` | Searches Chocolatey's community feed (Phoenix's catalog when the feed cannot be reached). |
+| `GET /phoenix/choco?q=` | Searches Chocolatey's public feed (Phoenix's catalog when the feed cannot be reached). |
 | `POST /phoenix/script` | The set-up script for the saved list: Chocolatey, the apps, the hardening if chosen. |
 | `POST /phoenix/answerfile` `{adminPassword, userPassword}` | A Windows answer file for the saved set-up, which runs that script at the first logon. The passwords go to the engine in a file it deletes as it reads, and into the answer file; the answer file is handed back and not kept. |
 
