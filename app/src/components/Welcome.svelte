@@ -64,8 +64,10 @@
   }
 </script>
 
-<main class="welcome grid min-h-dvh place-items-center overflow-y-auto bg-void px-4 py-10 text-white" aria-label="Welcome to Castle">
-  <div class="w-full max-w-sm" in:fade={{ duration: 180 }}>
+<!-- One column no wider than the screen: left to size itself, the column grows to the widest
+     line in it and a phone cuts the page off on the right. -->
+<main class="welcome grid min-h-dvh grid-cols-[minmax(0,1fr)] place-items-center overflow-x-hidden overflow-y-auto bg-void px-4 py-10 text-white" aria-label="Welcome to Castle">
+  <div class="w-full min-w-0 max-w-sm" in:fade={{ duration: 180 }}>
     <div class="mb-8 flex flex-col items-center text-center">
       <img src="/favicon.svg" alt="" class="mb-5 h-24 w-24 rounded-2xl bg-black p-2" />
       <h1 class="text-[26px] font-bold tracking-tight">Welcome to Castle</h1>
@@ -75,7 +77,7 @@
     </div>
 
     {#if s.error}
-      <p class="mb-4 border border-chiral/40 bg-chiral-dim px-4 py-3 text-[13px] leading-relaxed text-chiral" role="alert">{s.error}</p>
+      <p class="mb-4 break-words border border-chiral/40 bg-chiral-dim px-4 py-3 text-[13px] leading-relaxed text-chiral" role="alert">{s.error}</p>
     {/if}
 
     {#if s.phase === 'welcome'}

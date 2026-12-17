@@ -592,23 +592,36 @@ pub(super) struct Begin {
 /// Nothing is given here, and nothing is remembered but the question.
 pub(super) async fn challenge(State(st): State<Shared>, headers: HeaderMap, Extension(actor): Extension<Actor>, Extension(visitor): Extension<EdgeVisitor>, Json(b): Json<Begin>) -> ApiResult<Json<Value>> {
     let door = door_of(&st)?;
+    // The visitor only hears that it did not work; the Global log says why, in a word of the
+    // box's own (never anything the visitor sent).
+    let way = match b.mode.as_str() {
+        "browser" => "a browser",
+        "app" => "the Castle app",
+        "join" => "someone asking to join",
+        "migrate" => "a device from before devices were allowed",
+        _ => "an unknown kind of device",
+    };
+    let refused = |why: &str| {
+        st.global.note("door.refused", &format!("A sign-in at the public door by {way} was refused before the device was asked to prove itself: {why}."));
+        denied()
+    };
     if !valid_key(&b.public_key) {
-        return Err(denied());
+        return Err(refused("the device sent no key of the kind the door takes"));
     }
     let mut legacy = None;
     let (cloud, local, input) = match b.mode.as_str() {
         "browser" | "app" => {
             let kind = if b.mode == "browser" { TicketKind::Browser } else { TicketKind::App };
-            let (cloud, _, local) = door.check_ticket(&b.t, kind).map_err(|_| denied())?;
+            let (cloud, _, local) = door.check_ticket(&b.t, kind).map_err(|why| refused(&format!("its ticket from castle.dogs.red was not accepted ({why:?})")))?;
             if st.people.get(&local).is_none() {
-                return Err(denied());
+                return Err(refused("the person it is for is no longer on this castle"));
             }
             (cloud, local, b.t)
         }
         // Someone asking to join shows their device with the request. It can only wait: no
         // session comes of it, and `/door/decide` must name this very device to allow it.
         "join" => {
-            let (cloud, _, _) = door.check_ticket(&b.t, TicketKind::Join).map_err(|_| denied())?;
+            let (cloud, _, _) = door.check_ticket(&b.t, TicketKind::Join).map_err(|why| refused(&format!("its ticket from castle.dogs.red was not accepted ({why:?})")))?;
             let waiting_as = format!("join:{cloud}");
             (cloud, waiting_as, b.t)
         }

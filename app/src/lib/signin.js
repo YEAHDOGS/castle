@@ -172,6 +172,19 @@ export class SignIn {
     if (auto && castles.length === 1 && open.length === 1) return this.enter(open[0].name);
   }
 
+  /** The list of castles, asked for quietly: what is on screen stays, with its error. */
+  async fillCastles(run, error) {
+    const kept = this.deps.tokens.read();
+    if (!kept?.token) return;
+    try {
+      const answer = await this.deps.cloud.me(kept.token);
+      const castles = Array.isArray(answer?.castles) ? answer.castles.filter((c) => c && typeof c.name === 'string') : [];
+      if (run === this.run && this.state.phase === 'picking' && castles.length) this.set({ castles, person: answer.person || this.state.person, error });
+    } catch {
+      // The list stays as it is; AGAIN asks once more.
+    }
+  }
+
   /** Goes into one castle: a ticket from castle.dogs.red, then a session at the castle's own door. */
   async enter(name) {
     const kept = this.deps.tokens.read();
@@ -181,7 +194,13 @@ export class SignIn {
     const run = ++this.run;
     const live = () => run === this.run;
     this.set({ phase: 'entering', castle: name, error: '' });
-    const back = (error) => live() && this.set({ phase: 'picking', castle: '', error });
+    const back = (error) => {
+      if (!live()) return;
+      this.set({ phase: 'picking', castle: '', error });
+      // Gone straight back into a castle that was open before, the list was never asked for:
+      // without it the screen would say there are no castles at all.
+      if (!this.state.castles.length) this.fillCastles(run, error);
+    };
     // 1. castle.dogs.red vouches for who this is, for one minute.
     let pass;
     try {
