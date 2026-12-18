@@ -29,11 +29,15 @@
 
 set -u
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
-DIR=/var/lib/castle-seal
-RUN=/run/castle-seal
+# A test run on the box keeps its own folders and journal name, so Castle does not read it.
+DIR=${CASTLE_SEAL_DIR:-/var/lib/castle-seal}
+RUN=${CASTLE_SEAL_RUN:-/run/castle-seal}
+TAG=${CASTLE_SEAL_TAG:-castle-seal}
 mkdir -p "$DIR" "$RUN" && chmod 0700 "$DIR" && chmod 0755 "$RUN"
 
-log() { logger -t castle-seal -- "$*"; printf '%s\n' "$*"; }
+# To the journal, and to whoever asked, unless that is the journal too (run by systemd).
+to_journal() { [ -n "${JOURNAL_STREAM:-}" ] && [ "${JOURNAL_STREAM}" = "$(stat -L -c '%d:%i' /proc/$$/fd/1 2>/dev/null)" ]; }
+log() { logger -t "$TAG" -- "$*"; to_journal || printf '%s\n' "$*"; }
 
 PATHS=(
   /boot /efi
@@ -56,6 +60,7 @@ PATHS=(
   /usr/bin/firewall-cmd /usr/bin/nft /usr/bin/tailscale /usr/bin/tailscaled /usr/bin/logger
   /root/.ssh /root/.bashrc /root/.bash_profile /root/.profile /root/.config/autostart
 )
+[ -n "${CASTLE_SEAL_EXTRA:-}" ] && PATHS+=("$CASTLE_SEAL_EXTRA")
 for h in /home/*; do
   PATHS+=("$h/.ssh" "$h/.bashrc" "$h/.bash_profile" "$h/.profile" "$h/.config/autostart" "$h/.config/systemd")
 done
@@ -92,7 +97,7 @@ collect() {
     [ -e "$p" ] || continue
     printf 'efi:%s\t%s\n' "${p##*/}" "$(sha256sum < "$p" | cut -c1-64)"
   done
-  printf 'boot:cmdline\t%s\n' "$(sed -E 's/(^| )BOOT_IMAGE=[^ ]*//' /proc/cmdline)"
+  printf 'boot:cmdline\t%s\n' "$(sed -E 's/(^| )(BOOT_IMAGE|initrd)=[^ ]*//g' /proc/cmdline)"
   # Each mounted ext4 disk: how many times it has been mounted.
   local dev uuid count
   while read -r dev; do

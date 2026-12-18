@@ -34,7 +34,9 @@ SSH_ZONES="$STATE/ssh-zones"
 LOGIND_DROP=/run/systemd/logind.conf.d/castle-lockdown.conf
 
 say() { printf '%s\n' "$*"; }
-log() { logger -t castle-lockdown -- "$*"; say "$*"; }
+# To the journal, and to whoever asked, unless that is the journal too (run by systemd).
+to_journal() { [ -n "${JOURNAL_STREAM:-}" ] && [ "${JOURNAL_STREAM}" = "$(stat -L -c '%d:%i' /proc/$$/fd/1 2>/dev/null)" ]; }
+log() { logger -t castle-lockdown -- "$*"; to_journal || printf '%s\n' "$*"; }
 
 [ "$(id -u)" = 0 ] || { say "result: failed (castle-lockdown runs as root)"; exit 1; }
 mkdir -p "$STATE" && chmod 0700 "$STATE"
