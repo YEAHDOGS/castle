@@ -1517,6 +1517,15 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call(`/security/global?${query}`)).json();
   }
 
+  /** Security > Lockdown (castled/src/lockdown.rs): { available, on, since, why }. */
+  async lockdown() {
+    return (await this.call('/security/lockdown')).json();
+  }
+
+  async setLockdown(on) {
+    return (await this.post('/security/lockdown', { on })).json();
+  }
+
   async globalVerify() {
     return (await this.call('/security/global/verify', { method: 'POST' })).json();
   }

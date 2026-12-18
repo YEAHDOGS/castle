@@ -1,0 +1,16 @@
+# Security > Lockdown in Castle: turns the lockdown on or off (castle-lockdown). Only the
+# castle account may open this socket.
+[Unit]
+Description=Castle lockdown: on, off, status
+
+[Socket]
+ListenStream=/run/castle/lockdown.sock
+SocketUser=castle
+SocketGroup=castle
+SocketMode=0600
+DirectoryMode=0755
+Accept=yes
+MaxConnections=2
+
+[Install]
+WantedBy=sockets.target

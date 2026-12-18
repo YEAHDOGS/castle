@@ -1,0 +1,15 @@
+# Castle lockdown kept through a restart: when it is on (castle-lockdown), the USB devices
+# plugged in while the box was off are shut out and the console stays closed, before anyone
+# can sign in.
+[Unit]
+Description=Castle lockdown: stays on through a restart
+After=local-fs.target firewalld.service
+Before=systemd-user-sessions.service getty.target sshd.service castle.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/castle/bin/castle-lockdown boot
+
+[Install]
+WantedBy=multi-user.target

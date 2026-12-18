@@ -1,0 +1,18 @@
+# The boot seal (castle-seal): at shutdown, a fingerprint of everything someone would change
+# to own the box; at the next start, what changed while it was off. After castle.service, so
+# at shutdown the seal is made while Castle still runs and can hand its fingerprint to the
+# phone.
+[Unit]
+Description=Castle boot seal: what changed while the box was off
+After=local-fs.target srv-castle-drives-data.mount castle.service
+Wants=srv-castle-drives-data.mount
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/castle/bin/castle-seal start
+ExecStop=/opt/castle/bin/castle-seal stop
+TimeoutSec=300
+
+[Install]
+WantedBy=multi-user.target

@@ -38,7 +38,7 @@
 //! clock.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::PathBuf,
     sync::Mutex,
@@ -66,13 +66,24 @@ pub const LOOK_EVERY: Duration = Duration::from_secs(60);
 /// How long Castle waits, after telling watching apps it is stopping, before it goes.
 pub const ALERT_GRACE: Duration = Duration::from_millis(1500);
 /// How often a watching app hears from the box when nothing happens.
-pub const STREAM_PING: Duration = Duration::from_secs(20);
+pub const STREAM_PING: Duration = Duration::from_secs(10);
 const ALERTS_QUEUED: usize = 64;
 const RECENT_IN_HELLO: usize = 12;
 const MAX_ENTRIES: usize = 5000;
 /// The box's own helpers whose journal lines belong here.
 const LINK_WATCH: &str = "castle-link-watch";
 const UPDATE: &str = "castle-update";
+/// The boot seal (what changed on the disks while the box was off) and the lockdown, both
+/// root helpers on the box (os/tools/castle/box/castle-seal, castle-lockdown).
+const SEAL: &str = "castle-seal";
+const LOCKDOWN: &str = "castle-lockdown";
+/// The kernel: the firewall's refused packets (someone on the network knocking on the box).
+const KERNEL: &str = "kernel";
+/// One knock entry per address this often at most; the knocks between are counted.
+const KNOCK_EVERY_MS: u64 = 10 * 60_000;
+/// Where castle-seal leaves the fingerprint of the seal it made at shutdown and of the one it
+/// checked at start, so Castle can hand them to the phone, which keeps them off the box.
+const SEAL_RUN: &str = "/run/castle-seal";
 /// The line systemd-journald writes as the last thing of a clean shutdown.
 const CLEAN_END: &str = "Journal stopped";
 
@@ -91,6 +102,12 @@ pub fn group(action: &str) -> &str {
 pub fn level(action: &str) -> &'static str {
     match action {
         "box.power-lost" | "box.shutdown" | "castle.stopping" | "network.lost" => "alert",
+        // Hands on the box (touch.rs, the boot seal, the lockdown): every one is an alert but
+        // the lockdown's own on and off, and a seal that found nothing.
+        "touch.lockdown-on" | "touch.lockdown-off" => "notice",
+        "touch.seal-ok" => "info",
+        "touch.seal-note" => "warn",
+        a if a.starts_with("touch.") => "alert",
         "files.changed" | "box.config-changed" | "box.audit-changed" => "alert",
         "box.castle-changed" | "box.drive-mount" | "files.marked-system" | "files.unmarked-system" => "notice",
         "box.started" | "castle.started" | "network.back" | "person.ran" => "notice",
@@ -176,6 +193,8 @@ pub struct Global {
     record: Security,
     state_file: PathBuf,
     state: Mutex<State>,
+    /// When each address that knocked was last told, so a scan is one entry, not thousands.
+    knocks: Mutex<BTreeMap<String, u64>>,
     alerts: tokio::sync::broadcast::Sender<Event>,
     stopping: tokio::sync::watch::Sender<bool>,
     /// This boot's id in the journal's form (no dashes); empty where there is no journal.
@@ -199,7 +218,7 @@ impl Global {
             .map(|s| (s * 1000.0) as u64);
         let started_at = now_ms();
         let booted_at = uptime_ms.map(|up| started_at.saturating_sub(up)).unwrap_or(0);
-        Ok(Self { record, state_file, state: Mutex::new(state), alerts, stopping, boot, booted_at, started_at })
+        Ok(Self { record, state_file, state: Mutex::new(state), knocks: Mutex::new(BTreeMap::new()), alerts, stopping, boot, booted_at, started_at })
     }
 
     /// Writes one entry and tells every watching app.
@@ -242,7 +261,9 @@ impl Global {
     pub fn stopping(&self) {
         match system_stopping() {
             Some(how) => {
-                self.record_at(now_ms(), "box.shutdown", &format!("The box is shutting down cleanly ({how}). Castle stops now."));
+                let seal = std::fs::read_to_string(format!("{SEAL_RUN}/sealed")).map(|s| s.trim().to_string()).unwrap_or_default();
+                let seal = if seal.is_empty() { String::new() } else { format!(" Sealed {seal}.") };
+                self.record_at(now_ms(), "box.shutdown", &format!("The box is shutting down cleanly ({how}). Castle stops now.{seal}"));
                 if let Ok(mut state) = self.state.lock() {
                     if !self.boot.is_empty() {
                         state.boots.entry(self.boot.clone()).or_default().ended = true;
@@ -330,14 +351,34 @@ impl Global {
             Some(cursor) => cmd.arg(format!("--after-cursor={cursor}")),
             None => cmd.arg(format!("--since=@{}", cutoff / 1000)),
         };
-        cmd.args([LINK_WATCH, UPDATE].iter().chain(access::LOGIN_SOURCES.iter()).map(|s| format!("SYSLOG_IDENTIFIER={s}")));
+        cmd.args([LINK_WATCH, UPDATE, SEAL, LOCKDOWN, KERNEL].iter().chain(access::LOGIN_SOURCES.iter()).map(|s| format!("SYSLOG_IDENTIFIER={s}")));
         let Ok((out, _)) = access::run_bounded(cmd) else { return };
+        // Knocks in this read, by address: (first time, count, ports, the line's own details).
+        let mut knocks: BTreeMap<String, (u64, u64, BTreeSet<String>, Knock)> = BTreeMap::new();
         for line in out.lines() {
-            if let Some((at, action, detail)) = journal_event(line) {
+            if let Some((at, knock)) = knock_of(line) {
+                let k = knocks.entry(knock.from.clone()).or_insert_with(|| (at, 0, BTreeSet::new(), knock.clone()));
+                k.1 += 1;
+                if k.2.len() < 12 {
+                    k.2.insert(knock.port.clone());
+                }
+            } else if let Some((at, action, detail)) = journal_event(line) {
                 self.record_at(at, &action, &detail);
             }
             if let Some(cursor) = cursor_of(line) {
                 state.cursor = Some(cursor);
+            }
+        }
+        if let Ok(mut told) = self.knocks.lock() {
+            for (from, (at, count, ports, k)) in knocks {
+                if told.get(&from).is_some_and(|last| at.saturating_sub(*last) < KNOCK_EVERY_MS) {
+                    continue;
+                }
+                told.insert(from.clone(), at);
+                let ports: Vec<String> = ports.into_iter().collect();
+                let mac = if k.mac.is_empty() { String::new() } else { format!(" (hardware address {})", k.mac) };
+                let through = if k.port_in.is_empty() { String::new() } else { format!(" on {}", k.port_in) };
+                self.record_at(at, "touch.knock", &format!("{from}{mac} knocked on the box{through} {count} time{}, the firewall refused it: {}.", if count == 1 { "" } else { "s" }, ports.join(", ")));
             }
         }
     }
@@ -363,6 +404,16 @@ impl Global {
     /// One entry, by its number.
     pub fn entry(&self, seq: u64) -> Option<Event> {
         self.record.entries(usize::MAX).into_iter().find(|e| e.seq == seq).map(Event::from)
+    }
+
+    /// This boot's id ("" where there is no journal).
+    pub fn boot_id(&self) -> &str {
+        &self.boot
+    }
+
+    /// The box's private security folder the log is in.
+    pub fn dir(&self) -> PathBuf {
+        self.state_file.parent().map(PathBuf::from).unwrap_or_default()
     }
 
     pub fn hello(&self) -> Hello {
@@ -452,6 +503,10 @@ pub fn journal_event(line: &str) -> Option<(u64, String, String)> {
     let message = v.get("MESSAGE").and_then(|m| m.as_str()).unwrap_or("").trim();
     match source {
         LINK_WATCH => Some((at, network_action(message).to_string(), message.to_string())),
+        SEAL => seal_event(message).map(|(action, detail)| (at, action.to_string(), detail)),
+        LOCKDOWN => lockdown_event(message).map(|(action, detail)| (at, action.to_string(), detail)),
+        KERNEL => None,
+        "systemd-logind" if message.contains("key pressed") || message.contains("Key pressed") => Some((at, "touch.power-key".into(), format!("Someone pressed a button on the box: {}", message.trim_end_matches('.').to_string() + "."))),
         UPDATE => update_event(message).map(|(action, detail)| (at, action, detail)),
         _ => {
             let login = access::journal_login(line)?;
@@ -462,6 +517,73 @@ pub fn journal_event(line: &str) -> Option<(u64, String, String)> {
             Some((at, action, signin_detail(&login)))
         }
     }
+}
+
+/// castle-seal's lines: "alert: ...", "note: ...", "ok: ...".
+pub fn seal_event(message: &str) -> Option<(&'static str, String)> {
+    let (kind, rest) = message.split_once(": ")?;
+    let action = match kind {
+        "alert" => "touch.while-off",
+        "note" => "touch.seal-note",
+        "ok" => "touch.seal-ok",
+        _ => return None,
+    };
+    Some((action, rest.to_string()))
+}
+
+/// castle-lockdown's lines: "on: ...", "off: ...", "blocked: ...", "failed: ...".
+pub fn lockdown_event(message: &str) -> Option<(&'static str, String)> {
+    let (kind, rest) = message.split_once(": ")?;
+    let action = match kind {
+        "on" => "touch.lockdown-on",
+        "off" => "touch.lockdown-off",
+        "blocked" => "touch.blocked",
+        "failed" => "touch.lockdown-failed",
+        _ => return None,
+    };
+    Some((action, rest.to_string()))
+}
+
+/// One packet the box's firewall refused, from the kernel's log line (firewalld's LogDenied).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Knock {
+    pub from: String,
+    pub mac: String,
+    pub port_in: String,
+    /// "TCP 22"
+    pub port: String,
+}
+
+/// The firewall's refused-packet line, if this is one worth telling: not Tailscale's own
+/// direct connections from devices on the home network (UDP 41641), and not the network's
+/// own chatter (DHCP, mDNS, SSDP, NetBIOS, LLMNR).
+pub fn knock_of(line: &str) -> Option<(u64, Knock)> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    if v.get("SYSLOG_IDENTIFIER").and_then(|s| s.as_str()) != Some(KERNEL) {
+        return None;
+    }
+    let at = v.get("__REALTIME_TIMESTAMP").and_then(|t| t.as_str()).and_then(|t| t.parse::<u64>().ok()).map(|us| us / 1000)?;
+    let message = v.get("MESSAGE").and_then(|m| m.as_str())?;
+    if !(message.contains("_REJECT") || message.contains("_DROP") || message.contains("REJECT:") || message.contains("DROP:")) {
+        return None;
+    }
+    let field = |name: &str| message.split_whitespace().find_map(|w| w.strip_prefix(name)).unwrap_or("").to_string();
+    let from = field("SRC=");
+    if from.is_empty() {
+        return None;
+    }
+    let proto = field("PROTO=");
+    let dport = field("DPT=");
+    let quiet_udp = ["41641", "67", "68", "5353", "1900", "137", "138", "5355", "3702"];
+    if proto == "UDP" && quiet_udp.contains(&dport.as_str()) {
+        return None;
+    }
+    // MAC= is the box's address, the sender's, then the frame type: the sender is bytes 7 to 12.
+    let mac_field = field("MAC=");
+    let bytes: Vec<&str> = mac_field.split(':').collect();
+    let mac = if bytes.len() >= 12 { bytes[6..12].join(":") } else { String::new() };
+    let port = if dport.is_empty() { proto.clone() } else { format!("{proto} {dport}") };
+    Some((at, Knock { from, mac, port_in: field("IN="), port }))
 }
 
 /// castle-link-watch's sentences, by what they report.
@@ -603,6 +725,24 @@ mod tests {
         assert_eq!(journal_event(&line("systemd-logind", "New session 12 of user sam.", 8_000_000)), None);
         // Lines that are not about anything here are skipped.
         assert_eq!(journal_event(&line("sshd-session", "Connection closed by 1.2.3.4 port 22", 9_000_000)), None);
+    }
+
+    #[test]
+    fn knocks_and_the_helpers_lines_are_read() {
+        let knock = serde_json::json!({ "SYSLOG_IDENTIFIER": "kernel", "__REALTIME_TIMESTAMP": "7000000", "MESSAGE": "filter_IN_block_REJECT: IN=enp30s0 OUT= MAC=00:11:22:33:44:55:aa:bb:cc:dd:ee:ff:08:00 SRC=192.168.1.55 DST=192.168.1.127 LEN=60 PROTO=TCP SPT=40000 DPT=22 SYN" }).to_string();
+        let (at, k) = knock_of(&knock).unwrap();
+        assert_eq!(at, 7000);
+        assert_eq!(k, Knock { from: "192.168.1.55".into(), mac: "aa:bb:cc:dd:ee:ff".into(), port_in: "enp30s0".into(), port: "TCP 22".into() });
+        let tailscale = knock.replace("PROTO=TCP SPT=40000 DPT=22 SYN", "PROTO=UDP SPT=41641 DPT=41641");
+        assert!(knock_of(&tailscale).is_none());
+        assert!(journal_event(&knock).is_none());
+        assert_eq!(seal_event("alert: /etc/shadow changed while the box was off").unwrap().0, "touch.while-off");
+        assert_eq!(seal_event("ok: nothing changed").unwrap().0, "touch.seal-ok");
+        assert_eq!(lockdown_event("blocked: a keyboard").unwrap().0, "touch.blocked");
+        assert_eq!(level("touch.usb-in"), "alert");
+        assert_eq!(level("touch.lockdown-on"), "notice");
+        let power = serde_json::json!({ "SYSLOG_IDENTIFIER": "systemd-logind", "__REALTIME_TIMESTAMP": "7000000", "MESSAGE": "Power key pressed short." }).to_string();
+        assert_eq!(journal_event(&power).unwrap().1, "touch.power-key");
     }
 
     #[test]

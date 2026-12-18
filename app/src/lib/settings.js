@@ -86,6 +86,7 @@ export const SETTINGS = [
   // ---- notifications: what rings on the Owner's phone (its watcher reads these: alerts.svelte.js
   // sends them). What each app on the box writes is chosen app by app in the same place, and kept
   // on the box (NotificationsPanel.svelte) ----
+  { id: 'notify.touch', group: 'notifications', where: 'device', type: 'toggle', default: true, live: true, label: 'Hands on the box', help: 'USB, cable, screen, buttons, clock, router, changes while off. Every one rings.' },
   { id: 'notify.signins', group: 'notifications', where: 'device', type: 'toggle', default: true, live: true, label: 'Sign-ins on the box', help: 'Someone got in, any account, admin too: SSH, the box\'s lock screen (Box > Screen), its desktop or console. Every one rings.' },
   { id: 'notify.admin', group: 'notifications', where: 'device', type: 'toggle', default: true, live: true, label: 'Someone becomes admin', help: 'sudo, su or a polkit password on the box. Every one rings.' },
   { id: 'notify.refused', group: 'notifications', where: 'device', type: 'toggle', default: true, live: true, label: 'Refused sign-ins', help: 'A wrong password or a refused key, at any of the doors above.' },

@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# castle-lockdown: closes the box to everyone standing next to it (Castle > Security > Lockdown).
+#
+#   castle-lockdown on [who]   castle-lockdown off [who]   castle-lockdown status
+#   castle-lockdown boot       (castle-lockdown.service, early at every start)
+#   castle-lockdown serve      (castle-lockdown@.service: one line from Castle's socket)
+#
+# While it is on:
+# - a USB device plugged in is not let in by the kernel at all (authorized_default=0): a
+#   keyboard types nothing, a drive is not read, a network adapter does not come up. The
+#   devices in when it was turned on (the docked phone, the storage drive) keep working, by
+#   their port, maker, model and serial. One plugged in while the box was off is shut out at
+#   the next start, before anyone can sign in;
+# - no console sign-in (getty and autovt masked, the local seat's sessions ended);
+# - SSH from the home network closed (the firewall's ssh service taken out at runtime), and
+#   every SSH session ended;
+# - Box > Screen and Box > Terminal closed;
+# - the power, reboot, suspend and hibernate buttons do nothing (holding power for 4 seconds
+#   still cuts it: that is the board, not Linux; the phone hears the box go);
+# - Magic SysRq off, Ctrl+Alt+Del does nothing.
+# Castle itself, Money24, Tailscale and the tunnel keep running: the owner reaches the box
+# from the apps as before.
+#
+# Everything it does goes to the journal as castle-lockdown ("on: ...", "off: ...",
+# "blocked: ...", "failed: ..."), which Castle's global log reads and the phone rings for.
+# The last line it prints is "result: on <since>", "result: off" or "result: failed (why)".
+
+set -u
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+STATE=/var/lib/castle-lockdown
+ON="$STATE/on"
+ALLOWED="$STATE/usb-allowed"
+SSH_ZONES="$STATE/ssh-zones"
+LOGIND_DROP=/run/systemd/logind.conf.d/castle-lockdown.conf
+
+say() { printf '%s\n' "$*"; }
+log() { logger -t castle-lockdown -- "$*"; say "$*"; }
+
+[ "$(id -u)" = 0 ] || { say "result: failed (castle-lockdown runs as root)"; exit 1; }
+mkdir -p "$STATE" && chmod 0700 "$STATE"
+
+# One line per USB device someone plugs in (not root hubs, not interfaces).
+usb_devices() {
+  local d
+  for d in /sys/bus/usb/devices/*; do
+    case "${d##*/}" in usb*|*:*) continue ;; esac
+    [ -r "$d/idVendor" ] || continue
+    printf '%s %s:%s:%s %s\n' "${d##*/}" "$(cat "$d/idVendor")" "$(cat "$d/idProduct")" \
+      "$(cat "$d/serial" 2>/dev/null)" "$(cat "$d/bDeviceClass" 2>/dev/null)"
+  done
+}
+
+describe() { # port -> "maker model (vid:pid, serial s)"
+  local d="/sys/bus/usb/devices/$1"
+  printf '%s %s (%s:%s, serial %s) on USB port %s' "$(cat "$d/manufacturer" 2>/dev/null)" \
+    "$(cat "$d/product" 2>/dev/null)" "$(cat "$d/idVendor" 2>/dev/null)" \
+    "$(cat "$d/idProduct" 2>/dev/null)" "$(cat "$d/serial" 2>/dev/null || echo none)" "$1"
+}
+
+close_usb() {
+  local b port id class
+  for b in /sys/bus/usb/devices/usb*; do echo 0 > "$b/authorized_default" 2>/dev/null; done
+  # Anything in now that was not in when the lockdown began: out. Hubs stay (the devices
+  # behind them are checked one by one, and a new hub's own devices never get in).
+  [ -f "$ALLOWED" ] || return 0
+  while read -r port id class; do
+    [ "$class" = "09" ] && continue
+    grep -qxF "$port $id" "$ALLOWED" && continue
+    [ "$(cat "/sys/bus/usb/devices/$port/authorized" 2>/dev/null)" = 0 ] && continue
+    echo 0 > "/sys/bus/usb/devices/$port/authorized" 2>/dev/null \
+      && log "blocked: $(describe "$port") was not in the box when the lockdown began. Shut out."
+  done < <(usb_devices)
+}
+
+open_usb() {
+  local b
+  for b in /sys/bus/usb/devices/usb*; do echo 1 > "$b/authorized_default" 2>/dev/null; done
+}
+
+close_seats() {
+  systemctl mask --runtime --quiet getty@.service autovt@.service serial-getty@.service 2>/dev/null
+  systemctl stop --quiet 'getty@*.service' 'autovt@*.service' 2>/dev/null
+  loginctl terminate-seat seat0 2>/dev/null
+  # SSH: closed to the home network, and every session in now ended.
+  : > "$SSH_ZONES.new"
+  if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+    local z
+    for z in $(firewall-cmd --get-zones); do
+      if firewall-cmd --zone="$z" --query-service=ssh >/dev/null 2>&1; then
+        firewall-cmd --zone="$z" --remove-service=ssh >/dev/null && echo "$z" >> "$SSH_ZONES.new"
+      fi
+    done
+  fi
+  [ -s "$SSH_ZONES.new" ] && mv "$SSH_ZONES.new" "$SSH_ZONES" || rm -f "$SSH_ZONES.new"
+  local s
+  for s in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $1}'); do
+    case "$(loginctl show-session "$s" -p Service --value 2>/dev/null)" in
+      sshd|login|sddm*|lightdm*|gdm*) loginctl terminate-session "$s" 2>/dev/null ;;
+    esac
+  done
+  # Box > Screen and Box > Terminal.
+  systemctl stop --quiet castle-console.socket 'castle-console@*.service' 'castle-screen@*.socket' 'castle-desktop@*.service' 2>/dev/null
+  # The buttons and keys.
+  mkdir -p "${LOGIND_DROP%/*}"
+  printf '[Login]\nHandlePowerKey=ignore\nHandlePowerKeyLongPress=ignore\nHandleRebootKey=ignore\nHandleRebootKeyLongPress=ignore\nHandleSuspendKey=ignore\nHandleHibernateKey=ignore\n' > "$LOGIND_DROP"
+  systemctl kill -s HUP systemd-logind 2>/dev/null
+  echo 0 > /proc/sys/kernel/sysrq
+  systemctl mask --runtime --quiet ctrl-alt-del.target 2>/dev/null
+}
+
+open_seats() {
+  systemctl unmask --runtime --quiet getty@.service autovt@.service serial-getty@.service ctrl-alt-del.target 2>/dev/null
+  systemctl start --quiet getty@tty1.service 2>/dev/null
+  if [ -f "$SSH_ZONES" ] && command -v firewall-cmd >/dev/null; then
+    local z
+    while read -r z; do firewall-cmd --zone="$z" --add-service=ssh >/dev/null; done < "$SSH_ZONES"
+    rm -f "$SSH_ZONES"
+  fi
+  systemctl start --quiet castle-console.socket 2>/dev/null
+  local s
+  for s in /etc/systemd/system/sockets.target.wants/castle-screen@*.socket; do
+    [ -e "$s" ] && systemctl start --quiet "${s##*/}" 2>/dev/null
+  done
+  rm -f "$LOGIND_DROP"
+  systemctl kill -s HUP systemd-logind 2>/dev/null
+  sysctl --quiet --system >/dev/null 2>&1
+}
+
+status() {
+  if [ -f "$ON" ]; then say "result: on $(stat -c %Y "$ON")"; else say "result: off"; fi
+}
+
+turn_on() {
+  local who="${1:-someone at the box}"
+  if [ ! -f "$ON" ]; then
+    usb_devices | awk '{print $1" "$2}' > "$ALLOWED"
+    printf '%s\n' "$who" > "$ON"
+  fi
+  close_usb
+  close_seats
+  log "on: by $who. New USB devices are shut out, console sign-in, SSH, Box > Screen and Terminal are closed, and the power button does nothing. Kept working: $(usb_devices | wc -l) USB device(s) in now."
+  status
+}
+
+turn_off() {
+  local who="${1:-someone at the box}"
+  rm -f "$ON"
+  open_usb
+  open_seats
+  # Devices shut out stay out until unplugged and plugged in again.
+  log "off: by $who. The box is open again: USB, console sign-in, SSH, Screen, Terminal and the power button."
+  status
+}
+
+case "${1:-}" in
+  on) turn_on "${2:-}" ;;
+  off) turn_off "${2:-}" ;;
+  status) status ;;
+  boot)
+    if [ -f "$ON" ]; then
+      close_usb
+      close_seats
+      log "on: still on after the box started. Everything plugged in while it was off and not there before is shut out."
+    fi
+    status ;;
+  serve)
+    read -r -t 10 action who || { say "result: failed (nothing was asked)"; exit 1; }
+    who="$(printf '%s' "${who:-}" | tr -cd 'A-Za-z0-9._@ -' | cut -c1-60)"
+    case "$action" in
+      on) turn_on "${who:-the Owner} (from Castle)" ;;
+      off) turn_off "${who:-the Owner} (from Castle)" ;;
+      status) status ;;
+      *) say "result: failed (castle-lockdown knows on, off and status)" ;;
+    esac ;;
+  *) say "usage: castle-lockdown on|off|status"; exit 2 ;;
+esac

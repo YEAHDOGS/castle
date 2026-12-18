@@ -105,6 +105,8 @@ mod transfers;
 mod torrents;
 mod totp;
 mod wallet;
+mod touch;
+mod lockdown;
 mod watch;
 mod wiki;
 mod winservice;
@@ -5080,6 +5082,29 @@ async fn global_list(State(st): State<Shared>, Query(q): Query<GlobalQuery>) -> 
     .await
 }
 
+/// `GET /security/lockdown`: whether the box is locked down (lockdown.rs).
+async fn lockdown_status(State(_st): State<Shared>) -> ApiResult<Json<lockdown::Status>> {
+    Ok(Json(tokio::task::spawn_blocking(|| lockdown::ask("status")).await.unwrap_or_default()))
+}
+
+#[derive(Deserialize)]
+struct LockdownBody {
+    on: bool,
+}
+
+/// `POST /security/lockdown {on}`: the Owner locks the box down, or opens it again.
+async fn lockdown_set(State(_st): State<Shared>, Extension(who): Extension<Who>, Json(b): Json<LockdownBody>) -> ApiResult<Json<lockdown::Status>> {
+    if who.person != people::OWNER {
+        return Err(ApiError(StatusCode::FORBIDDEN, "only the Owner locks the box down".into()));
+    }
+    let ask = format!("{} {}", if b.on { "on" } else { "off" }, who.person);
+    let status = tokio::task::spawn_blocking(move || lockdown::ask(&ask)).await.unwrap_or_default();
+    if !status.why.is_empty() && status.on != b.on {
+        return Err(ApiError(StatusCode::CONFLICT, status.why));
+    }
+    Ok(Json(status))
+}
+
 async fn global_verify(State(st): State<Shared>) -> ApiResult<Json<security::Verdict>> {
     security_call(st, |st| Ok(st.global.verify())).await
 }
@@ -7951,6 +7976,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/security/logins", get(access::logins))
         .route("/security/global", get(global_list))
         .route("/security/global/verify", post(global_verify))
+        .route("/security/lockdown", get(lockdown_status).post(lockdown_set))
         .route("/security/global/session", get(global_session))
         .route("/alerts", get(alerts_stream))
         .route("/downloads", get(downloads_overview))
@@ -8574,6 +8600,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             every.tick().await;
             let state = looker.clone();
             let _ = tokio::task::spawn_blocking(move || state.global.look()).await;
+        }
+    });
+    // Hands on the box (touch.rs): what is plugged in, the cable, the router, screens, the
+    // clock, every second; what changed while Castle was not running is told at its start.
+    let toucher = state.clone();
+    tokio::spawn(async move {
+        let mut watch = touch::Watch::new(&toucher.global.dir());
+        let mut every = tokio::time::interval(touch::LOOK_EVERY);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            every.tick().await;
+            let state = toucher.clone();
+            let Ok(back) = tokio::task::spawn_blocking(move || {
+                for (action, detail) in watch.tick(state.global.boot_id()) {
+                    state.global.note(action, &detail);
+                }
+                watch
+            })
+            .await
+            else {
+                break;
+            };
+            watch = back;
         }
     });
     // The kernel's audit records (who changed BIGSHIP or Castle's setup) are read more often,

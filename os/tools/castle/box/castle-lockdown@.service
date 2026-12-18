@@ -1,0 +1,11 @@
+# One ask from Castle: castle-lockdown reads "on <who>", "off <who>" or "status". Root,
+# because it changes the kernel's USB rules, the firewall and the sign-in services.
+[Unit]
+Description=Castle lockdown: one ask
+
+[Service]
+ExecStart=/opt/castle/bin/castle-lockdown serve
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=120

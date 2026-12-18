@@ -227,6 +227,9 @@ class ${SERVICE} : Service() {
     private const val UPDATES = "castle-updates"
     private const val GLOBAL = "castle-global-log"
     private const val SIGNINS = "castle-sign-ins"
+    /** Someone at the box itself: USB, the cable, a screen, buttons, the seal (castled touch.rs). */
+    private const val TOUCH = "castle-hands-on"
+    private const val TOUCH_ID = 7700
     private const val STABLE = "castle-stable"
     private const val STABLE_ID = 7600
     /** The kinds earlier versions made; taken away so only the six above are listed. */
@@ -247,11 +250,11 @@ class ${SERVICE} : Service() {
     /** A progress notification with no news for this long is taken away. */
     private const val PROGRESS_STALE_MS = 30_000L
     /** No answer for this long, unannounced: the box stopped answering. */
-    private const val SILENT_MS = 60_000L
+    private const val SILENT_MS = 15_000L
     /** Castle said it was restarting; only told if it is not back by then. */
     private const val RESTART_MS = 60_000L
-    /** The box pings every 20 seconds: a line quiet for this long is dead. */
-    private const val READ_TIMEOUT_MS = 50_000
+    /** The box pings every 10 seconds: a line quiet for this long is dead. */
+    private const val READ_TIMEOUT_MS = 25_000
     private val RETRY_MS = longArrayOf(3_000, 5_000, 10_000, 20_000, 30_000)
     /** A self-hosted castle reached through castle.dogs.red holds no line open
      *  (notes/self-host.md): the phone asks again this seldom, and says nothing about it. */
@@ -288,6 +291,7 @@ class ${SERVICE} : Service() {
   private val globalLines = ArrayDeque<String>()
   private var globalRangAt = 0L
   private var signinCount = 0
+  private var touchCount = 0
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -437,6 +441,8 @@ class ${SERVICE} : Service() {
         when {
           action == "box.shutdown" -> {
             shutdownSaid = true
+            // The seal the box made as it went (castle-seal): kept here, off the box, until it starts.
+            sealOf(detail)?.let { prefs(this).edit().putString("seal", it).apply() }
             alert(GOING, "Castle is shutting down", json.optString("detail", "The box is going off."))
           }
           action == "castle.stopping" -> {
@@ -456,6 +462,8 @@ class ${SERVICE} : Service() {
           action.startsWith("network.") -> post(NETWORK, 7310, networkTitle(action), detail, if (action == "network.lost") android.R.drawable.stat_sys_warning else android.R.drawable.stat_notify_sync)
           // Someone got in (SSH, the box's lock screen, desktop or console, sudo, su, polkit), or was
           // refused: each one rings, never folded into the Global log's every-15-seconds ring.
+          // Someone at the box itself: each one rings on its own.
+          action.startsWith("touch.") -> touched(action, detail)
           action.startsWith("signin.") && action != "signin.session" -> signIn(action, detail)
           // A sign-in through the public door, or a refused one: rings like the box's own, IP first.
           action == "door.signin" || action == "door.refused" -> signIn(action, detail)
@@ -547,6 +555,27 @@ class ${SERVICE} : Service() {
     "box.castle-changed" -> "Castle program changed"
     "box.audit-changed" -> "Change watch changed"
     "box.drive-mount" -> "Drive mounted or unmounted"
+    "touch.usb-in" -> "USB plugged into the box"
+    "touch.usb-out" -> "USB pulled out of the box"
+    "touch.keyboard-in" -> "KEYBOARD plugged into the box"
+    "touch.cable-out" -> "Box cable PULLED"
+    "touch.cable-in" -> "Box cable back in"
+    "touch.cable-blip" -> "Box cable pulled and put back"
+    "touch.router-changed" -> "Box is on a DIFFERENT router"
+    "touch.screen-in" -> "Screen plugged into the box"
+    "touch.screen-out" -> "Screen unplugged from the box"
+    "touch.disk-in" -> "Disk added inside the box"
+    "touch.disk-out" -> "Disk removed from the box"
+    "touch.case-opened" -> "Box case OPENED"
+    "touch.clock-changed" -> "Box clock moved"
+    "touch.power-key" -> "Button pressed on the box"
+    "touch.knock" -> "Knock from the network"
+    "touch.while-off" -> "Box CHANGED while off"
+    "touch.seal-note" -> "Box changed, no seal"
+    "touch.blocked" -> "Blocked by lockdown"
+    "touch.lockdown-on" -> "Lockdown on"
+    "touch.lockdown-off" -> "Lockdown off"
+    "touch.lockdown-failed" -> "Lockdown FAILED"
     "box.started" -> "Box started"
     "box.power-lost" -> "Box went down without shutting down"
     "castle.started" -> "Castle started"
@@ -588,6 +617,30 @@ class ${SERVICE} : Service() {
       else -> globalTitle(action)
     }
     post(SIGNINS, SIGNIN_ID + signinCount, title, detail.replace(" · NEW IP", ""), if (refused) android.R.drawable.stat_sys_warning else android.R.drawable.ic_lock_idle_lock)
+  }
+
+  /** A seal's fingerprint in an entry: "Sealed 0123456789abcdef." or "(seal 0123456789abcdef)". */
+  private fun sealOf(detail: String): String? = Regex("[Ss]eal(?:ed)? ([0-9a-f]{16})").find(detail)?.groupValues?.get(1)
+
+  /** Hands on the box. The start's seal line is checked against the seal this phone kept at shutdown. */
+  private fun touched(action: String, detail: String) {
+    if (action == "touch.seal-ok" || action == "touch.while-off" || action == "touch.seal-note") {
+      val p = prefs(this)
+      val kept = p.getString("seal", "") ?: ""
+      if (kept.isNotEmpty()) {
+        val now = sealOf(detail)
+        p.edit().remove("seal").apply()
+        if (now != kept) {
+          touchCount = (touchCount + 1) % 50
+          post(TOUCH, TOUCH_ID + touchCount, "Seal swapped while the box was off", "It shut down with seal " + kept + " and started with " + (now ?: "none") + ". Someone changed the box while it was off.", android.R.drawable.stat_sys_warning)
+        }
+      }
+      if (action == "touch.seal-ok") return
+    }
+    if (!notifyOn("notify.touch", true)) return
+    touchCount = (touchCount + 1) % 50
+    val quiet = action == "touch.lockdown-on" || action == "touch.lockdown-off"
+    post(TOUCH, TOUCH_ID + touchCount, globalTitle(action), detail, if (quiet) android.R.drawable.ic_lock_idle_lock else android.R.drawable.stat_sys_warning)
   }
 
   /** One notification that keeps the newest few entries; it rings at most every GLOBAL_RING_MS. */
@@ -825,6 +878,9 @@ class ${SERVICE} : Service() {
     })
     nm.createNotificationChannel(NotificationChannel(STABLE, "Automation Stable", NotificationManager.IMPORTANCE_HIGH).apply {
       description = "An automation is waiting for you: a site's security check to answer from the bot's screen, say."
+    })
+    nm.createNotificationChannel(NotificationChannel(TOUCH, "Hands on the box", NotificationManager.IMPORTANCE_HIGH).apply {
+      description = "Someone at the box itself: USB plugged in or pulled, the cable, a screen, its buttons, its clock, a new router, the disk changed while it was off. Each one rings."
     })
     nm.createNotificationChannel(NotificationChannel(SIGNINS, "Sign-ins", NotificationManager.IMPORTANCE_HIGH).apply {
       description = "Someone signed in to the box, any account, admin too: SSH, its lock screen, desktop or console, sudo, su or polkit. Refused tries too. Each one rings."

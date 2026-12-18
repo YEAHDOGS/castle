@@ -10,13 +10,14 @@
   import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
-  import { RefreshCw, Link2, Power, PlugZap, Wifi, WifiOff, LogIn, Package, Castle as CastleIcon, BellRing, BellOff, FilePen, SquareTerminal, ChevronDown, ChevronRight, LoaderCircle, AppWindow } from '@lucide/svelte';
+  import { RefreshCw, Link2, Power, PlugZap, Wifi, WifiOff, LogIn, Package, Castle as CastleIcon, BellRing, BellOff, FilePen, SquareTerminal, ChevronDown, ChevronRight, LoaderCircle, AppWindow, Hand, Lock, LockOpen } from '@lucide/svelte';
   import ChainBreaks from './ChainBreaks.svelte';
   import SessionRunList from './SessionRunList.svelte';
   import SessionRunsPage from './SessionRunsPage.svelte';
   import { store } from '../../lib/store.svelte.js';
   import { alerts } from '../../lib/alerts.svelte.js';
   import { viewIn } from '../../lib/motion.js';
+  import { shell } from '../../lib/shell.svelte.js';
 
   let { source } = $props();
 
@@ -25,6 +26,7 @@
   const MONTH_MS = 30 * 86_400_000;
   const GROUPS = [
     { id: '', label: 'Everything' },
+    { id: 'touch', label: 'Hands on the box' },
     { id: 'person', label: 'What people did' },
     { id: 'app', label: 'What apps did' },
     { id: 'files', label: 'File changes' },
@@ -70,8 +72,30 @@
     'box.castle-changed': 'Castle program changed',
     'box.audit-changed': 'Change watch changed',
     'box.drive-mount': 'Drive mounted or unmounted',
+    'touch.usb-in': 'USB plugged in',
+    'touch.usb-out': 'USB pulled out',
+    'touch.keyboard-in': 'Keyboard plugged in',
+    'touch.cable-out': 'Cable pulled',
+    'touch.cable-in': 'Cable back in',
+    'touch.cable-blip': 'Cable pulled and put back',
+    'touch.router-changed': 'Router changed',
+    'touch.screen-in': 'Screen plugged in',
+    'touch.screen-out': 'Screen unplugged',
+    'touch.disk-in': 'Disk added inside',
+    'touch.disk-out': 'Disk removed inside',
+    'touch.case-opened': 'Case opened',
+    'touch.clock-changed': 'Clock moved',
+    'touch.power-key': 'Button pressed',
+    'touch.knock': 'Knock from the network',
+    'touch.while-off': 'Changed while off',
+    'touch.seal-ok': 'Seal checked',
+    'touch.seal-note': 'Changed, no seal',
+    'touch.blocked': 'Blocked by lockdown',
+    'touch.lockdown-on': 'Lockdown on',
+    'touch.lockdown-off': 'Lockdown off',
+    'touch.lockdown-failed': 'Lockdown failed',
   };
-  const ICONS = { files: FilePen, box: Power, castle: CastleIcon, update: Package, signin: LogIn, person: SquareTerminal, app: AppWindow };
+  const ICONS = { touch: Hand, files: FilePen, box: Power, castle: CastleIcon, update: Package, signin: LogIn, person: SquareTerminal, app: AppWindow };
   const TONES = { alert: 'text-red-400', notice: 'text-live', warn: 'text-chiral', info: 'text-text-dim' };
   const DOTS = { alert: 'bg-red-400', notice: 'bg-[var(--color-live)]', warn: 'bg-[var(--color-chiral)]', info: 'bg-white/30' };
 
@@ -81,6 +105,31 @@
   let loading = $state(false);
   let verdict = $state(null);
   let verifying = $state(false);
+
+  // Lockdown (castled/src/lockdown.rs): the Owner closes the box to anyone standing at it.
+  const owner = $derived(shell.me?.id === 'owner');
+  let lock = $state(null);
+  let locking = $state(false);
+  let lockProblem = $state('');
+  async function readLock(from) {
+    try {
+      lock = await from.lockdown();
+    } catch {
+      lock = null;
+    }
+  }
+  async function setLock(on) {
+    if (on === false && !confirm('Open the box again?')) return;
+    locking = true;
+    lockProblem = '';
+    try {
+      lock = await source.setLockdown(on);
+    } catch (e) {
+      lockProblem = e?.message || 'Did not work.';
+    } finally {
+      locking = false;
+    }
+  }
 
   const entries = $derived(data?.entries || []);
 
@@ -184,8 +233,14 @@
   $effect(() => {
     const from = source;
     const which = group;
-    untrack(() => load(from, which));
-    return every('security.global', () => load(from, which), REFRESH_MS);
+    untrack(() => {
+      load(from, which);
+      if (from?.lockdown) readLock(from);
+    });
+    return every('security.global', () => {
+      load(from, which);
+      if (from?.lockdown) readLock(from);
+    }, REFRESH_MS);
   });
 </script>
 
@@ -208,6 +263,22 @@
   {@render stat('POWER CUTS · 30 D', String(powerCuts), powerCuts ? 'text-red-400' : 'text-white', 'went down without shutting down')}
   {@render stat('NETWORK LOST · 30 D', String(drops), drops ? 'text-chiral' : 'text-white', 'the cable or the router went away')}
 </div>
+
+{#if owner && lock?.available}
+  <div class="glass mt-3 flex items-center gap-3 p-4 {lock.on ? 'border border-red-400/60' : ''}">
+    {#if lock.on}<Lock class="h-5 w-5 shrink-0 text-red-400" />{:else}<LockOpen class="h-5 w-5 shrink-0 text-text-faint" />{/if}
+    <div class="min-w-0 flex-1">
+      <p class="text-[14px] font-bold {lock.on ? 'text-red-400' : 'text-white'}">{lock.on ? `Locked down since ${short(lock.since)}` : 'Lockdown off'}</p>
+      <p class="text-[12px] text-text-dim">No USB, console, SSH, screen or power button at the box. Survives restarts.</p>
+      {#if lockProblem}<p class="text-[12px] text-chiral">{lockProblem}</p>{/if}
+    </div>
+    <button
+      class="expo t-hover micro h-10 shrink-0 border px-4 {lock.on ? 'border-hairline text-text-dim hover:text-white' : 'border-red-400/70 text-red-400 hover:bg-red-400/10'}"
+      disabled={locking}
+      onclick={() => setLock(!lock.on)}>{locking ? '…' : lock.on ? 'OPEN' : 'LOCK DOWN'}</button
+    >
+  </div>
+{/if}
 
 {#if alerts.onPhone}
   <div class="glass mt-3 flex items-center gap-3 p-4">
