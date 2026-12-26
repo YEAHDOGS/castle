@@ -1415,6 +1415,16 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/box')).json();
   }
 
+  /** The box's own updates: its build, a promoted one that is ready, how it installs, what the update window last did (castled/src/release.rs). */
+  async updates() {
+    return (await this.call('/updates')).json();
+  }
+
+  /** Asks a box with an update window for the newest promoted build now. The box restarts on the way. */
+  async updateNow() {
+    return (await this.call('/updates/install', { method: 'POST' })).json();
+  }
+
   /** Where the vault is and where it could be: { current, canChoose, missing, places: [{ id, name, path, free, total, current, hasVault }] } */
   async storagePlaces() {
     return (await this.call('/storage/places')).json();

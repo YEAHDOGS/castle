@@ -5,7 +5,9 @@
 # is done by 07:00. It updates, in this order:
 #
 #   1. the operating system          pacman, signing keys first
-#   2. Castle                        a new build waiting in /var/lib/castle-update/incoming
+#   2. Castle                        the newest build the owner promoted on GitHub, fetched here
+#                                    and installed only when signed by Castle releases; or a
+#                                    build put by hand in /var/lib/castle-update/incoming
 #   3. Money24                       its own signed-release updater, which rolls itself back
 #
 # Before it changes anything it writes down every package version. Afterwards it asks
@@ -29,7 +31,14 @@
 # (castle-egress.nft). This script opens them to the package manager for the window and
 # closes them again when it ends, however it ends.
 #
+# The Owner can also ask in Castle for step 2 alone, at any time (Settings > Box):
+# castle-update-now.path sees the request and runs `castle-update --castle`. Castle only
+# leaves an empty file. Which build goes in is decided here: the newest promoted box-N,
+# newer than the one running, not one this box already left, with its SHA256SUMS signed for
+# that very release, as the castled already installed checks it.
+#
 #   castle-update            run the window now
+#   castle-update --castle   only Castle: fetch the newest promoted build and install it
 #   castle-update --check    only ask whether everything answers
 #   castle-update --online   only ask whether the package mirror can be reached
 #   castle-update --verify   the check after a restart (run by the verify unit)
@@ -48,6 +57,12 @@ CASTLE_BIN=/opt/castle/bin/castled
 CASTLE_WEB=/opt/castle/web
 MONEY24_USER=money24
 MONEY24_LATER=$STATE/money24-after-restart   # ask Money24 once the box is back from its restart
+REPO=YEAHDOGS/castle
+SETUP=/var/lib/castle/state/setup.json       # Castle setup: "updates": false turns the nightly fetch off
+REQUEST=/var/lib/castle/state/update-now
+FETCHED=$STATE/castle-fetched                # the box-N a fetch put in $INCOMING, until it is kept or left
+REFUSED=$STATE/castle-refused                # box-Ns that were installed and did not answer: never again
+HELLO=http://127.0.0.1:8787/api/v1/hello
 
 started=$(date +%s)
 say() { printf '%s  %s\n' "$(date '+%H:%M:%S')" "$*"; }
@@ -155,9 +170,68 @@ install_wished_addons() {
   done < "$STATE/addons-wanted"
 }
 
-# A new Castle build is three files dropped into $INCOMING: castled, web.tgz, SHA256SUMS.
+castle_waiting() { [ -f "$INCOMING/castled" ] && [ -f "$INCOMING/web.tgz" ] && [ -f "$INCOMING/SHA256SUMS" ]; }
+
+# The newest box-N the owner promoted (a full release: not a draft, not a pre-release) that is
+# newer than build $1 and not in $REFUSED. GitHub's list is read as JSON on stdin.
+newest_promoted() {
+  python3 -I -c '
+import json, re, sys
+after, refused = int(sys.argv[1]), set(sys.argv[2:])
+best = 0
+for r in json.load(sys.stdin):
+    m = re.fullmatch(r"box-([0-9]{1,9})", str(r.get("tag_name") or ""))
+    if m and r.get("draft") is False and r.get("prerelease") is False and m.group(0) not in refused:
+        best = max(best, int(m.group(1)))
+print("box-%d" % best if best > after else "")' "$1" $(cat "$REFUSED" 2>/dev/null)
+}
+
+# Fetches the newest promoted Castle build into $INCOMING. Run after open_egress.
+# Returns 0 with a build waiting, 2 when there is nothing newer, 1 when one was found and was
+# not fetched whole or is not signed for its own release (nothing is left in $INCOMING).
+fetch_castle() {
+  local here tag work file
+  here=$(curl -fsS -m 10 "$HELLO" 2>/dev/null | python3 -I -c 'import json, sys; print(int(json.load(sys.stdin).get("build") or 0))' 2>/dev/null) || here=""
+  [ -n "$here" ] || { say "Castle: not answering, so which build is here cannot be told: nothing fetched"; return 1; }
+  tag=$(curl -fsSL -m 30 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases?per_page=50" | newest_promoted "$here") \
+    || { say "Castle: GitHub's list of releases could not be read"; return 1; }
+  [ -n "$tag" ] || { say "Castle: nothing newer than box-$here is promoted"; return 2; }
+  work=$(mktemp -d "$STATE/fetch.XXXXXX") || return 1
+  for file in castled web.tgz SHA256SUMS SHA256SUMS.sig; do
+    curl -fsSL -m 600 --retry 3 -o "$work/$file" "https://github.com/$REPO/releases/download/$tag/$file" \
+      || { say "Castle: $tag has no $file: not installed"; rm -rf "$work"; return 1; }
+  done
+  ( cd "$work" && sha256sum -c --quiet SHA256SUMS 2>/dev/null ) || { say "Castle: $tag does not match its checksums: not installed"; rm -rf "$work"; return 1; }
+  # Asked of the castled already installed, never the downloaded one (it would vouch for itself).
+  timeout 60 "$CASTLE_BIN" verify-release "$work/SHA256SUMS" "$work/SHA256SUMS.sig" "$tag" >/dev/null 2>&1 \
+    || { say "Castle: $tag is not signed by Castle releases for $tag: not installed"; rm -rf "$work"; return 1; }
+  mv -f "$work/castled" "$work/web.tgz" "$work/SHA256SUMS" "$INCOMING/" && echo "$tag" > "$FETCHED"
+  rm -rf "$work"
+  say "Castle: $tag fetched, signed by Castle releases"
+}
+
+# Waits for Castle alone to answer, for `--castle` (wait_healthy also wants sshd and Money24,
+# which a Castle build neither helps nor harms).
+wait_castle() {
+  local deadline=$(( $(date +%s) + HEALTH_WAIT_SECONDS ))
+  until systemctl is-active --quiet castle && answers "$HELLO"; do
+    [ "$(date +%s)" -ge "$deadline" ] && return 1
+    read -r -t 5 _ < <(:) || true
+  done
+}
+
+# A build `--castle` fetched and had to put back is never fetched again. (The window puts
+# everything back when anything stops answering, so there the build is not blamed and the next
+# window tries it again.)
+leave_fetched() { [ -s "$FETCHED" ] && cat "$FETCHED" >> "$REFUSED"; rm -f "$FETCHED"; }
+
+# One update at a time: the window and a request from Castle never install over each other.
+alone() { exec 9>"$STATE/lock"; flock -n 9 || { echo "another castle-update is running" >&2; exit 75; }; }
+
+# A new Castle build is three files in $INCOMING: castled, web.tgz, SHA256SUMS. fetch_castle
+# puts them there, or they are dropped there by hand.
 update_castle() {
-  [ -f "$INCOMING/castled" ] && [ -f "$INCOMING/web.tgz" ] && [ -f "$INCOMING/SHA256SUMS" ] || { say "Castle: no new build waiting"; return 0; }
+  castle_waiting || { say "Castle: no new build waiting"; return 0; }
   ( cd "$INCOMING" && sha256sum -c --quiet SHA256SUMS ) || { say "Castle: the waiting build does not match its checksums, left alone"; return 1; }
   say "Castle: installing the waiting build"
   cp -p "$CASTLE_BIN" "$CASTLE_BIN.prev"
@@ -166,6 +240,23 @@ update_castle() {
   rm -rf "${CASTLE_WEB:?}"/*; tar -xzf "$INCOMING/web.tgz" -C "$CASTLE_WEB"; chown -R root:root "$CASTLE_WEB"; chmod -R a+rX "$CASTLE_WEB"
   mkdir -p "$STATE/installed"; mv "$INCOMING"/castled "$INCOMING"/web.tgz "$INCOMING"/SHA256SUMS "$STATE/installed/"
   systemctl restart castle
+}
+
+# `--castle`: only Castle, now. No system packages, no Money24, no restart of the box.
+castle_now() {
+  local tag got=0
+  rm -f "$REQUEST"
+  open_egress
+  castle_waiting || fetch_castle || got=$?
+  tag=$(cat "$FETCHED" 2>/dev/null || echo "the build put here by hand")
+  [ "$got" = 2 ] && { result ok "Castle: nothing newer to install"; return 0; }
+  [ "$got" = 0 ] || { result failed "Castle: the newest build was not fetched (see the log)"; return 1; }
+  update_castle || { rm -f "$FETCHED"; result failed "Castle: $tag was not installed (see the log)"; return 1; }
+  if wait_castle; then rm -f "$FETCHED"; result ok "Castle is $tag"; return 0; fi
+  rollback_castle; leave_fetched
+  if wait_castle; then result rolled-back "Castle: $tag did not answer; the build from before is back"
+  else result failed "Castle: not answering even with the build from before back"; fi
+  return 1
 }
 
 update_money24() {
@@ -197,19 +288,26 @@ case "${1:-}" in
         rm -f "$MONEY24_LATER"
         update_money24 || { result failed "updated and restarted, but asking Money24 for its release failed"; exit 1; }
       fi
+      rm -f "$FETCHED"
       result ok "updated and restarted"; exit 0
     fi
     if [ -f "$STATE/rolled-back-once" ]; then rm -f "$STATE/rolled-back-once"; result failed "still not answering after a rollback and restart; left as it is"; exit 1; fi
     trap close_egress EXIT
-    rollback_all; touch "$STATE/rolled-back-once" "$STATE/pending-verify"
+    rollback_all; rm -f "$FETCHED"; touch "$STATE/rolled-back-once" "$STATE/pending-verify"
     result rolled-back "did not answer after the restart"
     systemctl reboot; exit 1 ;;
+  --castle)
+    [ "$(id -u)" = 0 ] || { echo "castle-update --castle needs root" >&2; exit 77; }
+    mkdir -p "$STATE" "$INCOMING" "$LOGS"; alone
+    exec > >(tee -a "$LOGS/$(date +%Y%m%d-%H%M)-castle.log") 2>&1
+    trap close_egress EXIT
+    castle_now; exit $? ;;
   "") ;;
-  *) echo "usage: castle-update [--check|--online|--verify]" >&2; exit 64 ;;
+  *) echo "usage: castle-update [--castle|--check|--online|--verify]" >&2; exit 64 ;;
 esac
 
 [ "$(id -u)" = 0 ] || { echo "castle-update needs root" >&2; exit 77; }
-mkdir -p "$STATE" "$INCOMING" "$LOGS"
+mkdir -p "$STATE" "$INCOMING" "$LOGS"; alone
 exec > >(tee -a "$LOGS/$(date +%Y%m%d-%H%M).log") 2>&1
 trap close_egress EXIT
 rm -f "$STATE/rolled-back-once" "$MONEY24_LATER"
@@ -227,7 +325,11 @@ else
   offline=yes
   say "no internet (the package mirror does not answer): system packages and Money24 left for the next window"
 fi
-# A waiting Castle build is already on the box, so it goes in with or without the internet.
+# The newest promoted Castle build is fetched unless one already waits or Castle setup turned
+# updates off. A waiting build is already on the box, so it goes in with or without the internet.
+if [ -n "$offline" ] || castle_waiting; then :
+elif [ -r "$SETUP" ] && grep -Eq '"updates"[[:space:]]*:[[:space:]]*false' "$SETUP"; then say "Castle: updates are off in Castle setup, nothing fetched"
+elif in_window; then fetch_castle || [ $? = 2 ] || failed+="castle-fetch "; fi
 if in_window; then update_castle || failed+="castle "; else say "out of time: Castle left for the next window"; fi
 
 if needs_restart; then
@@ -244,12 +346,13 @@ if [ -n "$offline" ]; then :
 elif in_window; then update_money24 || failed+="money24 "; else say "out of time: Money24 left for the next window"; fi
 
 if wait_healthy; then
+  rm -f "$FETCHED"
   if [ -n "$failed" ]; then result failed "everything answers, but a step failed: $failed"
   elif [ -n "$offline" ]; then result offline "no internet; everything answers, nothing downloaded"
   else result ok "updated"; fi
   [ -z "$failed" ]; exit $?
 fi
 
-rollback_all
+rollback_all; rm -f "$FETCHED"
 if wait_healthy; then result rolled-back "an update broke something; the versions from before are back"; else result failed "not answering even after the rollback"; fi
 exit 1

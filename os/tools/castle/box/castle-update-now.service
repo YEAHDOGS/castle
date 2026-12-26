@@ -1,0 +1,13 @@
+# One asked-for update: only Castle, no system packages, no Money24, no restart of the box.
+# castle-update --castle removes the request first, fetches and checks the build, installs
+# it, and puts the old one back if the new one does not answer within two minutes.
+[Unit]
+Description=Castle box: install the newest signed Castle build now, with rollback
+After=network-online.target castle-egress.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/castle/bin/castle-update --castle
+# A download on a slow line, then two minutes to answer and two more after a rollback.
+TimeoutStartSec=1800

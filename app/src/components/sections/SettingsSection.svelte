@@ -19,6 +19,7 @@
   import SectionFrame from '../SectionFrame.svelte';
   import LiveUpdatesView from '../settings/LiveUpdatesView.svelte';
   import AddonsView from '../settings/AddonsView.svelte';
+  import BoxUpdatePanel from '../settings/BoxUpdatePanel.svelte';
   import InvitesPanel from '../settings/InvitesPanel.svelte';
   import PagePanel from '../settings/PagePanel.svelte';
   import AppsPanel from '../settings/AppsPanel.svelte';
@@ -682,6 +683,7 @@
         </p>
       </section>
     {:else if group === 'box' && info}
+      {#if isOwner && !store.isDemo}<BoxUpdatePanel {source} />{/if}
       <section class="glass mb-4 p-5">
         <h2 class="text-[15px] font-bold text-white">How this box was started</h2>
         <dl class="mt-3 grid gap-3 sm:grid-cols-2">
