@@ -73,6 +73,7 @@ mod storage_tests;
 mod mcp;
 mod my_activity;
 mod media_tags;
+mod netlog;
 mod network;
 mod notices;
 mod owner;
@@ -223,6 +224,8 @@ struct AppState {
     stars: stars::Stars,
     /// What each person is told about as it happens (notices.rs).
     notices: notices::Notices,
+    /// Every network test a device took (netlog.rs).
+    netlog: netlog::Log,
     /// Each docked phone's saved tasks (docked/tasks.rs).
     docked_tasks: docked::tasks::Store,
     /// When Castle last used each docked phone from afar (docked/used.rs).
@@ -4115,6 +4118,35 @@ async fn network_provider(State(st): State<Shared>) -> ApiResult<Json<serde_json
     network_call(st, |n| n.provider()).await
 }
 
+#[derive(Deserialize)]
+struct NetworkTestsQuery {
+    limit: Option<usize>,
+}
+
+/// The newest network tests, from every device, newest first (netlog.rs).
+async fn network_tests(State(st): State<Shared>, Query(q): Query<NetworkTestsQuery>) -> ApiResult<Json<serde_json::Value>> {
+    let limit = q.limit.unwrap_or(netlog::NEWEST_DEFAULT);
+    let tests = tokio::task::spawn_blocking(move || st.netlog.newest(limit)).await.map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?;
+    Ok(Json(serde_json::json!({ "tests": tests })))
+}
+
+/// Keeps what a device measured, with how Tailscale carried it here when it came that way.
+async fn network_test_save(
+    State(st): State<Shared>,
+    Extension(who): Extension<Who>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Json(test): Json<serde_json::Value>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let caller = peer.and_then(|Extension(ConnectInfo(peer))| tailnet::caller(peer, &headers));
+    let person = who.person.clone();
+    tokio::task::spawn_blocking(move || st.netlog.add(&person, caller.and_then(tailnet::path_of), test))
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
+        .map(Json)
+        .map_err(|why| ApiError::bad(&why))
+}
+
 // ---------------------------------------------------------------------------------------
 // Settings: what the app saves on the box, and what the box was started with
 // ---------------------------------------------------------------------------------------
@@ -7906,6 +7938,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/network", get(network_reading))
         .route("/network/speedtest", post(network_speedtest))
         .route("/network/provider", get(network_provider))
+        .route("/network/tests", get(network_tests).post(network_test_save))
         .route("/settings", get(settings_get).put(settings_put))
         .route("/storage/places", get(storage_places))
         .route("/storage/place", post(storage_place))
@@ -8387,6 +8420,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         changes: changes::Changes::open(root.join(META_DIR).join("changes")),
         stars,
         notices: notices::Notices::open(root.join(META_DIR).join(notices::FILE)),
+        netlog: netlog::Log::open(root.join(META_DIR).join(netlog::FILE)),
         docked_tasks: docked::tasks::Store::new(root.join(META_DIR).join("docked-tasks.json")),
         docked_used: docked::used::Used::new(root.join(META_DIR).join("docked-used.json")),
         clones: RwLock::new(clones.map(|c| running_clones(c, addr.port()))),

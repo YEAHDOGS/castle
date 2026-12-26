@@ -622,6 +622,8 @@ traffic of the machine it runs on, not of every device in the house.
 | `GET /network` | Byte counters for each network adapter, plus this machine's address, gateway and DNS servers. The app turns two readings into a rate. |
 | `POST /network/speedtest` | Times a 50 MB download and a 10 MB upload against Cloudflare's speed-test service, and a response time. Takes 10 to 30 seconds. |
 | `GET /network/provider` | Asks ipinfo.io who the internet provider is. That service sees the public address. |
+| `GET /network/tests?limit=` | The network tests every device took, newest first (`netlog.rs`): `{ tests: [{ savedAt, person, path, test }] }`. 200 unless asked for fewer or more, 5000 at most. |
+| `POST /network/tests` | Keeps one test a device measured (a JSON object of at most 32 KB, the app's `lib/network-test.js`). The box adds its own time, who sent it and, for a device on Tailscale, whether it came direct or through a relay. |
 
 The speed test and the provider lookup here reach the internet, and they run only when
 asked for. (So do saving a link, and looking up a game, film or album.)

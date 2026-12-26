@@ -1379,6 +1379,16 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/network/provider')).json();
   }
 
+  /** Every device's network tests the box keeps, newest first (castled/src/netlog.rs). */
+  async networkTests() {
+    return (await this.call('/network/tests')).json();
+  }
+
+  /** Keeps one test (lib/network-test.js) on the box. Answers the line as kept. */
+  async saveNetworkTest(test) {
+    return (await this.post('/network/tests', test)).json();
+  }
+
   // ---- Sites: websites the box serves from vault folders (castled/src/sites.rs) ----
 
   /** @returns {Promise<{ sites: object[] }>} */
