@@ -232,6 +232,8 @@ impl Viewer<'_> {
 #[derive(Deserialize, Default, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Ask {
+    #[serde(default)]
+    pub youtube: bool,
     /// The owner: one person's only. Empty: everyone the owner may see (or just your own).
     #[serde(default)]
     pub person: String,
@@ -427,6 +429,9 @@ impl Transfers {
         let mut history = Vec::new();
         let mut more = false;
         scan_back(&self.file, |r| {
+            if ask.youtube && (r.batch_name != "YouTube" || r.person != viewer.person || r.kind != Kind::Fetch) {
+                return true;
+            }
             if ask.before.is_some_and(|b| r.seq >= b) || !wanted(&r.person, &r.place, &r.disk) {
                 return true;
             }

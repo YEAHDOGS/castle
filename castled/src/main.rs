@@ -55,6 +55,7 @@ mod host;
 mod inside;
 mod inventory;
 mod jobs;
+mod youtube;
 mod landing;
 mod layout;
 mod links;
@@ -6006,7 +6007,7 @@ fn changes_files(path: &str, need: Option<grants::Need>, method: &Method) -> boo
 }
 
 /// Downloads that start (or carry on) writing into a folder.
-const DOWNLOAD_WRITES: [&str; 2] = ["/downloads/start", "/downloads/act"];
+const DOWNLOAD_WRITES: [&str; 3] = ["/jobs/youtube", "/downloads/start", "/downloads/act"];
 
 fn is_master_call(path: &str) -> bool {
     MASTER_CALLS.contains(&path) || path == "/bucket" || path.starts_with("/bucket/")
@@ -7733,6 +7734,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/rules", get(folder_rule))
         .route("/copy", post(copy_items))
         .route("/jobs", get(jobs_list))
+        .route("/jobs/youtube", post(youtube::start))
         .route("/jobs/stop", post(jobs_stop))
         .route("/trash", post(trash))
         .route("/restore", post(restore))

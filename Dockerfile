@@ -39,8 +39,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libssl3 bash smartmontools tini \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3 bash smartmontools tini ffmpeg python3 python3-venv \
     && rm -rf /var/lib/apt/lists/*
+COPY --from=web /usr/local/bin/node /usr/local/bin/node
+RUN python3 -m venv /opt/yt-dlp && /opt/yt-dlp/bin/pip install --no-cache-dir 'yt-dlp[default]' && ln -s /opt/yt-dlp/bin/yt-dlp /usr/local/bin/yt-dlp
 COPY --from=box /castled /usr/local/bin/castled
 COPY --from=web /src/app/dist /opt/castle/web
 

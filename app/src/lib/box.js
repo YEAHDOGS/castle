@@ -843,6 +843,15 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call(this.fileUrl(id), { signal })).blob();
   }
 
+  async youtubeHistory(before) {
+    const page = before ? '&before=' + encodeURIComponent(before) : '';
+    return (await this.call('/transfers?youtube=true&limit=20' + page)).json();
+  }
+
+  async youtube(url, format) {
+    return (await this.post('/jobs/youtube', { url, format })).json();
+  }
+
   async jobs() {
     return (await this.call('/jobs')).json();
   }

@@ -20,7 +20,7 @@ export const SECTIONS = [
   { id: 'phoenix', label: 'Phoenix', tagline: 'Free up space, set up a fresh PC', icon: Flame },
   { id: 'network', label: 'Network', tagline: 'Live traffic, speed and your provider', icon: Globe },
   // After the first nine, so the digit keys 1 to 9 still open what they always did.
-  { id: 'transfers', label: 'Transfers', tagline: 'Uploads, downloads, copies and the disks right now', icon: ArrowUpDown },
+  { id: 'transfers', label: 'Downloads', tagline: 'Uploads, downloads, copies and the disks right now', icon: ArrowUpDown },
   { id: 'calendar', label: 'Calendar', tagline: 'Your events and what is on next', icon: CalendarDays },
   { id: 'apps', label: 'Apps', tagline: 'Apps running on this castle', icon: LayoutGrid },
   { id: 'invites', label: 'Invites', tagline: 'Invite links, permissions and join requests', icon: UserPlus, adminOnly: true },

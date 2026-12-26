@@ -38,7 +38,7 @@
   <div class="heading">
     <h2 class="micro flex items-center gap-2" id="activity-title"><History size={15}/> MY ACTIVITY</h2>
     {#if openTransfers}
-      <button class="ml-auto" onclick={openTransfers}>Transfers <ArrowUpRight size={14}/></button>
+      <button class="ml-auto" onclick={openTransfers}>Downloads <ArrowUpRight size={14}/></button>
     {/if}
     <button class:ml-auto={!openTransfers} disabled={busy} aria-label="Refresh my activity" onclick={() => retry++}><RefreshCw size={14}/></button>
   </div>

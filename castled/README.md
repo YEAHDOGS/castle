@@ -719,3 +719,20 @@ Working in several git worktrees at once: give each its own build folder (the de
 `castled/target` inside each worktree, or its own `CARGO_TARGET_DIR`). One folder shared
 between worktrees lets cargo treat them as the same build and run another worktree's test
 binary, which reports the wrong tests passing. The same goes for `app/src-tauri`.
+
+### YouTube downloads
+
+Open **Downloads → Services**, paste a single public YouTube link and choose MP3 or MP4.
+Keep the page open for automatic delivery. If you leave, the host keeps working and the
+finished file is available in **My Drive → Downloads**. Use **Downloads → On the box**
+to stop a running job.
+
+Native hosts need a current yt-dlp with its YouTube JavaScript components, Node.js 22
+or newer, FFmpeg and ffprobe on the Castle service account's PATH. The Docker image
+includes these tools. The host needs outbound access to YouTube and a configured storage
+root. The service uses no browser cookies. Playlists and live streams are excluded.
+Jobs time out after 30 minutes and yt-dlp limits each source download to 2 GB.
+
+Run the optional network test with `cargo test youtube:: -- --include-ignored` from
+`castled`. It downloads a short public video in both formats into a temporary test drive
+and reads the resulting files through Castle's download links.

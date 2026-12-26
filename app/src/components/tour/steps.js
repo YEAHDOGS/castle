@@ -30,7 +30,7 @@ export const TOURS = {
   storage: [
     { id: 'folders', title: 'Start with a folder', text: 'Storage opens on big tiles: Documents, Music, Photos, Videos, Games and the rest. Each gathers files from every drive in the box.', demo: 'Sample files only: open anything.' },
     mid('shared', 'Shared is for everyone', 'Shared has its own colour. What you put there, everyone in the castle can see. Your own folders stay yours.'),
-    mid('add', 'Add files', 'Drag files in, or tap New. On a phone, share to Castle. Uploads show in Transfers.'),
+    mid('add', 'Add files', 'Drag files in, or tap New. On a phone, share to Castle. Uploads show in Downloads.'),
     bar('search-storage', 'Find it fast', 'Search, sort and switch between big tiles and a list, up here.'),
   ],
   theater: [
@@ -129,7 +129,7 @@ const BLURBS = {
   settings: ['Settings', 'People, connections and how Castle looks on this device.'],
   apps: ['Apps', 'Extra apps the owner put on this castle.'],
   invites: ['Invites & people', 'Invite links, what each person may open, and join requests.'],
-  transfers: ['Transfers', 'Uploads and downloads, watched while they move.'],
+  transfers: ['Downloads', 'Uploads and downloads, watched while they move.'],
 };
 
 /**

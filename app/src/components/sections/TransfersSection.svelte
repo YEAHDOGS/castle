@@ -22,8 +22,10 @@
   import BackupJobs from '../BackupJobs.svelte';
   import FolderPicker from '../FolderPicker.svelte';
 
+  import Services from '../Services.svelte';
   const VIEWS = [
     { id: 'all', label: 'Everything', icon: ArrowUpDown },
+    { id: 'services', label: 'Services', icon: Download },
     { id: 'history', label: 'Uploads and downloads', icon: History },
     { id: 'backups', label: 'Backups', icon: ShieldCheck },
     { id: 'device', label: 'This device', icon: Smartphone },
@@ -166,7 +168,7 @@
   {/if}
 {/snippet}
 
-<SectionFrame title="Transfers" {subtitle} tag={store.isDemo ? 'SAMPLE DATA' : ''} {items} active={view} onselect={(id) => (view = id)}>
+<SectionFrame title="Downloads" {subtitle} tag={store.isDemo ? 'SAMPLE DATA' : ''} {items} active={view} onselect={(id) => (view = id)}>
   {#if view === 'all'}
     <div class="flex min-w-0 flex-col gap-8">
       <section>{@render deviceList()}</section>
@@ -175,6 +177,8 @@
       <section>{@render boxList()}</section>
       <section>{@render disks()}</section>
     </div>
+  {:else if view === 'services'}
+    {#key store.adapter}<Services />{/key}
   {:else if view === 'history'}
     <TransferHistory source={historySource} />
   {:else if view === 'backups'}
