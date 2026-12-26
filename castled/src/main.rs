@@ -7976,6 +7976,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/door/pair/forget", post(door::pair::forget))
         .route("/setup", get(setup::get).put(setup::put))
         .route("/updates", get(release::status))
+        .route("/updates/install", post(release::install))
         .route("/door/apps", get(door::apps_status))
         .route("/door/apps/decide", post(door::apps_decide))
         .route("/people/{id}/grants", get(grants_get).put(grants_put))

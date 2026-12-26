@@ -1,0 +1,13 @@
+# Settings > Box in Castle, "Update now": the Owner asks for the newest Castle build at once.
+# castled leaves an empty file (it can write only its own folders); this unit sees it and
+# starts root's own updater. The file says nothing: which build goes in is castle-update's
+# decision alone (the newest promoted box-N, signed by Castle releases).
+[Unit]
+Description=Castle box: an update of Castle was asked for in Castle
+
+[Path]
+PathExists=/var/lib/castle/state/update-now
+Unit=castle-update-now.service
+
+[Install]
+WantedBy=paths.target

@@ -66,6 +66,10 @@ jobs:
             castled/target
           key: tests-castled-${{ runner.os }}-${{ hashFiles('castled/Cargo.lock') }}
           restore-keys: tests-castled-${{ runner.os }}-
+      # Castle's "Update now" on the owner's box: root's own script, against a fake GitHub.
+      - name: The box's update window
+        if: runner.os == 'Linux'
+        run: bash ../os/tools/castle/box/tests/test-castle-update.sh
       - name: cargo test
         run: cargo test --locked
 

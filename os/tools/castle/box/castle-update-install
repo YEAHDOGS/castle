@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# castle-update-install: puts the update window and its "now" unit on the box, or brings
+# them up to date. Run as root, from this folder. Running it twice changes nothing.
+#
+#   castle-update-install            install castle-update and its units, and switch them on
+#   castle-update-install --status   say what is installed and switched on, changing nothing
+#
+# After it, the box fetches the newest Castle build the owner promoted on GitHub in the 06:20
+# window, and Settings > Box in Castle has "Update now" (castle-update-now.path). castled must
+# be a build that knows the button (it answers "installs": "window" at /api/v1/updates).
+#
+# To take "Update now" out again: systemctl disable --now castle-update-now.path
+
+set -euo pipefail
+export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+BIN=/opt/castle/bin
+UNITS=/etc/systemd/system
+UNIT_FILES="castle-update.service castle-update.timer castle-update-verify.service castle-update-now.path castle-update-now.service"
+
+if [ "${1:-}" = "--status" ]; then
+  for unit in castle-update.timer castle-update-now.path; do
+    printf '%s: %s, %s\n' "$unit" "$(systemctl is-enabled "$unit" 2>/dev/null || echo "not installed")" "$(systemctl is-active "$unit" 2>/dev/null || true)"
+  done
+  cmp -s "$HERE/castle-update" "$BIN/castle-update" && echo "castle-update: the same as here" || echo "castle-update: differs from the one here, or is not installed"
+  exit 0
+fi
+[ -z "${1:-}" ] || { echo "usage: castle-update-install [--status]" >&2; exit 64; }
+[ "$(id -u)" = 0 ] || { echo "castle-update-install needs root" >&2; exit 77; }
+command -v python3 >/dev/null || { echo "castle-update reads GitHub's list with python3, which is not here" >&2; exit 1; }
+[ -x "$BIN/castled" ] || { echo "$BIN/castled is not here: install Castle first" >&2; exit 1; }
+
+install -o root -g root -m 755 "$HERE/castle-update" "$BIN/castle-update"
+for unit in $UNIT_FILES; do install -o root -g root -m 644 "$HERE/$unit" "$UNITS/$unit"; done
+systemctl daemon-reload
+systemctl enable castle-update-verify.service
+systemctl enable --now castle-update.timer castle-update-now.path
+# A box first set up with scripts/install-castle.sh has that script's own nightly updater, which
+# knows nothing of this one's lock or of the builds it refused. One updater only.
+if systemctl is-enabled --quiet castle-self-update.timer 2>/dev/null; then
+  systemctl disable --now castle-self-update.timer
+  echo "switched off castle-self-update.timer: castle-update fetches Castle now"
+fi
+echo "installed: the 06:20 window fetches promoted Castle builds, and Castle can ask for one now"
