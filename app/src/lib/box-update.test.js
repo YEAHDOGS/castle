@@ -26,6 +26,8 @@ test('a box with no news says so, and a problem is shown in its place', () => {
   assert.match(quiet.ready, /Nothing newer/);
   assert.equal(quiet.last, '');
   assert.equal(updateWords({ problem: 'GitHub could not be reached' }).ready, 'GitHub could not be reached');
+  assert.equal(updateWords({ problem: 'box-9: not signed. It will not be installed.' }).ready, 'box-9: not signed. It will not be installed', 'the panel adds the full stop');
+  assert.equal(updateWords({ ready: { tag: 'box-9' } }).ready, 'box-9 is ready, signed by Castle releases');
   assert.equal(updateWords({ last: { at: 'x', result: 'rolled-back', text: 'y' } }).lastTone, 'text-chiral');
 });
 
@@ -36,5 +38,6 @@ test('an asked-for update is over when the box reports a new result or a new bui
   assert.equal(settled(before, { current: 'box-412', last: before.last }), true);
   assert.equal(settled(before, { current: 'box-411', last: { at: '2026-12-26 10:04', text: 'Castle: nothing newer to install' } }), true);
   assert.equal(settled(before, { current: 'box-411', last: { at: '2026-12-26 06:21', text: 'Castle: nothing newer to install' } }), true, 'the same minute, another result');
+  assert.equal(settled({ current: 'box-411', last: { at: '2026-12-26 10:04:07', text: 'Castle: nothing newer to install' } }, { current: 'box-411', last: { at: '2026-12-26 10:04:31', text: 'Castle: nothing newer to install' } }), true, 'the same result again, seconds later');
   assert.equal(settled({ current: null, last: null }, { current: null, last: null }), false);
 });

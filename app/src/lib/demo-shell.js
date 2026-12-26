@@ -805,6 +805,8 @@ const DEMO_DOWN_BYTES_PER_SEC = 4.2 * MB; // what the pretend connection idles a
 const DEMO_UP_BYTES_PER_SEC = 0.6 * MB;
 const DEMO_WAVE_MS = 9000; // how long one swell of pretend traffic lasts
 const DEMO_SPEED_TEST_MS = 3200;
+const DEMO_TEST_STEP_MS = 500;
+const DEMO_TEST_STEPS = { client: ['where', 'clientHost', 'clientInternet', 'save'], internet: ['where', 'clientInternet', 'save'], host: ['hostInternet', 'save'] };
 const DEMO_START_RX = 184 * GB;
 const DEMO_START_TX = 22 * GB;
 
@@ -813,14 +815,15 @@ function demoNetworkTest(kind, agoMs, note, path, scale) {
   const at = Date.now() - agoMs;
   const device = { app: 'Castle app on Android', network: { type: 'wifi', effectiveType: '4g' } };
   if (kind === 'host') return { savedAt: at, person: 'owner', test: { v: 1, kind, at, note, device, hostInternet: { downMbps: 912.4, upMbps: 38.6, latencyMs: 11.2 } } };
+  const clientInternet = { address: '203.0.113.42', country: 'US', site: 'DFW', pingMs: 9 / scale, jitterMs: 1.4 / scale, sent: 8, lost: 0, downBps: 52_000_000 * scale, upBps: 24_000_000 * scale };
+  if (kind === 'internet') return { savedAt: at, person: 'owner', test: { v: 1, kind, at, note, device, where: null, usedBytes: 40_000_000 * scale, clientInternet } };
   return {
     savedAt: at,
     person: 'owner',
     path,
     test: {
-      v: 1, kind, at, note, device, where: null, usedBytes: 61_000_000 * scale,
-      clientInternet: { address: '203.0.113.42', country: 'US', site: 'DFW', pingMs: 9 / scale, jitterMs: 1.4 / scale, downBps: 52_000_000 * scale, upBps: 24_000_000 * scale },
-      clientHost: { route: 'Through Tailscale', pingMs: 4.2 / scale, jitterMs: 0.6 / scale, downBps: 38_000_000 * scale, downManyBps: 44_000_000 * scale, streams: 4, upBps: 21_000_000 * scale },
+      v: 1, kind, at, note, device, where: null, usedBytes: 61_000_000 * scale, clientInternet,
+      clientHost: { route: 'Through Tailscale', pingMs: 4.2 / scale, jitterMs: 0.6 / scale, sent: 8, lost: 0, downBps: 38_000_000 * scale, downManyBps: 44_000_000 * scale, streams: 4, upBps: 21_000_000 * scale },
     },
   };
 }
@@ -869,11 +872,12 @@ export class DemoNetwork {
     return { address: '203.0.113.42', provider: 'Example Fiber', asn: 'AS64500', city: 'Springfield', region: 'Example State', country: 'US', timezone: 'America/New_York' };
   }
 
-  /** Sample network tests of both kinds: a client away through a relay, the host's own line, a client at home. A new one lasts until a reload. */
+  /** Sample network tests of all three kinds: a client away through a relay, that network alone, the host's own line, a client at home. A new one lasts until a reload. */
   demoTests = [
-    demoNetworkTest('client', 2 * 60 * 60 * 1000, 'Hotel lobby', { kind: 'relay', relay: 'mia' }, 0.08),
-    demoNetworkTest('host', 26 * 60 * 60 * 1000, '', null, 1),
-    demoNetworkTest('client', 3 * 24 * 60 * 60 * 1000, 'Home', { kind: 'direct' }, 1),
+    demoNetworkTest('client', 2 * HOUR, 'Hotel lobby', { kind: 'relay', relay: 'mia' }, 0.08),
+    demoNetworkTest('internet', 2 * HOUR + 5 * MINUTE, 'Hotel lobby', null, 0.08),
+    demoNetworkTest('host', 26 * HOUR, '', null, 1),
+    demoNetworkTest('client', 72 * HOUR, 'Home', { kind: 'direct' }, 1),
   ];
 
   async networkTests() {
@@ -881,9 +885,9 @@ export class DemoNetwork {
   }
 
   async networkTest(kind, onStep = () => {}, note = '') {
-    for (const step of kind === 'host' ? ['hostInternet', 'save'] : ['where', 'clientInternet', 'clientHost', 'save']) {
+    for (const step of DEMO_TEST_STEPS[kind]) {
       onStep(step);
-      await new Promise((done) => setTimeout(done, 500));
+      await new Promise((done) => setTimeout(done, DEMO_TEST_STEP_MS));
     }
     this.demoTests = [demoNetworkTest(kind, 0, note || (kind === 'host' ? '' : 'Home'), { kind: 'direct' }, 0.9 + Math.random() * 0.2), ...this.demoTests];
   }

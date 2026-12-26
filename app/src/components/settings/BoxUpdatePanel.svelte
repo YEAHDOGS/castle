@@ -13,21 +13,21 @@
 
   const ASK_AGAIN_MS = 5000;
   const GIVE_UP_MS = 10 * 60_000; // a download on a slow line, then the wait for the new build to answer
+  const ANSWER_WITHIN_MS = 15_000; // a box that is restarting is not waited for
 
   let status = $state(null);
   let asking = $state(false);
   let timer = null;
+  let gone = false; // the panel was left: nothing more is asked or shown
 
   const words = $derived(updateWords(status));
 
-  /** What the box says now, or null while it cannot be asked (it is restarting). */
-  const read = (from) => from.updates().catch(() => null);
-
   async function updateNow() {
-    asking = true;
+    const from = source;
     const before = status;
+    asking = true;
     try {
-      await source.updateNow();
+      await from.updateNow();
     } catch (err) {
       store.toast(err?.message || 'The box could not be asked');
       asking = false;
@@ -35,7 +35,9 @@
     }
     const started = Date.now();
     const look = async () => {
-      const now = await read(source);
+      // No answer while it restarts is expected: asked again in a moment.
+      const now = await from.updates(ANSWER_WITHIN_MS).catch(() => null);
+      if (gone || from !== source) return;
       if (now) status = now;
       if (settled(before, now) || Date.now() - started > GIVE_UP_MS) {
         asking = false;
@@ -49,10 +51,14 @@
   $effect(() => {
     const from = source;
     untrack(async () => {
-      status = from?.updates ? await read(from) : null;
+      const said = from?.updates ? await from.updates(ANSWER_WITHIN_MS).catch(() => null) : null;
+      if (!gone && from === source) status = said;
     });
   });
-  onDestroy(() => clearTimeout(timer));
+  onDestroy(() => {
+    gone = true;
+    clearTimeout(timer);
+  });
 </script>
 
 {#if status}
@@ -62,7 +68,7 @@
         <h2 class="text-[15px] font-bold text-white">Updates</h2>
         <p class="mt-1 text-[13px] text-text-dim">Running <span class="text-white">{words.current}</span>. {words.ready}.</p>
         <p class="mt-1 text-[12px] text-text-dim">{words.how}</p>
-        <p class="mt-1 min-h-4 break-words text-[12px] {words.lastTone}">{asking ? 'Asked. The box fetches, checks and installs it, and restarts Castle on the way.' : words.last}</p>
+        <p class="mt-1 min-h-4 break-words text-[12px] {words.lastTone}" aria-live="polite">{asking ? 'Asked. The box fetches, checks and installs it, and restarts Castle on the way.' : words.last}</p>
       </div>
       {#if words.canAsk}
         <button

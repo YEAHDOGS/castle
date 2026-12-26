@@ -1426,8 +1426,8 @@ export class HttpAdapter extends StorageAdapter {
   }
 
   /** The box's own updates: its build, a promoted one that is ready, how it installs, what the update window last did (castled/src/release.rs). */
-  async updates() {
-    return (await this.call('/updates')).json();
+  async updates(within = 0) {
+    return (await this.call('/updates', { within })).json();
   }
 
   /** Asks a box with an update window for the newest promoted build now. The box restarts on the way. */

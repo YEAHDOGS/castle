@@ -4,9 +4,9 @@
 //!
 //! Two words are used the same way everywhere here. A Castle **client** is the app on a device
 //! (phone, laptop, browser). The Castle **host** is the computer that keeps the data and runs
-//! this program. There are two tests (app/src/lib/network-test.js), and `test.kind` says which:
-//! `client` measures a client's connection to the host; `host` measures the host's own line to
-//! the internet.
+//! this program. There are three tests (app/src/lib/network-test.js), and `test.kind` says
+//! which: `client` measures a client's connection to the host; `internet` measures only the
+//! network a client is on; `host` measures the host's own line to the internet.
 //!
 //! One file in the vault's own folder, `network-tests.jsonl`, one test per line, oldest first:
 //!

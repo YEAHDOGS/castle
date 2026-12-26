@@ -74,8 +74,9 @@ Castle has two sides. These two names mean the same thing in every document:
   laptop, a browser. Many per castle.
 
 A Castle Client App reaches its Castle Host across the home network, through Tailscale, or
-through castle.dogs.red. Network > Network test measures either side by name: **Client → Host**
-(this Castle Client App's connection to the Castle Host) or **Host → Internet** (the Castle
+through castle.dogs.red. Network > Network test measures each line by name: **Client → Host**
+(this Castle Client App's connection to the Castle Host, all the way home), **Client →
+Internet** (only the network the Castle Client App is on) and **Host → Internet** (the Castle
 Host's own line).
 
 The code and the app's own screens have not been renamed yet. There the Castle Host is still

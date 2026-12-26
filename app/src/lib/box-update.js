@@ -7,6 +7,8 @@ const HOW = {
   service: 'The Windows service installs a promoted build by itself.',
   hand: 'This box takes new builds by hand.',
 };
+const SIGNER = 'Castle releases';
+const NO_NEWS = 'Nothing newer was promoted when the box last looked';
 const RESULT_TONES = { ok: 'text-live', offline: 'text-text-dim', failed: 'text-red-400', 'rolled-back': 'text-chiral' };
 
 /**
@@ -15,9 +17,11 @@ const RESULT_TONES = { ok: 'text-live', offline: 'text-text-dim', failed: 'text-
  */
 export function updateWords(status) {
   const last = status?.last;
+  const said = status?.ready ? `${status.ready.tag} is ready, signed by ${status.ready.signer || SIGNER}` : status?.problem || NO_NEWS;
   return {
     current: status?.current || 'A build made by hand',
-    ready: status?.ready ? `${status.ready.tag} is ready, signed by ${status.ready.signer}` : status?.problem || 'Nothing newer was promoted when the box last looked',
+    // One sentence, with no full stop of its own: the panel ends it.
+    ready: said.endsWith('.') ? said.slice(0, -1) : said,
     how: HOW[status?.installs] || HOW.hand,
     last: last ? `${last.at} · ${last.text}` : '',
     lastTone: RESULT_TONES[last?.result] || 'text-text-dim',
