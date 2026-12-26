@@ -848,8 +848,8 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/transfers?youtube=true&limit=20' + page)).json();
   }
 
-  async youtube(url, format) {
-    return (await this.post('/jobs/youtube', { url, format })).json();
+  async youtube(url, format, quality) {
+    return (await this.post('/jobs/youtube', { url, format, quality })).json();
   }
 
   async jobs() {

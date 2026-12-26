@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 pub struct RequestBody {
     url: String,
     format: String,
+    #[serde(default)]
+    quality: u16,
 }
 
 fn video_id(input: &str) -> Option<String> {
@@ -35,6 +37,46 @@ fn video_id(input: &str) -> Option<String> {
     .then_some(id)
 }
 
+fn title_stem(title: &str) -> String {
+    let mut stem = String::new();
+    let mut space = false;
+    for c in title.chars() {
+        if c.is_whitespace() || c == '_' {
+            space = !stem.is_empty();
+        } else if c.is_alphanumeric() {
+            if stem.len() + c.len_utf8() + usize::from(space) > 200 {
+                break;
+            }
+            if space {
+                stem.push('_');
+            }
+            stem.push(c);
+            space = false;
+        }
+    }
+    let upper = stem.to_ascii_uppercase();
+    if stem.is_empty() {
+        return "Video".into();
+    }
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit())
+    {
+        stem.push('_');
+    }
+    stem
+}
+
+#[test]
+fn clean_video_titles() {
+    assert_eq!(title_stem("  What's   up?! / 2026 🎥 "), "Whats_up_2026");
+    assert_eq!(title_stem("Café_東京 — 4K"), "Café_東京_4K");
+    assert_eq!(title_stem("../..."), "Video");
+    assert_eq!(title_stem("CON"), "CON_");
+    assert!(title_stem(&"猫".repeat(250)).len() <= 200);
+}
+
 pub async fn start(
     State(st): State<Shared>,
     Extension(who): Extension<Who>,
@@ -46,6 +88,13 @@ pub async fn start(
     if !matches!(ext.as_str(), "mp3" | "mp4") {
         return Err(bad("Choose MP3 or MP4."));
     }
+    let quality = body.quality;
+    if !matches!(
+        (ext.as_str(), quality),
+        ("mp3", 0 | 96 | 128 | 192 | 256 | 320) | ("mp4", 0 | 360 | 480 | 720 | 1080 | 1440 | 2160)
+    ) {
+        return Err(bad("Choose a supported quality for this format."));
+    }
     let dir = root_downloads(&st, &who)
         .ok_or_else(|| bad("Your Castle Downloads folder is unavailable."))?;
     st.rules.may_add(&dir)?;
@@ -55,17 +104,16 @@ pub async fn start(
         who.folder.as_ref().unwrap(),
         storage::DOWNLOADS
     );
-    let name = format!("YouTube {id} - {}.{ext}", random_hex(4));
-    let target = format!("{folder}/{name}");
+    let destination = folder.clone();
     let state = st.clone();
     let user = who.clone();
     let label = format!("YouTube {id} ({ext})");
     let work = Box::new(move |job: &jobs::Working<'_>| {
         let started = download::now_ms();
-        let record = transfers::Start {
+        let mut record = transfers::Start {
             person: user.person.clone(),
-            name: name.clone(),
-            place: target.clone(),
+            name: format!("YouTube {id}.{ext}"),
+            place: destination.clone(),
             from: format!("https://youtu.be/{id}"),
             batch_name: "YouTube".into(),
             mine_only: true,
@@ -75,21 +123,39 @@ pub async fn start(
 
         let result: Result<String, Option<String>> = (|| {
             std::fs::create_dir(&temp).map_err(|_| Some("Cannot write to Downloads.".into()))?;
-            fetch(&temp, &id, &ext, job)?;
+            fetch(&temp, &id, &ext, quality, job)?;
+            let title = std::fs::read_to_string(temp.join("title.txt"))
+                .map_err(|_| Some("Could not read the video title.".into()))?;
+            let stem = title_stem(&title);
             if root_downloads(&state, &user).as_ref() != Some(&dir)
                 || state.rules.may_add(&dir).is_err()
             {
                 return Err(Some("Downloads folder changed.".into()));
             }
-            std::fs::hard_link(temp.join(format!("media.{ext}")), dir.join(&name))
-                .map_err(|_| Some("Cannot save the finished file in Downloads.".into()))?;
-            Ok(target)
+            let source = temp.join(format!("media.{ext}"));
+            for copy in 1..=10000 {
+                let name = if copy == 1 {
+                    format!("{stem}.{ext}")
+                } else {
+                    format!("{stem}_{copy}.{ext}")
+                };
+                match std::fs::hard_link(&source, dir.join(&name)) {
+                    Ok(()) => {
+                        record.name = name;
+                        record.place = format!("{destination}/{}", record.name);
+                        return Ok(record.place.clone());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => break,
+                }
+            }
+            Err(Some("Cannot save the finished file in Downloads.".into()))
         })();
         let _ = std::fs::remove_dir_all(temp);
         let (outcome, bytes, message) = match &result {
             Ok(_) => (
                 "done",
-                dir.join(&name).metadata().map_or(0, |m| m.len()),
+                dir.join(&record.name).metadata().map_or(0, |m| m.len()),
                 "",
             ),
             Err(Some(reason)) => ("failed", 0, reason.as_str()),
@@ -111,7 +177,13 @@ pub async fn start(
         .map_err(bad)
 }
 
-fn fetch(dir: &Path, id: &str, ext: &str, job: &jobs::Working<'_>) -> Result<(), Option<String>> {
+fn fetch(
+    dir: &Path,
+    id: &str,
+    ext: &str,
+    quality: u16,
+    job: &jobs::Working<'_>,
+) -> Result<(), Option<String>> {
     let (ffmpeg, _) = theater::ffmpeg_paths()
         .ok_or_else(|| Some("Install FFmpeg and ffprobe on the Castle host.".into()))?;
     let mut cmd = service_paths::command("yt-dlp");
@@ -128,21 +200,32 @@ fn fetch(dir: &Path, id: &str, ext: &str, job: &jobs::Working<'_>) -> Result<(),
         "--ffmpeg-location",
     ])
     .arg(ffmpeg)
-    .args(["-o", "media.%(ext)s"]);
+    .args([
+        "--print-to-file",
+        "after_move:%(title)s",
+        "title.txt",
+        "-o",
+        "media.%(ext)s",
+    ]);
     if ext == "mp3" {
         cmd.args([
             "-x",
             "--audio-format",
             "mp3",
             "--audio-quality",
-            "0",
+            &quality.to_string(),
             "-f",
             "ba/b",
         ]);
     } else {
+        let cap = if quality == 0 {
+            String::new()
+        } else {
+            format!("[height<={quality}]")
+        };
         cmd.args([
             "-f",
-            "bv[ext=mp4][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]",
+            &format!("bv[ext=mp4]{cap}+ba[ext=m4a]/b[ext=mp4]{cap}"),
             "--merge-output-format",
             "mp4",
         ]);
@@ -218,7 +301,7 @@ async fn youtube_to_device() {
             "POST",
             "/jobs/youtube",
             &token,
-            Some(json!({"url":"https://youtu.be/jNQXAC9IVRw","format":format})),
+            Some(json!({"url":"https://youtu.be/jNQXAC9IVRw","format":format,"quality":if format == "mp3" {192} else {360}})),
         )
         .await;
         assert_eq!(job.status, StatusCode::OK, "{}", job.text);
@@ -241,7 +324,7 @@ async fn youtube_to_device() {
             )
             .await;
             assert_eq!(link.status, StatusCode::OK, "{}", link.text);
-            assert!(link.body["name"].as_str().unwrap().ends_with(format));
+            assert_eq!(link.body["name"], format!("Me_at_the_zoo.{format}"));
             let history = call(&st, "GET", "/transfers?youtube=true", &token, None).await;
             let owner = call(&st, "GET", "/transfers?youtube=true", &"t".repeat(64), None).await;
             assert_eq!(owner.body["history"], json!([]));

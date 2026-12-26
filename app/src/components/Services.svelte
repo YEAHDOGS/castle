@@ -5,6 +5,8 @@
 
   let url = $state('');
   let format = $state('mp3');
+  let bitrate = $state(0);
+  let resolution = $state(0);
   let busy = $state(false);
   let error = $state('');
   let ready = $state('');
@@ -48,7 +50,7 @@
     busy = true;
     ready = error = '';
     try {
-      const job = await box.youtube(url.trim(), format);
+      const job = await box.youtube(url.trim(), format, format === 'mp3' ? bitrate : resolution);
       jobId = job.id;
       while (active && box === store.adapter) {
         await new Promise(resolve => setTimeout(resolve, 1500));
@@ -84,6 +86,25 @@
         <label class="flex items-center gap-2"><input type="radio" bind:group={format} value={option[0]} disabled={busy} />{option[1]}</label>
       {/each}
     </div>
+    <label class="flex flex-col gap-2 text-sm">
+      {#if format === 'mp3'}
+        Audio quality
+        <select class="border border-hairline bg-neutral-900 p-3 text-white" bind:value={bitrate} disabled={busy}>
+          <option value={0}>Best available · variable bitrate</option>
+          {#each [320, 256, 192, 128, 96] as rate}
+            <option value={rate}>{rate} kbps</option>
+          {/each}
+        </select>
+      {:else}
+        Video quality
+        <select class="border border-hairline bg-neutral-900 p-3 text-white" bind:value={resolution} disabled={busy}>
+          <option value={0}>Best available</option>
+          {#each [2160, 1440, 1080, 720, 480, 360] as height}
+            <option value={height}>Up to {height}p</option>
+          {/each}
+        </select>
+      {/if}
+    </label>
     <button class="flex items-center justify-center gap-2 bg-white p-3 font-semibold text-black disabled:opacity-60" disabled={busy || !url.trim()}>
       {#if busy}<LoaderCircle class="animate-spin" size={18} /> Preparing on Castle…
       {:else}<Download size={18} /> Download {format.toUpperCase()}{/if}
