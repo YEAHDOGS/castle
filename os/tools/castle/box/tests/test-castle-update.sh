@@ -15,7 +15,9 @@ sed -e "s#^export LC_ALL=C PATH=.*#export LC_ALL=C PATH=\"$T/bin:\$PATH\"#" \
     -e "s#^STATE=.*#STATE=\"$T/state\"#" -e "s#^LOGS=.*#LOGS=\"$T/logs\"#" \
     -e "s#^CASTLE_BIN=.*#CASTLE_BIN=\"$T/opt/castled\"#" -e "s#^CASTLE_WEB=.*#CASTLE_WEB=\"$T/opt/web\"#" \
     -e "s#^SETUP=[^ ]*#SETUP=\"$T/setup.json\"#" -e "s#^REQUEST=.*#REQUEST=\"$T/update-now\"#" \
-    -e "s#^HEALTH_WAIT_SECONDS=.*#HEALTH_WAIT_SECONDS=1#" -e "s#^LOCK_WAIT_SECONDS=[0-9]*#LOCK_WAIT_SECONDS=1#" "$here/../castle-update" > "$T/castle-update"
+    -e "s#^HEALTH_WAIT_SECONDS=.*#HEALTH_WAIT_SECONDS=1#" -e "s#^LOCK_WAIT_SECONDS=[0-9]*#LOCK_WAIT_SECONDS=1#" \
+    -e "s#^SETTLE_SECONDS=[0-9]*#SETTLE_SECONDS=0#" -e "s#^PROC=.*#PROC=\"$T/proc\"#" "$here/../castle-update" > "$T/castle-update"
+grep -q "^PROC=\"$T/proc\"" "$T/castle-update" && grep -q "^SETTLE_SECONDS=0 " "$T/castle-update" || { echo "could not point the script at the stand-in process"; exit 1; }
 grep -q "^LOCK_WAIT_SECONDS=1 " "$T/castle-update" || { echo "could not shorten the wait for the lock"; exit 1; }
 for name in STATE LOGS CASTLE_BIN CASTLE_WEB SETUP REQUEST; do
   grep -q "^$name=\"$T/" "$T/castle-update" || { echo "could not point $name at the scratch folder"; exit 1; }
@@ -53,7 +55,20 @@ args=(); while [ $# -gt 0 ]; do case "$1" in -o|-g) shift ;; *) args+=("$1") ;; 
 exec /usr/bin/install "${args[@]}"
 FAKE
 printf '#!/usr/bin/env bash\nexit 1\n' > "$T/bin/nft"
-printf '#!/usr/bin/env bash\necho "$*" >> "%s/systemctl.log"\n[ "$1" = restart ] && [ -e "%s/restart-fails" ] && exit 1\nexit 0\n' "$T" "$T" > "$T/bin/systemctl"
+# systemd's stand-in. Castle is process 4242; a restart makes it run the castled now installed,
+# and one that fails leaves the old process running a file that is gone.
+cat > "$T/bin/systemctl" <<FAKE
+#!/usr/bin/env bash
+echo "\$*" >> "$T/systemctl.log"
+case "\$1" in
+  show) echo 4242 ;;
+  is-system-running) echo running ;;
+  restart) if [ -e "$T/restart-fails" ]; then ln -sfn "$T/opt/castled (deleted)" "$T/proc/4242/exe"; exit 1; fi
+           ln -sfn "$T/opt/castled" "$T/proc/4242/exe" ;;
+esac
+exit 0
+FAKE
+printf '#!/usr/bin/env bash\nexit 0\n' > "$T/bin/sleep"
 chmod +x "$T/bin/"*
 echo '[{"tag_name":"box-10","draft":false,"prerelease":true},{"tag_name":"box-9","draft":false,"prerelease":false},{"tag_name":"box-6","draft":false,"prerelease":false},{"tag_name":"windows-99","draft":false,"prerelease":false}]' > "$T/releases.json"
 
@@ -68,6 +83,7 @@ release() {
 box() {
   rm -rf "$T/state" "$T/logs" "$T/opt" "$T/verified-as" "$T/systemctl.log" "$T/update-now" "$T/restart-fails"; mkdir -p "$T/opt/web"
   castled "$T/opt/castled" "$1" yes; echo "old app" > "$T/opt/web/index.html"
+  rm -rf "$T/proc"; mkdir -p "$T/proc/4242"; ln -sfn "$T/opt/castled" "$T/proc/4242/exe"
   echo 0 > "$T/verify"; : > "$T/update-now"
 }
 run() { bash "$T/castle-update" --castle > "$T/out" 2>&1; echo $? > "$T/rc"; }
@@ -119,9 +135,16 @@ check "a signed list that leaves a file out is refused"    '[ "$(cat "$T/rc")" =
 
 release yes; box 7; echo "not a tar" > "$T/release/web.tgz"; ( cd "$T/release" && sha256sum castled web.tgz > SHA256SUMS && echo "tag: box-9" >> SHA256SUMS ); run
 check "a web app that will not unpack changes nothing"     '[ "$(cat "$T/rc")" = 1 ] && grep -q "^# build 7" "$T/opt/castled" && grep -q "old app" "$T/opt/web/index.html" && last | grep -q "nothing changed"'
+check "and does not wait there in the way of later builds" '[ -z "$(ls "$T/state/incoming")" ] && grep -qx box-9 "$T/state/castle-refused"'
 
-release no; box 7; : > "$T/restart-fails"; run
-check "a restart that fails still ends in the old build"   '[ "$(cat "$T/rc")" = 1 ] && grep -q "^# build 7" "$T/opt/castled" && grep -qx box-9 "$T/state/castle-refused"'
+release yes; box 7; : > "$T/restart-fails"; run
+check "an old process still answering does not prove a new build" '[ "$(cat "$T/rc")" = 1 ] && grep -q "^# build 7" "$T/opt/castled" && grep -q "old app" "$T/opt/web/index.html"'
+check "and the new build is not blamed when the old one will not start either" '[ ! -e "$T/state/castle-refused" ] && [ ! -e "$T/state/castle-changed" ]'
+
+# An install cut short: the new build is in place and unproven, and it still waits.
+release no; box 7; cp "$T/opt/castled" "$T/opt/castled.prev"; cp "$T/release/castled" "$T/opt/castled"; mkdir -p "$T/state/incoming"; : > "$T/state/castle-changed"
+cp "$T/release/castled" "$T/release/web.tgz" "$T/release/SHA256SUMS" "$T/state/incoming/"; run
+check "an install cut short never loses the build from before" '[ "$(cat "$T/rc")" = 1 ] && grep -q "^# build 7" "$T/opt/castled" && grep -q "^# build 7" "$T/opt/castled.prev"'
 
 release yes; box 7; run; castled "$T/opt/castled" 0 yes; echo '[{"tag_name":"box-8","draft":false,"prerelease":false}]' > "$T/releases.json"; : > "$T/update-now"; run
 check "root remembers the build it kept, whatever Castle says" '[ "$(cat "$T/state/castle-build")" = 9 ] && [ "$(cat "$T/rc")" = 0 ] && last | grep -q "nothing newer"'

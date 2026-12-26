@@ -5,10 +5,11 @@
 Description=Castle box: install the newest signed Castle build now, with rollback
 After=network-online.target castle-egress.service
 Wants=network-online.target
-# Asked for more than three times in a minute, something is wrong: the unit fails and
-# castle-update-now.path stops watching until root looks (systemctl reset-failed).
-StartLimitIntervalSec=60
-StartLimitBurst=3
+# Asked for more than six times in ten minutes, something is wrong: the unit fails and
+# castle-update-now.path stops watching until root looks (systemctl reset-failed). Castle
+# itself asks at most once a minute (castled release.rs).
+StartLimitIntervalSec=600
+StartLimitBurst=6
 
 [Service]
 Type=oneshot

@@ -65,6 +65,8 @@ REFUSED=$STATE/castle-refused                # box-Ns that were installed and di
 BUILD_KEPT=$STATE/castle-build               # the N of the last fetched build that was kept: never below it
 CHANGED=$STATE/castle-changed                # there while a Castle build just installed is unproven
 LOCK_WAIT_SECONDS=2700                       # longer than a whole window
+SETTLE_SECONDS=10                            # a new build must still be the one running this long after it first answers
+PROC=/proc
 SETUP_MAX_BYTES=65536
 HELLO=http://127.0.0.1:8787/api/v1/hello
 
@@ -118,7 +120,7 @@ wait_healthy() {
   done
 }
 
-result() {  # result ok|failed|rolled-back "text"
+result() {  # result ok|failed|rolled-back|offline "text"
   printf '%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M')" "$1" "$2" >> "$STATE/history.tsv"
   printf '%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M')" "$1" "$2" > "$STATE/last-result"
   say "result: $1 ($2)"
@@ -145,7 +147,7 @@ rollback_packages() {
 rollback_castle() {
   [ -f "$CHANGED" ] && [ -f "$CASTLE_BIN.prev" ] || return 0
   say "putting back the previous Castle build"
-  install -m 755 "$CASTLE_BIN.prev" "$CASTLE_BIN"
+  install -m 755 "$CASTLE_BIN.prev" "$CASTLE_BIN.back" && mv -f "$CASTLE_BIN.back" "$CASTLE_BIN" || { say "the previous Castle build could not be put back"; return 1; }
   if [ -d "$CASTLE_WEB.prev" ]; then rm -rf "$CASTLE_WEB"; mv "$CASTLE_WEB.prev" "$CASTLE_WEB"; fi
   rm -f "$CHANGED"
   systemctl restart castle || true
@@ -181,7 +183,7 @@ castle_waiting() { [ -f "$INCOMING/castled" ] && [ -f "$INCOMING/web.tgz" ] && [
 
 # Whether Castle setup turned updates off. The file is the castle account's own, so only its
 # first bytes are read and never for long: a pipe or an endless file there must not hold root.
-updates_off() { timeout 10 head -c "$SETUP_MAX_BYTES" -- "$SETUP" 2>/dev/null | grep -Eq '"updates"[[:space:]]*:[[:space:]]*false'; }
+updates_off() { [ -f "$SETUP" ] && [ ! -L "$SETUP" ] && timeout 10 head -c "$SETUP_MAX_BYTES" -- "$SETUP" 2>/dev/null | grep -Eq '"updates"[[:space:]]*:[[:space:]]*false'; }
 
 # The newest box-N the owner promoted (a full release: not a draft, not a pre-release) that is
 # newer than build $1 and not in $REFUSED. GitHub's list is read as JSON on stdin.
@@ -194,12 +196,30 @@ try:
 except OSError:
     refused = set()
 best = (after, "")
-for r in json.load(sys.stdin):
-    tag = str(r.get("tag_name") or "")
-    m = re.fullmatch(r"box-([0-9]{1,9})", tag)
-    if m and int(m.group(1)) > after and r.get("draft") is False and r.get("prerelease") is False and tag not in refused:
-        best = max(best, (int(m.group(1)), tag))
+for page in sys.stdin:
+    if not page.strip():
+        continue
+    listed = json.loads(page)
+    if not isinstance(listed, list):
+        sys.exit(1)
+    for r in listed:
+        if not isinstance(r, dict):
+            continue
+        tag = str(r.get("tag_name") or "")
+        m = re.fullmatch(r"box-([0-9]{1,9})", tag)
+        if m and int(m.group(1)) > after and r.get("draft") is False and r.get("prerelease") is False and tag not in refused:
+            best = max(best, (int(m.group(1)), tag))
 print(best[1])' "$1" "$REFUSED"
+}
+
+# GitHub's list of releases, a page a line. Every push publishes a pre-release and the phone and
+# Windows builds share the list, so a promoted build is soon past the first page.
+release_pages() {
+  local page
+  for page in 1 2 3; do
+    curl -fsSL --proto '=https' -m 30 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases?per_page=100&page=$page" || return 1
+    echo
+  done
 }
 
 # Fetches the newest promoted Castle build into $INCOMING. Run after open_egress. $1 is "asked"
@@ -209,52 +229,68 @@ print(best[1])' "$1" "$REFUSED"
 #   2  nothing newer is promoted
 #   3  it could not be looked for or fetched this time (no answer from Castle or GitHub, no key)
 fetch_castle() {
-  local here kept tag work file said=0
+  local here kept tag work file said=0 pages
   rm -rf "$STATE"/fetch.*
+  # A note of a fetch with nothing waiting is left over from a run that was cut short.
+  castle_waiting || rm -f "$FETCHED"
   command -v python3 >/dev/null || { say "Castle: python3 is not here to read GitHub's list: nothing fetched"; return 3; }
   here=$(curl -fsS -m 10 --max-filesize 65536 "$HELLO" 2>/dev/null | python3 -I -c 'import json, sys; print(int(json.load(sys.stdin).get("build") or 0))' 2>/dev/null) || here=""
   [ -n "$here" ] || { say "Castle: not answering, so which build is here cannot be told: nothing fetched"; return 3; }
   # Castle says which build it is, and root remembers the last one it kept: the higher counts,
   # so nothing Castle says brings an older build back.
-  kept=$(grep -Ex '[0-9]{1,9}' "$BUILD_KEPT" 2>/dev/null | head -n 1) || kept=""
-  [ "${kept:-0}" -gt "$here" ] && here=$kept
   if [ "$here" = 0 ] && [ "${1:-}" != asked ]; then
     say "Castle: the build here was made by hand (it has no number), so the window leaves it; ask in Castle to replace it"; return 2
   fi
-  tag=$(curl -fsSL --proto '=https' -m 30 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases?per_page=100" | newest_promoted "$here") \
-    || { say "Castle: GitHub's list of releases could not be read"; return 3; }
+  kept=$(grep -Ex '[0-9]{1,9}' "$BUILD_KEPT" 2>/dev/null | head -n 1) || kept=""
+  [ "${kept:-0}" -gt "$here" ] && here=$kept
+  pages=$(release_pages) || { say "Castle: GitHub's list of releases could not be read"; return 3; }
+  tag=$(printf '%s\n' "$pages" | newest_promoted "$here") || { say "Castle: GitHub's list of releases could not be read"; return 3; }
   [ -n "$tag" ] || { say "Castle: nothing newer than box-$here is promoted"; return 2; }
   work=$(mktemp -d "$STATE/fetch.XXXXXX") || return 3
-  for file in SHA256SUMS SHA256SUMS.sig castled web.tgz; do
-    curl -fsSL --proto '=https' -m 600 --retry 1 -o "$work/$file" "https://github.com/$REPO/releases/download/$tag/$file" && continue
-    rm -rf "$work"
-    [ "$file" = SHA256SUMS.sig ] && { say "Castle: $tag is not signed (it has no SHA256SUMS.sig): not installed"; return 3; }
-    say "Castle: $file of $tag could not be fetched"; return 3
-  done
-  # Asked of the castled already installed, never the downloaded one (it would vouch for itself).
+  fetch_file() { curl -fsSL --proto '=https' -m "$2" --retry 1 -o "$work/$1" "https://github.com/$REPO/releases/download/$tag/$1"; }
+  fetch_file SHA256SUMS 120 || { say "Castle: SHA256SUMS of $tag could not be fetched"; rm -rf "$work"; return 3; }
+  fetch_file SHA256SUMS.sig 120 || { say "Castle: $tag is not signed (it has no SHA256SUMS.sig): not installed"; rm -rf "$work"; return 3; }
+  # The list is checked before the build is fetched. It is asked of the castled already
+  # installed, never the downloaded one (it would vouch for itself).
   # 0 signed for this very release, 2 the castled here has no releases key, anything else not signed.
   timeout 60 "$CASTLE_BIN" verify-release "$work/SHA256SUMS" "$work/SHA256SUMS.sig" "$tag" >/dev/null 2>&1 || said=$?
   [ "$said" = 2 ] && { say "Castle: the castled here has no releases key, so it can check no build: not installed"; rm -rf "$work"; return 3; }
   [ "$said" = 0 ] || { say "Castle: $tag is not signed by Castle releases for $tag: not installed"; rm -rf "$work"; return 1; }
+  for file in castled web.tgz; do
+    fetch_file "$file" 600 || { say "Castle: $file of $tag could not be fetched"; rm -rf "$work"; return 3; }
+  done
   # The signed list must name both files, and both must match it.
   if ! grep -Eq '^[0-9a-f]{64} [ *]castled$' "$work/SHA256SUMS" || ! grep -Eq '^[0-9a-f]{64} [ *]web\.tgz$' "$work/SHA256SUMS" \
      || ! ( cd "$work" && sha256sum -c --quiet SHA256SUMS 2>/dev/null ); then
     say "Castle: $tag does not match its signed list: not installed"; rm -rf "$work"; return 1
   fi
-  if ! mv -f "$work/castled" "$work/web.tgz" "$work/SHA256SUMS" "$INCOMING/" || ! echo "$tag" > "$FETCHED"; then
+  if ! echo "$tag" > "$FETCHED" || ! mv -f "$work/castled" "$work/web.tgz" "$work/SHA256SUMS" "$INCOMING/"; then
     say "Castle: $tag could not be put in $INCOMING"; rm -rf "$work" "$INCOMING"/castled "$INCOMING"/web.tgz "$INCOMING"/SHA256SUMS "$FETCHED"; return 3
   fi
   rm -rf "$work"
   say "Castle: $tag fetched, signed by Castle releases"
 }
 
-# Waits for Castle alone to answer, for `--castle` (wait_healthy also wants sshd and Money24,
-# which a Castle build neither helps nor harms).
+# The process systemd runs as Castle, when it is the file now installed: a castled from before
+# a build was put in place runs a file that is gone, and does not count.
+castle_is_new() {
+  local pid
+  pid=$(systemctl show -p MainPID --value castle 2>/dev/null)
+  [ "${pid:-0}" -gt 0 ] 2>/dev/null && [ "$(readlink "$PROC/$pid/exe" 2>/dev/null)" = "$CASTLE_BIN" ] && echo "$pid"
+}
+
+# Waits for the Castle build now installed to answer, and to still be the same process a little
+# later (one that starts, answers once and falls over is not working). Castle alone: wait_healthy
+# also wants sshd and Money24, which a Castle build neither helps nor harms.
 wait_castle() {
-  local deadline=$(( $(date +%s) + HEALTH_WAIT_SECONDS ))
-  until systemctl is-active --quiet castle && answers "$HELLO"; do
+  local deadline=$(( $(date +%s) + HEALTH_WAIT_SECONDS )) first
+  while :; do
+    if first=$(castle_is_new) && answers "$HELLO" && [ -f "$CASTLE_WEB/index.html" ]; then
+      sleep "$SETTLE_SECONDS"
+      [ "$(castle_is_new)" = "$first" ] && answers "$HELLO" && return 0
+    fi
     [ "$(date +%s)" -ge "$deadline" ] && return 1
-    read -r -t 5 _ < <(:) || true
+    sleep 2
   done
 }
 
@@ -272,47 +308,64 @@ leave_fetched() { [ -s "$FETCHED" ] && cat "$FETCHED" >> "$REFUSED"; rm -f "$FET
 alone() { exec 9>"$STATE/lock"; flock -w "$LOCK_WAIT_SECONDS" 9 || { echo "another castle-update is still running" >&2; exit 75; }; }
 
 # A new Castle build is three files in $INCOMING: castled, web.tgz, SHA256SUMS. fetch_castle
-# puts them there, or they are dropped there by hand. Returns 1 only with nothing changed: the
-# build is unpacked and the one running is copied aside before either is touched. Once it is
-# in place ($CHANGED is there) prove_castle asks whether it answers, and puts it back if not.
+# puts them there, or they are dropped there by hand. Returns 1 only with nothing changed.
+# Everything that needs room is done beside the running build; the build then goes in by
+# renames alone, each all or nothing. From the first rename $CHANGED is there, and
+# prove_castle asks whether the new build answers and puts the old one back if not.
 update_castle() {
+  # An install that was cut short (power, a restart of the box): the build from before goes back
+  # first, so the half-installed one is never copied aside as "the one from before".
+  if [ -f "$CHANGED" ] && castle_waiting; then say "Castle: an install was cut short; the build from before goes back first"; rollback_castle; fi
   castle_waiting || { say "Castle: no new build waiting"; return 0; }
   if ! ( cd "$INCOMING" && sha256sum -c --quiet SHA256SUMS 2>/dev/null ); then
     say "Castle: the waiting build does not match its checksums: moved to $STATE/rejected"
     mkdir -p "$STATE/rejected"; mv -f "$INCOMING"/castled "$INCOMING"/web.tgz "$INCOMING"/SHA256SUMS "$STATE/rejected/"; rm -f "$FETCHED"
     return 1
   fi
-  rm -rf "$CASTLE_WEB.new" "$CASTLE_BIN.prev.new" "$CASTLE_WEB.prev.new"
-  if ! mkdir -p "$CASTLE_WEB.new" || ! tar -xzf "$INCOMING/web.tgz" -C "$CASTLE_WEB.new" || [ ! -f "$CASTLE_WEB.new/index.html" ] \
-     || ! cp -p "$CASTLE_BIN" "$CASTLE_BIN.prev.new" || ! cp -a "$CASTLE_WEB" "$CASTLE_WEB.prev.new"; then
-    say "Castle: the waiting build could not be unpacked, or the one here could not be copied aside: nothing changed"
-    rm -rf "$CASTLE_WEB.new" "$CASTLE_BIN.prev.new" "$CASTLE_WEB.prev.new"
-    return 1
+  rm -rf "$CASTLE_WEB.new" "$CASTLE_BIN.new" "$CASTLE_BIN.prev.new"
+  if ! mkdir -p "$CASTLE_WEB.new" || ! tar -xzf "$INCOMING/web.tgz" -C "$CASTLE_WEB.new" || [ ! -f "$CASTLE_WEB.new/index.html" ]; then
+    if [ -n "$(df -P "$CASTLE_WEB.new" 2>/dev/null | awk 'NR==2 && $4 < 1024')" ]; then
+      say "Castle: no room to unpack the waiting build: nothing changed, it waits"
+    else
+      # A build that will never unpack must not wait there for good, in the way of every later one.
+      say "Castle: the waiting build's web app will not unpack: moved to $STATE/rejected, nothing changed"
+      mkdir -p "$STATE/rejected"; mv -f "$INCOMING"/castled "$INCOMING"/web.tgz "$INCOMING"/SHA256SUMS "$STATE/rejected/"; leave_fetched
+    fi
+    rm -rf "$CASTLE_WEB.new"; return 1
+  fi
+  if ! chown -R root:root "$CASTLE_WEB.new" || ! chmod -R a+rX "$CASTLE_WEB.new" \
+     || ! install -o root -g root -m 755 "$INCOMING/castled" "$CASTLE_BIN.new" || ! cp -p "$CASTLE_BIN" "$CASTLE_BIN.prev.new"; then
+    say "Castle: the waiting build could not be made ready beside the one here: nothing changed"
+    rm -rf "$CASTLE_WEB.new" "$CASTLE_BIN.new" "$CASTLE_BIN.prev.new"; return 1
   fi
   say "Castle: installing the waiting build"
-  mv -f "$CASTLE_BIN.prev.new" "$CASTLE_BIN.prev"
-  rm -rf "$CASTLE_WEB.prev"; mv "$CASTLE_WEB.prev.new" "$CASTLE_WEB.prev"
-  touch "$CHANGED"
-  install -o root -g root -m 755 "$INCOMING/castled" "$CASTLE_BIN"
-  rm -rf "${CASTLE_WEB:?}"/*; cp -a "$CASTLE_WEB.new"/. "$CASTLE_WEB"/; rm -rf "$CASTLE_WEB.new"
-  chown -R root:root "$CASTLE_WEB"; chmod -R a+rX "$CASTLE_WEB"
+  rm -rf "$CASTLE_WEB.prev"
+  mv -f "$CASTLE_BIN.prev.new" "$CASTLE_BIN.prev" && touch "$CHANGED" || { rm -rf "$CASTLE_WEB.new" "$CASTLE_BIN.new"; return 1; }
+  # Only renames from here on: none needs room, each is all or nothing.
+  [ ! -d "$CASTLE_WEB" ] || mv "$CASTLE_WEB" "$CASTLE_WEB.prev"
+  mv "$CASTLE_WEB.new" "$CASTLE_WEB"
+  mv -f "$CASTLE_BIN.new" "$CASTLE_BIN"
   mkdir -p "$STATE/installed"; mv -f "$INCOMING"/castled "$INCOMING"/web.tgz "$INCOMING"/SHA256SUMS "$STATE/installed/"
   systemctl restart castle || true
 }
 
-# After update_castle: a build just installed must answer, or the one from before comes back
-# and a fetched one is never fetched again. Returns 1 when it was put back.
+# After update_castle: a build just installed must answer, or the one from before comes back.
+# A fetched build is never fetched again only when the old one answers once it is back: if
+# that does not answer either, something else is wrong and the new build is not blamed.
+# Returns 1 when it was put back.
 prove_castle() {
   [ -f "$CHANGED" ] || return 0
   wait_castle && return 0
   say "Castle: the new build does not answer"
-  rollback_castle; leave_fetched
+  rollback_castle
+  if wait_castle; then leave_fetched; else say "Castle: the build from before does not answer either: the new one is not blamed"; rm -f "$FETCHED"; fi
   return 1
 }
 
 # `--castle`: only Castle, now. No system packages, no Money24, no restart of the box.
 castle_now() {
   local tag got=0
+  [ "$(systemctl is-system-running 2>/dev/null)" = stopping ] && { say "the box is shutting down: not now"; return 1; }
   open_egress
   castle_waiting || fetch_castle asked || got=$?
   tag=$(cat "$FETCHED" 2>/dev/null || echo "the build put here by hand")
@@ -324,7 +377,7 @@ castle_now() {
   esac
   update_castle || { result failed "Castle: $tag was not installed, nothing changed (see the log)"; return 1; }
   if prove_castle; then keep_castle; result ok "Castle is $tag"; return 0; fi
-  if wait_castle; then result rolled-back "Castle: $tag did not answer; the build from before is back"
+  if answers "$HELLO"; then result rolled-back "Castle: $tag did not answer; the build from before is back"
   else result failed "Castle: not answering even with the build from before back"; fi
   return 1
 }
@@ -351,6 +404,11 @@ case "${1:-}" in
     echo "no internet: the package mirror does not answer"; exit 1 ;;
   --verify)
     mkdir -p "$STATE" "$LOGS"; exec >> "$LOGS/$(date +%Y%m%d)-verify.log" 2>&1
+    # A Castle build that was installed and not yet proven when the box went down is proven now.
+    if [ -f "$CHANGED" ]; then
+      alone
+      if prove_castle; then keep_castle; else result rolled-back "Castle: the build installed before the restart did not answer; the one from before is back"; fi
+    fi
     [ -f "$STATE/pending-verify" ] || exit 0
     rm -f "$STATE/pending-verify"
     if wait_healthy; then
@@ -369,13 +427,12 @@ case "${1:-}" in
     [ "$(id -u)" = 0 ] || { echo "castle-update --castle needs root" >&2; exit 77; }
     # The request goes first, whatever it is, so the unit that saw it is not started again for
     # the same one. If it will not go, the unit stops watching instead of starting this forever.
-    rm -rf -- "$REQUEST"
-    if [ -e "$REQUEST" ] || [ -L "$REQUEST" ]; then
+    if ! rm -rf -- "$REQUEST"; then
       echo "$REQUEST cannot be removed: no longer watching for it" >&2
       systemctl stop castle-update-now.path; exit 1
     fi
     mkdir -p "$STATE" "$INCOMING" "$LOGS"; alone
-    exec > >(tee -a "$LOGS/$(date +%Y%m%d-%H%M)-castle.log") 2>&1
+    exec > >(exec 9>&-; tee -a "$LOGS/$(date +%Y%m%d-%H%M)-castle.log") 2>&1
     trap close_egress EXIT
     castle_now; exit $? ;;
   "") ;;
@@ -384,7 +441,8 @@ esac
 
 [ "$(id -u)" = 0 ] || { echo "castle-update needs root" >&2; exit 77; }
 mkdir -p "$STATE" "$INCOMING" "$LOGS"; alone
-exec > >(tee -a "$LOGS/$(date +%Y%m%d-%H%M).log") 2>&1
+started=$(date +%s)   # the window is counted from when it has the lock, not from a wait for it
+exec > >(exec 9>&-; tee -a "$LOGS/$(date +%Y%m%d-%H%M).log") 2>&1
 trap close_egress EXIT
 rm -f "$STATE/rolled-back-once" "$MONEY24_LATER"
 

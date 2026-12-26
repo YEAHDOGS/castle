@@ -31,6 +31,13 @@ fi
 command -v python3 >/dev/null || { echo "castle-update reads GitHub's list with python3, which is not here" >&2; exit 1; }
 [ -x "$BIN/castled" ] || { echo "$BIN/castled is not here: install Castle first" >&2; exit 1; }
 
+for file in castle-update $UNIT_FILES; do
+  [ -f "$HERE/$file" ] || { echo "$HERE/$file is not here: nothing installed" >&2; exit 1; }
+done
+# 2: this castled has no releases key, or is from before it could check one.
+checks=0; "$BIN/castled" verify-release /dev/null /dev/null box-0 >/dev/null 2>&1 || checks=$?
+[ "$checks" != 2 ] || echo "warning: the castled here can check no release, so no fetched Castle build installs until one with the releases key is put in by hand"
+
 install -o root -g root -m 755 "$HERE/castle-update" "$BIN/castle-update"
 for unit in $UNIT_FILES; do install -o root -g root -m 644 "$HERE/$unit" "$UNITS/$unit"; done
 systemctl daemon-reload
