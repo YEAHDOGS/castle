@@ -103,7 +103,7 @@ live system and fail closed without it; the dependency-free
 `scripts/chains-doctor.sh` (health check) and `scripts/chains-sync.sh`
 (offline push/fetch through any directory remote) always work.
 
-## What was verified (without a real Arch box)
+## What was verified (without a real Arch Castle Host)
 
 - `profiledef.sh` sources cleanly; all required archiso variables present.
 - Package fragments: every package name checked against the official
@@ -115,7 +115,7 @@ live system and fail closed without it; the dependency-free
 - Bootloader configs derived from current `releng` with the smallest
   possible diff (mode entries + branding only).
 
-## What still needs a real Arch box
+## What still needs a real Arch Castle Host
 
 - Running `mkarchiso` end-to-end for both modes.
 - Booting the ISO in QEMU (BIOS + UEFI) and checking both modes come up.

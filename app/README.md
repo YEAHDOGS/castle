@@ -2,9 +2,9 @@
 
 # Castle — Personal Cloud
 
-Your drive. Your box. No login wall — it opens straight into your files.
+Your drive. Your Castle Host. No login wall — it opens straight into your files.
 
-Svelte 5 + Vite + Tailwind frontend in a Tauri v2 shell. One codebase ships to **web** and to **Windows and Linux desktop**; the desktop app runs a box of its own. Android and iOS builds exist, but phones are getting a separate app. Made by DOGS — https://wearedogs.net
+Svelte 5 + Vite + Tailwind frontend in a Tauri v2 shell. One codebase ships to **web** and to **Windows and Linux desktop**; the desktop app runs a Castle Host of its own. Android and iOS builds exist, but phones are getting a separate app. Made by DOGS — https://wearedogs.net
 
 ## Run it (web)
 
@@ -17,9 +17,9 @@ The web build is a fully working demo: same UI, same shortcuts, files persist to
 
 ## Desktop app (Windows, Linux)
 
-The desktop app is the interface plus a box: it carries the `castled` daemon inside it,
+The desktop app is the interface plus a Castle Host: it carries the `castled` daemon inside it,
 starts it when the window opens, connects to it without asking for a token, and stops it
-when the window closes (unless it is set to keep running, below). A box already listening on
+when the window closes (unless it is set to keep running, below). A Castle Host already listening on
 the port is used as it is and left running.
 
 ```bash
@@ -45,20 +45,20 @@ says otherwise. Every field is optional:
 
 `arcade` and `clonewars` turn those two sections on. A folder that is missing when the app
 starts (an unplugged drive) is skipped, and that section stays off until the next start.
-The box writes its output to `box.log` in the same folder.
+The Castle Host writes its output to `box.log` in the same folder.
 
-### Running the box for good (a desktop that is the home's server)
+### Running the Castle Host for good (a desktop that is the home's server)
 
 The tray icon's menu has two check marks:
 
 - **Start at sign-in** starts Castle when you sign in to the computer, with no window: only
-  the tray icon, and the box running. On Windows it is a `Castle` entry in your own
+  the tray icon, and the Castle Host running. On Windows it is a `Castle` entry in your own
   `HKCU\...\CurrentVersion\Run` key (Task Manager's Startup apps lists it and can turn it off);
   on Linux a `castle.desktop` file in `~/.config/autostart`. Turning it on also turns on:
 - **Keep running when the window closes**: closing the window hides it, and **Quit** in the tray
-  menu is what stops the box. Kept in `desktop.json` next to `box.json`.
+  menu is what stops the Castle Host. Kept in `desktop.json` next to `box.json`.
 
-A box the app started that stops with an error is started again (at most 5 times in 10 minutes;
+A Castle Host the app started that stops with an error is started again (at most 5 times in 10 minutes;
 `box.log` keeps what it said before). One that was asked to stop stays stopped. Opening Castle
 while it already runs, hidden or not, brings the running copy's window forward instead of
 starting a second one.
@@ -131,7 +131,7 @@ location and sharing scope. Delete asks before removing the item permanently.
 | `Esc` | Close menu → preview → cancel rename → clear selection |
 | `Shift + F10` or the menu key (controller: X) | The focused file's menu |
 
-In **Bucket** (a cloud bucket connected to the box: Cloudflare R2, Backblaze B2, any S3) there is no trash, so `Delete` asks and then deletes for good. A file there has **Copy public link** in its menu when the bucket has a public address.
+In **Bucket** (a cloud bucket connected to the Castle Host: Cloudflare R2, Backblaze B2, any S3) there is no trash, so `Delete` asks and then deletes for good. A file there has **Copy public link** in its menu when the bucket has a public address.
 
 An arrow at the edge of the files carries focus out to the rail, the bar or `../`. On a
 controller, B closes what is open, otherwise goes up a folder.
@@ -194,7 +194,7 @@ src-tauri/              Tauri v2 shell (identifier: net.wearedogs.castle)
 ## Roadmap
 
 - **v1 (this):** shortcuts, inline rename, aesthetic shell, motion language, demo backend.
-- **Next:** native filesystem adapter via Tauri (`@tauri-apps/plugin-fs`) talking to the real Castle box; real upload/download bytes; share links; themes (yes, including a joke one).
+- **Next:** native filesystem adapter via Tauri (`@tauri-apps/plugin-fs`) talking to the real Castle Host; real upload/download bytes; share links; themes (yes, including a joke one).
 
 ## License
 

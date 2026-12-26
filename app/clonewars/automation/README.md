@@ -28,7 +28,7 @@ post listings to castle
 track average price per quart lower is better
 ```
 
-That is most of the **Walmart Motor Oil Prices** automation every box comes with. Each day
+That is most of the **Walmart Motor Oil Prices** automation every Castle Host comes with. Each day
 it tells you whether today is a good day to buy:
 
 > Average price per quart — good day to buy: $6.71, 3% under the 20-day average of $6.93.
@@ -43,7 +43,7 @@ has a **Try this script** button that starts a new automation from it.
 | **[Your first script](docs/tutorial.md)** | Start here. Two small scripts on practice sites: read a list, work out a number, keep it, sign in, run every day. |
 | **[The language](docs/language.md)** | Every step, every rule, every limit, and what the compiler's messages mean. |
 | **[Cookbook](docs/cookbook.md)** | Finding selectors, searching, price per unit, more than one page, pop-ups, robot checks, debugging a failed run. |
-| **[Machines and browsers](docs/machines.md)** | Container or VM, what gets installed, the browser, Firefox and Chrome, Dockerfiles, how runs reach the box. |
+| **[Machines and browsers](docs/machines.md)** | Container or VM, what gets installed, the browser, Firefox and Chrome, Dockerfiles, how runs reach the Castle Host. |
 | **[Results and the daily update](docs/results.md)** | What is kept, how the update in words is worked out, daily runs, the database. |
 | **[Examples](examples/)** | Whole scripts: [Walmart motor oil](examples/walmart-motor-oil.castle), [bookshop prices](examples/books-mystery-prices.castle), [signing in](examples/quotes-sign-in.castle), [Collin County divorce filings](examples/collin-county-divorce-filings.castle) (saves pages, opens each case in its own tab, waits for you at a security check). |
 
@@ -76,7 +76,7 @@ message and a picture. Robot checks are for people: `pause whenever` waits for o
 | Piece | Where | What it does |
 |---|---|---|
 | Compiler | [`castled/src/script.rs`](../../../castled/src/script.rs) | Checks the whole script (every problem, with its line) and writes `main.py`: one `with run.step(line, ...)` block per step. |
-| Library | [`castle/`](castle) | What `main.py` calls. `__init__.py` is the run and its reports to the box, [`data.py`](castle/data.py) what is done to rows, [`web.py`](castle/web.py) the browser (Playwright driving Chromium). |
+| Library | [`castle/`](castle) | What `main.py` calls. `__init__.py` is the run and its reports to the Castle Host, [`data.py`](castle/data.py) what is done to rows, [`web.py`](castle/web.py) the browser (Playwright driving Chromium). |
 | Runner | [`castle/run.sh`](castle/run.sh) | Makes `~/.castle/venv` and installs Playwright the first time, then runs `main.py`. |
 | Results | [`castled/src/results.rs`](../../../castled/src/results.rs) | Runs, rows, tracked values, log lines and pictures in `results.db`; the update in words after each run. |
 | Editor | [`ScriptEditor.svelte`](../../src/components/clones/ScriptEditor.svelte), [`ResultsPanel.svelte`](../../src/components/clones/ResultsPanel.svelte) | Writing a script in Clones, and its results on the automation's card. |
@@ -84,8 +84,8 @@ message and a picture. Robot checks are for people: `pause whenever` waits for o
 On every start Castle writes the project fresh (`app/data/clonewars/automations/<automation>-<bot>/`):
 `automation.castle`, `main.py`, the `castle/` library and `castle-run.json`, the run's ticket.
 The machine installs Python and Chromium from its packages, runs the script as its desktop
-user on its screen, and reports every step to the box as it goes. When the script reaches
-its end, or fails, the box stops the machine, unless the automation runs again and again.
+user on its screen, and reports every step to the Castle Host as it goes. When the script reaches
+its end, or fails, the Castle Host stops the machine, unless the automation runs again and again.
 
 ## Trying a script outside a machine
 

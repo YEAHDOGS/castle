@@ -1,21 +1,21 @@
 # Gatehouse: presence nodes
 
-Small radar nodes that tell the Castle box when something is moving in a room or through a
+Small radar nodes that tell the Castle Host when something is moving in a room or through a
 doorway. The app draws them as a motion-tracker sweep (Security > Presence) and keeps a
 list of rooms, occupied or empty, with when each was entered and left.
 
-There is no camera. The box senses; it does not watch.
+There is no camera. The Castle Host senses; it does not watch.
 
 > **Status: the firmware has not been run on hardware yet.** It follows the LD2450's
 > published serial protocol and is written for a stock ESP32 dev board, but nobody has
-> wired one up. The box side (`castled/src/presence.rs`) and the app side are built and
+> wired one up. The Castle Host side (`castled/src/presence.rs`) and the app side are built and
 > tested; the Demo shows what it will look like.
 
 ## What one node is
 
 | Part | What it does | Roughly |
 |---|---|---|
-| ESP32 dev board (ESP32-WROOM-32, "DevKitC") | Reads the radar, sends to the box over Wi-Fi | $4–8 |
+| ESP32 dev board (ESP32-WROOM-32, "DevKitC") | Reads the radar, sends to the Castle Host over Wi-Fi | $4–8 |
 | Hi-Link **LD2450** 24 GHz mmWave sensor | Tracks up to three targets by position (x, y) and speed | $6–12 |
 | USB power supply and cable | 5 V for both | whatever is in the drawer |
 
@@ -38,21 +38,21 @@ The LD2450 talks at 256000 baud; the pins are set in `include/config.h`.
 Mount it about chest height, facing into the room or across the doorway. It sees roughly
 6 m out and about 60° to each side.
 
-## Pairing a node with the box
+## Pairing a node with the Castle Host
 
-1. The box has to listen on the home network, not only on its own computer: start it with
-   `castled --bind 0.0.0.0:8787` (or the address of the box on your network). A box that
+1. The Castle Host has to listen on the home network, not only on its own computer: start it with
+   `castled --bind 0.0.0.0:8787` (or the address of the Castle Host on your network). A Castle Host that
    listens only on 127.0.0.1 refuses every node.
-2. In the Castle app, as an admin: **Security > Presence > Add a node**. Give it a name
+2. In the Castle Client App, as an admin: **Security > Presence > Add a node**. Give it a name
    ("Hall door") and a room ("Hall"). The app shows the **node key once**. Copy it.
 3. Copy `node/include/config.example.h` to `node/include/config.h` and fill in your Wi-Fi,
-   the box's address and the node key.
+   the Castle Host's address and the node key.
 4. Flash it with [PlatformIO](https://platformio.org/): from `gatehouse/node`, run
    `pio run -t upload`, then `pio device monitor` to watch it join Wi-Fi.
 5. The node turns **online** in the app within a few seconds. Walk past it.
 
 A node's key can report what that node sees and **nothing else**. It cannot read files,
-change settings or see other nodes, so a board on the wall never holds the box token. If a
+change settings or see other nodes, so a board on the wall never holds the Castle Host token. If a
 node is lost or its key leaks, choose **New key** (the old key stops working at once) or
 remove the node.
 
@@ -68,17 +68,17 @@ Content-Type: application/json
 
 `x` is millimetres across (negative is to the sensor's left), `y` millimetres straight out,
 `speed` centimetres a second (negative is coming closer). At most three targets. A node
-without positions sends `{"present": true}`. The box answers 204, or 401 for a wrong key,
+without positions sends `{"present": true}`. The Castle Host answers 204, or 401 for a wrong key,
 429 when reports come faster than about 12 a second, and 400 for a reading no sensor could
 make. A report is at most 2 KB.
 
 The node sends when what it sees changes (at most every 150 ms) and every 2 s when nothing
-does. The box forgets a reading after 3 s and calls a node offline after 30 s of quiet.
-Readings live in memory only; a restart of the box forgets where everyone was.
+does. The Castle Host forgets a reading after 3 s and calls a node offline after 30 s of quiet.
+Readings live in memory only; a restart of the Castle Host forgets where everyone was.
 
 ## Not crying wolf
 
-A security sense that goes off for a curtain is worse than none, so the box is slow to say
+A security sense that goes off for a curtain is worse than none, so the Castle Host is slow to say
 someone is there and quick to show what it sees:
 
 - **A sighting has to last.** A node's blip shows on the sweep at once, but its room counts
@@ -96,7 +96,7 @@ someone is there and quick to show what it sees:
   again. Left-out targets still show on the sweep as small grey dots, and the areas as
   dashed boxes, so you can see the tuning work.
 
-These are applied on the box, so they work the same for any sensor that sends positions.
+These are applied on the Castle Host, so they work the same for any sensor that sends positions.
 
 ## Where this is going (the radar security layer)
 
@@ -120,7 +120,7 @@ alarms. What the research found, and what Castle will build toward:
   person within about 1.5 m: a bedside node, not a room tracker. None is built.
 
 Still open: reading an LD2460 or LD6001A (new firmware), still-presence nodes in bedrooms,
-and alarms themselves (nothing pages anyone today; the box only keeps the room list).
+and alarms themselves (nothing pages anyone today; the Castle Host only keeps the room list).
 
 ## Honest limits
 
@@ -130,7 +130,7 @@ and alarms themselves (nothing pages anyone today; the box only keeps the room l
   phone app (HLKRadarTool, over Bluetooth) sets the sensitivity and can mask out areas.
 - **Walls.** 24 GHz passes wood, drywall and frosted glass, weaker each time; brick, concrete
   and metal mostly stop it. This is an indoor early-warning sense, not a perimeter fence.
-- **Plain HTTP.** The node talks to the box over plain HTTP on the home network, like the
+- **Plain HTTP.** The node talks to the Castle Host over plain HTTP on the home network, like the
   rest of Castle today. Someone who can watch your network's traffic could read the
   readings and copy a node's key, and with it send false readings for that one node (and
   nothing more). Replace the key if you suspect that.

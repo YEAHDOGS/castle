@@ -5,7 +5,7 @@ it's the honest backlog.
 
 ## Must happen before anyone flashes real hardware
 
-- [ ] Build both ISOs on a real Arch box (`docs/RUNBOOK.md` §5 checklist)
+- [ ] Build both ISOs on a real Arch Castle Host (`docs/RUNBOOK.md` §5 checklist)
 - [ ] Boot BIOS + UEFI in QEMU, both modes
 - [ ] `castle-install` full run against a blank virtual disk
 - [ ] Decide: keep the simple installer or adopt `archinstall` as the engine
@@ -31,7 +31,7 @@ it's the honest backlog.
 
 - [ ] Castle secrets vault + token system as first-class services
       (today they're CLI tools in /opt/castle)
-- [ ] The box daemon (`castled/`, Rust) as a system service on Castle OS
+- [ ] The Castle Host daemon (`castled/`, Rust) as a system service on Castle OS
 - [ ] QEMU/hypervisor bits from `app/clonewars/` (Windows-oriented today;
       needs a Linux-native rethink)
 - [ ] DOGS ID gate integration for the local admin UI (when it exists)

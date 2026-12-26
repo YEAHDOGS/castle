@@ -66,40 +66,45 @@ A way to make data yours again
 
 ## Terms
 
-Castle has two sides, and these two words mean the same thing everywhere:
+Castle has two sides. These two names mean the same thing in every document:
 
-- **Castle host**: the computer that keeps the data and runs `castled`. One per castle, usually
-  at home. Older text and code call it "the box"; they are the same thing.
-- **Castle client**: the Castle app on a device that reaches a host: a phone, a laptop, a
-  browser. Many per castle.
+- **Castle Host**: the computer that keeps the data and runs `castled`. One per castle, usually
+  at home.
+- **Castle Client App**: the Castle app on a device that reaches a Castle Host: a phone, a
+  laptop, a browser. Many per castle.
 
-A client reaches its host across the home network, through Tailscale, or through
-castle.dogs.red. Network > Network test measures either side by name: **Client → Host** (this
-client's connection to the host) or **Host → Internet** (the host's own line).
+A Castle Client App reaches its Castle Host across the home network, through Tailscale, or
+through castle.dogs.red. Network > Network test measures either side by name: **Client → Host**
+(this Castle Client App's connection to the Castle Host) or **Host → Internet** (the Castle
+Host's own line).
 
-## Finding the running box
+The code and the app's own screens have not been renamed yet. There the Castle Host is still
+"the box" (`box.js`, `os/tools/castle/box`, Settings > Box, the `box-N` releases), and the
+Castle Client App is "the app".
+
+## Finding the running Castle Host
 
 For this workstation's verified machine addresses and SSH procedure, read
 `.castle-local/connection.md` (private, git-ignored). Check that inventory before asking
-where the box is. The deployment service and firewall model are documented in
-`os/tools/castle/box/README.md`. A failed LAN web scan does not establish that a box is offline:
-a tunnel-only box can answer SSH and Tailscale while refusing the local web port.
+where the Castle Host is. The deployment service and firewall model are documented in
+`os/tools/castle/box/README.md`. A failed LAN web scan does not establish that a Castle Host is offline:
+a tunnel-only Castle Host can answer SSH and Tailscale while refusing the local web port.
 
 ## Layout
 
-Five folders at the top. The box daemon is its own program, a server the app talks to, so it has its own
+Five folders at the top. The Castle Host daemon is its own program, a server the app talks to, so it has its own
 folder; everything that is part of the app lives in `app/`.
 
 | Folder | What it is |
 |---|---|
-| `app/` | **The Castle app**: the interface (Svelte, `app/src`), its desktop and phone shell (Tauri, `app/src-tauri`), and everything the app runs on. |
+| `app/` | **The Castle Client App**: the interface (Svelte, `app/src`), its desktop and phone shell (Tauri, `app/src-tauri`), and everything the app runs on. |
 | `app/ai/` | DOGS AI, which the AI section shows. It is its own project and standalone app, [YEAHDOGS/dogs-ai](https://github.com/YEAHDOGS/dogs-ai), imported here as a git submodule: clone with `--recurse-submodules`, or `start.sh` fetches it. Castle and the standalone app share one engine and one data folder, so models, history and chats are the same in both. |
-| `app/phoenix/` | Phoenix, which the Phoenix section shows: a cleaner that frees disk space on this PC or on an Android phone on USB, and the set-up of a fresh Windows PC (a searchable Chocolatey app list, a set-up script, a Windows answer file). It is its own project and standalone app, [YEAHDOGS/phoenix](https://github.com/YEAHDOGS/phoenix), imported here as a git submodule. Its engine is Windows PowerShell, so a box on Linux has no Phoenix. Both share one app list. |
+| `app/phoenix/` | Phoenix, which the Phoenix section shows: a cleaner that frees disk space on this PC or on an Android phone on USB, and the set-up of a fresh Windows PC (a searchable Chocolatey app list, a set-up script, a Windows answer file). It is its own project and standalone app, [YEAHDOGS/phoenix](https://github.com/YEAHDOGS/phoenix), imported here as a git submodule. Its engine is Windows PowerShell, so a Castle Host on Linux has no Phoenix. Both share one app list. |
 | `app/clonewars/` | The Clones engine: QEMU virtual machines, Docker containers and the Android emulator, with the automations that drive them. |
 | `app/gatehouse/` | Firmware for the Presence radar nodes (ESP32 + LD2450). |
 | `app/data/` | Everything live or generated, never committed: Clones' disks, ISOs and Android SDK (`app/data/clonewars`), and the vault a plain `cargo run` of the daemon uses (`app/data/castle`). |
-| `Dockerfile`, `compose.yml` | The box in Docker: the daemon serving the app, with the vault on whatever drive `.env` names (`docker-box.env.example`). See `castled/README.md`. |
-| `castled/` | **The box daemon** (Rust), the server every Castle app talks to. Storage (the vault, the rest of the computer, and a cloud bucket), Arcade, Theater, Comms, Contacts, Links, Clones, Phoenix, Security and Presence all answer from here. The audit scripts behind Security > Audits are in `castled/audits` and built in; the desktop app carries the daemon inside. |
+| `Dockerfile`, `compose.yml` | The Castle Host in Docker: the daemon serving the app, with the vault on whatever drive `.env` names (`docker-box.env.example`). See `castled/README.md`. |
+| `castled/` | **The Castle Host daemon** (Rust), the server every Castle Client App talks to. Storage (the vault, the rest of the computer, and a cloud bucket), Arcade, Theater, Comms, Contacts, Links, Clones, Phoenix, Security and Presence all answer from here. The audit scripts behind Security > Audits are in `castled/audits` and built in; the desktop app carries the daemon inside. |
 | `os/` | Castle OS: the Arch-based install image and its tools. |
 | `landing/` | castle.dogs.red, the landing page. |
 | `scripts/` | Repo scripts, such as building the website, and `demo-media.mjs`, which builds the demo's images (all public domain or freely licensed) into `media/`, never committed: its contents are hosted at data.wearedogs.net/castle, with their credits in `CREDITS.md` there. |

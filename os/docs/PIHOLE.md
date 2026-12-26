@@ -1,7 +1,7 @@
 # Pi-hole on Castle OS (x86_64 — no Raspberry Pi needed)
 
 Yes. Pi-hole is just software; the "Pi" in the name is history. It runs on
-any 64-bit Linux, including the old Lenovo (or any x86_64 Castle box).
+any 64-bit Linux, including the old Lenovo (or any x86_64 Castle Host).
 
 One caveat: Pi-hole's official install script does **not** support
 Arch Linux, and Castle OS is Arch-based. So on Castle OS, Pi-hole runs as a
@@ -39,7 +39,7 @@ docker run -d \
   live medium — for a permanent Pi-hole, install to disk first
   (`castle-install`), then run the container there.
 - Port 53 must be free on the host: the CLI profile ships `dnsmasq` but
-  does not start it, so there is no conflict out of the box. If you later
+  does not start it, so there is no conflict out of the Castle Host. If you later
   enable dnsmasq as the LAN DHCP server, keep DNS on Pi-hole and DHCP on
   dnsmasq, or let Pi-hole do DHCP instead — not both on port 53.
 - Upstream DNS for Pi-hole itself defaults to Cloudflare/Google; change it

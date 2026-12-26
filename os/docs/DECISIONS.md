@@ -18,7 +18,7 @@ lightweight candidates on Arch:
    first-boot setup, check status, and open a terminal — not to be a daily
    driver. A stacking compositor with three keybinds (terminal, launcher,
    close) covers that with the least code and the least that can break.
-2. Smaller config = fewer Phase 1 bugs we can't test (no Arch box yet).
+2. Smaller config = fewer Phase 1 bugs we can't test (no Arch Castle Host yet).
 3. wlroots-based, so the whole `swaybg`/`wofi`/`foot` ecosystem just works.
 
 **Honest caveat:** this is reasoning, not benchmarking — neither compositor
@@ -36,7 +36,7 @@ assembled by `build.sh` — so the headless image never contains GUI
 packages and vice versa. No runtime package surgery, no bloat.
 
 **Default: headless CLI.** Castle's primary jobs (router, NAS, always-on
-box) are headless; the default should match the appliance, not the demo.
+Castle Host) are headless; the default should match the appliance, not the demo.
 
 ## GUI session without a display manager
 

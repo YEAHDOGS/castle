@@ -282,5 +282,5 @@ More to look at:
 - The bot's **screen**, live, while it runs. Take control to try things by hand in the same
   browser the script uses.
 - **The Python it becomes**, under the editor.
-- A run that never reports at all usually could not reach the box: see
-  [How a run reaches the box](machines.md#how-a-run-reaches-the-box).
+- A run that never reports at all usually could not reach the Castle Host: see
+  [How a run reaches the Castle Host](machines.md#how-a-run-reaches-the-castle-host).
