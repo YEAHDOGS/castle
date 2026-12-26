@@ -1,24 +1,33 @@
-// The network test (Network > Network test): one press measures every leg between this
-// device and the box at home, and the box keeps the result (castled/src/netlog.rs), so the
-// tests taken on a ship, in a hotel and at home are one history.
+// The network test (Network > Network test). Castle has two sides, and the test says which
+// one it is measuring:
+//
+//   a Castle client   the app on the device in your hand (phone, laptop, browser)
+//   the Castle host   the computer at home that keeps the data and runs castled
+//
+// So there are two tests, chosen by a switch, and the host keeps every one of either kind
+// (castled/src/netlog.rs), from every client:
+//
+//   client   CLIENT → HOST: this client's connection to the host. Round trip, down on one
+//            connection, down on four at once, up. Beside it, this client's own line to the
+//            internet (Cloudflare's speed-test service), which says whether a slow result is
+//            the network the client is on or the way to the host.
+//   host     HOST → INTERNET: the host's own line, measured by the host (castled/src/network.rs).
+//            The client only asks for it; its own connection does not change the result.
 //
 // A test is one object:
 //
-//   at, note        when (this device's clock) and what the person typed about where they are
+//   kind, at, note  which test, when (this client's clock), what the person typed about where
 //   device          the app, the browser's words for the device and for the network it is on
-//   where           latitude, longitude and accuracy, when the device gives them; else null
-//   internet        this device to the internet (Cloudflare's speed-test service): the public
-//                   address and where Cloudflare sees it, round trip, down, up
-//   link            this device to the box: the route, round trip, down on one connection, down
-//                   on four at once, up. The gap between one and four says what splitting a big
-//                   download into pieces would win on this line.
-//   box             the box to the internet: its own speed test (castled/src/network.rs)
-//   usedBytes       how much data the test itself moved through this device
+//   where           client test: latitude, longitude and accuracy when the device gives them
+//   clientInternet  client test: public address and where Cloudflare sees it, round trip, down, up
+//   clientHost      client test: the route, round trip, down, down on four at once, up
+//   hostInternet    host test: down, up and response time
+//   usedBytes       how much data the test moved through this client
 //
 // Each leg stands alone: one that fails is kept as { error } and the others still run, since
-// "the internet works here and the box cannot be reached" is the measurement that matters most.
-// A test the box cannot take (unreachable, or an older box without the log) waits on this
-// device and is sent with the next one.
+// "the internet works here and the host cannot be reached" is the measurement that matters most.
+// A test the host cannot take (unreachable, or an older host without the log) waits on this
+// client and is sent with the next one.
 
 const CLOUDFLARE = 'https://speed.cloudflare.com';
 const ENOUGH_MS = 1500; // a transfer shorter than this says little: grow it and go again
@@ -40,17 +49,23 @@ const UNSENT_MAX = 100;
 const REFUSED = new Set([400, 413]); // not a test, or too large
 const BITS = 8;
 const MEGA = 1_000_000;
+const BYTES_PER_MEGABIT = MEGA / BITS;
 const BYTE_STREAM = { 'Content-Type': 'application/octet-stream' };
 // Cloudflare takes this type without a preflight question, which would be timed as upload.
 const PLAIN_BODY = { 'Content-Type': 'text/plain;charset=UTF-8' };
 
 export const VERSION = 1;
+/** The two tests, in the order of the switch. */
+export const KINDS = [
+  { id: 'client', label: 'CLIENT → HOST', about: 'This Castle client to your Castle host: what opening files, music and games from here will feel like.' },
+  { id: 'host', label: 'HOST → INTERNET', about: "Your Castle host's own line to the internet, measured by the host. This client's connection does not change it." },
+];
 export const STEP_WORDS = {
-  where: 'FINDING WHERE THIS IS',
-  internet: 'THIS DEVICE TO THE INTERNET',
-  link: 'THIS DEVICE TO THE BOX',
-  box: 'THE BOX TO THE INTERNET',
-  save: 'KEEPING IT ON THE BOX',
+  where: 'FINDING WHERE THIS CLIENT IS',
+  clientInternet: 'CLIENT TO THE INTERNET',
+  clientHost: 'CLIENT TO THE HOST',
+  hostInternet: 'HOST TO THE INTERNET',
+  save: 'KEEPING IT ON THE HOST',
 };
 
 /** Round trips in the order they were taken: the middle one, the extremes, and how much one differs from the next. */
@@ -135,8 +150,8 @@ export function readTrace(text) {
   return { address: said.ip || '', country: said.loc || '', site: said.colo || '', protocol: said.http || '' };
 }
 
-/** This device to the internet. Cloudflare sees this device's public address, as any site it opens does. */
-export async function internetLeg(send = fetch) {
+/** This client to the internet. Cloudflare sees this client's public address, as any site it opens does. */
+export async function clientInternetLeg(send = fetch) {
   const ask = async (path, init = {}) => {
     const res = await send(`${CLOUDFLARE}${path}`, { cache: 'no-store', signal: AbortSignal.timeout(LEG_WAIT_MS), ...init });
     if (!res.ok) throw new Error(`the speed-test service answered ${res.status}`);
@@ -152,10 +167,10 @@ export async function internetLeg(send = fetch) {
   return { ...seen, ...trip, downBps: down.bps, upBps: up.bps, usedBytes: down.used + up.used };
 }
 
-/** This device to the box, by the box's own filler (castled, /link/down and /link/up). */
-export async function linkLeg(box) {
-  const pull = async (bytes) => (await (await box.call(`/link/down?bytes=${bytes}`, { within: LEG_WAIT_MS })).arrayBuffer()).byteLength;
-  const trip = await pings(() => box.call('/hello', { within: LEG_WAIT_MS }));
+/** This client to the host, by the host's own filler (castled, /link/down and /link/up). */
+export async function clientHostLeg(host) {
+  const pull = async (bytes) => (await (await host.call(`/link/down?bytes=${bytes}`, { within: LEG_WAIT_MS })).arrayBuffer()).byteLength;
+  const trip = await pings(() => host.call('/hello', { within: LEG_WAIT_MS }));
   const down = await grow(pull, LINK_DOWN);
   // The same amount again, as several connections at once.
   const each = Math.max(Math.floor(down.bytes / STREAMS), KB);
@@ -163,7 +178,7 @@ export async function linkLeg(box) {
   const together = (await Promise.all(Array.from({ length: STREAMS }, () => pull(each)))).reduce((sum, got) => sum + got, 0);
   const manyBps = (together / Math.max(performance.now() - start, 1)) * 1000;
   const up = await grow(async (bytes) => {
-    await box.call('/link/up', { method: 'POST', body: filler(bytes), headers: BYTE_STREAM, within: LEG_WAIT_MS });
+    await host.call('/link/up', { method: 'POST', body: filler(bytes), headers: BYTE_STREAM, within: LEG_WAIT_MS });
     return bytes;
   }, LINK_UP);
   return { ...trip, downBps: down.bps, downManyBps: manyBps, streams: STREAMS, upBps: up.bps, usedBytes: down.used + together + up.used };
@@ -173,21 +188,24 @@ export async function linkLeg(box) {
 const leg = (run) => run().catch((err) => ({ error: String(err?.message || err).slice(0, NOTE_MAX) }));
 
 /**
- * The whole test, in order, so no leg skews another. `onStep` hears each of STEP_WORDS' keys but
- * 'save' as it starts. `route` is how this device reaches the box ("Through Tailscale"), `app`
- * what this app is ("Castle app on Android").
+ * One test of `kind` ('client' or 'host'), its legs in order so none skews another. `onStep`
+ * hears each of STEP_WORDS' keys but 'save' as it starts. `route` is how this client reaches the
+ * host ("Through Tailscale"), `app` what this client is ("Castle app on Android").
  */
-export async function measure(box, { note = '', route = '', app = '', onStep = () => {} } = {}) {
-  const test = { v: VERSION, at: Date.now(), note: note.trim().slice(0, NOTE_MAX), device: deviceDetails(navigator, app) };
-  onStep('where');
-  test.where = await whereabouts();
-  onStep('internet');
-  test.internet = await leg(() => internetLeg());
-  onStep('link');
-  test.link = { route, ...(await leg(() => linkLeg(box))) };
-  onStep('box');
-  test.box = await leg(() => box.networkSpeedTest());
-  test.usedBytes = (test.internet.usedBytes || 0) + (test.link.usedBytes || 0);
+export async function measure(host, { kind = 'client', note = '', route = '', app = '', onStep = () => {} } = {}) {
+  const test = { v: VERSION, kind, at: Date.now(), note: note.trim().slice(0, NOTE_MAX), device: deviceDetails(navigator, app) };
+  if (kind === 'host') {
+    onStep('hostInternet');
+    test.hostInternet = await leg(() => host.networkSpeedTest());
+  } else {
+    onStep('where');
+    test.where = await whereabouts();
+    onStep('clientInternet');
+    test.clientInternet = await leg(() => clientInternetLeg());
+    onStep('clientHost');
+    test.clientHost = { route, ...(await leg(() => clientHostLeg(host))) };
+    test.usedBytes = (test.clientInternet.usedBytes || 0) + (test.clientHost.usedBytes || 0);
+  }
   test.tookMs = Date.now() - test.at;
   return test;
 }
@@ -202,21 +220,21 @@ function unsent(storage) {
 }
 
 /**
- * Sends `test` (and any waiting from before, oldest first) to the box. What the box does not
- * take stays on this device for next time. Call with no test to send only what waits.
- * @returns {Promise<{ kept: boolean, waiting: number }>} whether `test` is on the box now
+ * Sends `test` (and any waiting from before, oldest first) to the host. What the host does not
+ * take stays on this client for next time. Call with no test to send only what waits.
+ * @returns {Promise<{ kept: boolean, waiting: number }>} whether `test` is on the host now
  */
-export async function keep(box, test = null, storage = localStorage) {
+export async function keep(host, test = null, storage = localStorage) {
   const queue = test ? [...unsent(storage), test] : unsent(storage);
   let sent = 0;
   let kept = false;
   for (const next of queue) {
     try {
-      await box.saveNetworkTest(next);
+      await host.saveNetworkTest(next);
       kept = next === test;
     } catch (err) {
-      // Not reachable, or a box from before it kept tests: this one and the rest wait.
-      // One the box read and will never take is let go: it would hold up every test after it.
+      // Not reachable, or a host from before it kept tests: this one and the rest wait.
+      // One the host read and will never take is let go: it would hold up every test after it.
       if (!REFUSED.has(err?.status)) break;
     }
     sent += 1;
@@ -241,19 +259,34 @@ export function mbps(bytesPerSecond) {
 /** Milliseconds for a card or a table. Blank for a leg that failed. */
 export const millis = (ms) => (Number.isFinite(ms) ? ms.toFixed(ms < 10 ? 1 : 0) : '—');
 
-/** Where a test was taken, in the best words it has: the person's note, else what Cloudflare saw. */
+/** Where a client test was taken, in the best words it has: the person's note, else what Cloudflare saw. A host test is at the host. */
 export function placeOf(test) {
   if (test?.note) return test.note;
-  const seen = [test?.internet?.site, test?.internet?.country].filter(Boolean).join(' · ');
+  if (test?.kind === 'host') return 'At the host';
+  const seen = [test?.clientInternet?.site, test?.clientInternet?.country].filter(Boolean).join(' · ');
   if (seen) return seen;
   return test?.where ? `${test.where.latitude.toFixed(2)}, ${test.where.longitude.toFixed(2)}` : '';
 }
 
-/** How a kept test reached the box: Tailscale's own word when the box asked it (entry.path), else the route the device used. */
+/** How a client reached the host for a kept test: Tailscale's own word when the host asked it (entry.path), else the route the client used. */
 export function pathOf(entry) {
   const path = entry?.path;
-  const route = entry?.test?.link?.route || '';
+  const route = entry?.test?.clientHost?.route || '';
   if (!path?.kind) return route;
   if (path.kind === 'direct') return 'Tailscale · direct';
   return `Tailscale · ${path.kind === 'peer-relay' ? 'peer relay' : `relay ${path.relay || ''}`.trim()}`;
+}
+
+/**
+ * The numbers of one test for a card or a row of the log, whichever kind it is: the leg the
+ * test is about (bytes per second, and its round trip), and for a client test its own line.
+ */
+export function numbersOf(test) {
+  if (test?.kind === 'host') {
+    const line = test.hostInternet || {};
+    const bps = (megabits) => (Number.isFinite(megabits) ? megabits * BYTES_PER_MEGABIT : undefined);
+    return { label: 'HOST → INTERNET', downBps: bps(line.downMbps), upBps: bps(line.upMbps), tripMs: line.latencyMs, error: line.error || '' };
+  }
+  const link = test?.clientHost || {};
+  return { label: 'CLIENT → HOST', downBps: link.downBps, upBps: link.upBps, tripMs: link.pingMs, error: link.error || '', own: test?.clientInternet || {} };
 }

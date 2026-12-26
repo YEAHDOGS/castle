@@ -1,20 +1,26 @@
-//! The network test log: every measurement a device takes in Network > Network test, kept on
-//! the box so the tests from a phone on a ship, a laptop in a hotel and a computer at home are
-//! one history, read from any of them.
+//! The network test log: every measurement taken in Network > Network test, kept on the host
+//! so the tests from a phone on a ship, a laptop in a hotel and a computer at home are one
+//! history, read from any of them.
+//!
+//! Two words are used the same way everywhere here. A Castle **client** is the app on a device
+//! (phone, laptop, browser). The Castle **host** is the computer that keeps the data and runs
+//! this program. There are two tests (app/src/lib/network-test.js), and `test.kind` says which:
+//! `client` measures a client's connection to the host; `host` measures the host's own line to
+//! the internet.
 //!
 //! One file in the vault's own folder, `network-tests.jsonl`, one test per line, oldest first:
 //!
 //! ```json
-//! {"savedAt":1798300000000,"person":"owner","path":{"kind":"relay","relay":"dfw"},"test":{"at":1798299990000,"note":"deck 11"}}
+//! {"savedAt":1798300000000,"person":"owner","path":{"kind":"relay","relay":"dfw"},"test":{"kind":"client","at":1798299990000,"note":"deck 11"}}
 //! ```
 //!
-//! * `test` is what the device measured, as it sent it (app/src/lib/network-test.js): when and
-//!   where it was, the network it was on, and each leg's speeds. The box keeps it whole and
-//!   reads nothing in it, so a newer app can measure more without the box changing. It must be
-//!   a JSON object of at most `MAX_TEST_BYTES`.
-//! * `savedAt` is the box's clock when the test arrived. A test taken while the box could not
-//!   be reached is sent later, so `test.at` (the device's clock) is when it was measured.
-//! * `path` is how Tailscale carried that device to the box at that moment (tailnet.rs,
+//! * `test` is what the client sent: which kind, when and where it was, the network it was on,
+//!   and each leg's speeds. The host keeps it whole and reads nothing in it, so a newer client
+//!   can measure more without the host changing. It must be a JSON object of at most
+//!   `MAX_TEST_BYTES`.
+//! * `savedAt` is the host's clock when the test arrived. A test taken while the host could not
+//!   be reached is sent later, so `test.at` (the client's clock) is when it was measured.
+//! * `path` is how Tailscale carried that client to the host at that moment (tailnet.rs,
 //!   `path_of`): straight, or through a relay and which one. Absent for any other way in.
 //!
 //! The log is lines, never rewritten, except when it passes `MAX_KEPT` tests: then the oldest
@@ -29,7 +35,7 @@ use serde_json::{Value, json};
 
 /// The file, in the vault's own folder.
 pub const FILE: &str = "network-tests.jsonl";
-/// The largest test a device may send.
+/// The largest test a client may send.
 pub const MAX_TEST_BYTES: usize = 32 * 1024;
 /// The most tests kept: five a day for ten years.
 const MAX_KEPT: usize = 20_000;

@@ -64,6 +64,19 @@ A way to make data yours again
   • Global Ledger Overwatch                      • No Root System File Permissions
 ---
 
+## Terms
+
+Castle has two sides, and these two words mean the same thing everywhere:
+
+- **Castle host**: the computer that keeps the data and runs `castled`. One per castle, usually
+  at home. Older text and code call it "the box"; they are the same thing.
+- **Castle client**: the Castle app on a device that reaches a host: a phone, a laptop, a
+  browser. Many per castle.
+
+A client reaches its host across the home network, through Tailscale, or through
+castle.dogs.red. Network > Network test measures either side by name: **Client → Host** (this
+client's connection to the host) or **Host → Internet** (the host's own line).
+
 ## Finding the running box
 
 For this workstation's verified machine addresses and SSH procedure, read
