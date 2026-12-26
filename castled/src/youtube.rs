@@ -1,5 +1,6 @@
 use super::*;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Deserialize)]
@@ -8,6 +9,96 @@ pub struct RequestBody {
     format: String,
     #[serde(default)]
     quality: u16,
+}
+
+#[derive(Deserialize)]
+pub struct PreviewBody {
+    url: String,
+}
+
+#[derive(Serialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Preview {
+    pub service: &'static str,
+    pub url: String,
+    pub title: String,
+    pub file_stem: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_handle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_string: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub like_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filesize_approx: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
+    pub audio_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extractor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_id: Option<String>,
+}
+
+static ACTIVE_PREVIEWS: AtomicUsize = AtomicUsize::new(0);
+const MAX_PREVIEWS: usize = 6;
+
+struct PreviewSlot;
+
+impl PreviewSlot {
+    fn acquire() -> Option<Self> {
+        let mut cur = ACTIVE_PREVIEWS.load(Ordering::Relaxed);
+        while cur < MAX_PREVIEWS {
+            match ACTIVE_PREVIEWS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => cur = next,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for PreviewSlot {
+    fn drop(&mut self) {
+        ACTIVE_PREVIEWS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn video_id(input: &str) -> Option<String> {
@@ -258,6 +349,395 @@ fn clean_video_titles() {
     assert_eq!(title_stem("../..."), "Video");
     assert_eq!(title_stem("CON"), "CON_");
     assert!(title_stem(&"猫".repeat(250)).len() <= 200);
+}
+
+pub async fn preview(Json(body): Json<PreviewBody>) -> ApiResult<Json<Preview>> {
+    let post = source(&body.url).ok_or_else(|| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            explain_url_rejection(&body.url).into(),
+        )
+    })?;
+    let slot = PreviewSlot::acquire().ok_or_else(|| {
+        ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many previews running at once. Try again in a moment.".into(),
+        )
+    })?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        fetch_preview(&post)
+    })
+    .await
+    .map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Preview task failed.".into(),
+        )
+    })?
+    .map(Json)
+}
+
+fn format_duration(seconds: f64) -> String {
+    let total = seconds.max(0.0).round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn format_upload_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 8 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        Some(format!(
+            "{}-{}-{}",
+            &trimmed[0..4],
+            &trimmed[4..6],
+            &trimmed[6..8]
+        ))
+    } else {
+        None
+    }
+}
+
+fn clean_text(raw: &str, max_chars: usize, preserve_newlines: bool) -> Option<String> {
+    let cleaned: String = if preserve_newlines {
+        raw.replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .chars()
+            .filter(|c| *c == '\n' || !c.is_control())
+            .take(max_chars)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    } else {
+        raw.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(max_chars)
+            .collect()
+    };
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn safe_http_url(raw: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then(|| parsed.into())
+}
+
+fn parse_preview_json(
+    service: &'static str,
+    fallback_url: &str,
+    info: &serde_json::Value,
+    thumbnail: Option<String>,
+) -> Preview {
+    let str_field = |keys: &[&str], max_chars: usize| -> Option<String> {
+        keys.iter().find_map(|k| {
+            info.get(*k)
+                .and_then(|v| v.as_str())
+                .and_then(|s| clean_text(s, max_chars, false))
+        })
+    };
+    let u64_field = |keys: &[&str]| -> Option<u64> {
+        keys.iter().find_map(|k| {
+            info.get(*k).and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_f64().filter(|n| *n >= 0.0).map(|n| n as u64))
+            })
+        })
+    };
+
+    let title = str_field(&["title", "fulltitle", "alt_title"], 240)
+        .unwrap_or_else(|| format!("{service} video"));
+    let file_stem = title_stem(&title);
+    let url = str_field(&["webpage_url", "original_url"], 512)
+        .and_then(|u| safe_http_url(&u))
+        .unwrap_or_else(|| fallback_url.to_string());
+    let channel = str_field(&["channel", "uploader", "creator", "artist"], 120);
+    let channel_handle = str_field(&["uploader_id", "channel_id"], 80)
+        .filter(|h| channel.as_deref() != Some(h.as_str()));
+    let channel_url =
+        str_field(&["channel_url", "uploader_url"], 512).and_then(|u| safe_http_url(&u));
+    let duration = info
+        .get("duration")
+        .and_then(|v| v.as_f64())
+        .filter(|d| d.is_finite() && *d >= 0.0);
+    let duration_string =
+        str_field(&["duration_string"], 32).or_else(|| duration.map(format_duration));
+    let upload_date = info
+        .get("upload_date")
+        .and_then(|v| v.as_str())
+        .and_then(format_upload_date)
+        .or_else(|| {
+            info.get("timestamp")
+                .and_then(|v| v.as_i64())
+                .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+        });
+    let view_count = u64_field(&["view_count"]);
+    let like_count = u64_field(&["like_count"]);
+    let comment_count = u64_field(&["comment_count"]);
+
+    let mut max_height = info
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .map(|h| h as u32);
+    let mut max_fps = info
+        .get("fps")
+        .and_then(|v| v.as_f64())
+        .filter(|f| *f > 0.0)
+        .map(|f| f.round() as u32);
+    let mut has_video = info
+        .get("vcodec")
+        .and_then(|v| v.as_str())
+        .is_some_and(|c| c != "none");
+
+    if let Some(formats) = info.get("formats").and_then(|v| v.as_array()) {
+        for fmt in formats {
+            let vcodec = fmt.get("vcodec").and_then(|v| v.as_str()).unwrap_or("");
+            if vcodec == "none" {
+                continue;
+            }
+            if let Some(h) = fmt
+                .get("height")
+                .and_then(|v| v.as_u64())
+                .filter(|h| *h > 0)
+            {
+                has_video = true;
+                max_height = Some(max_height.map_or(h as u32, |cur| cur.max(h as u32)));
+            }
+            if let Some(f) = fmt
+                .get("fps")
+                .and_then(|v| v.as_f64())
+                .filter(|f| *f > 0.0)
+                .map(|f| f.round() as u32)
+            {
+                max_fps = Some(max_fps.map_or(f, |cur| cur.max(f)));
+            }
+        }
+    }
+
+    let resolution = str_field(&["resolution"], 40)
+        .filter(|r| !r.eq_ignore_ascii_case("audio only"))
+        .or_else(|| {
+            let w = info.get("width").and_then(|v| v.as_u64())?;
+            let h = info.get("height").and_then(|v| v.as_u64())?;
+            (w > 0 && h > 0).then(|| format!("{w}x{h}"))
+        });
+    let filesize_approx = u64_field(&["filesize", "filesize_approx"]);
+    let description = info
+        .get("description")
+        .and_then(|v| v.as_str())
+        .and_then(|s| clean_text(s, 2000, true));
+    let categories = info
+        .get("categories")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().and_then(|s| clean_text(s, 60, false)))
+                .take(6)
+                .collect()
+        })
+        .unwrap_or_default();
+    let tags = info
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().and_then(|s| clean_text(s, 60, false)))
+                .take(12)
+                .collect()
+        })
+        .unwrap_or_default();
+    let audio_only = !has_video && max_height.is_none() && resolution.is_none();
+    let extractor = str_field(&["extractor_key", "extractor"], 64);
+    let video_id = str_field(&["id"], 80);
+
+    Preview {
+        service,
+        url,
+        title,
+        file_stem,
+        channel,
+        channel_handle,
+        channel_url,
+        duration,
+        duration_string,
+        upload_date,
+        view_count,
+        like_count,
+        comment_count,
+        resolution,
+        fps: max_fps,
+        max_height,
+        filesize_approx,
+        description,
+        categories,
+        tags,
+        thumbnail,
+        audio_only,
+        extractor,
+        video_id,
+    }
+}
+
+fn load_preview_thumbnail(dir: &Path, ffmpeg: Option<&Path>) -> Option<String> {
+    let candidates = [
+        ("preview.jpg", "image/jpeg"),
+        ("preview.jpeg", "image/jpeg"),
+        ("preview.webp", "image/webp"),
+        ("preview.png", "image/png"),
+    ];
+    let (path, mut mime) = candidates
+        .into_iter()
+        .map(|(name, m)| (dir.join(name), m))
+        .find(|(p, _)| p.is_file())?;
+    let mut bytes = std::fs::read(&path).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.len() > 512 * 1024
+        && let Some(ff) = ffmpeg
+    {
+        let small = dir.join("preview_sm.jpg");
+        let ok = std::process::Command::new(ff)
+            .args(["-y", "-loglevel", "error", "-i"])
+            .arg(&path)
+            .args(["-vf", "scale='min(640,iw)':-2", "-q:v", "5"])
+            .arg(&small)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok
+            && let Ok(shrunk) = std::fs::read(&small)
+            && !shrunk.is_empty()
+            && shrunk.len() < bytes.len()
+        {
+            bytes = shrunk;
+            mime = "image/jpeg";
+        }
+    }
+    if bytes.len() > 1_000_000 {
+        return None;
+    }
+    Some(format!(
+        "data:{mime};base64,{}",
+        crate::contacts::base64_encode(&bytes)
+    ))
+}
+
+fn fetch_preview(post: &Source) -> ApiResult<Preview> {
+    let url = expand(post).map_err(|msg| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            msg.unwrap_or_else(|| "Could not resolve share link.".into()),
+        )
+    })?;
+    let dir = std::env::temp_dir().join(format!("castle-preview-{}", random_hex(12)));
+    std::fs::create_dir_all(&dir).map_err(|_| {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Cannot create temporary preview folder.".into(),
+        )
+    })?;
+    let _guard = TempDirGuard(dir.clone());
+    let ffmpeg = theater::ffmpeg_paths().map(|(ff, _)| ff);
+    let mut cmd = service_paths::command("yt-dlp");
+    cmd.args([
+        "--ignore-config",
+        "--no-playlist",
+        "--playlist-items",
+        "1",
+        "--use-extractors",
+        "youtube,instagram,tiktok,facebook,facebook:reel",
+        "--no-cache-dir",
+        "--js-runtimes",
+        "node",
+        "--match-filter",
+        "!is_live",
+        "--no-simulate",
+        "--skip-download",
+        "--write-thumbnail",
+        "--write-info-json",
+        "-o",
+        "preview.%(ext)s",
+    ]);
+    if let Some(ff) = ffmpeg.as_deref() {
+        cmd.arg("--ffmpeg-location")
+            .arg(ff)
+            .args(["--convert-thumbnails", "jpg"]);
+    }
+    let stdout_path = dir.join("stdout.log");
+    let stderr_path = dir.join("stderr.log");
+    let stdout_io = std::fs::File::create(&stdout_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    let stderr_io = std::fs::File::create(&stderr_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    let mut child = cmd
+        .arg(&url)
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(stdout_io)
+        .stderr(stderr_io)
+        .spawn()
+        .map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Install yt-dlp on the Castle host.".into(),
+            )
+        })?;
+    let start = Instant::now();
+    loop {
+        if start.elapsed() > Duration::from_secs(35) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ApiError(
+                StatusCode::GATEWAY_TIMEOUT,
+                "Preview timed out. You can still try downloading directly.".into(),
+            ));
+        }
+        if let Some(status) = child.try_wait().map_err(|_| {
+            ApiError(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not check yt-dlp.".into(),
+            )
+        })? {
+            let info_path = dir.join("preview.info.json");
+            if status.success() && info_path.is_file() {
+                let raw = std::fs::read_to_string(&info_path).map_err(|_| {
+                    ApiError(
+                        StatusCode::BAD_GATEWAY,
+                        "Could not read video preview metadata.".into(),
+                    )
+                })?;
+                let info: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
+                    ApiError(
+                        StatusCode::BAD_GATEWAY,
+                        "Could not parse video preview metadata.".into(),
+                    )
+                })?;
+                let thumbnail = load_preview_thumbnail(&dir, ffmpeg.as_deref());
+                return Ok(parse_preview_json(post.service, &url, &info, thumbnail));
+            }
+            let stderr = read_tail(&stderr_path, 16 * 1024);
+            let stdout = read_tail(&stdout_path, 16 * 1024);
+            return Err(ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                explain_failure(post.service, &stderr, &stdout),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
 }
 
 pub async fn start(
@@ -670,6 +1150,52 @@ fn fetch(
 }
 
 #[test]
+fn parse_preview_metadata() {
+    let raw = serde_json::json!({
+        "id": "jNQXAC9IVRw",
+        "title": "Me at the zoo!",
+        "webpage_url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+        "channel": "jawed",
+        "uploader_id": "@jawed",
+        "channel_url": "https://www.youtube.com/channel/UC4QobU6STFB0P71PMvOGN5A",
+        "duration": 19.0,
+        "upload_date": "20050423",
+        "view_count": 350000000,
+        "like_count": 17000000,
+        "comment_count": 10000000,
+        "width": 320,
+        "height": 240,
+        "fps": 15.0,
+        "description": "The first video on YouTube.\r\nIn front of the elephants.",
+        "categories": ["Film & Animation"],
+        "tags": ["me at the zoo", "jawed"],
+        "extractor_key": "Youtube",
+        "formats": [
+            {"vcodec": "none", "acodec": "opus"},
+            {"vcodec": "av01", "height": 240, "fps": 15.0}
+        ]
+    });
+    let prev = parse_preview_json(
+        "YouTube",
+        "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+        &raw,
+        Some("data:image/jpeg;base64,AAAA".into()),
+    );
+    assert_eq!(prev.title, "Me at the zoo!");
+    assert_eq!(prev.file_stem, "Me_at_the_zoo");
+    assert_eq!(prev.channel.as_deref(), Some("jawed"));
+    assert_eq!(prev.channel_handle.as_deref(), Some("@jawed"));
+    assert_eq!(prev.duration_string.as_deref(), Some("0:19"));
+    assert_eq!(prev.upload_date.as_deref(), Some("2005-04-23"));
+    assert_eq!(prev.max_height, Some(240));
+    assert_eq!(prev.fps, Some(15));
+    assert_eq!(prev.resolution.as_deref(), Some("320x240"));
+    assert!(!prev.audio_only);
+    assert_eq!(prev.categories, vec!["Film & Animation"]);
+    assert_eq!(prev.tags, vec!["me at the zoo", "jawed"]);
+}
+
+#[test]
 fn clear_error_messages() {
     assert!(
         explain_failure(
@@ -781,6 +1307,28 @@ async fn youtube_to_device() {
         )
         .unwrap();
     let token = sign_in(&st, "Mom", "correct horse battery").await;
+    let preview = call(
+        &st,
+        "POST",
+        "/jobs/media/preview",
+        &token,
+        Some(json!({"url":"https://youtu.be/jNQXAC9IVRw"})),
+    )
+    .await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.text);
+    assert_eq!(preview.body["title"], "Me at the zoo");
+    assert_eq!(preview.body["fileStem"], "Me_at_the_zoo");
+    assert_eq!(preview.body["service"], "YouTube");
+    assert!(
+        preview.body["channel"]
+            .as_str()
+            .is_some_and(|c| !c.is_empty())
+    );
+    assert!(
+        preview.body["thumbnail"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("data:image/"))
+    );
     for format in ["mp3", "mp4"] {
         let job = call(
             &st,

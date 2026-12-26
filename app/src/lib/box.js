@@ -852,6 +852,15 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.post('/jobs/media', { url, format, quality })).json();
   }
 
+  async previewMedia(url, { signal } = {}) {
+    return (await this.call('/jobs/media/preview', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+      signal,
+    })).json();
+  }
+
   async jobs() {
     return (await this.call('/jobs')).json();
   }

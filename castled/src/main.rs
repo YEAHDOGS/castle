@@ -7736,6 +7736,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/jobs", get(jobs_list))
         .route("/jobs/youtube", post(youtube::start))
         .route("/jobs/media", post(youtube::start))
+        .route("/jobs/media/preview", post(youtube::preview))
         .route("/jobs/stop", post(jobs_stop))
         .route("/trash", post(trash))
         .route("/restore", post(restore))

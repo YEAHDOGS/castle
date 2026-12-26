@@ -23,9 +23,81 @@
   let error = $state('');
   let ready = $state('');
   let jobId = $state('');
+  let preview = $state(null);
+  let previewLoading = $state(false);
+  let previewError = $state('');
+  let lastPreviewUrl = '';
   let active = true;
+  let previewAbort = null;
+  let previewTimer = null;
+  let previewGen = 0;
   const box = store.adapter;
-  onDestroy(() => { active = false; });
+  onDestroy(() => {
+    active = false;
+    clearTimeout(previewTimer);
+    previewAbort?.abort();
+  });
+
+  function formatCount(n) {
+    if (n == null || !Number.isFinite(n)) return '';
+    if (n >= 1e9) return `${(n / 1e9).toFixed(1).replace(/\.0$/, '')}B`;
+    if (n >= 1e6) return `${(n / 1e6).toFixed(1).replace(/\.0$/, '')}M`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(1).replace(/\.0$/, '')}K`;
+    return n.toLocaleString();
+  }
+
+  function formatBytes(n) {
+    if (n == null || !Number.isFinite(n) || n <= 0) return '';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let i = 0;
+    let val = n;
+    while (val >= 1024 && i < units.length - 1) {
+      val /= 1024;
+      i += 1;
+    }
+    return `${val.toFixed(val >= 10 || i === 0 ? 0 : 1)} ${units[i]}`;
+  }
+
+  async function loadPreview(trimmed) {
+    const gen = ++previewGen;
+    previewAbort?.abort();
+    const ctrl = new AbortController();
+    previewAbort = ctrl;
+    previewLoading = true;
+    previewError = '';
+    try {
+      const data = await box.previewMedia(trimmed, { signal: ctrl.signal });
+      if (!active || gen !== previewGen) return;
+      preview = data;
+      previewError = '';
+    } catch (err) {
+      if (!active || gen !== previewGen || err?.name === 'AbortError') return;
+      preview = null;
+      previewError = err.message || 'Could not load preview.';
+    } finally {
+      if (active && gen === previewGen) previewLoading = false;
+    }
+  }
+
+  $effect(() => {
+    const trimmed = url.trim();
+    const service = detected;
+    clearTimeout(previewTimer);
+    if (!trimmed || !service || !box?.isBox || !box.previewMedia || store.isDemo) {
+      previewAbort?.abort();
+      lastPreviewUrl = '';
+      previewLoading = false;
+      previewError = '';
+      preview = null;
+      return;
+    }
+    if (trimmed === lastPreviewUrl) return;
+    lastPreviewUrl = trimmed;
+    preview = null;
+    previewError = '';
+    previewTimer = setTimeout(() => loadPreview(trimmed), 250);
+    return () => clearTimeout(previewTimer);
+  });
 
   let rows = $state([]);
   let more = $state(false);
@@ -93,6 +165,65 @@
     <label class="flex flex-col gap-2 text-sm"><span class="flex justify-between">Video link <span aria-live="polite">{detected?.name ?? ''}</span></span>
       <input class="min-w-0 border border-hairline bg-transparent p-3" type="url" placeholder="Paste a public video URL" required bind:value={url} disabled={busy} />
     </label>
+    {#if previewLoading}
+      <div class="flex items-center gap-2 border border-hairline p-3 text-sm text-text-dim" aria-live="polite">
+        <LoaderCircle class="animate-spin shrink-0" size={16} />
+        <span>Fetching {detected?.name ?? 'video'} details…</span>
+      </div>
+    {:else if previewError}
+      <p role="alert" class="border border-red-400/40 p-3 text-sm text-red-400">{previewError}</p>
+    {:else if preview}
+      <div class="flex flex-col gap-3 border border-hairline p-3.5 text-sm">
+        <div class="flex flex-col gap-3 sm:flex-row">
+          {#if preview.thumbnail}
+            <div class="relative shrink-0 overflow-hidden border border-hairline bg-neutral-900 sm:w-44">
+              <img src={preview.thumbnail} alt={preview.title} class="aspect-video w-full object-cover" />
+              {#if preview.durationString}
+                <span class="absolute right-1.5 bottom-1.5 bg-black/80 px-1.5 py-0.5 text-xs font-medium text-white">{preview.durationString}</span>
+              {/if}
+            </div>
+          {/if}
+          <div class="flex min-w-0 flex-1 flex-col gap-1">
+            <p class="font-semibold leading-snug text-white break-words">{preview.title}</p>
+            <p class="text-text-dim break-words">
+              {preview.service}{#if preview.channel} · {preview.channel}{#if preview.channelHandle && preview.channelHandle !== preview.channel} ({preview.channelHandle}){/if}{/if}
+            </p>
+            <p class="text-xs text-text-dim flex flex-wrap gap-x-2 gap-y-0.5">
+              {#if preview.uploadDate}<span>{preview.uploadDate}</span>{/if}
+              {#if preview.viewCount != null}<span>{formatCount(preview.viewCount)} views</span>{/if}
+              {#if preview.likeCount != null}<span>{formatCount(preview.likeCount)} likes</span>{/if}
+              {#if preview.commentCount != null}<span>{formatCount(preview.commentCount)} comments</span>{/if}
+              {#if preview.maxHeight}<span>Up to {preview.maxHeight}p{#if preview.fps} · {preview.fps} fps{/if}</span>{:else if preview.resolution}<span>{preview.resolution}</span>{:else if preview.audioOnly}<span>Audio only</span>{/if}
+              {#if preview.filesizeApprox}<span>~{formatBytes(preview.filesizeApprox)}</span>{/if}
+            </p>
+            <p class="mt-1 text-xs text-text-dim break-all">
+              Saves as <span class="text-white">{preview.fileStem}.{format}</span>
+            </p>
+          </div>
+        </div>
+        {#if preview.description || preview.categories?.length || preview.tags?.length || preview.videoId}
+          <details class="border-t border-hairline pt-2 text-xs text-text-dim">
+            <summary class="cursor-pointer select-none font-medium text-white">More details</summary>
+            <div class="mt-2 flex flex-col gap-2">
+              {#if preview.description}
+                <p class="whitespace-pre-wrap break-words leading-relaxed">{preview.description}</p>
+              {/if}
+              {#if preview.categories?.length}
+                <p><span class="text-white">Categories:</span> {preview.categories.join(', ')}</p>
+              {/if}
+              {#if preview.tags?.length}
+                <p class="break-words"><span class="text-white">Tags:</span> {preview.tags.join(', ')}</p>
+              {/if}
+              <p class="flex flex-wrap gap-x-3 gap-y-1">
+                {#if preview.videoId}<span><span class="text-white">ID:</span> {preview.videoId}</span>{/if}
+                {#if preview.resolution}<span><span class="text-white">Resolution:</span> {preview.resolution}</span>{/if}
+                {#if preview.extractor}<span><span class="text-white">Extractor:</span> {preview.extractor}</span>{/if}
+              </p>
+            </div>
+          </details>
+        {/if}
+      </div>
+    {/if}
     <div class="flex flex-wrap gap-5 text-sm">
       {#each [['mp3', 'MP3 audio'], ['mp4', 'MP4 video']] as option}
         <label class="flex items-center gap-2"><input type="radio" bind:group={format} value={option[0]} disabled={busy} />{option[1]}</label>
