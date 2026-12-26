@@ -49,8 +49,12 @@ const NOTES_MAX: usize = 4000;
 /// The unit that watches for `NOW_REQUEST` (os/tools/castle/box/castle-update-now.path): there
 /// only on a box whose update window can be asked to install Castle at once.
 const NOW_UNIT: &str = "/etc/systemd/system/castle-update-now.path";
-/// The empty file that asks. The unit names this very path.
+/// The empty file that asks. The unit and castle-update name this very path, so it is fixed
+/// here too and does not follow CASTLE_STATE_DIR (a test keeps the three the same).
 const NOW_REQUEST: &str = "/var/lib/castle/state/update-now";
+/// How soon Castle asks again at most. The unit that answers gives up when asked too often
+/// (castle-update-now.service, StartLimitBurst), and would then stop watching.
+const NOW_AGAIN: Duration = Duration::from_secs(60);
 /// The last thing the update window did, as castle-update's `result` writes it.
 const WINDOW_RESULT: &str = "/var/lib/castle-update/last-result";
 const RESULT_TEXT_MAX: usize = 300;
@@ -233,6 +237,8 @@ struct Ready {
 }
 
 static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+/// When an update was last asked for (`install`).
+static ASKED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 /// How this box puts a new build in place.
 fn installs() -> &'static str {
@@ -324,11 +330,17 @@ pub async fn status(State(st): State<Shared>, Extension(who): Extension<crate::W
 /// `POST /api/v1/updates/install` (admins): asks the box's update window for the newest promoted
 /// build now. Answers at once; `/updates` says how it went (`last`, `current`).
 pub async fn install(Extension(who): Extension<crate::Who>) -> ApiResult<Json<serde_json::Value>> {
+    use axum::http::StatusCode;
     crate::door::owner_only(&who)?;
     if installs() != "window" {
-        return Err(crate::ApiError(axum::http::StatusCode::CONFLICT, "this box does not install updates when asked".into()));
+        return Err(crate::ApiError(StatusCode::CONFLICT, "this box does not install updates when asked".into()));
     }
-    std::fs::write(NOW_REQUEST, b"").map_err(|e| crate::ApiError(axum::http::StatusCode::INTERNAL_SERVER_ERROR, format!("the update could not be asked for: {e}")))?;
+    let mut asked = ASKED.lock().unwrap_or_else(|dead| dead.into_inner());
+    if asked.is_some_and(|at| at.elapsed() < NOW_AGAIN) || std::path::Path::new(NOW_REQUEST).exists() {
+        return Err(crate::ApiError(StatusCode::CONFLICT, "an update was asked for a moment ago: give it a minute".into()));
+    }
+    std::fs::write(NOW_REQUEST, b"").map_err(|e| crate::ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("the update could not be asked for: {e}")))?;
+    *asked = Some(std::time::Instant::now());
     Ok(Json(serde_json::json!({ "asked": true })))
 }
 

@@ -4138,9 +4138,10 @@ async fn network_test_save(
     headers: HeaderMap,
     Json(test): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let caller = peer.and_then(|Extension(ConnectInfo(peer))| tailnet::caller(peer, &headers));
-    let person = who.person.clone();
-    tokio::task::spawn_blocking(move || st.netlog.add(&person, caller.and_then(tailnet::path_of), test))
+    // Only a call tailscaled itself handed on names a tailnet client: another program on the
+    // host could write any address into the header, and the log would name another device.
+    let caller = peer.filter(|Extension(ConnectInfo(peer))| tailnet::opened_by_tailscaled(*peer)).and_then(|Extension(ConnectInfo(peer))| tailnet::caller(peer, &headers));
+    tokio::task::spawn_blocking(move || st.netlog.add(&who.person, caller.and_then(tailnet::path_of), test))
         .await
         .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "storage error".into()))?
         .map(Json)
@@ -7938,7 +7939,7 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/network", get(network_reading))
         .route("/network/speedtest", post(network_speedtest))
         .route("/network/provider", get(network_provider))
-        .route("/network/tests", get(network_tests).post(network_test_save))
+        .route("/network/tests", get(network_tests).post(network_test_save).layer(DefaultBodyLimit::max(netlog::MAX_TEST_BYTES)))
         .route("/settings", get(settings_get).put(settings_put))
         .route("/storage/places", get(storage_places))
         .route("/storage/place", post(storage_place))

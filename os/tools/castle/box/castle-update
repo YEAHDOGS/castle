@@ -121,8 +121,8 @@ wait_healthy() {
 }
 
 result() {  # result ok|failed|rolled-back|offline "text"
-  printf '%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M')" "$1" "$2" >> "$STATE/history.tsv"
-  printf '%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M')" "$1" "$2" > "$STATE/last-result"
+  printf '%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" "$2" >> "$STATE/history.tsv"
+  printf '%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" "$2" > "$STATE/last-result"
   say "result: $1 ($2)"
 }
 
