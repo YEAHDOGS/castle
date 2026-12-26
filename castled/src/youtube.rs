@@ -266,9 +266,7 @@ pub async fn start(
     Json(body): Json<RequestBody>,
 ) -> ApiResult<Json<jobs::JobView>> {
     let bad = |msg: &str| ApiError(StatusCode::BAD_REQUEST, msg.into());
-    let post = source(&body.url).ok_or_else(|| {
-        bad("Paste a single public video link from YouTube, Instagram, TikTok or Facebook.")
-    })?;
+    let post = source(&body.url).ok_or_else(|| bad(explain_url_rejection(&body.url)))?;
     let service = post.service;
     let ext = body.format;
     if !matches!(ext.as_str(), "mp3" | "mp4") {
@@ -310,7 +308,7 @@ pub async fn start(
         let result: Result<String, Option<String>> = (|| {
             std::fs::create_dir(&temp).map_err(|_| Some("Cannot write to Downloads.".into()))?;
             let url = expand(&post)?;
-            fetch(&temp, &url, &ext, quality, job)?;
+            fetch(&temp, service, &url, &ext, quality, job)?;
             let title = std::fs::read_to_string(temp.join("title.txt"))
                 .map_err(|_| Some("Could not read the video title.".into()))?;
             let stem = title_stem(&title);
@@ -364,8 +362,216 @@ pub async fn start(
         .map_err(bad)
 }
 
+fn explain_url_rejection(input: &str) -> &'static str {
+    let Ok(link) = reqwest::Url::parse(input.trim()) else {
+        return "Paste a valid http:// or https:// video link.";
+    };
+    if !matches!(link.scheme(), "http" | "https") {
+        return "Paste a valid http:// or https:// video link.";
+    }
+    let host = link.host_str().unwrap_or("");
+    let path = link.path();
+    if matches!(
+        host,
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtu.be"
+    ) {
+        if path.starts_with("/playlist") {
+            return "Playlists aren’t supported. Paste a single YouTube video link.";
+        }
+        return "Paste a single YouTube video, Shorts, or YouTube Music track link.";
+    }
+    if matches!(host, "instagram.com" | "www.instagram.com") {
+        if path.starts_with("/stories/") {
+            return "Instagram Stories require signing in and aren’t supported. Paste a public Reel or post link.";
+        }
+        return "Paste a single Instagram Reel or post link (/reel/ or /p/), not a profile.";
+    }
+    if matches!(
+        host,
+        "tiktok.com" | "www.tiktok.com" | "m.tiktok.com" | "vm.tiktok.com" | "vt.tiktok.com"
+    ) {
+        return "Paste a single TikTok video or share link, not a profile.";
+    }
+    if matches!(
+        host,
+        "facebook.com" | "www.facebook.com" | "m.facebook.com" | "web.facebook.com" | "fb.watch"
+    ) {
+        return "Paste a single Facebook Reel, Watch, or video link, not a profile or text post.";
+    }
+    "Unsupported link. Paste a single public video link from YouTube, Instagram, TikTok, or Facebook."
+}
+
+fn read_tail(path: &Path, max_bytes: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > max_bytes && file.seek(SeekFrom::End(-(max_bytes as i64))).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let _ = file.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+fn clean_ytdlp_error(stderr: &str) -> Option<String> {
+    let raw = stderr
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("ERROR:"))?;
+    let mut detail = raw.trim();
+    if let Some(rest) = detail.strip_prefix('[')
+        && let Some((_, after)) = rest.split_once(']')
+    {
+        detail = after.trim();
+        if let Some((head, after_id)) = detail.split_once(':')
+            && !head.is_empty()
+            && !head.contains(char::is_whitespace)
+            && head.len() <= 64
+        {
+            detail = after_id.trim();
+        }
+    }
+    for cut in [
+        "; please report this issue",
+        ". Use --cookies-from-browser",
+        " Use --cookies-from-browser",
+        ". See https://",
+        " See https://",
+        " (caused by ",
+    ] {
+        if let Some((before, _)) = detail.split_once(cut) {
+            detail = before.trim();
+        }
+    }
+    let cleaned: String = detail
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(220)
+        .collect();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn explain_failure(service: &str, stderr: &str, stdout: &str) -> String {
+    let detail = clean_ytdlp_error(stderr);
+    let combined = format!("{}\n{}", detail.as_deref().unwrap_or(""), stdout).to_ascii_lowercase();
+
+    if combined.contains("does not pass filter (!is_live)")
+        || combined.contains("this live event will begin")
+        || combined.contains("premieres in")
+    {
+        return "Live streams and upcoming premieres aren’t supported.".into();
+    }
+    if combined.contains("max-filesize") {
+        return "This video exceeds Castle’s 2 GB size limit.".into();
+    }
+    if combined.contains("isn't available to everyone")
+        || combined.contains("can't be seen by certain audiences")
+        || combined.contains("restricted to certain audiences")
+    {
+        return format!(
+            "{service} restricted this video: it isn’t available to everyone (private, age-gated, or audience-restricted without signing in)."
+        );
+    }
+    if combined.contains("account is private")
+        || combined.contains("private account")
+        || combined.contains("private video")
+        || combined.contains("this video is private")
+        || combined.contains("post is private")
+        || combined.contains("only available to followers")
+        || combined.contains("friends only")
+    {
+        return format!("This {service} video is from a private account or marked private.");
+    }
+    if combined.contains("confirm your age")
+        || combined.contains("age-restricted")
+        || combined.contains("age restricted")
+        || combined.contains("inappropriate for some users")
+    {
+        return format!("This {service} video is age-restricted and requires signing in.");
+    }
+    if combined.contains("not a bot") {
+        return format!(
+            "{service} asked the Castle host to confirm it isn’t a bot. Update yt-dlp or try again later."
+        );
+    }
+    if combined.contains("rate-limit")
+        || combined.contains("rate limit")
+        || combined.contains("too many requests")
+        || combined.contains("http error 429")
+    {
+        return format!(
+            "{service} rate-limited the Castle host or requires login for this link. Wait a bit and try again."
+        );
+    }
+    if combined.contains("login required")
+        || combined.contains("requires login")
+        || combined.contains("must be logged in")
+        || combined.contains("log in to")
+        || combined.contains("sign in")
+        || combined.contains("cookies")
+        || combined.contains("empty media response")
+    {
+        return format!(
+            "{service} requires signing in to view this video. Only public videos can be downloaded."
+        );
+    }
+    if combined.contains("copyright")
+        || combined.contains("blocked it in your country")
+        || combined.contains("not available in your country")
+        || combined.contains("geo-restricted")
+        || combined.contains("geoblocked")
+        || combined.contains("available in your country")
+    {
+        return format!("This {service} video is blocked in your region or removed for copyright.");
+    }
+    if combined.contains("video unavailable")
+        || combined.contains("post isn't available")
+        || combined.contains("page isn't available")
+        || combined.contains("content isn't available")
+        || combined.contains("http error 404")
+        || combined.contains("not found")
+        || combined.contains("has been removed")
+        || combined.contains("was deleted")
+        || combined.contains("does not exist")
+        || combined.contains("account has been terminated")
+    {
+        return format!("This {service} video is unavailable, deleted, or the link is broken.");
+    }
+    if combined.contains("no video formats found")
+        || combined.contains("there is no video")
+        || combined.contains("requested format is not available")
+    {
+        return format!(
+            "No downloadable video was found at this {service} link (it may be a photo post or an unsupported format)."
+        );
+    }
+    if combined.contains("unable to download webpage")
+        || combined.contains("failed to connect")
+        || combined.contains("timed out")
+        || combined.contains("connection refused")
+        || combined.contains("name or service not known")
+        || combined.contains("network is unreachable")
+    {
+        return format!(
+            "The Castle host could not reach {service}. Check the host’s internet connection and try again."
+        );
+    }
+    if let Some(reason) = detail {
+        return format!("{service} download failed: {reason}");
+    }
+    format!(
+        "{service} download failed. Check that the video is public, under 2 GB, and reachable from the Castle host."
+    )
+}
+
 fn fetch(
     dir: &Path,
+    service: &str,
     url: &str,
     ext: &str,
     quality: u16,
@@ -425,12 +631,20 @@ fn fetch(
             "mp4",
         ]);
     }
+    let stdout_path = dir.join("stdout.log");
+    let stderr_path = dir.join("stderr.log");
+    let stdout_io = std::fs::File::create(&stdout_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+    let stderr_io = std::fs::File::create(&stderr_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
     let mut child = cmd
         .arg(url)
         .current_dir(dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(stdout_io)
+        .stderr(stderr_io)
         .spawn()
         .map_err(|_| Some("Install yt-dlp on the Castle host.".into()))?;
     let start = Instant::now();
@@ -447,10 +661,87 @@ fn fetch(
             if status.success() && dir.join(format!("media.{ext}")).is_file() {
                 return Ok(());
             }
-            return Err(Some("Download failed. Check that the video is public, under 2 GB and available to the host. Update yt-dlp and check Node.js on the host.".into()));
+            let stderr = read_tail(&stderr_path, 16 * 1024);
+            let stdout = read_tail(&stdout_path, 16 * 1024);
+            return Err(Some(explain_failure(service, &stderr, &stdout)));
         }
         std::thread::sleep(Duration::from_millis(300));
     }
+}
+
+#[test]
+fn clear_error_messages() {
+    assert!(
+        explain_failure(
+            "Instagram",
+            "ERROR: [Instagram] DhLKm6KzrlR: This content isn't available to everyone: It can't be seen by certain audiences.",
+            ""
+        )
+        .contains("restricted this video")
+    );
+    assert!(
+        explain_failure(
+            "YouTube",
+            "ERROR: [youtube] abcdefghijk: Private video. Sign in if you've been granted access to this video",
+            ""
+        )
+        .contains("private account or marked private")
+    );
+    assert!(
+        explain_failure(
+            "Instagram",
+            "ERROR: [Instagram] abc: Requested content is not available, rate-limit reached or login required.",
+            ""
+        )
+        .contains("rate-limited")
+    );
+    assert!(
+        explain_failure(
+            "YouTube",
+            "ERROR: [youtube] abcdefghijk: Sign in to confirm your age. This video may be inappropriate for some users.",
+            ""
+        )
+        .contains("age-restricted")
+    );
+    assert!(
+        explain_failure(
+            "YouTube",
+            "",
+            "[download] abcdefghijk: does not pass filter (!is_live), skipping .."
+        )
+        .contains("Live streams")
+    );
+    assert!(
+        explain_failure(
+            "YouTube",
+            "",
+            "[download] File is larger than max-filesize (2147483648 bytes). Aborting."
+        )
+        .contains("2 GB")
+    );
+    assert!(
+        explain_failure(
+            "Instagram",
+            "ERROR: [Instagram] xyz: Empty media response. Use --cookies-from-browser to authenticate.",
+            ""
+        )
+        .contains("requires signing in")
+    );
+    assert_eq!(
+        explain_failure(
+            "TikTok",
+            "ERROR: [TikTok] 12345: Custom upstream error; please report this issue on https://github.com/yt-dlp/yt-dlp",
+            ""
+        ),
+        "TikTok download failed: Custom upstream error"
+    );
+    assert!(
+        explain_url_rejection("https://www.instagram.com/stories/user/123/").contains("Stories")
+    );
+    assert!(
+        explain_url_rejection("https://www.youtube.com/playlist?list=abc").contains("Playlists")
+    );
+    assert!(explain_url_rejection("https://www.tiktok.com/@user").contains("not a profile"));
 }
 
 #[test]
