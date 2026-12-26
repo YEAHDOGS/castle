@@ -1,7 +1,7 @@
 # Self-hosting Castle
 
-Goal: someone installs the Castle apps, makes an account, and turns a spare computer into their
-own castle that runs day and night and updates itself, with no Cloudflare or DNS work per box.
+Goal: someone installs the Castle Client Apps, makes an account, and turns a spare computer into their
+own castle that runs day and night and updates itself, with no Cloudflare or DNS work per Castle Host.
 First customer: a friend with an old laptop.
 
 ## The flow
@@ -10,7 +10,7 @@ First customer: a friend with an old laptop.
 2. Signed in, no castles: **No castles yet. Create one?** Three ways (`app/src/components/NewCastle.svelte`,
    and `castle.dogs.red/new` on the web, `accounts/lib/pages.js` `newCastlePage`):
    - **I bought Castle hardware**: greyed out, "Coming soon", does nothing.
-   - **Host my own on another machine**: get the Castle app there, sign in, pick *Use this as a
+   - **Host my own on another machine**: get the Castle Client App there, sign in, pick *Use this as a
      Castle*. No screen? One line on a Linux server (below). A code from a server is typed at
      castle.dogs.red/new, never in the app.
    - **Use this as a Castle**: the setup wizard. Desktop app only; on the web and Android it is
@@ -21,9 +21,9 @@ First customer: a friend with an old laptop.
 
 `app/src/components/UseThisCastle.svelte`, choices in `app/src/lib/host-setup.js`
 (`host-setup.test.js`). Storage → Access → Checks → Backup way in → Name → Done. Settings > Storage > Castle setup
-opens the same screens without Name; Save restarts the box with them.
+opens the same screens without Name; Save restarts the Castle Host with them.
 
-- **Storage**: the drives the box sees (`GET /api/v1/host/drives`). The main one is offered first:
+- **Storage**: the drives the Castle Host sees (`GET /api/v1/host/drives`). The main one is offered first:
   the most free space that is not the system drive and not a USB stick. Its castle folder is
   `<drive>\Castle`; on the system drive the vault stays where it is (`~/Castle`). Other drives
   can be added, named, and one marked "new files go here". One line each says what goes there.
@@ -36,7 +36,7 @@ opens the same screens without Name; Save restarts the box with them.
   and never sleeps on power with the lid closed; one FIX button does both, with one Windows
   permission prompt. Linux and macOS: starts at sign-in, runs with the window closed, never
   sleeps, and "stay signed in". Then Docker when the Stable is on, and the firewall (nothing to
-  open: the box only calls out).
+  open: the Castle Host only calls out).
 - **Backup way in**: Tailscale (below). Skippable, recommended.
 - **Name**: shown name → address name (`castle.dogs.red/<name>`), checked as you type.
 - **Done**: the address, a short list of what Castle can reach, and the **Health** line.
@@ -81,26 +81,26 @@ restart, a power cut or a signed-out computer does not take the castle down
   newer program stays, with its number. `stamped: true` says the number was written that way; a
   `service.json` from before has no such mark, so nothing is kept on its word. A build made by
   hand is installed as asked, as 0, so the nightly updater takes the newest promoted one over it.
-- **The app in a browser, from the box itself**: the desktop app ships the built web app beside its
+- **The app in a browser, from the Castle Host itself**: the desktop app ships the built web app beside its
   castled (`tauri.windows.conf.json` `resources`: `../dist/` as `web/`, so **`npm run build` comes
   before any Tauri build or `cargo test` in `app/src-tauri`**). Install copies it to `Castle Box\web`
-  and the service runs the box with `--web` on it when it holds an `index.html`. The box still
+  and the service runs the Castle Host with `--web` on it when it holds an `index.html`. The Castle Host still
   listens on 127.0.0.1 only: what reaches it is `tailscale serve` (below), so
   `https://castle.<tailnet>.ts.net` opens Castle in any browser on the tailnet, with
   castle.dogs.red out of the way. The folder is always the service's own, never one named in
   `service.json`. A copy that fails leaves the one that was there. The nightly updater replaces
   `castled.exe` alone: the web app is brought by the next install.
-- **The service** (`castled service run`, started by Windows): a supervisor. It runs the box as a
+- **The service** (`castled service run`, started by Windows): a supervisor. It runs the Castle Host as a
   child (`castled --data ... --bind 127.0.0.1:8787`), starts it again at once on exit 75 (pairing,
   setup change), after a crash with a growing wait (5 s doubling to 5 min, never giving up, back to
   5 s after 10 healthy minutes), holds the computer awake (`SetThreadExecutionState`), and writes
-  the box's output to `%ProgramData%\Castle\box.log` (kept under 10 MB, one old copy).
-- **The app** never starts a box of its own when the service is there: it starts the service if it
+  the Castle Host's output to `%ProgramData%\Castle\box.log` (kept under 10 MB, one old copy).
+- **The app** never starts a Castle Host of its own when the service is there: it starts the service if it
   is stopped (`sc start`, no prompt) and connects to it as before. At sign-in it is only the tray
   icon and the window. Quit leaves the castle running ("Quit Castle (the castle keeps running)").
 - **Moving the vault** reinstalls with the new folder (one more prompt). **Stop hosting** runs
   `castled service remove` (one prompt): stops and deletes the service, removes `Castle Box` and
-  the log; the vault is untouched and the app runs its own box again. A folder of the service's
+  the log; the vault is untouched and the app runs its own Castle Host again. A folder of the service's
   that holds a vault (or is inside one) loses only the service's own files.
 - **Uninstalling Castle** (`app/src-tauri/nsis/hooks.nsh`, `NSIS_HOOK_PREUNINSTALL`): the service
   is its own copy of castled, outside the app's folder, and would go on running a castle whose
@@ -109,28 +109,28 @@ restart, a power cut or a signed-out computer does not take the castle down
   in an update (`/UPDATE`) or a passive reinstall (`/P`): the castle keeps running across those. A
   silent uninstall (`/S`) takes Yes. The vault is never touched, and a refused prompt is said once
   and does not stop the uninstall.
-- **LocalSystem, not an account of its own**: the box must read and write the vault wherever the
+- **LocalSystem, not an account of its own**: the Castle Host must read and write the vault wherever the
   owner put it (their profile, another drive), see every drive, reach Docker's and Tailscale's
   local APIs, and keep files the owner can open: what it writes takes the folder's permissions, so
   the owner keeps full control of their vault. The cost: an admin's Box terminal on a Windows
   host is LocalSystem (see "Admins still reach the whole machine").
-- **Nothing a person can change runs as SYSTEM** (`castled/src/service_paths.rs`). The box keeps
+- **Nothing a person can change runs as SYSTEM** (`castled/src/service_paths.rs`). The Castle Host keeps
   the service's own profile (SYSTEM's); the owner's folder reaches it only as
   `CASTLE_OWNER_PROFILE` (Theater's suggested folders), never as `USERPROFILE`, `APPDATA` or
-  `LOCALAPPDATA`. The supervisor gives the box a PATH of System32 and only the folders that
+  `LOCALAPPDATA`. The supervisor gives the Castle Host a PATH of System32 and only the folders that
   administrators alone can change; Health lists the rest ("Not on the service's PATH"). Every
-  program the box starts (git, docker, pwsh, powershell, ffmpeg/ffprobe, tailscale, node,
+  program the Castle Host starts (git, docker, pwsh, powershell, ffmpeg/ffprobe, tailscale, node,
   smartctl, ...) goes through one place, `service_paths::command`: by a whole path only, where
   it installs itself (`%ProgramFiles%\Git\cmd\git.exe`, `Docker\Docker\resources\bin`,
   `PowerShell\7`, `Tailscale`, `smartmontools\bin`, System32) or where `service.json` `tools`
   names it (`"tools": { "ffmpeg": "C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe", "ffprobe":
   ... }`), and only when the file, its own folder (new files included: Windows
   loads a program's DLLs from there) and the folders above can be changed by administrators
-  alone. Never by name on the PATH. It starts with none of the box's settings but Windows' own
+  alone. Never by name on the PATH. It starts with none of the Castle Host's settings but Windows' own
   and Castle's (env cleared, a short list kept); git with no config and no hooks
   (`GIT_CONFIG_GLOBAL=NUL`, `GIT_CONFIG_NOSYSTEM=1`, `core.hooksPath=NUL`, `core.fsmonitor=false`),
   docker with `DOCKER_CONFIG` in `%ProgramFiles%\Castle Box\docker`. A program that fails the
-  check is not started (the box's log says why, once). Off the service none of this applies.
+  check is not started (the Castle Host's log says why, once). Off the service none of this applies.
 - **Off under the service: Phoenix, the Automation Stable, docked phones, a deployment's adb
   and fastboot, the Arcade.** Each kept turning up another way for a person to plant a script or
   program that SYSTEM then runs (the Arcade's emulators come from a games folder, often a USB
@@ -139,11 +139,11 @@ restart, a power cut or a signed-out computer does not take the castle down
   (`service_paths::off_as_service`), the app shows that line in their place, the service never
   starts adb, fastboot or an emulator, and neither the Stable nor the Arcade is started from
   `--clonewars` or `--arcade`. The plan, a later change: run them as the signed-in person, not
-  SYSTEM. The desktop app and a Linux box are unchanged.
+  SYSTEM. The desktop app and a Linux Castle Host are unchanged.
 - **Docker under the service** runs only while `%ProgramData%\Docker` (where docker looks for
   plugins; any signed-in person may make folders in ProgramData) is the administrators' alone:
-  the box makes it with only SYSTEM and Administrators allowed, nothing inherited, or finds it
-  there already; either way it must pass the same check, or docker is refused (the box's log says
+  the Castle Host makes it with only SYSTEM and Administrators allowed, nothing inherited, or finds it
+  there already; either way it must pass the same check, or docker is refused (the Castle Host's log says
   why). A pass of any check is kept for the life of the service process.
 - **DOGS AI under the service** uses the service's own profile, never the owner's:
   `%LOCALAPPDATA%\DOGS AI` (its ComfyUI runtime and custom nodes are programs) is SYSTEM's own
@@ -159,8 +159,8 @@ restart, a power cut or a signed-out computer does not take the castle down
 ## Backup way in (Tailscale)
 
 When castle.dogs.red or Cloudflare is down, the owner still reaches their castle exactly as on the
-owner's own box: the host is `castle` on their tailnet and `tailscale serve` hands
-`https://castle.<tailnet>.ts.net` to the box on 127.0.0.1. The app's tailnet search finds it from
+owner's own Castle Host: the host is `castle` on their tailnet and `tailscale serve` hands
+`https://castle.<tailnet>.ts.net` to the Castle Host on 127.0.0.1. The app's tailnet search finds it from
 the phone or laptop (`app/src-tauri/src/tailnet.rs`), and castled signs the owner in with nothing
 typed when Tailscale says the device is on the same Tailscale account (`castled/src/tailnet.rs`).
 
@@ -184,7 +184,7 @@ made by the connection's owning process (iphlpapi's TCP table, then the process'
 The Linux installer does the same at its end when `tailscale` is installed (`tailscale up
 --hostname=castle` prints the sign-in link, then `tailscale serve --bg`).
 
-### Enforced by the box, not the app
+### Enforced by the Castle Host, not the app
 
 `castled/src/setup.rs`, kept in `setup.json` beside the door secret (the state folder on a
 server, the vault's `.castle` folder in the desktop app). Read once at start; a change restarts.
@@ -195,10 +195,10 @@ server, the vault's `.castle` folder in the desktop app). Read once at start; a 
 | USB drives: off | Not listed; nothing on one opens. |
 | Phones: off | Every `/docked` call is refused. |
 | Stable: off | Every `/clones` call is refused. |
-| From anywhere: off | The uplink is not opened: castle.dogs.red cannot reach the box. |
+| From anywhere: off | The uplink is not opened: castle.dogs.red cannot reach the Castle Host. |
 | Updates: off | The Linux nightly updater and the Windows service's updater install nothing. |
 
-No `setup.json` (every box before this): everything as before. The installer writes one for
+No `setup.json` (every Castle Host before this): everything as before. The installer writes one for
 servers: own folders only, USB when opened, remote on, phones and Stable off, updates on.
 
 **Setup changes only at the computer.** `PUT /setup` and `POST /door/pair` are refused unless
@@ -207,7 +207,7 @@ an admin signed in through castle.dogs.red cannot turn "Rest of this computer" b
 (`main.rs` `LOCAL_ONLY_CALLS`).
 
 **Admins still reach the whole machine** through what is made for that: the Box section's
-terminal and console, and the AI's tools. Those run as the box's own account, so "Rest of this
+terminal and console, and the AI's tools. Those run as the Castle Host's own account, so "Rest of this
 computer: off" does not bound them: it bounds Storage, Theater and downloads, for everyone. Only
 make admins of people you would hand the computer to.
 
@@ -215,64 +215,64 @@ The desktop app (`app/src-tauri/src/host_here.rs`) does what only it can: start 
 running with the window closed, keep the computer awake (Windows: the power plan never sleeps on
 power, lid closed included, via powercfg with no window, and turning it off puts back what the
 power plan said before (kept in `power-before.json`); Linux: a `systemd-inhibit` child while
-Castle runs; macOS: `caffeinate`), and move the vault (`box.json` `data`). A box that exits with
+Castle runs; macOS: `caffeinate`), and move the vault (`box.json` `data`). A Castle Host that exits with
 code 75 is started again quietly (pairing, a setup change).
 
-## Linking a box to an account (pairing)
+## Linking a Castle Host to an account (pairing)
 
-Device-flow style, the box's own secret never shown to anyone (`castled/src/door/pair.rs`,
+Device-flow style, the Castle Host's own secret never shown to anyone (`castled/src/door/pair.rs`,
 `accounts/lib/door.js` `pairCastle`, `accounts/edge/worker.js` pair_codes):
 
-1. The box makes a 256-bit secret (`door.key`, 0600) and sends it with its host name to
+1. The Castle Host makes a 256-bit secret (`door.key`, 0600) and sends it with its host name to
    `POST /api/door/pair/start`; it gets a short code and `castle.dogs.red/pair?code=…`.
 2. The person approves it signed in: on that page (one name field), or the app does it straight
    away with its own account (`POST /api/door/pair`, bearer).
 3. castle.dogs.red makes the castle (`reach = 'uplink'`), stores the key (`box_keys`), makes the
-   person its owner, and nudges the box.
-4. The box polls (`/api/door/pair/poll`), writes `door-pair.json` (castle, title, owner), and
-   restarts with its door on. The owner's account is the box's Owner at the door.
+   person its owner, and nudges the Castle Host.
+4. The Castle Host polls (`/api/door/pair/poll`), writes `door-pair.json` (castle, title, owner), and
+   restarts with its door on. The owner's account is the Castle Host's Owner at the door.
 5. The app that ran the wizard, on the computer itself, is the Owner's first allowed device:
-   it sends its own key with `POST /door/pair`, a call the box takes from that computer only.
+   it sends its own key with `POST /door/pair`, a call the Castle Host takes from that computer only.
    Every other device asks, and the Owner allows it there (`notes/zero-trust.md`, "Devices").
    castle.dogs.red's part in pairing gives it no way in.
 
 The page says, under the machine's name and where it asked from (city and country, as
 Cloudflare saw it): **"Only continue if you are setting up this machine right now."** A code
 is a request to own a machine: someone else's code, sent to you, would make you the owner of
-a box they control, and your castle's members their visitors.
+a Castle Host they control, and your castle's members their visitors.
 
 `castled pair` does this on a server with no screen (the installer runs it; `sudo castle-pair`
 again later). `POST /api/v1/door/pair` does it for the app.
 
 ## Reachability: the uplink (decision)
 
-**Chosen: the box dials out one WebSocket to a Durable Object, and castle.dogs.red/<castle>
+**Chosen: the Castle Host dials out one WebSocket to a Durable Object, and castle.dogs.red/<castle>
 travels down it.** `accounts/edge/uplink.js` (`BoxUplink`, one object per castle) and
 `castled/src/door/uplink.rs` (in-house RFC 6455 client over reqwest's HTTP/1.1 upgrade).
 
-- Nothing on the box listens to the internet, no tunnel program, no DNS record, no Cloudflare
-  setting per box, no privileged API token anywhere.
+- Nothing on the Castle Host listens to the internet, no tunnel program, no DNS record, no Cloudflare
+  setting per Castle Host, no privileged API token anywhere.
 - Free plan: SQLite Durable Objects are on the free plan. The WebSocket Hibernation API keeps an
-  idle box free (`ping` is answered by the runtime without waking the object). Each proxied
-  request is one DO request; messages from the box bill 20:1.
-- Quota: the box no longer asks for join requests every 20 s when uplinked: castle.dogs.red
-  sends `nudge` the moment someone asks, and the box looks every 5 min besides. That keeps a
+  idle Castle Host free (`ping` is answered by the runtime without waking the object). Each proxied
+  request is one DO request; messages from the Castle Host bill 20:1.
+- Quota: the Castle Host no longer asks for join requests every 20 s when uplinked: castle.dogs.red
+  sends `nudge` the moment someone asks, and the Castle Host looks every 5 min besides. That keeps a
   quiet castle to a few hundred Workers requests a day, far under the free 100k.
 - Wire format: `[type][stream u32][payload]`, OPEN/BODY/END/HEAD/RESET/CREDIT, 2 MiB window per
   stream each way, 256 KiB pieces, 64 streams. A film streams without piling up in the object.
 - The edge signs every request with `X-Castle-Edge` exactly as for the Workers VPC path, so the
-  box's door checks it the same way; the uplink is only transport.
-- The apps talk to the box through the sealed channel inside it (`notes/zero-trust.md`): the
+  Castle Host's door checks it the same way; the uplink is only transport.
+- The apps talk to the Castle Host through the sealed channel inside it (`notes/zero-trust.md`): the
   Durable Object relays ciphertext, never paths, files or sessions.
 
-### Untrusted boxes
+### Untrusted Castle Hosts
 
-Anyone can pair a box, so a self-hosted box is not trusted with castle.dogs.red. Its answers
+Anyone can pair a Castle Host, so a self-hosted Castle Host is not trusted with castle.dogs.red. Its answers
 come back under castle.dogs.red's own origin, where the account session (`__Host-door`) and
 every other castle's door cookie live. So, for `reach = 'uplink'` only
 (`accounts/edge/worker.js` `uplinkGuard`, `accounts/lib/shell.js`):
 
-- **Cookies in**: the box sees only `__Secure-castle`, its own door cookie (the browser only
+- **Cookies in**: the Castle Host sees only `__Secure-castle`, its own door cookie (the browser only
   sends the one scoped to `/<castle>/`). Never `__Host-door`, never another castle's.
 - **Cookies out**: only `__Secure-castle` with `Path=/<castle>/` and no `Domain` gets through.
 - **Nothing it sends runs**: every answer gets `Content-Security-Policy: sandbox` and
@@ -284,17 +284,17 @@ every other castle's door cookie live. So, for `reach = 'uplink'` only
 - **The app page is ours**: `/<castle>/` is castle.dogs.red's own build of the app
   (`static/shell/`, built by `scripts/build-site.mjs`), with the castle's name put in; its
   scripts may only come from `/static/shell/assets/`. `/<castle>/assets/*` and root files come
-  from that build too. The box only ever answers the app's calls.
+  from that build too. The Castle Host only ever answers the app's calls.
 - **Apps behind the door** (`/<castle>/apps/...`) are refused on self-hosted castles: an app's
   pages would need to run scripts.
 
 **Decided 2026-12-14: no origin per castle.** Castles stay at `castle.dogs.red/<castle>` (no
 new domain, no paid certificate). The rules above are the isolation and stay for good, with the
 sealed channel and box-approved devices (notes/zero-trust.md, "One origin"). Also, for every
-castle: no box is sent castle.dogs.red's own cookies, a box's `Set-Cookie` passes only inside
+castle: no Castle Host is sent castle.dogs.red's own cookies, a Castle Host's `Set-Cookie` passes only inside
 `/<castle>/`, and a browser's write with cookies must come from castle.dogs.red's own page
 (`accounts/edge/worker.js` `allowedRequest`). `accounts/test/one-origin.test.js` checks that no
-box answer under any `/<castle>/` path is served as a page, a script or an SVG.
+Castle Host answer under any `/<castle>/` path is served as a page, a script or an SVG.
 
 ### Limits on the free plan
 
@@ -308,7 +308,7 @@ Durable Objects run out together; 2026-12-14 showed what that looks like).
   window left open would be 24 hours alone.
 - So each castle's `BoxUplink` has a **daily share** (`DAILY` in `uplink.js`): **2 hours
   awake** (900 GB-s, 7% of the account), **10 GiB**, **10,000 calls**; past any of them it
-  answers 429 "used today's share" until 00:00 UTC. The count rides on the box's socket
+  answers 429 "used today's share" until 00:00 UTC. The count rides on the Castle Host's socket
   (`serializeAttachment`, kept through hibernation at no cost) and is written to storage every
   10 minutes and on each new socket.
 - **Requests**: the free plan gives 100,000 Workers requests a day for the account. Each call to
@@ -316,16 +316,16 @@ Durable Objects run out together; 2026-12-14 showed what that looks like).
   castle's 10,000 calls are about 30,000 requests at most. Several busy self-hosted castles can
   still use up the day: watch the Cloudflare dashboard, and Workers Paid ($5 a month, with
   10M requests and 400,000 GB-s a month included) is the real answer once there are customers.
-- **Stalls**: a box that sends nothing for 60 s is cut off (504 before its answer starts, the
+- **Stalls**: a Castle Host that sends nothing for 60 s is cut off (504 before its answer starts, the
   stream ends after). A big upload is never cut while it moves: the wait counts from the last
   progress, not from the start.
-- **Memory**: a box gets 2 MiB of credit per stream; past it the stream is reset. All streams
+- **Memory**: a Castle Host gets 2 MiB of credit per stream; past it the stream is reset. All streams
   together may hold at most 32 MiB waiting in the object.
 
 ### Live updates
 
 castle.dogs.red refuses held-open streams (`text/event-stream`) to self-hosted castles:
-409 with `X-Castle-Live: off`, before the box is reached when the app says it wants one
+409 with `X-Castle-Live: off`, before the Castle Host is reached when the app says it wants one
 (`Accept: text/event-stream`). The app then asks instead:
 
 - Alerts: `GET /alerts?after=<seq>` every 3 minutes, only while the window is in view
@@ -335,9 +335,9 @@ castle.dogs.red refuses held-open streams (`text/event-stream`) to self-hosted c
 - The phone's watcher: tries again every 30 minutes and says nothing (no phone alerts there).
 
 Rejected: `trycloudflare` quick tunnels (testing only, no uptime promise, random hostnames);
-named tunnels created per box through the API (a privileged account token on the server side,
-a DNS record and the `cloudflared` binary on every box); Tailscale Funnel (retired for doors).
-The owner's own box keeps its Workers VPC tunnel (`reach = 'vpc'`).
+named tunnels created per Castle Host through the API (a privileged account token on the server side,
+a DNS record and the `cloudflared` binary on every Castle Host); Tailscale Funnel (retired for doors).
+The owner's own Castle Host keeps its Workers VPC tunnel (`reach = 'vpc'`).
 
 ## Install on a server (no screen)
 
@@ -351,7 +351,7 @@ curl -fsSL https://castle.dogs.red/install.sh | sudo bash
   (castled is built on ubuntu-24.04: glibc 2.39, libssl3). Others are refused with one line.
 - Installs the newest **box-N** release (`castled`, `web.tgz`, checked against `SHA256SUMS`) in
   `/opt/castle`, runs it as the `castle` system account (`castle.service`, `Restart=always`,
-  the box's hardening, writes only `/var/lib/castle`), starts on boot.
+  the Castle Host's hardening, writes only `/var/lib/castle`), starts on boot.
 - Lid closed: logind ignores the lid switch, and the sleep targets are masked.
 - Updates: `castle-self-update.timer` nightly (04:00 + up to 90 min); keeps `.prev`; puts it back
   if the new one does not answer `/api/v1/hello` within two minutes.
@@ -379,7 +379,7 @@ windows-N built from the same commit together. The newest promoted one wins; not
 ever installed.
 
 Castle setup's **Updates** switch is real on Linux servers (the nightly updater) and Windows hosts
-(the service's updater). A box shows "Update ready: box-N, signed by Castle releases" with the
+(the service's updater). A Castle Host shows "Update ready: box-N, signed by Castle releases" with the
 release's "What changed" list (castled `GET /api/v1/updates`, looked up every 6 hours, never
 installing anything itself). A Windows service build that does not answer `/api/v1/hello` within
 two minutes is put back and never tried again (`service.json` `refused`).
@@ -398,7 +398,7 @@ signature from the **Castle releases** key and lists the file with its hash:
   checks with `openssl pkeyutl -verify` against the key written into install-castle.sh
   (`RELEASE_KEY`, kept equal to release-key.pub by castled's tests); with no key there either,
   only install.sh (`--install`) puts a release in place, with a warning, and the nightly update
-  installs nothing. So running install.sh again always repairs a box
+  installs nothing. So running install.sh again always repairs a Castle Host
   (`scripts/install-castle.test.sh` runs the updater against a fake GitHub and fake castleds).
   Which release is newest is read from GitHub's list as JSON (python3 or jq), only a full
   release: not a draft, not a pre-release.
@@ -428,7 +428,7 @@ openssl pkey -in castle-release.pem -pubout -outform DER | tail -c 32 | od -An -
 2. GitHub > the repo > Settings > Environments > `release` (or New environment `release`), with Deployment
    branches limited to `master` (so no other branch, pull request or workflow can read the key);
    in it, Add environment secret: name `CASTLE_RELEASE_KEY`, value: the whole of
-   `castle-release.pem` (the BEGIN and END lines too). The box build's `publish` job already
+   `castle-release.pem` (the BEGIN and END lines too). The Castle Host build's `publish` job already
    runs in `release` (`.github/workflows/box-build.yml`; GitHub made the environment, empty, on
    its first run), and so does `windows-app.yml`'s, on `master` only: its build job has no write
    access and never sees the key. Not a
@@ -441,7 +441,7 @@ it is updated once by hand (the app reinstalled, or install.sh run again).
 
 ## Customer setups
 
-Every customer uses the Castle app with buttons; nobody types a command. Accounts needed: a
+Every customer uses the Castle Client App with buttons; nobody types a command. Accounts needed: a
 **Castle account** (by invite from the owner: Clerk sign-up is restricted), and for the backup way
 in a free **Tailscale account** (sign in with the same Google or Apple account). Nothing else.
 
@@ -453,7 +453,7 @@ in a free **Tailscale account** (sign in with the same Google or Apple account).
 | Linux server via install.sh | power users only | one pasted line on Ubuntu 24.04+/Debian 13+, approve the link it prints; Tailscale's link too if installed | yes (systemd) | promoted, signed, nightly |
 | Official Castle hardware | coming soon | plug it in, approve | yes | promoted, signed |
 
-On every device that opens the castle: the Castle app (or castle.dogs.red in a browser), signed in;
+On every device that opens the castle: the Castle Client App (or castle.dogs.red in a browser), signed in;
 for the backup way in, Tailscale signed in to the same Tailscale account.
 
 ## What the owner must do (Cloudflare, nothing on Clerk)
@@ -512,7 +512,7 @@ for the backup way in, Tailscale signed in to the same Tailscale account.
 - Theater folders are saved in setup.json but Theater does not yet read them from there.
 - Castle hardware: coming soon.
 - No apps behind the door on self-hosted castles (their pages would run on castle.dogs.red, and
-  castles share that one origin by decision, see "Untrusted boxes"); no live updates, torrent
+  castles share that one origin by decision, see "Untrusted Castle Hosts"); no live updates, torrent
   notices or phone alerts on them either.
 - A box-N or windows-N must be promoted by hand before any castle gets it.
 - macOS desktop hosting: keep-awake only (no lid handling).

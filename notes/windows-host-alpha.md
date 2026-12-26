@@ -118,7 +118,7 @@ your files stay where they are. Uninstalling Castle asks the same question.
 **A new Windows castle was shut to castle.dogs.red until the first restart.** The Stable
 worker asked for port 8788. That is the public door's port, and the door takes no other
 (`castled/src/door.rs`, `DEFAULT_BIND`). The app starts the worker as soon as the service is
-installed, which is before "Make it" pairs the castle. When the box started again as a paired
+installed, which is before "Make it" pairs the castle. When the Castle Host started again as a paired
 castle its door could not listen, and what castle.dogs.red sent went to the worker instead,
 which has none of the castle's pages. Health said "Online" all the while (the link to
 castle.dogs.red was up). A restart hid it: the service starts before sign-in and takes 8788
@@ -147,7 +147,7 @@ build with this change is out.
     its own folder, keeps the token where the app looks, answers Phoenix with "Not on a
     hosted Windows castle yet.", and the Stable with 503 "paused" while there is no worker.
   - the worker started the way the app starts it: took a free port (61477, not 8788), wrote
-    `stable.json` and a secret only its owner and SYSTEM can read, refused the box token and
+    `stable.json` and a secret only its owner and SYSTEM can read, refused the Castle Host token and
     any call but the Stable's; the castle then passed `/clones`, `/clones/machines` and
     `/clones/host` to it, and said "PowerShell 7 is not installed." where that was true.
   - the worker stopped when asked as the app asks, removed its two files, the Stable paused
@@ -169,7 +169,7 @@ build with this change is out.
 4. **No automation was started**: that needs Docker and downloads a machine. Listing, checks
    and the pass-through were tested; a real run was not.
 5. **The installer was not built or run.** `nsis/hooks.nsh` was read, not exercised.
-6. A newer installer run by hand while Castle is open leaves the worker (or the app's own box)
+6. A newer installer run by hand while Castle is open leaves the worker (or the app's own Castle Host)
    holding `castled.exe`: Tauri's installer closes only `castle.exe`. Quit from the tray first.
    The app's own update already stops both.
 7. A new owner needs an invite to make an account. Whether Clerk is set to send one was not looked at.

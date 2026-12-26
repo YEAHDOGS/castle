@@ -24,19 +24,19 @@ person or a castle, never both. No DNS record per person or castle: each is a ro
 A person may belong to tens or hundreds of castles. `castle.dogs.red/...` works the same; `c.` is
 the short form already on the Pages project.
 
-## How a browser reaches a box
+## How a browser reaches a Castle Host
 
-The box stays closed to the internet except for one narrow door:
+The Castle Host stays closed to the internet except for one narrow door:
 
 - **Private door** (unchanged): the tailnet address, `tailscale serve` 443 -> castled 8787. The
-  full API, admin included. Owner devices reach it through castle-net inside the Castle apps.
+  full API, admin included. Owner devices reach it through castle-net inside the Castle Client Apps.
 - **Public door** (new): Tailscale Funnel 8443 -> a second castled listener on 127.0.0.1 with the
   member surface only (sign-in by ticket, the person's own files and photos, Shared, web assets).
-  The box terminal and screen, updates, people admin, host disk browsing, the box token and
+  The Castle Host terminal and screen, updates, people admin, host disk browsing, the Castle Host token and
   Money24 do not exist on this listener. The Owner never signs in here.
 
-Funnel keeps TLS end to end: it is terminated on the box; Tailscale's relay forwards it without
-decrypting. No router port, no DNS. The browser lands on the box's `*.ts.net` name after the
+Funnel keeps TLS end to end: it is terminated on the Castle Host; Tailscale's relay forwards it without
+decrypting. No router port, no DNS. The browser lands on the Castle Host's `*.ts.net` name after the
 hand-off; nobody types it. Funnel bandwidth is capped by Tailscale (number not published): fine
 for photos and documents, not meant for large films.
 
@@ -48,14 +48,14 @@ for photos and documents, not meant for large films.
      needs the paid Apple developer account, which the iOS app needs anyway.
    - D1 keeps only passkey public keys, Google subject ids, invite keys (hashed, single-use,
      expiring) and which castles each person belongs to.
-2. **The ticket**: `c.dogs.red` sends the browser to the box with a ticket: person, castle,
-   nonce, expiry 60 s, signed HMAC-SHA256 with a 256-bit secret per box (Cloudflare secret on one
-   side, the box's state dir on the other; the box accepts a short list so the secret can rotate).
-3. **At the box**: verify the HMAC, refuse a used nonce or an expired ticket, check the person is
+2. **The ticket**: `c.dogs.red` sends the browser to the Castle Host with a ticket: person, castle,
+   nonce, expiry 60 s, signed HMAC-SHA256 with a 256-bit secret per Castle Host (Cloudflare secret on one
+   side, the Castle Host's state dir on the other; the Castle Host accepts a short list so the secret can rotate).
+3. **At the Castle Host**: verify the HMAC, refuse a used nonce or an expired ticket, check the person is
    a member of this castle, then start the normal per-device session (`sessions.rs`) as a
    `__Host-` cookie: HttpOnly, Secure, SameSite=Strict.
 4. **Private space**: a person's encrypted space still opens only with their Castle password,
-   typed on the box's own page. Cloudflare never sees it. A compromised Cloudflare account could
+   typed on the Castle Host's own page. Cloudflare never sees it. A compromised Cloudflare account could
    mint tickets but could not open a private space or reach admin.
 
 ## Hardening the public listener
@@ -88,14 +88,14 @@ for photos and documents, not meant for large films.
 
 ## Owners leaving the Tailscale app
 
-Owner sign-in keeps its rule (a device on the box owner's Tailscale account, plus the Castle
-password). The device becomes the Castle app with castle-net inside it:
+Owner sign-in keeps its rule (a device on the Castle Host owner's Tailscale account, plus the Castle
+password). The device becomes the Castle Client App with castle-net inside it:
 
 - Windows: the app build already carries `castle-tunnel`; check it covers daily use, then the
-  standalone Tailscale app can go. LAN ssh to the box stays as the way in when all else fails.
+  standalone Tailscale app can go. LAN ssh to the Castle Host stays as the way in when all else fails.
 - Android: castle-net inside the Android app is still to build. Until then, the phone has only
   the public door (member access, no admin).
-- The box keeps tailscaled: Funnel and castle-net both connect to it.
+- The Castle Host keeps tailscaled: Funnel and castle-net both connect to it.
 
 ## Build order
 
@@ -104,7 +104,7 @@ password). The device becomes the Castle app with castle-net inside it:
 2. `c.dogs.red`: D1 schema (names, people, castles, memberships, passkeys, invites), join page,
    passkey and Google sign-in, castles page, ticket hand-off. Beta flag; noindex; not linked.
 3. App: the beta screens behind a build flag that release builds and the demo leave out.
-4. The first member's space on the home box (homes and the `/castle/<name>` layout deployed),
+4. The first member's space on the home Castle Host (homes and the `/castle/<name>` layout deployed),
    then copies of their old backups and photos from the read-only drive into it.
 5. Send the invite. Watch what they use and for what.
 6. Next: castle-net in the Android app, then the iOS app (with Sign in with Apple).

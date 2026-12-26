@@ -144,6 +144,31 @@ pub fn owner_device(peer: SocketAddr, ip: IpAddr) -> Result<String, String> {
     }
 }
 
+/// How Tailscale carries the device at `ip` to the box right now, for the network test log
+/// (netlog.rs). None when Tailscale does not answer or does not know the device.
+pub fn path_of(ip: IpAddr) -> Option<serde_json::Value> {
+    path_in(&tailscale(&["status", "--json"]).ok()?, ip)
+}
+
+/// `path_of`, from Tailscale's own status. `kind` is "direct" (device to box, nothing between),
+/// "peer-relay" (through another device of the tailnet) or "relay" (through one of Tailscale's
+/// relays, named in `relay`). `endpoint` is the address the device is reached at when direct:
+/// the public address of the network it is on. The status layout is not a documented contract,
+/// so every field is optional and a missing one is left blank.
+fn path_in(status: &serde_json::Value, ip: IpAddr) -> Option<serde_json::Value> {
+    let address = ip.to_string();
+    let peer = status.get("Peer")?.as_object()?.values().find(|peer| {
+        peer.get("TailscaleIPs").and_then(|ips| ips.as_array()).is_some_and(|ips| ips.iter().any(|at| at.as_str() == Some(address.as_str())))
+    })?;
+    let text = |name: &str| peer.get(name).and_then(|v| v.as_str()).unwrap_or("");
+    let kind = match (text("CurAddr"), text("PeerRelay")) {
+        ("", "") => "relay",
+        ("", _) => "peer-relay",
+        _ => "direct",
+    };
+    Some(serde_json::json!({ "kind": kind, "relay": text("Relay"), "endpoint": text("CurAddr"), "device": text("HostName"), "os": text("OS") }))
+}
+
 /// How long an owner device found by `owner_device_seen` is taken as one without asking again.
 const OWNER_SEEN_FRESH: Duration = Duration::from_secs(60);
 const MOST_SEEN: usize = 32;
@@ -279,5 +304,23 @@ mod tests {
         assert!(uids_on_port(table, 0xD433).is_empty(), "not on loopback");
         assert!(loopback_hex("0000000000000000FFFF00000100007F"));
         assert!(!opened_by_tailscaled("192.168.1.5:5000".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_devices_path_is_direct_or_through_a_relay_as_tailscale_says() {
+        let status = serde_json::json!({ "Peer": {
+            "nodekey:a": { "TailscaleIPs": ["100.94.137.44", "fd7a:115c:a1e0::1"], "CurAddr": "203.0.113.9:41641", "Relay": "dfw", "HostName": "phone", "OS": "android" },
+            "nodekey:b": { "TailscaleIPs": ["100.94.137.45"], "CurAddr": "", "Relay": "mia" },
+            "nodekey:c": { "TailscaleIPs": ["100.94.137.46"], "CurAddr": "", "PeerRelay": "198.51.100.7:40000:vni:1", "Relay": "mia" },
+        } });
+        let path = |ip: &str| path_in(&status, ip.parse().unwrap());
+        let direct = path("100.94.137.44").unwrap();
+        assert_eq!((direct["kind"].as_str(), direct["endpoint"].as_str(), direct["os"].as_str()), (Some("direct"), Some("203.0.113.9:41641"), Some("android")));
+        assert_eq!(path("fd7a:115c:a1e0::1").unwrap()["kind"], "direct");
+        let relayed = path("100.94.137.45").unwrap();
+        assert_eq!((relayed["kind"].as_str(), relayed["relay"].as_str(), relayed["device"].as_str()), (Some("relay"), Some("mia"), Some("")));
+        assert_eq!(path("100.94.137.46").unwrap()["kind"], "peer-relay");
+        assert_eq!(path("100.94.137.99"), None, "a device Tailscale does not know");
+        assert_eq!(path_in(&serde_json::json!({}), "100.94.137.44".parse().unwrap()), None);
     }
 }

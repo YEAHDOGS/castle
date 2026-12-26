@@ -6,11 +6,11 @@ Castle Clone Factory is a modular, zero-dependency, automated PowerShell virtual
 
 ## Where machines run (Castle's Automation Stable)
 
-The Castle app offers every place this device can run machines, side by side when there is more than one:
+The Castle Client App offers every place this device can run machines, side by side when there is more than one:
 
-1. **On this computer.** The Castle desktop app runs a box of its own (the Windows and Linux builds; a macOS build has no box inside it yet, and the section says so). The installer ships this folder; the app copies it to its data folder (`%LOCALAPPDATA%\net.wearedogs.castle\clonewars` on Windows) and what machines download goes beside it, in `data\clonewars`. Needs PowerShell 7 and Docker or QEMU on this computer. Works offline once a system has been downloaded.
-2. **On the box.** Any Castle app or browser connected to a box that can run machines (Docker or QEMU, PowerShell 7, the box listening on 127.0.0.1 behind the tunnel). Machines and what they download stay on the box; their screens come to the device, and Take control sends taps, clicks, keys and typing back (`/clones/input`), with on-screen buttons on a phone.
-3. **Neither.** A phone or a browser with no such box: the section says how to get one of the two.
+1. **On this computer.** The Castle desktop app runs a Castle Host of its own (the Windows and Linux builds; a macOS build has no Castle Host inside it yet, and the section says so). The installer ships this folder; the app copies it to its data folder (`%LOCALAPPDATA%\net.wearedogs.castle\clonewars` on Windows) and what machines download goes beside it, in `data\clonewars`. Needs PowerShell 7 and Docker or QEMU on this computer. Works offline once a system has been downloaded.
+2. **On the Castle Host.** Any Castle Client App or browser connected to a Castle Host that can run machines (Docker or QEMU, PowerShell 7, the Castle Host listening on 127.0.0.1 behind the tunnel). Machines and what they download stay on the Castle Host; their screens come to the device, and Take control sends taps, clicks, keys and typing back (`/clones/input`), with on-screen buttons on a phone.
+3. **Neither.** A phone or a browser with no such Castle Host: the section says how to get one of the two.
 
 ---
 
@@ -64,7 +64,7 @@ Some targets are retro-handheld firmware images (ARM), which cannot boot in the 
 ```
 Both resolve their versions from GitHub Releases and prompt you to pick one. Knulli is verified against its published `.sha256`/`.md5` checksum assets plus the GitHub API asset digest; MinUI publishes no checksum files, so the GitHub API SHA256 asset digest is used. To fetch a different Knulli device image, edit the `ResolverAssetRegex` device slug in `modules/targets.ps1` (e.g. `rg35xx-sp`, `rg-cubexx`, `trimui-brick`).
 
-### Cloud-Image Targets (no installer, boots straight to a configured box)
+### Cloud-Image Targets (no installer, boots straight to a configured Castle Host)
 `ubuntu-cloud` (headless server) and `ubuntu-cloud-desktop` (GNOME + Wine, auto-login, launches your Windows apps) download the official Ubuntu 24.04 cloud image, verify it against Canonical's `SHA256SUMS` (then pin it), and boot a linked clone of it with **cloud-init** doing the setup on first boot — no installer, no prompts:
 ```powershell
 .\start.ps1 ubuntu-cloud              # SSH-ready in about a minute
@@ -171,7 +171,7 @@ Debian 13's cloud image with Xorg + Openbox (no desktop environment), Firefox, P
 ### Windows with your own answer file
 
 `win11-pro` and `win11-home` install from an ISO that carries an answer file. To install
-with a different one, such as the file the Castle app's Phoenix section makes, name it:
+with a different one, such as the file the Castle Client App's Phoenix section makes, name it:
 
 ```powershell
 $env:CASTLE_UNATTEND_XML = "C:\somewhere\autounattend.xml"
@@ -222,7 +222,7 @@ A VM boots a kernel, an init system and a desktop for every bot, and holds a fix
 | What runs | Debian 13 (or Ubuntu, Arch, Fedora) + an in-memory X server (Xvfb, 1440x900 or the profile's `Screen`) + Openbox + a silent sound card (PulseAudio null sink: Flash games under Ruffle wait for sound) | Google's Android Emulator, headless, on KVM; Android 15 `google_apis` (root tasks work) |
 | Setup | the same `scripts/setup-*.sh` and launch profiles as the VMs (`castle-lib.sh` knows it is in a container) | every `.apk` in the payload installed and opened, other files pushed to `Download/castle-copy`, `castle-tasks.sh` started on the phone |
 | Image | `docker/automation/`, about 750 MB | `docker/android/`, SDK + system image, a few GB |
-| Measured | penguin-autosurf (Firefox + the Python bot) up and playing in about 60 s from a fresh container, 9 s from a kept one; an idle box is 46 MB | |
+| Measured | penguin-autosurf (Firefox + the Python bot) up and playing in about 60 s from a fresh container, 9 s from a kept one; an idle Castle Host is 46 MB | |
 
 ```powershell
 .\start.ps1 -Profile penguin -Target container-debian -Instance penguin-1   # the Cart Surfer bot, in a container
@@ -234,9 +234,9 @@ A VM boots a kernel, an init system and a desktop for every bot, and holds a fix
 ```
 - **A container is a machine.** It is called `castle-<instance>` (`castle-<target>` without one). Its writable layer is its disk: what a setup installs stays, so the second start skips it. `CASTLE_VM_SNAPSHOT=1` (a temporary run from the app) makes a throwaway that is removed when it stops. Editing anything under `docker/<kind>/` gives the image a new tag, and a kept container made from an older image is made again on its next start.
 - **What goes in, read-only.** Before every start the payload and the launch profile are staged into `app/data/clonewars/containers/<name>/` and mounted read-only, the scripts folder too. Nothing on the host is writable from inside. Memory and CPU are Docker limits (`MemoryGB`, `Cores`), not reservations.
-- **Seeing it.** `docker exec <name> castle-screen` writes a PNG of the screen (the Castle app shows these, once a second). **Take control** in the app runs `castle-live start` inside the container: x11vnc plus a noVNC web viewer behind a new one-time password, on a port published to the host's `127.0.0.1` only. Nothing listens on it until then, and closing the viewer turns it off.
-- **No console windows.** The Castle box runs these scripts without a console, so every `docker`, `wsl`, `git` and `adb` call goes through `Invoke-Quiet` (`modules/quiet.ps1`), which starts it without a window. A plain `& docker ...` in a script the box runs opens a console window per call.
-- **Needs.** Docker Desktop on Windows (started minimized if it is installed but not running) or any Docker engine on Linux. `container-android` also needs KVM in the engine, which `container.ps1` sets up in Docker Desktop's VM before every start like `docker.ps1` does, and the Android SDK license already accepted on this box (`.\android.ps1 -InstallOnly` asks once; the license file is copied into the build).
+- **Seeing it.** `docker exec <name> castle-screen` writes a PNG of the screen (the Castle Client App shows these, once a second). **Take control** in the app runs `castle-live start` inside the container: x11vnc plus a noVNC web viewer behind a new one-time password, on a port published to the host's `127.0.0.1` only. Nothing listens on it until then, and closing the viewer turns it off.
+- **No console windows.** The Castle Host runs these scripts without a console, so every `docker`, `wsl`, `git` and `adb` call goes through `Invoke-Quiet` (`modules/quiet.ps1`), which starts it without a window. A plain `& docker ...` in a script the Castle Host runs opens a console window per call.
+- **Needs.** Docker Desktop on Windows (started minimized if it is installed but not running) or any Docker engine on Linux. `container-android` also needs KVM in the engine, which `container.ps1` sets up in Docker Desktop's VM before every start like `docker.ps1` does, and the Android SDK license already accepted on this Castle Host (`.\android.ps1 -InstallOnly` asks once; the license file is copied into the build).
 
 ### The test unit: check a file for malware in a throwaway unit (`testunit.ps1`)
 Hand it a download, an installer or a folder you do not trust. It starts a unit that exists for that one check, reads every file, writes a report, and the unit is gone. Nothing in the sample is ever run, and the unit has no network.
@@ -262,10 +262,10 @@ Hand it a download, an installer or a folder you do not trust. It starts a unit 
 - **Files:** `testunit.ps1`; in `docker/testunit/`: `Dockerfile`, `castle-scan`, `castle-packages` (the programs both engines install), and for the VM `castle-vm-user-data` (cloud-init), `castle-testunit-build` (first boot), `castle-testunit-vm` and `castle-testunit.service` (every check).
 
 ### Castle scripts
-An automation can be a Castle script written in the Clones screen instead of a project of its own: the box compiles it to Python, brings the `castle` library from `automation/castle`, and runs it in the desktop session of a Linux container or VM (`bash castle/run.sh`). What it posts and tracks lands in the box's results database. Start with [`automation/README.md`](automation/README.md); then the [tutorial](automation/docs/tutorial.md), the [language reference](automation/docs/language.md), the [cookbook](automation/docs/cookbook.md), [machines and browsers](automation/docs/machines.md) and [results](automation/docs/results.md).
+An automation can be a Castle script written in the Clones screen instead of a project of its own: the Castle Host compiles it to Python, brings the `castle` library from `automation/castle`, and runs it in the desktop session of a Linux container or VM (`bash castle/run.sh`). What it posts and tracks lands in the Castle Host's results database. Start with [`automation/README.md`](automation/README.md); then the [tutorial](automation/docs/tutorial.md), the [language reference](automation/docs/language.md), the [cookbook](automation/docs/cookbook.md), [machines and browsers](automation/docs/machines.md) and [results](automation/docs/results.md).
 
 ### Android automations
-An automation on an Android target (`android-avd`, `container-android`) runs on the phone, never on the box. Each bot gets its own phone: an AVD of its own (`castle-<automation>-<bot>`, made by `android.ps1 -Name`) or a container of its own. The project's APKs are installed and opened, its other files land in `Download/castle-copy` (its `.git` and `.env` stay behind), and the tasks become `castle-tasks.sh`: the bot's fields as variables, then the tasks in order as commands for the phone's own shell (`am start ...`, `input tap 540 1200`, `input text ...`, `sleep 5`), looped when the automation restarts. ROOT tasks run through `su 0`, which the container's `google_apis` image has and the Play Store emulator does not. The script runs detached and logs to `/data/local/tmp/castle-automation.log` on the phone.
+An automation on an Android target (`android-avd`, `container-android`) runs on the phone, never on the Castle Host. Each bot gets its own phone: an AVD of its own (`castle-<automation>-<bot>`, made by `android.ps1 -Name`) or a container of its own. The project's APKs are installed and opened, its other files land in `Download/castle-copy` (its `.git` and `.env` stay behind), and the tasks become `castle-tasks.sh`: the bot's fields as variables, then the tasks in order as commands for the phone's own shell (`am start ...`, `input tap 540 1200`, `input text ...`, `sleep 5`), looped when the automation restarts. ROOT tasks run through `su 0`, which the container's `google_apis` image has and the Play Store emulator does not. The script runs detached and logs to `/data/local/tmp/castle-automation.log` on the phone.
 
 ### Boot any ISO you already have (`boot-iso.ps1` / `boot-iso.sh`)
 Outside the manifest: point the script at any bootable ISO (EndeavourOS, Ubuntu, Kali, Arch, Windows ...) and a disk size, and it boots it in QEMU with a fresh qcow2 of that size under `app/data/clonewars/adhoc/`. First run boots the installer from the ISO; later runs boot the installed disk with the ISO still attached as a CD. Same QEMU setup as the pipeline (WHPX/KVM with TCG fallback, virtio, OVMF with per-VM NVRAM, the `CASTLE` USB share, QMP and guest-agent sockets on Windows), plus knobs on top:

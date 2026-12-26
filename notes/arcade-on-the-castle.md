@@ -1,6 +1,6 @@
 # Play on the castle
 
-The castle computer runs a game and shows it in the Castle app, wherever the app is: a phone, a
+The castle computer runs a game and shows it in the Castle Client App, wherever the app is: a phone, a
 laptop, a browser. Arcade > a game > **Play on the castle**. The other way of playing, Play on
 this computer, takes the game to a Windows PC instead (`app/src/lib/arcade-here.js`).
 
@@ -72,7 +72,7 @@ it happens anyway, the app says to restart the castle computer.
 
 ## Limits
 
-- A browser decodes the picture only on a secure address (https), or in the Castle app. On a plain
+- A browser decodes the picture only on a secure address (https), or in the Castle Client App. On a plain
   `http://` home address the app says so.
 - From away, each press is one request to castle.dogs.red, at most 16 a second while a stick moves.
   Cloudflare's free plan counts 100,000 a day for everything: about two hours of a stick that never

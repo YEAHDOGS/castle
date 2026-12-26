@@ -773,7 +773,7 @@ mod tests {
         assert_eq!(need_of("/comms/thread"), Some(Section("comms")));
         assert_eq!(need_of("/contacts/photo"), Some(Section("contacts")));
         // Everything of the box itself stays an admin's.
-        for admins in ["/links", "/links/add", "/settings", "/security/log", "/security/global", "/watch", "/clones", "/docked", "/box/stop", "/system", "/sessions", "/door", "/host/terminal/open", "/downloads", "/torrents", "/network", "/alerts"] {
+        for admins in ["/links", "/links/add", "/settings", "/security/log", "/security/global", "/watch", "/clones", "/docked", "/box/stop", "/system", "/sessions", "/door", "/host/terminal/open", "/downloads", "/torrents", "/network", "/network/tests", "/updates", "/updates/install", "/alerts"] {
             assert_eq!(need_of(admins), Some(Admin), "{admins}");
         }
         assert_eq!(need_of("/wallet/items"), Some(Section("wallet")));

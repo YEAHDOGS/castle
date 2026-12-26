@@ -6,7 +6,7 @@ it cannot run in a container without them (verified: this profile was
 authored in an Ubuntu container where `mknod` on loop devices is denied,
 so no ISO was produced there — and none is claimed).
 
-## 0. Prereqs (on the Arch box)
+## 0. Prereqs (on the Arch Castle Host)
 
 ```bash
 sudo pacman -Syu --needed archiso qemu-full

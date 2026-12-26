@@ -1,7 +1,10 @@
 [Unit]
 Description=Castle box: check everything answers after an update restarted the box
 After=multi-user.target castle.service network-online.target
-ConditionPathExists=/var/lib/castle-update/pending-verify
+# Either is a reason to check: an update restarted the box, or a Castle build was installed
+# and the box went down before it was proven ("|": one of them is enough).
+ConditionPathExists=|/var/lib/castle-update/pending-verify
+ConditionPathExists=|/var/lib/castle-update/castle-changed
 
 [Service]
 Type=oneshot

@@ -9,7 +9,7 @@ to do when a run never gets going.
 - [The browser](#the-browser)
 - [Just a browser: Chromium, Chrome, Brave or Firefox](#just-a-browser-chromium-chrome-brave-or-firefox)
 - [A Dockerfile of your own](#a-dockerfile-of-your-own)
-- [How a run reaches the box](#how-a-run-reaches-the-box)
+- [How a run reaches the Castle Host](#how-a-run-reaches-the-castle-host)
 - [When a run never gets going](#when-a-run-never-gets-going)
 
 ## Container or virtual machine
@@ -21,7 +21,7 @@ on** (the system). Castle scripts run on Linux systems only.
 |---|---|---|
 | Starts in | seconds | a minute or more (a whole computer boots) |
 | Memory | what its programs use, up to the automation's *Memory (GB)* | the whole *Memory (GB)*, from the moment it boots |
-| Needs | Docker Desktop running | QEMU on the box |
+| Needs | Docker Desktop running | QEMU on the Castle Host |
 | Its screen | in memory (Xvfb), seen through the bot's screen in Clones | a window of its own |
 | A person answers a check by | **Take control** in Clones | the VM's window |
 | Good for | browser bots, many at once | apps that need a full desktop, or when Docker is not there |
@@ -44,7 +44,7 @@ or a sign-in.
 
 ## What the first run installs
 
-On every start Castle writes the script's project fresh on the box
+On every start Castle writes the script's project fresh on the Castle Host
 (`app/data/clonewars/automations/<automation>-<bot>/`) and puts it on the machine:
 
 | File | What it is |
@@ -52,7 +52,7 @@ On every start Castle writes the script's project fresh on the box
 | `automation.castle` | your script, as saved |
 | `main.py` | the Python it compiles to |
 | `castle/` | the library: the run and its reports, the browser, what is done to rows |
-| `castle-run.json` | this run's ticket: the box's addresses and a secret that lets this run, and only this run, report |
+| `castle-run.json` | this run's ticket: the Castle Host's addresses and a secret that lets this run, and only this run, report |
 
 Then the machine's setup installs its packages, and `castle/run.sh` runs the script as the
 desktop user, on the machine's screen:
@@ -139,7 +139,7 @@ Take control, and the stop when the run is done.
 
 A script cannot carry a Dockerfile. The script says what the bot *does*; the automation's
 settings say *where* it runs and what extra packages it gets; Castle's image is the same for
-every bot. That keeps every script runnable on any Castle box, and every bot's machine
+every bot. That keeps every script runnable on any Castle Host, and every bot's machine
 something Castle knows how to start, show, hand to a person and stop.
 
 What to use instead:
@@ -156,23 +156,23 @@ a hash of that folder. An edit there rebuilds the image on the next start and re
 kept container of that system, for every automation, empty. Keep what goes in there to what
 every bot needs.
 
-## How a run reaches the box
+## How a run reaches the Castle Host
 
-As it runs, the script reports every step, row, value and picture to the Castle box over
-HTTP, using the secret in `castle-run.json`. The ticket lists the box at the addresses a
+As it runs, the script reports every step, row, value and picture to the Castle Host over
+HTTP, using the secret in `castle-run.json`. The ticket lists the Castle Host at the addresses a
 machine can see it at, tried in order:
 
-| From | The box is |
+| From | The Castle Host is |
 |---|---|
 | a container | `host.docker.internal`, then `172.17.0.1`, then `10.0.2.2` |
 | a VM | `10.0.2.2` (QEMU's address for the computer it runs on), then `host.docker.internal` |
 
-The port is the box's own. The secret lets the run report to its own results and nothing
-else, and it stops working when the run ends. If the box cannot be reached, the reports are
+The port is the Castle Host's own. The secret lets the run report to its own results and nothing
+else, and it stops working when the run ends. If the Castle Host cannot be reached, the reports are
 kept on the machine in `~/castle-results.ndjson` and the run carries on.
 
-On a Linux box with a plain Docker engine (not Docker Desktop), `host.docker.internal` does
-not exist and the box's `127.0.0.1` cannot be reached from a container. The box then listens
+On a Linux Castle Host with a plain Docker engine (not Docker Desktop), `host.docker.internal` does
+not exist and the Castle Host's `127.0.0.1` cannot be reached from a container. The Castle Host then listens
 on Docker's bridge as well, for run reports only (`CASTLE_REPORT_BIND=172.17.0.1:8787`, see
 castled's README), which is the `172.17.0.1` line above.
 
@@ -184,5 +184,5 @@ castled's README), which is the `172.17.0.1` line above.
 | **Docker Desktop** will not start, or fails with *out of memory* | Close what is using memory, then start Docker Desktop again. Its own log is `%LOCALAPPDATA%\Docker\log\host\com.docker.backend.exe.log`. Or switch the automation to a VM. |
 | `getting the machine ready` failed | The machine could not install packages or Playwright, nearly always because it is offline. |
 | `Castle scripts run on Linux machines` | The automation is on an Android system. Pick a Linux one. |
-| The run starts, the browser opens, but Clones shows nothing | The machine cannot reach the box. Is the box still running on the same port? Look for `~/castle-results.ndjson` on the machine. |
+| The run starts, the browser opens, but Clones shows nothing | The machine cannot reach the Castle Host. Is the Castle Host still running on the same port? Look for `~/castle-results.ndjson` on the machine. |
 | `this bot has no <field> yet` | Fill in the bot's fields and save. |

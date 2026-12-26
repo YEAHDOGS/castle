@@ -1,6 +1,6 @@
 # Inviting a member
 
-A member uses a browser only: nothing to install, no Tailscale, no password on the box.
+A member uses a browser only: nothing to install, no Tailscale, no password on the Castle Host.
 Names here are examples (`home`, Sam).
 
 ## Before the first invite
@@ -50,18 +50,18 @@ something is never handed to a newcomer (they become "Guest").
 
 ## What a member cannot reach
 
-Enforced on the box (`castled/src/member_tests.rs` walks every call):
+Enforced on the Castle Host (`castled/src/member_tests.rs` walks every call):
 
 - anyone else's folder, the Owner's included; shared spaces they are not in;
-- the box's drives, storage places, the bucket, administrative storage;
-- Settings of the box, Security, the Global log, Machines, sessions;
-- the Stable, docked phones, the box's terminal and screen, downloads, torrents, Network;
-- Wallet and box apps (Money24) unless given; invites, people and permissions;
+- the Castle Host's drives, storage places, the bucket, administrative storage;
+- Settings of the Castle Host, Security, the Global log, Machines, sessions;
+- the Stable, docked phones, the Castle Host's terminal and screen, downloads, torrents, Network;
+- Wallet and Castle Host apps (Money24) unless given; invites, people and permissions;
 - Theater libraries set to Admins; other people's Comms and Contacts.
 
 ## Not built yet
 
-- Their folder is closed by the box's rules but not encrypted: encryption needs a password
+- Their folder is closed by the Castle Host's rules but not encrypted: encryption needs a password
   of theirs and a way to unlock on the web.
 - No per-person storage limit or upload cap: a member can fill the disk.
 - Uploads through castle.dogs.red go in 100 MB pieces (works, slower than at home).

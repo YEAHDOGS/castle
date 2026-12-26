@@ -1,5 +1,5 @@
-<!-- NetworkSection: the box's view of its connection. Live traffic per adapter, a speed
-     test, who the provider is, and what answers DNS. A box that is not the router sees
+<!-- NetworkSection: the box's view of its connection. Live traffic per adapter, the network
+     test (network/NetworkTestView.svelte), who the provider is, and what answers DNS. A box that is not the router sees
      only its own traffic; per-device traffic and ad blocking arrive when Castle is. -->
 <script>
   import { every } from '../../lib/poll.svelte.js';
@@ -13,11 +13,12 @@
   import SectionFrame from '../SectionFrame.svelte';
   import Notice from '../Notice.svelte';
   import SitesView from '../network/SitesView.svelte';
+  import NetworkTestView from '../network/NetworkTestView.svelte';
 
   const VIEWS = [
     { id: 'live', label: 'Live', icon: Activity },
     { id: 'device', label: 'This device', icon: Cable },
-    { id: 'speed', label: 'Speed test', icon: Gauge },
+    { id: 'speed', label: 'Network test', icon: Gauge },
     { id: 'provider', label: 'Provider', icon: Globe },
     { id: 'dns', label: 'DNS and ad block', icon: ShieldBan },
     { id: 'devices', label: 'Devices', icon: MonitorSmartphone },
@@ -29,8 +30,6 @@
   const CHART_H = 140;
   const BITS = 8;
   const MEGA = 1_000_000;
-  const SPEED_HISTORY_KEY = 'castle-speed-history';
-  const SPEED_HISTORY_MAX = 20;
   const DEVICE_ICONS = { tv: Tv, laptop: Laptop, phone: Smartphone };
   const PERCENT = 100;
   const LINK_HISTORY_KEY = 'castle-link-history';
@@ -42,8 +41,6 @@
   let rates = $state([]); // per adapter: { name, down, up, rxBytes, txBytes } in bytes per second
   let history = $state([]); // [{ down, up }] for the busiest adapter, oldest first
   let problem = $state('');
-  let testing = $state(false);
-  let results = $state(readSpeedHistory());
   let provider = $state(null);
   let lookingUp = $state(false);
   let previous = null; // the reading before `reading`, to turn counters into rates
@@ -91,15 +88,6 @@
   const source = $derived(shell.networkSource);
   const main = $derived(rates[0] || null);
   const peak = $derived(Math.max(1, ...history.map((p) => Math.max(p.down, p.up))));
-  const latest = $derived(results[0] || null);
-
-  function readSpeedHistory() {
-    try {
-      return JSON.parse(localStorage.getItem(SPEED_HISTORY_KEY)) || [];
-    } catch {
-      return [];
-    }
-  }
 
   /** Bytes per second as megabits per second, the unit providers sell in. */
   const mbps = (bytesPerSecond) => (bytesPerSecond * BITS) / MEGA;
@@ -144,18 +132,6 @@
     }
   }
 
-  async function runSpeedTest() {
-    testing = true;
-    try {
-      const result = await source.networkSpeedTest();
-      results = [result, ...results].slice(0, SPEED_HISTORY_MAX);
-      if (!source.isDemo) localStorage.setItem(SPEED_HISTORY_KEY, JSON.stringify(results));
-    } catch (err) {
-      store.toast(err?.message || 'The speed test failed');
-    }
-    testing = false;
-  }
-
   async function lookUpProvider() {
     lookingUp = true;
     try {
@@ -177,7 +153,6 @@
       rates = [];
       history = [];
       provider = null;
-      if (from?.isDemo) results = [];
       poll(from);
     });
     return every('network.traffic', () => poll(from), pollMs);
@@ -209,6 +184,8 @@
     </Notice>
   {:else if view === 'sites'}
     <SitesView {source} />
+  {:else if view === 'speed'}
+    <NetworkTestView {source} route={route?.label || ''} />
   {:else if problem && !reading}
     <Notice icon={Globe} title="NETWORK UNAVAILABLE">{problem}</Notice>
   {:else if view === 'device'}
@@ -308,43 +285,6 @@
     <p class="mt-4 text-[12px] leading-relaxed text-text-dim">
       This is the traffic of the machine the box runs on. Seeing every device on the network needs Castle to be the router.
     </p>
-  {:else if view === 'speed'}
-    <div class="grid gap-3 sm:grid-cols-3">
-      {@render stat('DOWNLOAD', latest ? latest.downMbps.toFixed(1) : '—', 'MBPS', 'text-bridge')}
-      {@render stat('UPLOAD', latest ? latest.upMbps.toFixed(1) : '—', 'MBPS', 'text-chiral')}
-      {@render stat('RESPONSE', latest ? latest.latencyMs.toFixed(0) : '—', 'MS', 'text-white')}
-    </div>
-    <button
-      disabled={testing}
-      onclick={runSpeedTest}
-      class="expo t-hover hud-corners micro mt-4 flex h-12 w-full items-center justify-center gap-2 bg-chiral font-bold text-black transition-all hover:brightness-110 active:scale-[0.99] disabled:opacity-50 sm:w-72"
-    >
-      <Play class="h-4 w-4 fill-black" strokeWidth={2} /> {testing ? 'TESTING. ABOUT 20 SECONDS' : 'RUN A SPEED TEST'}
-    </button>
-    <p class="mt-3 max-w-2xl text-[12px] leading-relaxed text-text-dim">
-      The box downloads 50 MB and uploads 10 MB to Cloudflare's speed-test service over one connection and times each. On a very fast
-      line this reads lower than a multi-connection test. Response is one request and answer, so it is a little longer than a ping.
-    </p>
-    {#if results.length}
-      <div class="glass mt-5 overflow-x-auto p-4">
-        <p class="micro mb-3 text-text-faint">EARLIER TESTS ON THIS DEVICE</p>
-        <table class="w-full text-left text-[13px]">
-          <thead class="micro text-text-faint">
-            <tr><th class="pb-2 font-normal">WHEN</th><th class="pb-2 text-right font-normal">DOWN</th><th class="pb-2 text-right font-normal">UP</th><th class="pb-2 text-right font-normal">RESPONSE</th></tr>
-          </thead>
-          <tbody>
-            {#each results as result (result.at)}
-              <tr class="border-t border-hairline-faint">
-                <td class="py-2 text-white">{when(result.at)}</td>
-                <td class="py-2 text-right tabular-nums text-bridge">{result.downMbps.toFixed(1)}</td>
-                <td class="py-2 text-right tabular-nums text-chiral">{result.upMbps.toFixed(1)}</td>
-                <td class="py-2 text-right tabular-nums text-text-dim">{result.latencyMs.toFixed(0)} ms</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    {/if}
   {:else if view === 'provider'}
     {#if provider}
       <div class="grid gap-3 sm:grid-cols-2">

@@ -5,7 +5,7 @@ anyone in trouble and the pages stay the same. By the end you will have read a l
 page, worked a number out of it, kept it in Castle's database, signed in with a bot's own
 username and password, and set the script to run every day.
 
-You need a Castle box with Clones turned on and Docker Desktop running (or a Linux VM, if you
+You need a Castle Host with Clones turned on and Docker Desktop running (or a Linux VM, if you
 prefer; see [Machines and browsers](machines.md)).
 
 ## Part 1: prices in a bookshop
@@ -101,7 +101,7 @@ track average in pounds lower is better
 say "{average in pounds} on average across the mystery shelf"
 ```
 
-The status above the editor says **READY TO RUN** once the box has checked the script. If it
+The status above the editor says **READY TO RUN** once the Castle Host has checked the script. If it
 says **1 PROBLEM**, the list under the editor names the line and what is wrong. Click it to
 jump there.
 
@@ -202,8 +202,8 @@ What is new:
 
 ## Part 3: every day
 
-Press **Change** on the automation, tick **Run every day at** under *Rules*, and pick a time. The box starts
-the first bot at that time on this computer's clock. If the box was off at that time, it starts
+Press **Change** on the automation, tick **Run every day at** under *Rules*, and pick a time. The Castle Host starts
+the first bot at that time on this computer's clock. If the Castle Host was off at that time, it starts
 the bot when it comes back on later the same day.
 
 Each run adds a reading to every tracked value. After a few days, the update compares today

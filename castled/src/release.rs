@@ -17,6 +17,12 @@
 //!   the newest promoted one, whether it is signed, its notes ("what changed"), and whether
 //!   updates install by themselves (Castle setup's "Updates").
 //! - The Windows service (winservice.rs) installs from the same `newest_promoted` + `verify`.
+//! - `POST /api/v1/updates/install`: on a box with the update window's "now" unit
+//!   (os/tools/castle/box/castle-update-now.path) an admin asks for the newest promoted build at
+//!   once. castled only leaves an empty file for the unit to see; root's own script
+//!   (`castle-update --castle`) finds the build, has the castled already installed check its
+//!   signature, installs it and puts the old one back if the new one does not answer. Nothing
+//!   the app or castled says chooses what is installed.
 //! - A build that was installed and turned out bad is left by hand (`castled service rollback`,
 //!   winservice.rs). It is then one of the service's `refused` builds: never installed again and
 //!   never shown as ready here. `/updates` says which builds those are and whether a build is
@@ -40,6 +46,18 @@ const RELEASES_API: &str = "https://api.github.com/repos/YEAHDOGS/castle/release
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 const FIRST_CHECK: Duration = Duration::from_secs(120);
 const NOTES_MAX: usize = 4000;
+/// The unit that watches for `NOW_REQUEST` (os/tools/castle/box/castle-update-now.path): there
+/// only on a box whose update window can be asked to install Castle at once.
+const NOW_UNIT: &str = "/etc/systemd/system/castle-update-now.path";
+/// The empty file that asks. The unit and castle-update name this very path, so it is fixed
+/// here too and does not follow CASTLE_STATE_DIR (a test keeps the three the same).
+const NOW_REQUEST: &str = "/var/lib/castle/state/update-now";
+/// How soon Castle asks again at most. The unit that answers gives up when asked too often
+/// (castle-update-now.service, StartLimitBurst), and would then stop watching.
+const NOW_AGAIN: Duration = Duration::from_secs(60);
+/// The last thing the update window did, as castle-update's `result` writes it.
+const WINDOW_RESULT: &str = "/var/lib/castle-update/last-result";
+const RESULT_TEXT_MAX: usize = 300;
 
 /// The kind of server build this is: `box-N` on Linux, `windows-N` on Windows.
 pub const KIND: &str = if cfg!(windows) { "windows" } else { "box" };
@@ -219,16 +237,31 @@ struct Ready {
 }
 
 static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+/// When an update was last asked for (`install`).
+static ASKED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 /// How this box puts a new build in place.
 fn installs() -> &'static str {
     if std::env::var_os(crate::winservice::CHILD_ENV).is_some() {
         "service"
+    } else if cfg!(target_os = "linux") && std::path::Path::new(NOW_UNIT).exists() {
+        "window"
     } else if cfg!(target_os = "linux") && std::path::Path::new("/usr/local/sbin/castle-self-update").exists() {
         "nightly"
     } else {
         "hand"
     }
+}
+
+/// A line of castle-update's `last-result`: `2026-12-26 10:04<tab>ok<tab>Castle is box-412`.
+/// `result` is ok, failed, rolled-back or offline.
+pub fn window_result(line: &str) -> Option<serde_json::Value> {
+    let mut parts = line.trim_end().splitn(3, '\t');
+    let (at, result, text) = (parts.next()?, parts.next()?, parts.next()?);
+    if at.is_empty() || result.is_empty() || !result.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+        return None;
+    }
+    Some(serde_json::json!({ "at": at, "result": result, "text": text.chars().take(RESULT_TEXT_MAX).collect::<String>() }))
 }
 
 /// A release's name: `windows-48`.
@@ -280,6 +313,8 @@ pub async fn status(State(st): State<Shared>, Extension(who): Extension<crate::W
         "key": release_key().is_some(),
         "auto": st.setup.updates,
         "installs": installs(),
+        // What the update window last did, on a box that has one: { at, result, text }.
+        "last": std::fs::read_to_string(WINDOW_RESULT).ok().and_then(|line| window_result(&line)),
         "checked": known.checked,
         "ready": known.ready,
         "problem": known.problem,
@@ -290,6 +325,23 @@ pub async fn status(State(st): State<Shared>, Extension(who): Extension<crate::W
         // The Windows service's PATH folders others can change, which it does not use.
         "droppedPath": crate::service_paths::dropped_path(),
     })))
+}
+
+/// `POST /api/v1/updates/install` (admins): asks the box's update window for the newest promoted
+/// build now. Answers at once; `/updates` says how it went (`last`, `current`).
+pub async fn install(Extension(who): Extension<crate::Who>) -> ApiResult<Json<serde_json::Value>> {
+    use axum::http::StatusCode;
+    crate::door::owner_only(&who)?;
+    if installs() != "window" {
+        return Err(crate::ApiError(StatusCode::CONFLICT, "this box does not install updates when asked".into()));
+    }
+    let mut asked = ASKED.lock().unwrap_or_else(|dead| dead.into_inner());
+    if asked.is_some_and(|at| at.elapsed() < NOW_AGAIN) || std::path::Path::new(NOW_REQUEST).exists() {
+        return Err(crate::ApiError(StatusCode::CONFLICT, "an update was asked for a moment ago: give it a minute".into()));
+    }
+    std::fs::write(NOW_REQUEST, b"").map_err(|e| crate::ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("the update could not be asked for: {e}")))?;
+    *asked = Some(std::time::Instant::now());
+    Ok(Json(serde_json::json!({ "asked": true })))
 }
 
 /// Looks for a newer promoted, signed build now and then, for `/updates`. Installing is the
@@ -334,6 +386,31 @@ mod tests {
 
     fn pair() -> Ed25519KeyPair {
         Ed25519KeyPair::from_seed_unchecked(&[7u8; 32]).unwrap()
+    }
+
+    #[test]
+    fn the_update_windows_last_result_is_read_as_when_what_and_why() {
+        let read = window_result("2026-12-26 10:04\trolled-back\tCastle: box-412 did not answer; box-411 is back\n").unwrap();
+        assert_eq!((read["at"].as_str(), read["result"].as_str()), (Some("2026-12-26 10:04"), Some("rolled-back")));
+        assert_eq!(read["text"], "Castle: box-412 did not answer; box-411 is back");
+        assert_eq!(window_result("2026-12-26 10:04\tok\tupdated\twith a tab").unwrap()["text"], "updated\twith a tab");
+        assert!(window_result("").is_none());
+        assert!(window_result("2026-12-26 10:04\tok").is_none());
+        assert!(window_result("2026-12-26 10:04\t<b>\ttext").is_none());
+        assert!(window_result("2026-12-26 10:04\t\ttext").is_none());
+        let long = format!("2026-12-26 10:04\tfailed\t{}", "x".repeat(RESULT_TEXT_MAX * 2));
+        assert_eq!(window_result(&long).unwrap()["text"].as_str().unwrap().len(), RESULT_TEXT_MAX);
+    }
+
+    /// The unit that watches for the request and castled must name the same file.
+    #[test]
+    fn the_now_unit_watches_the_file_castled_leaves() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../os/tools/castle/box");
+        let Ok(unit) = std::fs::read_to_string(dir.join("castle-update-now.path")) else { return }; // a castled-only copy
+        assert!(unit.lines().any(|l| l.trim() == format!("PathExists={NOW_REQUEST}")), "castle-update-now.path does not watch {NOW_REQUEST}");
+        assert_eq!(NOW_UNIT, "/etc/systemd/system/castle-update-now.path");
+        let script = std::fs::read_to_string(dir.join("castle-update")).unwrap();
+        assert!(script.lines().any(|l| l.trim() == format!("REQUEST={NOW_REQUEST}")), "castle-update does not clear {NOW_REQUEST}");
     }
 
     #[test]

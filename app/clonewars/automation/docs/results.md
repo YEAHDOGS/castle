@@ -1,6 +1,6 @@
 # Results and the daily update
 
-What a script finds is kept in Castle's database on the box. This page covers what is kept,
+What a script finds is kept in Castle's database on the Castle Host. This page covers what is kept,
 how the update in words is worked out, how daily runs are timed, and how to get at the data
 yourself.
 
@@ -32,7 +32,7 @@ Columns are the fields of the rows, in the order the script made them. Links are
 ## Tracked values and the update
 
 Every `track` step adds a reading of a number. Castle counts **one reading a day**, the last
-one of that day on the box's clock, and keeps them for good (Clones charts the last 180 days).
+one of that day on the Castle Host's clock, and keeps them for good (Clones charts the last 180 days).
 
 After every run that ends, Castle compares today's reading with the days before it, **over the
 last 30 days**, and writes one sentence per tracked value. With `lower is better`:
@@ -63,10 +63,10 @@ Values whose name has *price* or *cost* in it are written in dollars.
 **Run every day at** in the automation's rules starts the automation's **first bot** every
 day at that time:
 
-- The time is the box's own clock, on this computer.
-- Like everything that starts machines, schedules run only while the box listens on this
+- The time is the Castle Host's own clock, on this computer.
+- Like everything that starts machines, schedules run only while the Castle Host listens on this
   computer alone, which is how it normally runs.
-- If the box was not running at that time, the bot starts when the box comes back, the same
+- If the Castle Host was not running at that time, the bot starts when the Castle Host comes back, the same
   day. A day that has passed entirely is skipped, not made up.
 - Setting or changing the time after it has passed today makes tomorrow the first run, so
   saving at 10:00 a schedule for 08:00 does not start a run at once.
@@ -78,7 +78,7 @@ something else.
 
 ## Getting at the data
 
-**From the box's API** (with the box's token), the same calls Clones makes:
+**From the Castle Host's API** (with the Castle Host's token), the same calls Clones makes:
 
 | Call | Gives |
 |---|---|
@@ -107,4 +107,4 @@ WHERE automation = 'walmart-motor-oil' AND name = 'average price per quart'
 ORDER BY at;
 ```
 
-Read the file while the box runs, but do not write to it; the box is its only writer.
+Read the file while the Castle Host runs, but do not write to it; the Castle Host is its only writer.

@@ -1,8 +1,8 @@
 # Castle accounts: `castle.dogs.red`, `castle-edge`, and the public door
 
-How a person reaches a castle from a phone's browser or the Castle app with no Tailscale
-Funnel and no box password: Clerk sign-in (email/username + password, or Google, Apple,
-Facebook), strongly consistent Durable Object sessions, Owner approval on the private box,
+How a person reaches a castle from a phone's browser or the Castle Client App with no Tailscale
+Funnel and no Castle Host password: Clerk sign-in (email/username + password, or Google, Apple,
+Facebook), strongly consistent Durable Object sessions, Owner approval on the private Castle Host,
 and a Workers VPC reverse proxy under `https://castle.dogs.red/<castle>/`.
 
 ## Canonical URLs
@@ -13,9 +13,9 @@ and a Workers VPC reverse proxy under `https://castle.dogs.red/<castle>/`.
 - `https://castle.dogs.red/u/<username>` (+ `/castles`, `/devices`, `/security`) — strictly private user hub (identical plain `404` for anyone other than the signed-in owner; zero handle enumeration)
 - `https://castle.dogs.red/sso-callback`, `/link`, `/claim` — Clerk callback, device-flow approval, and Owner castle claim
 - `https://castle.dogs.red/<castle>` — approved member receives a browser ticket redirect to `/<castle>/enter?t=...`; everyone else sees the castle's customizable base page
-- `https://castle.dogs.red/<castle>/enter?t=...` — castle.dogs.red's own page (never a box's): the browser signs in at the castle's door with this device's own key. The ticket only says who signed in; the box lets a device in when it was allowed there (`notes/zero-trust.md`, "Devices")
+- `https://castle.dogs.red/<castle>/enter?t=...` — castle.dogs.red's own page (never a Castle Host's): the browser signs in at the castle's door with this device's own key. The ticket only says who signed in; the Castle Host lets a device in when it was allowed there (`notes/zero-trust.md`, "Devices")
 - `https://castle.dogs.red/<castle>/device-worker.js` — the worker that signs an app page's calls, for castles whose pages run here (404 for a self-hosted castle)
-- `https://castle.dogs.red/<castle>/invite?k=<key>` — expiring invite page (only `?k=` is read; permissions live on the box; note and grant summary rendered escaped)
+- `https://castle.dogs.red/<castle>/invite?k=<key>` — expiring invite page (only `?k=` is read; permissions live on the Castle Host; note and grant summary rendered escaped)
 - `https://castle.dogs.red/<castle>/<rest>` — proxied through the `castle-edge` Worker over Workers VPC to `http://127.0.0.1:8788` with path unchanged and `X-Castle-Edge` HMAC-SHA256 authentication
 - `https://c.dogs.red/<anything>` — `301` redirect to `https://castle.dogs.red/<same path and query>`
 
@@ -28,7 +28,7 @@ and a Workers VPC reverse proxy under `https://castle.dogs.red/<castle>/`.
 | Device scripts (browser) | `accounts/lib/door-entry.js`, `accounts/lib/device-worker.js` (+ `worker-build.js`), with `app/src/lib/device-key.js`: `scripts/build-site.mjs` puts them in `/static/` |
 | Dedicated Edge Worker | `accounts/edge/wrangler.jsonc` + `accounts/edge/worker.js` (`castle-edge`: Workers VPC `DOOR` binding + SQLite-backed `SessionStore` Durable Object) |
 | D1 Schema | `accounts/migrations/` (`0001_accounts.sql`, `0002_clerk_accounts.sql`, `0003_handles_invites_edge.sql`, `0004_self_host.sql`, `0005_tutorials.sql`) |
-| Self-hosted boxes | `accounts/edge/uplink.js` (`BoxUplink` Durable Object: a paired box's own WebSocket), pairing at `/pair` and `/new` (`notes/self-host.md`) |
+| Self-hosted Castle Hosts | `accounts/edge/uplink.js` (`BoxUplink` Durable Object: a paired Castle Host's own WebSocket), pairing at `/pair` and `/new` (`notes/self-host.md`) |
 
 ## Session Store (`SessionStore` SQLite Durable Object)
 
@@ -40,11 +40,11 @@ and a Workers VPC reverse proxy under `https://castle.dogs.red/<castle>/`.
 
 ## Cloudflare Deployment Checklist
 
-1. **Apply D1 migrations** `0003_handles_invites_edge.sql` and `0004_self_host.sql` (box keys in D1, `castles.reach`) to `castle-accounts` (and preview DB).
+1. **Apply D1 migrations** `0003_handles_invites_edge.sql` and `0004_self_host.sql` (Castle Host keys in D1, `castles.reach`) to `castle-accounts` (and preview DB).
 2. **Deploy `castle-edge` Worker** (`cd accounts/edge && wrangler deploy`):
    - Workers VPC binding `DOOR` -> service ID `01a25cc7-d9cd-71d1-8d63-ff7255acc6f1`
    - SQLite Durable Object `SESSIONS` -> `SessionStore` (`migrations` tag `v1`, `new_sqlite_classes`)
-   - SQLite Durable Object `UPLINK` -> `BoxUplink` (`migrations` tag `v2`): self-hosted boxes
+   - SQLite Durable Object `UPLINK` -> `BoxUplink` (`migrations` tag `v2`): self-hosted Castle Hosts
    - D1 binding `DB` -> `castle-accounts` (fill in `database_id`: the file says `REPLACE_WITH_CASTLE_ACCOUNTS_ID`)
    - Secret `DOOR_BOX_KEYS` (same JSON map `{"<castle>": ["<64 hex>"]}` as on Pages)
 3. **Pages Project (`castle`) Bindings & Secrets**:

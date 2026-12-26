@@ -3,7 +3,7 @@
 Castle seals the contents of every file in a person's private space itself
 (`castled/src/space.rs`, XChaCha20-Poly1305 under the person's space key). That layer
 stays exactly as it is. This folder adds the layer under it, done by the Linux kernel
-(fscrypt, version 2 policies), and the checks for what on a box could leak a key.
+(fscrypt, version 2 policies), and the checks for what on a Castle Host could leak a key.
 
 Nothing here is installed or switched on anywhere yet. See "Rollout" and "What is not done".
 
@@ -27,7 +27,7 @@ someone else's computer:
 | How many files, their sizes, dates, owners, the shape of the folder tree | readable | readable |
 | The person's id (the name of `People/<id>` itself) | readable | readable |
 
-And while the box is running:
+And while the Castle Host is running:
 
 - Closed (nobody signed in as that person, or after a restart): the folder is ciphertext to
   every account, root and `castled` included. Names list as scrambled text; opening,
@@ -35,7 +35,7 @@ And while the box is running:
 - Open (their key is in the kernel): any program that the file permissions let in sees the
   names. The contents it reads are still Castle's sealed files, which need the person's
   space key again to open. The kernel layer is not a wall between accounts on a running
-  box; file permissions and `castle.service`'s sandbox are.
+  Castle Host; file permissions and `castle.service`'s sandbox are.
 
 The key the kernel gets is made from the person's existing space key, so nothing new has
 to be remembered, written down or backed up:
@@ -57,10 +57,10 @@ Losing both the password and the recovery key loses the files, as before.
 - Anything outside `People/<id>/`: shared spaces, the Open folder, torrents, and the vault's
   own records in `.castle/` (accounts, sessions, logs, contacts, messages). Those are
   needed with nobody signed in, so no person's key can cover them; that takes a key of the
-  box's own (see "What is not done").
+  Castle Host's own (see "What is not done").
 - The storage drive with NTFS. The kernel has no file encryption for it, and it stays
   read-only.
-- A box that is running with the person signed in, against someone with root on it. Nothing
+- A Castle Host that is running with the person signed in, against someone with root on it. Nothing
   on the machine can stop that; `space.rs` says the same.
 - Sizes, counts and dates, listed above.
 - Blocks a file used before it was protected. `migrate` keeps the old folder, and even after
@@ -93,15 +93,15 @@ passing, the kernel ones run as an account with no powers (as `castled` is):
 - a link in place of a folder is not followed; no output of any command contains the key
 - the key derivation (HKDF-SHA512) matches OpenSSL's
 
-Also done: `castle-fscrypt check` run on the first box, read-only, from an account with no
+Also done: `castle-fscrypt check` run on the first Castle Host, read-only, from an account with no
 powers; and `castle-no-coredump.conf` tried on a throwaway unit under systemd (the core
 limit reads 0).
 
-Not tested: the box's own kernel (7.3, Arch) running the write tests; f2fs; `castled`
+Not tested: the Castle Host's own kernel (7.3, Arch) running the write tests; f2fs; `castled`
 calling any of this (it does not yet); the calls from inside `castle.service`'s sandbox;
 running out of disk in the middle of `migrate`.
 
-## What the first box says today
+## What the first Castle Host says today
 
 From `castle-fscrypt check`, changing nothing:
 
@@ -117,7 +117,7 @@ From `castle-fscrypt check`, changing nothing:
 
 ## Rollout
 
-Each step is a change on a real box and waits for the owner to say so. Steps 1 and 2 help
+Each step is a change on a real Castle Host and waits for the owner to say so. Steps 1 and 2 help
 today's encryption and need nothing else.
 
 1. **Core dumps** (safe, undone by deleting the file):
@@ -128,10 +128,10 @@ today's encryption and need nothing else.
    ls /var/lib/systemd/coredump/     # old dumps of castled, if any: look, then remove them
    ```
 
-2. **Swap.** Simplest is none, if the box has the memory: `swapoff -a` and take the line out
+2. **Swap.** Simplest is none, if the Castle Host has the memory: `swapoff -a` and take the line out
    of `/etc/fstab`. To keep it, encrypt it with a new random key each start
    (`/etc/crypttab`). That line overwrites whatever partition it names at every start, so it
-   must name the partition by `PARTUUID`, never by `/dev/sdX`: drive letters on this box
+   must name the partition by `PARTUUID`, never by `/dev/sdX`: drive letters on this Castle Host
    have already moved once, and the wrong letter would be the storage drive.
 
 3. **Install the tool** and look: `install -m 755 castle-fscrypt /opt/castle/bin/`, then
@@ -144,7 +144,7 @@ today's encryption and need nothing else.
    mount that drive. Do not do it to a file system that holds `/boot` without checking the
    boot loader first; the vault's drive does not.
 
-5. **Try it for real** on the box before any person's folder: an empty test folder beside
+5. **Try it for real** on the Castle Host before any person's folder: an empty test folder beside
    `People`, `protect`, write, `lock`, `status`, `unlock` with a made-up key, then remove
    the test folder.
 
@@ -200,15 +200,15 @@ Things the daemon has to live with:
 ## What is not done
 
 - `castled` does not call any of this. Until it does, no person's folder is protected, on
-  any box. That change belongs with the storage work in `castled/src`.
-- No key of the box's own for `.castle/` and the shared folders. The same tool can protect
+  any Castle Host. That change belongs with the storage work in `castled/src`.
+- No key of the Castle Host's own for `.castle/` and the shared folders. The same tool can protect
   and open such a folder, but the key has to come from somewhere other than the drive it
-  protects. The first box has no TPM visible, so today that would be a file on the system
+  protects. The first Castle Host has no TPM visible, so today that would be a file on the system
   disk, which protects the data drive when it is carried off alone and nothing more. Not
   built, not tested.
 - Whole-drive encryption (LUKS) hides sizes and the folder tree too, but an existing drive
   has to be emptied and made again for it. Worth doing for a new drive, before data goes on.
-- Nothing above has been done on the box: no feature switched, no file installed.
+- Nothing above has been done on the Castle Host: no feature switched, no file installed.
 
 ## Running the tests
 
@@ -219,4 +219,4 @@ python3 run-tests-in-vm.py --kernel <vmlinuz> --out <folder> --run     # the ker
 
 As root on a spare Linux machine with fscrypt, `CASTLE_FSCRYPT_TEST_MOUNT=1` runs the kernel
 tests directly; they make and mount small disk images in a temporary folder and touch no
-other disk. Not on a Castle box.
+other disk. Not on a Castle Host.

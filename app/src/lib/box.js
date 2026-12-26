@@ -1379,6 +1379,16 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/network/provider')).json();
   }
 
+  /** Every device's network tests the box keeps, newest first (castled/src/netlog.rs). */
+  async networkTests() {
+    return (await this.call('/network/tests')).json();
+  }
+
+  /** Keeps one test (lib/network-test.js) on the box. Answers the line as kept. */
+  async saveNetworkTest(test) {
+    return (await this.post('/network/tests', test)).json();
+  }
+
   // ---- Sites: websites the box serves from vault folders (castled/src/sites.rs) ----
 
   /** @returns {Promise<{ sites: object[] }>} */
@@ -1413,6 +1423,16 @@ export class HttpAdapter extends StorageAdapter {
 
   async boxInfo() {
     return (await this.call('/box')).json();
+  }
+
+  /** The box's own updates: its build, a promoted one that is ready, how it installs, what the update window last did (castled/src/release.rs). */
+  async updates(within = 0) {
+    return (await this.call('/updates', { within })).json();
+  }
+
+  /** Asks a box with an update window for the newest promoted build now. The box restarts on the way. */
+  async updateNow() {
+    return (await this.call('/updates/install', { method: 'POST' })).json();
   }
 
   /** Where the vault is and where it could be: { current, canChoose, missing, places: [{ id, name, path, free, total, current, hasVault }] } */

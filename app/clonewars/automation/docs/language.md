@@ -517,8 +517,8 @@ pause whenever robot check is shown "Open this bot's screen, take control, and a
 From this line to the end of the script, before every step and while any step waits: when
 the page shows the element, the run waits for a person. Clones shows **waiting for you**
 and the message on the run. Open the bot's screen, **take control** (a container) or use the
-VM's window, deal with it, and the run goes on by itself once the element is gone. The box
-also writes it in the global log, so the Castle app on the owner's phone rings with it
+VM's window, deal with it, and the run goes on by itself once the element is gone. The Castle Host
+also writes it in the global log, so the Castle Client App on the owner's phone rings with it
 (**needs you**). After 10
 minutes with nobody, the run fails.
 
