@@ -5,9 +5,13 @@
 Description=Castle box: install the newest signed Castle build now, with rollback
 After=network-online.target castle-egress.service
 Wants=network-online.target
+# Asked for more than three times in a minute, something is wrong: the unit fails and
+# castle-update-now.path stops watching until root looks (systemctl reset-failed).
+StartLimitIntervalSec=60
+StartLimitBurst=3
 
 [Service]
 Type=oneshot
 ExecStart=/opt/castle/bin/castle-update --castle
-# A download on a slow line, then two minutes to answer and two more after a rollback.
-TimeoutStartSec=1800
+# Never killed half way through an install: the script bounds its own downloads and waits.
+TimeoutStartSec=infinity

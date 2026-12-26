@@ -252,7 +252,7 @@ fn installs() -> &'static str {
 pub fn window_result(line: &str) -> Option<serde_json::Value> {
     let mut parts = line.trim_end().splitn(3, '\t');
     let (at, result, text) = (parts.next()?, parts.next()?, parts.next()?);
-    if at.is_empty() || !result.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+    if at.is_empty() || result.is_empty() || !result.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
         return None;
     }
     Some(serde_json::json!({ "at": at, "result": result, "text": text.chars().take(RESULT_TEXT_MAX).collect::<String>() }))
@@ -385,6 +385,7 @@ mod tests {
         assert!(window_result("").is_none());
         assert!(window_result("2026-12-26 10:04\tok").is_none());
         assert!(window_result("2026-12-26 10:04\t<b>\ttext").is_none());
+        assert!(window_result("2026-12-26 10:04\t\ttext").is_none());
         let long = format!("2026-12-26 10:04\tfailed\t{}", "x".repeat(RESULT_TEXT_MAX * 2));
         assert_eq!(window_result(&long).unwrap()["text"].as_str().unwrap().len(), RESULT_TEXT_MAX);
     }

@@ -34,5 +34,12 @@ command -v python3 >/dev/null || { echo "castle-update reads GitHub's list with 
 install -o root -g root -m 755 "$HERE/castle-update" "$BIN/castle-update"
 for unit in $UNIT_FILES; do install -o root -g root -m 644 "$HERE/$unit" "$UNITS/$unit"; done
 systemctl daemon-reload
+systemctl enable castle-update-verify.service
 systemctl enable --now castle-update.timer castle-update-now.path
+# A box first set up with scripts/install-castle.sh has that script's own nightly updater, which
+# knows nothing of this one's lock or of the builds it refused. One updater only.
+if systemctl is-enabled --quiet castle-self-update.timer 2>/dev/null; then
+  systemctl disable --now castle-self-update.timer
+  echo "switched off castle-self-update.timer: castle-update fetches Castle now"
+fi
 echo "installed: the 06:20 window fetches promoted Castle builds, and Castle can ask for one now"
