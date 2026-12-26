@@ -37,6 +37,189 @@ fn video_id(input: &str) -> Option<String> {
     .then_some(id)
 }
 
+struct Source {
+    service: &'static str,
+    url: String,
+    short: bool,
+}
+
+fn source(input: &str) -> Option<Source> {
+    let link = reqwest::Url::parse(input.trim()).ok()?;
+    if !matches!(link.scheme(), "http" | "https")
+        || link.port().is_some()
+        || !link.username().is_empty()
+        || link.password().is_some()
+    {
+        return None;
+    }
+    if let Some(id) = video_id(input) {
+        return Some(Source {
+            service: "YouTube",
+            url: format!("https://www.youtube.com/watch?v={id}"),
+            short: false,
+        });
+    }
+    let host = link.host_str()?;
+    let path = link.path().trim_end_matches('/');
+    let parts = path.strip_prefix('/')?.split('/').collect::<Vec<_>>();
+    let slug = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 128
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+    };
+    let number = |s: &str| !s.is_empty() && s.len() <= 24 && s.bytes().all(|c| c.is_ascii_digit());
+    let fb = |id: &str| {
+        Some(Source {
+            service: "Facebook",
+            url: format!("https://www.facebook.com/watch/?v={id}"),
+            short: false,
+        })
+    };
+    let (service, short) = match (host, parts.as_slice()) {
+        ("instagram.com" | "www.instagram.com", ["p" | "reel" | "reels" | "tv", id])
+            if slug(id) =>
+        {
+            ("Instagram", false)
+        }
+        ("instagram.com" | "www.instagram.com", [user, "p" | "reel" | "reels" | "tv", id])
+            if !user.is_empty()
+                && user.len() <= 64
+                && user
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._".contains(&c))
+                && slug(id) =>
+        {
+            ("Instagram", false)
+        }
+        ("tiktok.com" | "www.tiktok.com" | "m.tiktok.com", [author, "video", id])
+            if author.starts_with('@')
+                && author.len() <= 64
+                && author[1..]
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                && number(id) =>
+        {
+            ("TikTok", false)
+        }
+        ("vm.tiktok.com" | "vt.tiktok.com", [code]) if slug(code) => ("TikTok", true),
+        ("www.tiktok.com" | "tiktok.com", ["t", code]) if slug(code) => ("TikTok", true),
+        ("fb.watch", [code]) if slug(code) => ("Facebook", true),
+        ("www.facebook.com" | "m.facebook.com" | "facebook.com" | "web.facebook.com", parts) => {
+            match parts {
+                ["share", "r" | "v", code] if slug(code) => ("Facebook", true),
+                ["reel", id] if number(id) => ("Facebook", false),
+                ["watch" | "video.php"] => {
+                    let id = link.query_pairs().find(|(key, _)| key == "v")?.1;
+                    if number(&id) {
+                        return fb(&id);
+                    }
+                    return None;
+                }
+                [_, "videos", id] | ["videos", id] | [_, "videos", _, id] if number(id) => {
+                    return fb(id);
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let host = match (service, short) {
+        ("Instagram", _) => "www.instagram.com",
+        ("TikTok", false) => "www.tiktok.com",
+        ("Facebook", false) => "www.facebook.com",
+        _ => host,
+    };
+    Some(Source {
+        service,
+        url: format!("https://{host}{path}/"),
+        short,
+    })
+}
+
+// Follow share links one step at a time, validating each destination before requesting it.
+fn expand(source_link: &Source) -> Result<String, Option<String>> {
+    if !source_link.short {
+        return Ok(source_link.url.clone());
+    }
+    let failure = || {
+        Some(format!(
+            "Open the {} share link and paste the full video URL.",
+            source_link.service
+        ))
+    };
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8))
+        .user_agent(
+            "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/122.0 Mobile Safari/537.36",
+        )
+        .build()
+        .map_err(|_| failure())?;
+    let mut current = source_link.url.clone();
+    for _ in 0..4 {
+        let res = client.get(&current).send().map_err(|_| failure())?;
+        let location = res
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(failure)?;
+        let next = res.url().join(location).map_err(|_| failure())?;
+        let dest = source(next.as_str())
+            .filter(|s| s.service == source_link.service)
+            .ok_or_else(failure)?;
+        if !dest.short {
+            return Ok(dest.url);
+        }
+        if dest.url == current {
+            break;
+        }
+        current = dest.url;
+    }
+    Err(failure())
+}
+
+#[test]
+fn single_post_sources() {
+    for (url, service) in [
+        (
+            "https://www.instagram.com/reel/ABC_123/?igsh=secret",
+            "Instagram",
+        ),
+        (
+            "https://www.instagram.com/some.user/reel/ABC_123/",
+            "Instagram",
+        ),
+        ("https://instagram.com/p/Ab-c/", "Instagram"),
+        (
+            "https://www.tiktok.com/@a.b/video/123456789?share=1",
+            "TikTok",
+        ),
+        ("https://vm.tiktok.com/abc123/", "TikTok"),
+        ("https://www.facebook.com/reel/1234567/", "Facebook"),
+        ("https://facebook.com/user/videos/1234567/", "Facebook"),
+        ("https://m.facebook.com/watch/?v=1234567", "Facebook"),
+        ("https://www.facebook.com/share/v/abc123/", "Facebook"),
+        ("https://fb.watch/abcd/", "Facebook"),
+        ("https://youtu.be/abcdefghijk", "YouTube"),
+    ] {
+        let post = source(url).unwrap();
+        assert_eq!(post.service, service);
+        assert!(!post.url.contains("secret"));
+    }
+    for url in [
+        "https://www.tiktok.com/@profile",
+        "https://instagram.com.evil.com/p/a",
+        "https://facebook.com/share/p/post",
+        "https://instagram.com/p/a%2Fb/",
+        "https://localhost/watch?v=123",
+        "https://www.instagram.com:8888/reel/abc/",
+        "file:///tmp/file",
+    ] {
+        assert!(source(url).is_none());
+    }
+}
+
 fn title_stem(title: &str) -> String {
     let mut stem = String::new();
     let mut space = false;
@@ -83,7 +266,10 @@ pub async fn start(
     Json(body): Json<RequestBody>,
 ) -> ApiResult<Json<jobs::JobView>> {
     let bad = |msg: &str| ApiError(StatusCode::BAD_REQUEST, msg.into());
-    let id = video_id(&body.url).ok_or_else(|| bad("Paste a single YouTube video link."))?;
+    let post = source(&body.url).ok_or_else(|| {
+        bad("Paste a single public video link from YouTube, Instagram, TikTok or Facebook.")
+    })?;
+    let service = post.service;
     let ext = body.format;
     if !matches!(ext.as_str(), "mp3" | "mp4") {
         return Err(bad("Choose MP3 or MP4."));
@@ -107,15 +293,15 @@ pub async fn start(
     let destination = folder.clone();
     let state = st.clone();
     let user = who.clone();
-    let label = format!("YouTube {id} ({ext})");
+    let label = format!("{service} ({ext})");
     let work = Box::new(move |job: &jobs::Working<'_>| {
         let started = download::now_ms();
         let mut record = transfers::Start {
             person: user.person.clone(),
-            name: format!("YouTube {id}.{ext}"),
+            name: format!("{service}.{ext}"),
             place: destination.clone(),
-            from: format!("https://youtu.be/{id}"),
-            batch_name: "YouTube".into(),
+            from: post.url.clone(),
+            batch_name: service.into(),
             mine_only: true,
             ..Default::default()
         };
@@ -123,7 +309,8 @@ pub async fn start(
 
         let result: Result<String, Option<String>> = (|| {
             std::fs::create_dir(&temp).map_err(|_| Some("Cannot write to Downloads.".into()))?;
-            fetch(&temp, &id, &ext, quality, job)?;
+            let url = expand(&post)?;
+            fetch(&temp, &url, &ext, quality, job)?;
             let title = std::fs::read_to_string(temp.join("title.txt"))
                 .map_err(|_| Some("Could not read the video title.".into()))?;
             let stem = title_stem(&title);
@@ -179,7 +366,7 @@ pub async fn start(
 
 fn fetch(
     dir: &Path,
-    id: &str,
+    url: &str,
     ext: &str,
     quality: u16,
     job: &jobs::Working<'_>,
@@ -190,6 +377,10 @@ fn fetch(
     cmd.args([
         "--ignore-config",
         "--no-playlist",
+        "--playlist-items",
+        "1",
+        "--use-extractors",
+        "youtube,instagram,tiktok,facebook,facebook:reel",
         "--no-cache-dir",
         "--js-runtimes",
         "node",
@@ -218,20 +409,24 @@ fn fetch(
             "ba/b",
         ]);
     } else {
-        let cap = if quality == 0 {
-            String::new()
+        let selector = if quality == 0 {
+            "bv[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv+ba/b".to_string()
         } else {
-            format!("[height<={quality}]")
+            format!(
+                "bv[ext=mp4][height<={quality}]+ba[ext=m4a]/b[ext=mp4][height<={quality}]/bv[height<={quality}]+ba/b[height<={quality}]/wv[ext=mp4]+ba[ext=m4a]/w[ext=mp4]/bv+ba/b"
+            )
         };
         cmd.args([
             "-f",
-            &format!("bv[ext=mp4]{cap}+ba[ext=m4a]/b[ext=mp4]{cap}"),
+            &selector,
             "--merge-output-format",
+            "mp4",
+            "--remux-video",
             "mp4",
         ]);
     }
     let mut child = cmd
-        .arg(format!("https://www.youtube.com/watch?v={id}"))
+        .arg(url)
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -243,7 +438,7 @@ fn fetch(
         if job.stopped() || start.elapsed() > Duration::from_secs(1800) {
             let _ = child.kill();
             let _ = child.wait();
-            return Err((!job.stopped()).then(|| "YouTube download timed out.".into()));
+            return Err((!job.stopped()).then(|| "Video download timed out.".into()));
         }
         if let Some(status) = child
             .try_wait()
@@ -299,7 +494,7 @@ async fn youtube_to_device() {
         let job = call(
             &st,
             "POST",
-            "/jobs/youtube",
+            "/jobs/media",
             &token,
             Some(json!({"url":"https://youtu.be/jNQXAC9IVRw","format":format,"quality":if format == "mp3" {192} else {360}})),
         )
@@ -325,8 +520,15 @@ async fn youtube_to_device() {
             .await;
             assert_eq!(link.status, StatusCode::OK, "{}", link.text);
             assert_eq!(link.body["name"], format!("Me_at_the_zoo.{format}"));
-            let history = call(&st, "GET", "/transfers?youtube=true", &token, None).await;
-            let owner = call(&st, "GET", "/transfers?youtube=true", &"t".repeat(64), None).await;
+            let history = call(&st, "GET", "/transfers?conversions=true", &token, None).await;
+            let owner = call(
+                &st,
+                "GET",
+                "/transfers?conversions=true",
+                &"t".repeat(64),
+                None,
+            )
+            .await;
             assert_eq!(owner.body["history"], json!([]));
             let recent = &history.body["history"][0];
             assert_eq!(recent["place"], row["to"]);

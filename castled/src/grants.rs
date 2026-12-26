@@ -230,6 +230,7 @@ const CALLS: &[(&str, Need)] = &[
     ("/jobs", Storage(Read)),
     ("/jobs/stop", Storage(Add)),
     ("/jobs/youtube", Storage(Add)),
+    ("/jobs/media", Storage(Add)),
     ("/download", Storage(Read)),
     // Each person's own stars; the computer's only with Master on (main.rs, starred).
     ("/starred", Anyone),

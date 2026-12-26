@@ -843,13 +843,13 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call(this.fileUrl(id), { signal })).blob();
   }
 
-  async youtubeHistory(before) {
+  async conversionHistory(before) {
     const page = before ? '&before=' + encodeURIComponent(before) : '';
-    return (await this.call('/transfers?youtube=true&limit=20' + page)).json();
+    return (await this.call('/transfers?conversions=true&limit=20' + page)).json();
   }
 
-  async youtube(url, format, quality) {
-    return (await this.post('/jobs/youtube', { url, format, quality })).json();
+  async convertMedia(url, format, quality) {
+    return (await this.post('/jobs/media', { url, format, quality })).json();
   }
 
   async jobs() {
