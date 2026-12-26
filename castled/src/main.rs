@@ -3419,7 +3419,7 @@ struct BotIdBody {
 async fn clones_call<T, F>(st: Shared, action: F) -> ApiResult<Json<T>>
 where
     T: Send + 'static,
-    F: FnOnce(&clones::Clones) -> clones::ClonesResult<T> + Send + 'static,
+    F: FnOnce(&Arc<clones::Clones>) -> clones::ClonesResult<T> + Send + 'static,
 {
     tokio::task::spawn_blocking(move || match st.clones.read().ok().and_then(|slot| slot.clone()) {
         Some(clones) => action(&clones).map(Json).map_err(|msg| ApiError(StatusCode::CONFLICT, msg)),

@@ -17,7 +17,7 @@
 
      The same view drives a clone (VmScreen): `source` is then a stand-in whose dockedScreen and
      dockedInput go to the clone's picture and /clones/input. With `desktop` it is a Linux
-     desktop or a VM rather than a phone: the right button (or a held touch) is a right click,
+     desktop or a VM rather than a phone: a held touch keeps the left button down,
      the wheel scrolls, and the buttons below are a keyboard's (Esc, Tab, Backspace, Enter,
      arrows) instead of a phone's.
 
@@ -123,7 +123,8 @@
 
     const visibility = () => {
       clearTimeout(timer);
-      if (!document.hidden) next();
+      if (document.hidden) cancelTouch();
+      else next();
     };
     document.addEventListener('visibilitychange', visibility);
     next();
@@ -139,16 +140,18 @@
     if (shown) URL.revokeObjectURL(shown);
     clearTimeout(typeTimer);
     clearTimeout(wheelTimer);
-    clearTimeout(touch?.timer);
+    cancelTouch();
   });
 
   // ---- Sending, one at a time and in order ----
 
   let queue = Promise.resolve();
   function send(action) {
+    const box = source;
+    const id = serial;
     queue = queue.then(async () => {
       try {
-        const done = await source.dockedInput(serial, action);
+        const done = await box.dockedInput(id, action);
         sendProblem = '';
         if (action.action === 'text') skipped = done?.skipped || '';
       } catch (err) {
@@ -230,14 +233,19 @@
   let touch = null; // { id, start, startAt, last, moved, held, timer }
   let lastPointer = 'mouse'; // a held finger fires the context menu too; only a mouse's means Back
 
+  function cancelTouch() {
+    clearTimeout(touch?.timer);
+    if (touch?.held && desktop) send({ action: 'mouseUp' });
+    touch = null;
+  }
+
   function down(e) {
     lastPointer = e.pointerType;
     // A second finger makes it a pinch: the first one's touch is dropped, nothing is sent.
     if (e.pointerType === 'touch' && zoom.down(e, area.getBoundingClientRect())) {
       e.preventDefault();
       area.setPointerCapture?.(e.pointerId);
-      clearTimeout(touch?.timer);
-      touch = null;
+      cancelTouch();
       return;
     }
     if (!frame || (e.pointerType === 'mouse' && e.button !== 0)) return;
@@ -246,14 +254,14 @@
     e.preventDefault();
     area.setPointerCapture?.(e.pointerId);
     flushText();
-    clearTimeout(touch?.timer);
+    cancelTouch();
     touch = { id: e.pointerId, start: at, startAt: Date.now(), last: at, client: { x: e.clientX, y: e.clientY }, moved: false, held: false };
     touch.timer = setTimeout(() => {
       if (!touch || touch.moved) return;
       touch.held = true;
       ripple(at.view, 'hold');
       navigator.vibrate?.(15);
-      send({ action: 'longPress', x: at.x, y: at.y });
+      send({ action: desktop ? 'mouseDown' : 'longPress', x: at.x, y: at.y });
     }, HOLD_MS);
   }
 
@@ -272,9 +280,8 @@
     if (e.pointerType === 'touch') zoom.up(e);
     if (!touch || e.pointerId !== touch.id) return;
     const t = touch;
-    touch = null;
-    clearTimeout(t.timer);
-    if (e.type === 'pointercancel' || t.held) return;
+    cancelTouch();
+    if (e.type !== 'pointerup' || t.held) return;
     if (!t.moved) {
       ripple(t.start.view);
       send({ action: 'tap', x: t.start.x, y: t.start.y });
@@ -286,7 +293,7 @@
   }
 
   // The right mouse button is Back, as on most ways of driving a phone from a computer. On a
-  // desktop it is the right button there too (a held touch already sent one: down()).
+  // desktop it is the right button there too.
   function context(e) {
     e.preventDefault();
     if (!frame || lastPointer !== 'mouse' || (e.pointerType ?? 'mouse') !== 'mouse') return;
@@ -418,7 +425,7 @@
   const hasWords = $derived(typeof source.dockedWords === 'function');
 </script>
 
-<svelte:window onkeydown={keydown} />
+<svelte:window onblur={cancelTouch} onkeydown={keydown} />
 
 <div use:onPage class="fixed inset-0 z-[72] flex flex-col bg-black p-2 sm:p-3" style="height: 100dvh" role="dialog" aria-modal="true" aria-label={`The screen of ${phone.name || `the ${thing}`}`}>
   <header class="mb-2 flex items-center gap-2">
@@ -444,11 +451,12 @@
     style="touch-action: none"
     tabindex="-1"
     role="application"
-    aria-label={desktop ? "The machine's screen: click, hold for the right button, drag or scroll; pinch with two fingers to zoom" : "The phone's screen: tap, hold or swipe on it; pinch with two fingers to zoom"}
+    aria-label={desktop ? "The machine's screen: click, press and hold the left button, drag or scroll; pinch with two fingers to zoom" : "The phone's screen: tap, hold or swipe on it; pinch with two fingers to zoom"}
     onpointerdown={down}
     onpointermove={move}
     onpointerup={up}
     onpointercancel={up}
+    onlostpointercapture={up}
     oncontextmenu={context}
     onwheel={wheel}
   >

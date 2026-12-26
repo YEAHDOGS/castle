@@ -62,6 +62,8 @@ pub enum Input {
     Tap { x: f64, y: f64 },
     /// A held touch on a phone; the right button on a desktop.
     LongPress { x: f64, y: f64 },
+    MouseDown { x: f64, y: f64 },
+    MouseUp,
     Swipe { x1: f64, y1: f64, x2: f64, y2: f64, ms: Option<u32> },
     /// Wheel steps at a point: positive scrolls down.
     Scroll { x: f64, y: f64, dy: i32 },
@@ -119,6 +121,11 @@ pub fn xdotool_args(input: &Input, size: (u32, u32)) -> ClonesResult<Vec<String>
             let (x, y) = point(*x, *y, size)?;
             s(&["mousemove", &x.to_string(), &y.to_string(), "click", "1"])
         }
+        Input::MouseDown { x, y } => {
+            let (x, y) = point(*x, *y, size)?;
+            s(&["mousemove", &x.to_string(), &y.to_string(), "mousedown", "1"])
+        }
+        Input::MouseUp => s(&["mouseup", "1"]),
         Input::LongPress { x, y } => {
             let (x, y) = point(*x, *y, size)?;
             s(&["mousemove", &x.to_string(), &y.to_string(), "click", "3"])
@@ -194,6 +201,11 @@ pub fn qmp_commands(input: &Input, size: (u32, u32)) -> ClonesResult<(Vec<Value>
     };
     let mut skipped = String::new();
     let commands = match input {
+        Input::MouseDown { x, y } => {
+            let (x, y) = point(*x, *y, size)?;
+            vec![abs_events(x, y, size), button("left", true)]
+        }
+        Input::MouseUp => vec![button("left", false)],
         Input::Tap { x, y } => click(*x, *y, "left")?,
         Input::LongPress { x, y } => click(*x, *y, "right")?,
         Input::Swipe { x1, y1, x2, y2, .. } => {
@@ -239,6 +251,7 @@ pub fn qmp_commands(input: &Input, size: (u32, u32)) -> ClonesResult<(Vec<Value>
 /// characters it cannot type. A scroll is a short swipe; a desktop key name is the phone's.
 pub fn android_command(input: &Input, size: (u32, u32)) -> ClonesResult<(String, String)> {
     let action = match input.clone() {
+        Input::MouseDown { .. } | Input::MouseUp => return Err("mouse buttons require a desktop".into()),
         Input::Tap { x, y } => docked::Action::Tap { x, y },
         Input::LongPress { x, y } => docked::Action::LongPress { x, y },
         Input::Swipe { x1, y1, x2, y2, ms } => docked::Action::Swipe { x1, y1, x2, y2, ms },
@@ -592,7 +605,36 @@ pub fn host(on: bool, loopback: bool, folder: bool) -> Value {
 impl Clones {
     /// Does one input on a running machine. The picture the app shows sets the pixels; a
     /// machine whose screen has not been looked at yet has no size to go by.
-    pub fn input(&self, body: &InputBody) -> ClonesResult<Value> {
+    pub fn input(self: &std::sync::Arc<Self>, body: &InputBody) -> ClonesResult<Value> {
+        if !matches!(body.input, Input::MouseDown { .. } | Input::MouseUp) {
+            return self.send_input(body);
+        }
+        let mut holds = self.holds.lock().unwrap();
+        let result = self.send_input(body)?;
+        if matches!(body.input, Input::MouseUp) {
+            holds.remove(&body.key);
+        } else {
+            // A lost connection must not leave the guest dragging indefinitely.
+            let key = body.key.clone();
+            let started = Instant::now();
+            holds.insert(key.clone(), started);
+            let machines = std::sync::Arc::downgrade(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                tokio::task::spawn_blocking(move || {
+                    let Some(machines) = machines.upgrade() else { return };
+                    let mut holds = machines.holds.lock().unwrap();
+                    if holds.get(&key) == Some(&started) {
+                        holds.remove(&key);
+                        let _ = machines.send_input(&InputBody { key, input: Input::MouseUp });
+                    }
+                }).await.ok();
+            });
+        }
+        Ok(result)
+    }
+
+    fn send_input(&self, body: &InputBody) -> ClonesResult<Value> {
         let unit = self.unit_for(&body.key)?;
         if let Input::Text { text } = &body.input {
             check_text(text)?;
@@ -660,6 +702,13 @@ mod tests {
 
     #[test]
     fn a_tap_in_a_container_is_a_click_where_it_landed() {
+        let down: Input = serde_json::from_str(r#"{"action":"mouseDown","x":10,"y":20}"#).unwrap();
+        let up: Input = serde_json::from_str(r#"{"action":"mouseUp"}"#).unwrap();
+        assert_eq!(xdotool_args(&down, SCREEN).unwrap(), ["mousemove", "10", "20", "mousedown", "1"]);
+        assert_eq!(xdotool_args(&up, SCREEN).unwrap(), ["mouseup", "1"]);
+        assert_eq!(qmp_commands(&down, SCREEN).unwrap().0, vec![abs_events(10, 20, SCREEN), button("left", true)]);
+        assert_eq!(qmp_commands(&up, SCREEN).unwrap().0, vec![button("left", false)]);
+        assert!(android_command(&down, SCREEN).is_err());
         let args = xdotool_args(&Input::Tap { x: 10.6, y: 20.0 }, SCREEN).unwrap();
         assert_eq!(args, ["mousemove", "10", "20", "click", "1"]);
         let right = xdotool_args(&Input::LongPress { x: 5.0, y: 5.0 }, SCREEN).unwrap();

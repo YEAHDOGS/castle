@@ -613,6 +613,8 @@ pub struct Clones {
     stops: AtomicU64,
     /// Held while a screen picture is taken: a VM's control port serves one caller at a time.
     screen: Mutex<()>,
+    /// When each machine's left button went down (by key), so a lost viewer cannot hold it forever.
+    holds: Mutex<HashMap<String, std::time::Instant>>,
     /// The size of the last picture of each machine (by key): input is in its pixels.
     sizes: Mutex<HashMap<String, (u32, u32)>>,
     targets: Mutex<Option<Arc<Vec<Target>>>>,
@@ -1141,6 +1143,7 @@ impl Clones {
             turns: Mutex::new(HashMap::new()),
             stops: AtomicU64::new(0),
             screen: Mutex::new(()),
+            holds: Mutex::new(HashMap::new()),
             sizes: Mutex::new(HashMap::new()),
             targets: Mutex::new(None),
             files: Arc::new(Mutex::new(())),
