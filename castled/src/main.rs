@@ -25,6 +25,7 @@ mod backups;
 mod stars;
 mod stable_proxy;
 mod addons;
+mod host_updates;
 mod activity;
 mod ai;
 mod arcade;
@@ -196,6 +197,8 @@ struct AppState {
     transfers: Arc<transfers::Transfers>,
     /// Settings > Add-ons: outside software Castle uses (see addons.rs).
     addons: Arc<addons::Addons>,
+    /// Home > Specs > Updates: explicit OS update checks, changelogs and applies (see host_updates.rs).
+    host_updates: Arc<host_updates::HostUpdates>,
     /// One per signed-in device (see sessions.rs).
     sessions: sessions::Sessions,
     /// The people on this box and their passwords (see people.rs).
@@ -5510,6 +5513,49 @@ async fn addons_install(State(st): State<Shared>, Extension(caller): Extension<C
     .await
 }
 
+async fn host_updates_overview(State(st): State<Shared>) -> ApiResult<Json<host_updates::Overview>> {
+    run_blocking(st, |st| Ok(st.host_updates.overview())).await
+}
+
+async fn host_updates_check(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>) -> ApiResult<Json<host_updates::Job>> {
+    run_blocking(st, move |st| {
+        let by = format!("{} ({})", who.person, device_of(st, &caller));
+        st.host_updates.start("check", &by)
+    })
+    .await
+}
+
+async fn host_updates_apply(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>) -> ApiResult<Json<host_updates::Job>> {
+    run_blocking(st, move |st| {
+        let by = format!("{} ({})", who.person, device_of(st, &caller));
+        st.host_updates.start("apply", &by)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct HostUpdatesPolicyBody {
+    auto: bool,
+}
+
+async fn host_updates_policy(State(st): State<Shared>, Extension(caller): Extension<Caller>, Extension(who): Extension<Who>, Json(b): Json<HostUpdatesPolicyBody>) -> ApiResult<Json<serde_json::Value>> {
+    run_blocking(st, move |st| {
+        let by = format!("{} ({})", who.person, device_of(st, &caller));
+        let auto = st.host_updates.set_auto(b.auto, &by)?;
+        Ok(serde_json::json!({ "autoEnabled": auto }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct PkgQuery {
+    pkg: String,
+}
+
+async fn host_updates_changelog(State(st): State<Shared>, Query(q): Query<PkgQuery>) -> ApiResult<Json<serde_json::Value>> {
+    run_blocking(st, move |st| st.host_updates.changelog(&q.pkg)).await
+}
+
 // ---------------------------------------------------------------------------------------
 // Torrents: the box's sealed qBittorrent (see torrents.rs)
 // ---------------------------------------------------------------------------------------
@@ -7766,6 +7812,11 @@ pub(crate) fn calls(state: &Shared) -> Calls {
         .route("/host/console", get(host_console))
         .route("/host/activity", get(activity::snapshot))
         .route("/host/activity/writers", get(activity::writers))
+        .route("/host/updates", get(host_updates_overview))
+        .route("/host/updates/check", post(host_updates_check))
+        .route("/host/updates/apply", post(host_updates_apply))
+        .route("/host/updates/policy", post(host_updates_policy))
+        .route("/host/updates/changelog", get(host_updates_changelog))
         .route("/host/terminal/open", post(host_terminal_open))
         .route("/host/screen/open", post(host_screen_open))
         .route("/host/torrents/open", post(host_torrents_open))
@@ -8349,6 +8400,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let access = Arc::new(access::Access::open(root.join(META_DIR).join("security").join("access"))?);
     let global = Arc::new(global::Global::open(root.join(META_DIR).join("security"))?);
     let addons = Arc::new(addons::Addons::new(global.clone()));
+    let host_updates = Arc::new(host_updates::HostUpdates::new(global.clone()));
     let transfers = transfers::Transfers::open(root.join(META_DIR).join("security"))?;
     let backups = backups::Backups::open(root.join(META_DIR).join("security"))?;
     let downloader = downloads::Downloads::open(root.join(META_DIR).join("downloads"), global.clone(), transfers.clone(), theater::ffmpeg_paths());
@@ -8375,6 +8427,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         torrents,
         transfers,
         addons,
+        host_updates,
         sessions: sessions::Sessions::open(root.join(META_DIR).join("sessions.json")),
         people,
         spaces,

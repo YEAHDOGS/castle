@@ -1493,6 +1493,31 @@ export class HttpAdapter extends StorageAdapter {
     return (await this.call('/host/activity/writers', { within: QUICK_MS })).json();
   }
 
+  /** Home > Specs > Updates: cached OS update overview, kernel state, pending packages and history. */
+  async hostUpdates() {
+    return (await this.call('/host/updates', { within: QUICK_MS })).json();
+  }
+
+  /** Explicit on-demand check for pending OS updates (read-only mirror sync into private check DB). */
+  async hostUpdatesCheck() {
+    return (await this.post('/host/updates/check', {})).json();
+  }
+
+  /** Explicit system upgrade through /opt/castle/bin/castle-update. */
+  async hostUpdatesApply() {
+    return (await this.post('/host/updates/apply', {})).json();
+  }
+
+  /** Switch between explicit-only (auto=false) and daily 06:20 timer (auto=true). */
+  async hostUpdatesPolicy(auto) {
+    return (await this.post('/host/updates/policy', { auto: Boolean(auto) })).json();
+  }
+
+  /** Metadata and Arch packaging commits/changelog for one package. */
+  async hostUpdatesChangelog(pkg) {
+    return (await this.call(`/host/updates/changelog?pkg=${encodeURIComponent(pkg)}`, { within: REPORT_MS })).json();
+  }
+
   /** Connects to the box's terminal or screen; answers the connection's id. */
   async relayOpen(kind) {
     const door = kind === 'screen' ? 'screen' : kind === 'torrents' ? 'torrents' : 'terminal';

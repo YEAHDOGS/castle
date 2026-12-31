@@ -5,13 +5,14 @@
      problems. Home shows it to admins only: the terminal and the screen reach the machine.
      Home's rail lists the views (specViews below); `view` is the one open. -->
 <script module>
-  import { Server, Monitor, TerminalSquare, Package, Cog, Activity, Cpu, HardDrive, Network, Thermometer, LogIn, TriangleAlert, Gauge, HeartPulse, PictureInPicture2 } from '@lucide/svelte';
+  import { Server, Monitor, TerminalSquare, Package, Cog, Activity, Cpu, HardDrive, Network, Thermometer, LogIn, TriangleAlert, Gauge, HeartPulse, PictureInPicture2, RefreshCw } from '@lucide/svelte';
 
   const REPORT_ICONS = { packages: Package, services: Cog, processes: Activity, hardware: Cpu, disks: HardDrive, network: Network, sensors: Thermometer, logins: LogIn, problems: TriangleAlert };
   /** Every view of Specs, in rail order: the four fixed ones, then the box's reports. */
   export const specViews = (reports = []) => [
     { id: 'overview', label: 'Overview', icon: Server },
     { id: 'activity', label: 'Activity', icon: HeartPulse },
+    { id: 'updates', label: 'Updates', icon: RefreshCw },
     { id: 'screen', label: 'Screen', icon: Monitor },
     { id: 'terminal', label: 'Terminal', icon: TerminalSquare },
     ...reports.map((r) => ({ id: r.id, label: r.label, icon: REPORT_ICONS[r.id] || Gauge })),
@@ -20,6 +21,7 @@
   export const SPEC_SUBTITLES = {
     overview: 'The machine Castle runs on, and everything on it',
     activity: 'What it is doing right now: disks, programs, processor',
+    updates: 'Pending OS patches, versions, changelogs and explicit upgrades',
     screen: 'Its screen, live: mouse and keyboard go to it',
     terminal: 'Its own sign-in prompt, as if at its keyboard',
   };
@@ -34,6 +36,7 @@
   import HostScreen from '../box/HostScreen.svelte';
   import HostTerminal from '../box/HostTerminal.svelte';
   import HostActivity from '../box/HostActivity.svelte';
+  import HostUpdates from '../box/HostUpdates.svelte';
   import { canOpenMonitor, toggleMonitor } from '../../lib/monitor.js';
 
   /**
@@ -133,7 +136,16 @@
       {@render stat('UP FOR', vitals ? uptime(vitals.uptimeSeconds) : '…', vitals?.host ? vitals.host.toUpperCase() : '')}
     </div>
 
-    <div class="mt-3 grid gap-3 md:grid-cols-2">
+    <div class="mt-3 grid gap-3 md:grid-cols-3">
+      <button class="glass t-hover flex items-center gap-4 p-4 text-left hover:border-chiral/60" onclick={() => onview('updates')}>
+        <RefreshCw class="h-7 w-7 shrink-0 text-chiral" />
+        <span class="min-w-0">
+          <span class="block text-[15px] font-bold text-white">Updates</span>
+          <span class="block text-[13px] text-text-dim">
+            Check pending patches, inspect version changelogs, and upgrade only when you say so.
+          </span>
+        </span>
+      </button>
       <button class="glass t-hover flex items-center gap-4 p-4 text-left hover:border-chiral/60" onclick={() => onview('screen')}>
         <Monitor class="h-7 w-7 shrink-0 text-chiral" />
         <span class="min-w-0">
@@ -182,6 +194,10 @@
   {:else if view === 'activity'}
     {#key source}
       <HostActivity {source} />
+    {/key}
+  {:else if view === 'updates'}
+    {#key source}
+      <HostUpdates {source} />
     {/key}
   {:else if view === 'screen' || view === 'terminal'}
     {#if !consoleState}

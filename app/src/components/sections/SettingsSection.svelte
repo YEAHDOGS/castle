@@ -824,6 +824,18 @@
       </section>
     {/if}
 
+    {#if group === 'updates' && shell.isAdmin && source}
+      <section class="glass mb-4 flex flex-wrap items-center gap-x-4 gap-y-3 p-4">
+        <div class="min-w-[12rem] flex-1">
+          <p class="text-[14px] font-semibold text-white">Box OS updates (explicit only)</p>
+          <p class="mt-0.5 text-[12px] leading-relaxed text-text-dim">Inspect pending Linux and package patches, read changelogs, and install updates only when you explicitly say so.</p>
+        </div>
+        <button class="micro expo t-hover shrink-0 border border-chiral/60 px-3 py-2 font-bold text-chiral transition-colors hover:bg-chiral hover:text-black" onclick={() => shell.openWith('home', { view: 'updates' })}>
+          OPEN UPDATES
+        </button>
+      </section>
+    {/if}
+
     <ul class="space-y-3">
       {#each rows as setting (setting.id)}
         {@const value = valueOf(setting)}

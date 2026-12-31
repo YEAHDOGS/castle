@@ -1,0 +1,17 @@
+# Home > Specs > Updates in Castle: checks pending OS updates, fetches package changelogs,
+# and applies explicit system updates when the owner commands it. Only the castle account
+# may open this socket.
+[Unit]
+Description=Castle system updates: explicit check, changelog and apply
+
+[Socket]
+ListenStream=/run/castle/updates.sock
+SocketUser=castle
+SocketGroup=castle
+SocketMode=0600
+DirectoryMode=0755
+Accept=yes
+MaxConnections=2
+
+[Install]
+WantedBy=sockets.target

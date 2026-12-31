@@ -7,7 +7,7 @@ grep -qw io /sys/fs/cgroup/cgroup.controllers
 install -d -m755 /var/lib/castle-io-guard
 install -m755 castle-io-guard /opt/castle/bin/
 install -m644 castle-io-guard.service /etc/systemd/system/
-for app in castle amblog money24-history; do
+for app in castle amblog money24-history ollama; do
   dir=/etc/systemd/system/$app.service.d
   install -d -m755 "$dir"
   {

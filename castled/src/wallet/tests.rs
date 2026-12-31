@@ -195,6 +195,7 @@ pub(crate) fn test_box(root: &Path) -> Shared {
         torrents: crate::torrents::Torrents::open(meta.join("torrents"), Arc::new(crate::global::Global::open(meta.join("security")).unwrap())),
         transfers,
         addons: Arc::new(crate::addons::Addons::new(Arc::new(crate::global::Global::open(meta.join("security")).unwrap()))),
+        host_updates: Arc::new(crate::host_updates::HostUpdates::new(Arc::new(crate::global::Global::open(meta.join("security")).unwrap()))),
         sessions: crate::sessions::Sessions::open(meta.join("sessions.json")),
         people: people::People::open(meta.join("people.json")),
         spaces: crate::spaces::Spaces::open(meta.join("spaces.json")).unwrap(),

@@ -17,7 +17,7 @@ REARM = 0.25
 APP = ((60, 1, 4), (3600, 16, 96))
 MEDIA = ((300, 12, 48), (3600, 96, 384))
 # Only dedicated workloads. Never target a shared slice or derive unit names from web input.
-SYSTEM = {"amblog": APP, "money24-history": APP}
+SYSTEM = {"amblog": APP, "money24-history": APP, "ollama": APP}
 USERS = {"money24": APP}
 SERVER = "castle.service"
 CAPS = (2_000_000, 24_000_000)

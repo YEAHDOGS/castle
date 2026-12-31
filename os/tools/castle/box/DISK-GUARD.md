@@ -4,7 +4,7 @@ Run `sudo ./install-io-guard` from this folder. The host needs Python 3, systemd
 
 | Workload | Rolling write budget | Rolling read budget | Action |
 | --- | --- | --- | --- |
-| Money24 account, Money24 history, AMBlog, each separately | 1 GiB/min or 16 GiB/hour | 4 GiB/min or 96 GiB/hour | Stop the named service and block its restart |
+| Money24 account, Money24 history, AMBlog, Ollama, each separately | 1 GiB/min or 16 GiB/hour | 4 GiB/min or 96 GiB/hour | Stop the named service and block its restart |
 | Castle server, per device | 12 GiB/5 min or 96 GiB/hour | 48 GiB/5 min or 384 GiB/hour | Cap just the affected direction to 2 MB/s writing or 24 MB/s reading |
 
 At half a budget the guard logs a warning. A burst alone can cross a budget. Castle never receives a stop command. Its runtime limit clears after two minutes below half the capped rate. Keep these two cap values reserved for the guard. Systemd applies the limits to the whole service, so other transfers on that disk can slow down. The guard sees kernel block I/O charged to the service, which can miss work attributed to other helpers, cached reads or very short-lived units. Reboot or guard restart resets the sample windows. Only the stop markers persist across boot.

@@ -1,5 +1,5 @@
 [Unit]
-Description=Castle box: update window, every day at 06:20
+Description=Castle box: optional scheduled update window (disabled by default; use Home > Specs > Updates)
 
 [Timer]
 OnCalendar=*-*-* 06:20:00

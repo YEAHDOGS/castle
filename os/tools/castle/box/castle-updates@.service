@@ -1,0 +1,10 @@
+# One explicit update command: check, changelog <pkg>, apply, or auto on|off.
+[Unit]
+Description=Castle system updates: one command
+
+[Service]
+ExecStart=/opt/castle/bin/castle-updates
+StandardInput=socket
+StandardOutput=socket
+StandardError=socket
+TimeoutStartSec=infinity

@@ -1149,6 +1149,54 @@ export class DemoBox {
     };
   }
 
+  async hostUpdates() {
+    return {
+      available: true,
+      reason: '',
+      autoEnabled: false,
+      kernelRunning: '6.18.71-2-lts',
+      kernelsInstalled: ['linux-lts 6.18.71-2'],
+      rebootNow: false,
+      checkedAt: Date.now() - 60_000,
+      packages: [
+        { name: 'linux-lts', pkgbase: 'linux-lts', currentVersion: '6.18.70-1', newVersion: '6.18.71-2', repo: 'core', description: 'The LTS Linux kernel and modules', url: 'https://www.kernel.org/', archUrl: 'https://archlinux.org/packages/core/x86_64/linux-lts/', gitlabUrl: 'https://gitlab.archlinux.org/archlinux/packaging/packages/linux-lts/-/commits/main', downloadBytes: 163_300_000, installedBytes: 163_780_000, buildDate: 'Wed Dec 30 2026', reason: 'explicit', category: 'kernel', reboot: true },
+        { name: 'openssh', pkgbase: 'openssh', currentVersion: '10.1p1-1', newVersion: '10.1p2-1', repo: 'core', description: 'SSH protocol implementation for remote login', url: 'https://www.openssh.com/', archUrl: 'https://archlinux.org/packages/core/x86_64/openssh/', gitlabUrl: 'https://gitlab.archlinux.org/archlinux/packaging/packages/openssh/-/commits/main', downloadBytes: 1_240_000, installedBytes: 5_400_000, buildDate: 'Wed Dec 30 2026', reason: 'explicit', category: 'core', reboot: false },
+      ],
+      history: [{ at: '2026-12-31 17:10', status: 'ok', summary: 'explicit update (demo)' }],
+      job: null,
+    };
+  }
+
+  async hostUpdatesCheck() {
+    return { kind: 'check', by: 'Owner', state: 'ok', summary: '2 pending update(s).', lines: ['Demo check complete.'], started: Date.now(), ended: Date.now() };
+  }
+
+  async hostUpdatesApply() {
+    return { kind: 'apply', by: 'Owner', state: 'ok', summary: 'Demo only: nothing installed.', lines: ['Demo mode does not alter the host.'], started: Date.now(), ended: Date.now() };
+  }
+
+  async hostUpdatesPolicy(auto) {
+    return { autoEnabled: Boolean(auto) };
+  }
+
+  async hostUpdatesChangelog(pkg) {
+    return {
+      name: pkg,
+      pkgbase: pkg,
+      repo: 'core',
+      currentVersion: '1.0-1',
+      newVersion: '1.1-1',
+      description: 'Demo package details',
+      url: 'https://archlinux.org/',
+      archUrl: `https://archlinux.org/packages/core/x86_64/${pkg}/`,
+      gitlabUrl: `https://gitlab.archlinux.org/archlinux/packaging/packages/${pkg}/-/commits/main`,
+      buildDate: 'Wed Dec 30 2026',
+      commits: [{ id: 'a1b2c3d4', title: `upgpkg: ${pkg} 1.1-1`, date: '2026-12-30T12:00:00Z', author: 'Arch Maintainer', url: 'https://gitlab.archlinux.org/' }],
+      localChangelog: '',
+      commitsError: '',
+    };
+  }
+
   async boxInfo() {
     return {
       version: '0.2.0',
