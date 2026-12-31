@@ -1,0 +1,24 @@
+[Unit]
+Description=Castle independent disk guard for hosted services
+After=local-fs.target
+Before=castle.service amblog.service money24-history.service
+
+[Service]
+ExecStart=/opt/castle/bin/castle-io-guard
+StateDirectory=castle-io-guard
+Restart=always
+RestartSec=10
+SyslogIdentifier=castle-io-guard
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,220 @@
+#!/usr/bin/python3 -I
+"""Castle host guard. Independent of the web daemon. No network or periodic disk writes."""
+import collections
+from pathlib import Path
+import pwd
+import subprocess
+import time
+
+ROOT = Path("/sys/fs/cgroup")
+STATE = Path("/var/lib/castle-io-guard")
+GIB = 1 << 30
+INTERVAL = 5
+GRACE = 5
+WARNING = 0.5
+REARM = 0.25
+# Seconds, written GiB, read GiB. Keep the media server above ordinary streaming rates.
+APP = ((60, 1, 4), (3600, 16, 96))
+MEDIA = ((300, 12, 48), (3600, 96, 384))
+# Only dedicated workloads. Never target a shared slice or derive unit names from web input.
+SYSTEM = {"amblog": APP, "money24-history": APP}
+USERS = {"money24": APP}
+SERVER = "castle.service"
+CAPS = (2_000_000, 24_000_000)
+DIRECTIONS = (("write", "wbps", "IOWriteBandwidthMax"), ("read", "rbps", "IOReadBandwidthMax"))
+QUIET = 120
+RETRY = 60
+
+
+def devices(path):
+    """Read kernel block I/O, including the unit's children. Return None while stopped."""
+    try:
+        rows = (path / "io.stat").read_text().splitlines()
+    except FileNotFoundError:
+        if path.exists():
+            raise RuntimeError(f"Missing IOAccounting for {path.name}")
+        return None
+    totals = {}
+    for row in rows:
+        fields = dict(item.split("=", 1) for item in row.split()[1:])
+        totals[row.split()[0]] = int(fields.get("wbytes", 0)), int(fields.get("rbytes", 0))
+    return totals
+
+
+class Window:
+    def __init__(self, budgets):
+        self.budgets = budgets
+        self.samples = collections.deque()
+        self.previous = None
+        self.warned = False
+
+    def measure(self, now, value):
+        # Accumulate deltas, including a unit that restarts inside a window.
+        before = self.previous
+        self.previous = value
+        if value is None:
+            return None
+        if before is None:
+            before = (0, 0) if self.samples else value
+        delta = tuple(x - y if x >= y else x for x, y in zip(value, before))
+        self.samples.append((now, *delta))
+        while self.samples[0][0] <= now - self.budgets[-1][0]:
+            self.samples.popleft()
+        peak, detail = 0, ""
+        for seconds, writes, reads in self.budgets:
+            w = r = 0
+            for at, dw, dr in reversed(self.samples):
+                if at <= now - seconds:
+                    break
+                w += dw
+                r += dr
+            ratio = max(w / (writes * GIB), r / (reads * GIB))
+            if ratio > peak:
+                peak = ratio
+                detail = f"{w / GIB:.2f} GiB written, {r / GIB:.2f} GiB read in up to {seconds}s (limits {writes}/{reads} GiB)"
+        if peak >= 1:
+            return "stop", detail
+        if peak < REARM:
+            self.warned = False
+        if peak >= WARNING and not self.warned:
+            self.warned = True
+            return "warn", detail
+        return None
+
+
+def control(args, *command):
+    try:
+        return subprocess.run(["/usr/bin/systemctl", *args, *command], timeout=GRACE,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    except subprocess.TimeoutExpired:
+        return -1
+
+
+def stop(name, args, detail):
+    unit = name + ".service"
+    message = f"Disk guard stopping {unit}. {detail}."
+    marker = STATE / (name + ".trip")
+    if not marker.exists():
+        print(message, flush=True)
+        try:
+            marker.write_text(message + "\n")
+        except OSError:
+            print(f"Could not persist the stop for {unit}.", flush=True)
+    control(args, "--no-block", "stop", unit)
+    time.sleep(GRACE)
+    # Deactivating units can already report inactive while processes still write.
+    control(args, "kill", "--signal=KILL", unit)
+
+
+class Server:
+    """Limit only the busy direction on the busy disk. Never stop Castle."""
+    def __init__(self, unit=SERVER):
+        self.unit = unit
+        self.path = ROOT / "system.slice" / unit
+        self.windows = {}
+        self.quiet = {}
+        self.retry = {}
+
+    def sample(self, now):
+        stats = devices(self.path)
+        if stats is None:
+            self.windows.clear()
+            return
+        # io.max also survives a guard restart. Leave unrelated administrator caps alone.
+        current = {}
+        for row in (self.path / "io.max").read_text().splitlines():
+            dev, *values = row.split()
+            current[dev] = dict(v.split("=", 1) for v in values)
+        for dev in stats.keys() | current.keys():
+            name = (Path("/sys/dev/block") / dev).resolve(strict=True).name
+            for index, (direction, key, prop) in enumerate(DIRECTIONS):
+                value = stats.get(dev, (0, 0))[index]
+                pair = (dev, direction)
+                window = self.windows.setdefault(pair, Window(MEDIA))
+                last = window.previous
+                measured = (value, 0) if index == 0 else (0, value)
+                event = window.measure(now, measured)
+                limit = current.get(dev, {}).get(key, "max")
+                if now < self.retry.get(pair, 0):
+                    continue
+                if limit == str(CAPS[index]):
+                    # Sustained demand keeps the cap in place. A quiet spell restores full speed.
+                    if last is None or value - last[index] > CAPS[index] * INTERVAL // 2:
+                        self.quiet[pair] = now
+                    if now - self.quiet.setdefault(pair, now) < QUIET:
+                        continue
+                    target = "infinity"
+                    message = f"Castle {direction} speed restored on {name} after two quiet minutes."
+                elif limit == "max" and event:
+                    action, detail = event
+                    if action == "warn":
+                        print(f"Castle {direction} warning on {name}. {detail}. Speed will be limited if this continues.", flush=True)
+                        continue
+                    target = str(CAPS[index])
+                    message = f"Castle {direction} speed limited to {target} B/s on {name}. {detail}. Sign-in remains enabled."
+                else:
+                    continue
+                result = control([], "set-property", "--runtime", self.unit, f"{prop}=/dev/{name} {target}")
+                if result:
+                    self.retry[pair] = now + RETRY
+                    print(f"Could not change Castle {direction} limit on {name}. Retrying in one minute.", flush=True)
+                    continue
+                print(message, flush=True)
+                self.windows.pop(pair)
+                self.quiet.pop(pair, None)
+
+
+def targets():
+    for name, budgets in SYSTEM.items():
+        yield name, ROOT / "system.slice" / (name + ".service"), [], Window(budgets)
+    for name, budgets in USERS.items():
+        try:
+            uid = pwd.getpwnam(name).pw_uid
+        except KeyError:
+            continue
+        yield name, ROOT / "user.slice" / f"user-{uid}.slice", ["--user", f"--machine={name}@.host"], Window(budgets)
+
+
+def main():
+    monitors = list(targets())
+    server = Server()
+    failed = set()
+    retry = {}
+    while True:
+        try:
+            server.sample(time.monotonic())
+            failed.discard(SERVER)
+        except (OSError, ValueError, RuntimeError):
+            if SERVER not in failed:
+                print("Castle disk accounting unavailable. Check IOAccounting.", flush=True)
+                failed.add(SERVER)
+        for name, path, args, window in monitors:
+            try:
+                stats = devices(path)
+                value = None if stats is None else tuple(map(sum, zip(*stats.values()))) if stats else (0, 0)
+                failed.discard(name)
+            except (OSError, ValueError, RuntimeError):
+                if name not in failed:
+                    print(f"Disk counters unavailable for {name}. Check IOAccounting.", flush=True)
+                    failed.add(name)
+                continue
+            marker = STATE / (name + ".trip")
+            if marker.exists():
+                if value is not None and time.monotonic() >= retry.get(name, 0):
+                    retry[name] = time.monotonic() + RETRY
+                    if control(args, "is-active", "--quiet", name + ".service") == 0:
+                        stop(name, args, marker.read_text().strip())
+                continue
+            event = window.measure(time.monotonic(), value)
+            if event is None:
+                continue
+            action, detail = event
+            if action == "warn":
+                print(f"Disk warning for {name}. {detail}. Automatic stop at the limit.", flush=True)
+            else:
+                stop(name, args, detail)
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    main()

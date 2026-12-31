@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Run as root from this directory on a Castle box with cgroup v2 and Python 3.
+set -euo pipefail
+cd "$(dirname "$0")"
+test -x /usr/bin/python3
+grep -qw io /sys/fs/cgroup/cgroup.controllers
+install -d -m755 /var/lib/castle-io-guard
+install -m755 castle-io-guard /opt/castle/bin/
+install -m644 castle-io-guard.service /etc/systemd/system/
+for app in castle amblog money24-history; do
+  dir=/etc/systemd/system/$app.service.d
+  install -d -m755 "$dir"
+  {
+    if [[ $app != castle ]]; then
+      printf '[Unit]\nConditionPathExists=!/var/lib/castle-io-guard/%s.trip\n' "$app"
+    fi
+    printf '[Service]\nIOAccounting=yes\n'
+  } > "$dir/90-io-guard.conf"
+done
+if uid=$(id -u money24 2>/dev/null); then
+  install -d -m755 /etc/systemd/user/money24.service.d
+  printf '[Unit]\nConditionPathExists=!/var/lib/castle-io-guard/money24.trip\n' > /etc/systemd/user/money24.service.d/90-io-guard.conf
+  systemctl set-property "user-$uid.slice" IOAccounting=yes
+  if systemctl is-active --quiet "user@$uid.service"; then
+    systemctl --user --machine=money24@.host daemon-reload
+  fi
+fi
+systemctl daemon-reload
+systemctl enable castle-io-guard.service
+systemctl restart castle-io-guard.service
