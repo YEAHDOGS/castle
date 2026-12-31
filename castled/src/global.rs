@@ -71,6 +71,7 @@ const ALERTS_QUEUED: usize = 64;
 const RECENT_IN_HELLO: usize = 12;
 const MAX_ENTRIES: usize = 5000;
 /// The box's own helpers whose journal lines belong here.
+const IO_GUARD: &str = "castle-io-guard";
 const LINK_WATCH: &str = "castle-link-watch";
 const UPDATE: &str = "castle-update";
 /// The boot seal (what changed on the disks while the box was off) and the lockdown, both
@@ -101,7 +102,7 @@ pub fn group(action: &str) -> &str {
 /// back, or Castle started or stopped. `warn`: something failed or was refused.
 pub fn level(action: &str) -> &'static str {
     match action {
-        "box.power-lost" | "box.shutdown" | "castle.stopping" | "network.lost" => "alert",
+        "box.disk-guard" | "box.power-lost" | "box.shutdown" | "castle.stopping" | "network.lost" => "alert",
         // Hands on the box (touch.rs, the boot seal, the lockdown): every one is an alert but
         // the lockdown's own on and off, and a seal that found nothing.
         "touch.lockdown-on" | "touch.lockdown-off" => "notice",
@@ -351,7 +352,7 @@ impl Global {
             Some(cursor) => cmd.arg(format!("--after-cursor={cursor}")),
             None => cmd.arg(format!("--since=@{}", cutoff / 1000)),
         };
-        cmd.args([LINK_WATCH, UPDATE, SEAL, LOCKDOWN, KERNEL].iter().chain(access::LOGIN_SOURCES.iter()).map(|s| format!("SYSLOG_IDENTIFIER={s}")));
+        cmd.args([IO_GUARD, LINK_WATCH, UPDATE, SEAL, LOCKDOWN, KERNEL].iter().chain(access::LOGIN_SOURCES.iter()).map(|s| format!("SYSLOG_IDENTIFIER={s}")));
         let Ok((out, _)) = access::run_bounded(cmd) else { return };
         // Knocks in this read, by address: (first time, count, ports, the line's own details).
         let mut knocks: BTreeMap<String, (u64, u64, BTreeSet<String>, Knock)> = BTreeMap::new();
@@ -502,6 +503,7 @@ pub fn journal_event(line: &str) -> Option<(u64, String, String)> {
     let at = v.get("__REALTIME_TIMESTAMP").and_then(|t| t.as_str()).and_then(|t| t.parse::<u64>().ok()).map(|us| us / 1000)?;
     let message = v.get("MESSAGE").and_then(|m| m.as_str()).unwrap_or("").trim();
     match source {
+        IO_GUARD if !message.is_empty() => Some((at, "box.disk-guard".into(), message.to_string())),
         LINK_WATCH => Some((at, network_action(message).to_string(), message.to_string())),
         SEAL => seal_event(message).map(|(action, detail)| (at, action.to_string(), detail)),
         LOCKDOWN => lockdown_event(message).map(|(action, detail)| (at, action.to_string(), detail)),

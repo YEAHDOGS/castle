@@ -75,13 +75,20 @@ online() {
   curl -fsS -m 15 -I -o /dev/null "$mirror/core.db" 2>/dev/null
 }
 
+# A deliberately offline or quarantined app must not trigger a host rollback.
+money24_enabled() {
+  [ ! -e /var/lib/castle-io-guard/money24.trip ] || return 1
+  id "$MONEY24_USER" >/dev/null 2>&1 || return 1
+  systemctl --user --machine="$MONEY24_USER@.host" is-enabled --quiet money24.service
+}
+
 # What must answer for the box to count as working. Prints what does not.
 unhealthy() {
   local bad=""
   systemctl is-active --quiet sshd || bad+="sshd "
   systemctl is-active --quiet castle || bad+="castle.service "
   answers http://127.0.0.1:8787/api/v1/hello || bad+="castle-api "
-  if id "$MONEY24_USER" >/dev/null 2>&1; then
+  if money24_enabled; then
     answers http://127.0.0.1:8025/healthz || bad+="money24-runner "
     answers http://127.0.0.1:8024/healthz || bad+="money24-news "
   fi
@@ -169,7 +176,7 @@ update_castle() {
 }
 
 update_money24() {
-  id "$MONEY24_USER" >/dev/null 2>&1 || return 0
+  money24_enabled || return 0
   local uid home; uid=$(id -u "$MONEY24_USER"); home=$(getent passwd "$MONEY24_USER" | cut -d: -f6)
   [ -f "$home/money24/scripts/server.js" ] || return 0
   say "Money24: asking for the newest signed release"
