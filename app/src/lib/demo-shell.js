@@ -1106,6 +1106,7 @@ export class DemoBox {
     const KB = 1024;
     const disk = (name, model, connection, kind, size, reads, writes, readBytes, writtenBytes, busy) => ({
       name, model, connection, kind, size, readsPerSec: reads, writesPerSec: writes, readBytesPerSec: readBytes, writtenBytesPerSec: writtenBytes, busyPercent: busy,
+      readBytes: reads ? 86 * GB : 0, writtenBytes: writes ? 1430 * GB : 0,
     });
     const proc = (pid, name, account, cpuPercent, memory) => ({ pid, name, account, cpuPercent, memory });
     return {
@@ -1141,9 +1142,9 @@ export class DemoBox {
       at: Date.now(),
       sampledMs: 1000,
       writers: [
-        { pid: 1812, name: 'news-collector', account: 'trader', command: '/opt/news/bin/news-collector --feeds /etc/news/feeds.json --every 1s', writeBytesPerSec: Math.round((20 + 5 * wave) * 1024), readBytesPerSec: 0 },
-        { pid: 412, name: 'systemd-journal', account: 'root', command: '/usr/lib/systemd/systemd-journald', writeBytesPerSec: 2048, readBytesPerSec: 0 },
-        { pid: 902, name: 'castled', account: 'castle', command: '/opt/castle/bin/castled --data /var/lib/castle/vault', writeBytesPerSec: 512, readBytesPerSec: 4096 },
+        { pid: 1812, name: 'news-collector', account: 'trader', command: '/opt/news/bin/news-collector --feeds /etc/news/feeds.json --every 1s', writeBytes: 1430000000000, readBytes: 86000000000, writeBytesPerSec: Math.round((20 + 5 * wave) * 1024), readBytesPerSec: 0 },
+        { pid: 412, name: 'systemd-journal', account: 'root', command: '/usr/lib/systemd/systemd-journald', writeBytes: 439000000, readBytes: 0, writeBytesPerSec: 2048, readBytesPerSec: 0 },
+        { pid: 902, name: 'castled', account: 'castle', command: '/opt/castle/bin/castled --data /var/lib/castle/vault', writeBytes: 12000000, readBytes: 24000000, writeBytesPerSec: 512, readBytesPerSec: 4096 },
       ],
     };
   }

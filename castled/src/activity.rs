@@ -225,6 +225,8 @@ pub struct Disk {
     /// SSD or HDD.
     kind: String,
     size: u64,
+    read_bytes: u64,
+    written_bytes: u64,
     #[serde(flatten)]
     rates: DiskRates,
 }
@@ -421,7 +423,9 @@ fn take_snapshot() -> Snapshot {
             let Some(now_counts) = counters.get(&name) else { continue };
             let info = readings.disk_info.entry(name.clone()).or_insert_with(|| disk_info(&name)).clone();
             let rates = readings.disks.get(&name).map(|then| disk_rates(then, now_counts, seconds)).unwrap_or_default();
-            snap.disks.push(Disk { name: name.clone(), model: info.model, connection: info.connection, kind: info.kind, size: info.size, rates });
+            snap.disks.push(Disk { name: name.clone(), model: info.model, connection: info.connection, kind: info.kind, size: info.size,
+                read_bytes: now_counts.sectors_read.saturating_mul(SECTOR),
+                written_bytes: now_counts.sectors_written.saturating_mul(SECTOR), rates });
         }
         readings.disk_info.retain(|name, _| counters.contains_key(name));
         readings.disks = counters;

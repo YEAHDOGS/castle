@@ -15,6 +15,15 @@
   const ACTIVITY_MS = 2000;
   const WRITERS_MS = 5000;
 
+  const BYTE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB'];
+  const SCALE = 1000;
+
+  // Decimal totals match Linux byte counters, including multi-terabyte writes.
+  function totalBytes(bytes) {
+    const unit = Math.min(BYTE_UNITS.length - 1, Math.floor(Math.log10(Math.max(1, bytes)) / 3));
+    return (bytes / SCALE ** unit).toLocaleString(undefined, { maximumFractionDigits: 2 }) + ' ' + BYTE_UNITS[unit];
+  }
+
   let act = $state(null);
   let writers = $state(null);
   let problem = $state('');
@@ -122,10 +131,17 @@
           <dl class="mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-[13px] tabular-nums">
             <dt class="text-text-faint">Reading</dt><dd class="text-right text-white">{fmtRate(d.readBytesPerSec)} <span class="text-text-faint">· {d.readsPerSec.toFixed(1)}/s</span></dd>
             <dt class="text-text-faint">Writing</dt><dd class="text-right text-white">{fmtRate(d.writtenBytesPerSec)} <span class="text-text-faint">· {d.writesPerSec.toFixed(1)}/s</span></dd>
+            {#if d.writtenBytes != null}
+              <dt class="text-text-dim">Written since boot¹</dt><dd class="text-right font-medium text-white">{totalBytes(d.writtenBytes)}</dd>
+              <dt class="text-text-dim">Read since boot¹</dt><dd class="text-right text-white">{totalBytes(d.readBytes)}</dd>
+            {/if}
           </dl>
         </div>
       {/each}
     </div>
+    {#if act.disks.some(d => d.writtenBytes != null)}
+      <p class="mt-2 text-[12px] text-text-dim">¹ Disk totals reset on reboot or reconnect. Rewrites count each time, even if free space stays the same.</p>
+    {/if}
   {:else}
     <p class="mt-2 text-[13px] text-text-dim">This box does not show its disks here (only a Linux box does).</p>
   {/if}
@@ -156,15 +172,19 @@
             <tr class="border-t border-hairline-faint align-top hover:bg-white/[0.03]">
               <td class="whitespace-nowrap px-3 py-1.5 font-medium text-white" title={`Process ${w.pid}`}>{w.name}</td>
               <td class="whitespace-nowrap px-3 py-1.5 text-text-dim">{w.account || '—'}</td>
-              <td class="whitespace-nowrap px-3 py-1.5 text-right tabular-nums {w.writeBytesPerSec > 0 ? 'text-chiral' : 'text-text-dim'}">{fmtRate(w.writeBytesPerSec)}</td>
-              <td class="whitespace-nowrap px-3 py-1.5 text-right tabular-nums text-text-dim">{fmtRate(w.readBytesPerSec)}</td>
+              <td class="whitespace-nowrap px-3 py-1.5 text-right tabular-nums {w.writeBytesPerSec > 0 ? 'text-chiral' : 'text-text-dim'}">{fmtRate(w.writeBytesPerSec)}
+                {#if w.writeBytes != null}<span class="block text-[12px] text-white">{totalBytes(w.writeBytes)} total</span>{/if}
+              </td>
+              <td class="whitespace-nowrap px-3 py-1.5 text-right tabular-nums text-text-dim">{fmtRate(w.readBytesPerSec)}
+                {#if w.readBytes != null}<span class="block text-[12px] text-text-dim">{totalBytes(w.readBytes)} total</span>{/if}
+              </td>
               <td class="min-w-[16rem] break-words px-3 py-1.5 font-mono text-[12px] text-text-dim">{w.command}</td>
             </tr>
           {/each}
         </tbody>
       </table>
     </div>
-    <p class="micro mt-2 text-text-faint">OVER ONE SECOND · LINUX COUNTS BY PROGRAM, NOT BY DISK</p>
+    <p class="mt-2 text-[12px] text-text-dim">Rates cover one second. Totals cover each active process since it started, across all disks. Linux can count writes later canceled.</p>
   {/if}
 
   {#if !disksOnly}

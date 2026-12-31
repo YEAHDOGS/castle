@@ -56,6 +56,8 @@ pub struct Writer {
     pub name: String,
     pub account: String,
     pub command: String,
+    pub write_bytes: u64,
+    pub read_bytes: u64,
     pub write_bytes_per_sec: u64,
     pub read_bytes_per_sec: u64,
 }
@@ -152,7 +154,7 @@ pub fn busiest(before: &HashMap<u32, IoCounters>, after: &HashMap<u32, IoCounter
 }
 
 /// Names one process: its program, its account and its command line.
-fn describe(proc_root: &Path, pid: u32, accounts: &HashMap<u32, String>, rates: (u64, u64)) -> Writer {
+fn describe(proc_root: &Path, pid: u32, accounts: &HashMap<u32, String>, rates: (u64, u64), totals: IoCounters) -> Writer {
     let dir = proc_root.join(pid.to_string());
     let name = std::fs::read_to_string(dir.join("comm")).map(|n| n.trim().to_string()).unwrap_or_default();
     let uid = std::fs::read_to_string(dir.join("status")).ok().as_deref().and_then(parse_uid);
@@ -161,7 +163,7 @@ fn describe(proc_root: &Path, pid: u32, accounts: &HashMap<u32, String>, rates: 
     if command.is_empty() {
         command = format!("[{name}]"); // a kernel thread has no command line
     }
-    Writer { pid, name, account, command, write_bytes_per_sec: rates.0, read_bytes_per_sec: rates.1 }
+    Writer { pid, name, account, command, write_bytes: totals.write_bytes, read_bytes: totals.read_bytes, write_bytes_per_sec: rates.0, read_bytes_per_sec: rates.1 }
 }
 
 /// Two readings `gap` apart, and the busiest processes between them.
@@ -177,7 +179,7 @@ pub fn report(proc_root: &Path, passwd: &Path, gap: Duration) -> Report {
         .into_iter()
         .filter(|(pid, _, _)| *pid != me)
         .take(MOST)
-        .map(|(pid, wrote, read)| describe(proc_root, pid, &accounts, (wrote, read)))
+        .map(|(pid, wrote, read)| describe(proc_root, pid, &accounts, (wrote, read), after[&pid]))
         .collect();
     Report {
         available: true,
@@ -291,7 +293,8 @@ mod tests {
 
         // The same process, described, as the report would list it.
         let accounts = parse_accounts("trader:x:1001:1001::/:/bin/false\n");
-        let writer = describe(&proc_root, 4242, &accounts, (20480, 0));
+        let writer = describe(&proc_root, 4242, &accounts, (20480, 0), parse_io(IO).unwrap());
+        assert_eq!((writer.write_bytes, writer.read_bytes), (20480, 4096));
         assert_eq!((writer.name.as_str(), writer.account.as_str(), writer.command.as_str()), ("collector", "trader", "python3 collector.py"));
         let _ = std::fs::remove_dir_all(&root);
     }
