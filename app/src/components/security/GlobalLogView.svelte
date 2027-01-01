@@ -154,6 +154,7 @@
       sessions[e.seq] = { error: err?.message || 'The commands could not be read' };
     }
   }
+  const logDate = new Intl.DateTimeFormat('en-US', { month: '2-digit', day: '2-digit', year: 'numeric' });
   const clock = (ms) => new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const day = (ms) => new Date(ms).toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
   /** The time alone today, the day and time before that: short enough for a tile. */
@@ -345,9 +346,12 @@
             this={opens ? 'button' : 'div'}
             onclick={opens ? () => toggleRuns(row.e) : undefined}
             aria-expanded={opens ? isOpen : undefined}
-            class="grid w-full grid-cols-[4.5rem_1rem_1fr] items-start gap-2 px-2 py-2 text-left sm:grid-cols-[6rem_1rem_14rem_1fr] sm:gap-3 {opens ? 't-hover hover:bg-white/[0.03]' : ''}"
+            class="grid w-full grid-cols-[6rem_1rem_1fr] items-start gap-2 px-2 py-2 text-left sm:grid-cols-[6rem_1rem_14rem_1fr] sm:gap-3 {opens ? 't-hover hover:bg-white/[0.03]' : ''}"
           >
-            <span class="pt-0.5 font-mono text-[12px] tabular-nums text-text-dim">{clock(row.e.at)}</span>
+            <span class="pt-0.5 font-mono text-[12px] leading-4 tabular-nums text-text-dim">
+              <span class="block">{logDate.format(row.e.at)}</span>
+              <span class="block">{clock(row.e.at)}</span>
+            </span>
             <span class="mt-1.5 inline-block h-2 w-2 {DOTS[row.e.level] || DOTS.info}" title={row.e.level}></span>
             <span class="flex min-w-0 items-center gap-2 text-[13px] {row.e.action === 'box.shutdown' ? 'text-white' : row.e.action === 'castle.stopping' ? 'text-chiral' : TONES[row.e.level] || TONES.info}">
               <Icon class="h-3.5 w-3.5 shrink-0" /><span class="truncate">{label(row.e)}</span>
@@ -387,5 +391,5 @@
 {/if}
 
 {#if fullPage}
-  <SessionRunsPage entry={fullPage.entry} session={fullPage.session} title={`${label(fullPage.entry)} · ${clock(fullPage.entry.at)}`} onclose={() => (fullPage = null)} />
+  <SessionRunsPage entry={fullPage.entry} session={fullPage.session} title={`${label(fullPage.entry)} · ${logDate.format(fullPage.entry.at)} ${clock(fullPage.entry.at)}`} onclose={() => (fullPage = null)} />
 {/if}
