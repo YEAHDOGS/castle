@@ -12,8 +12,9 @@
 //! The Owner opens every app, granted or not. An app marked `ownerOnly` opens for the Owner
 //! and nobody else, whatever their grants say (Money24, 2026-12-10).
 //!
-//! An id is `[a-z0-9-]{1,32}`; an upstream is `http://` to a loopback address and a port, and
-//! nothing else (no name, no path), so the door never forwards off this computer. A bad entry
+//! An id is `[a-z0-9-]{1,32}`. Use `"upstream":"static"` for an administrator-installed,
+//! read-only site in `/opt/castle/archives/<id>/`. Other upstreams must point to a loopback
+//! address and port over HTTP, so the door never forwards off this computer. A bad entry
 //! is left out and said in `GET /door/apps`. The file is read again when it changes.
 //!
 //! What the door does with a call under `/<castle>/apps/<app>/`:
@@ -82,7 +83,7 @@ const HOP_BY_HOP: [&str; 9] = ["connection", "keep-alive", "proxy-connection", "
 pub struct App {
     pub id: String,
     pub title: String,
-    /// `http://<loopback address>:<port>`, nothing after it.
+    /// A loopback HTTP origin, or "static" for a read-only archive.
     pub upstream: String,
     pub sensitive: bool,
     /// Opens for the Owner only.
@@ -150,8 +151,12 @@ pub fn parse(text: &str) -> (Vec<App>, Vec<String>) {
             problems.push(format!("{id}: not an app entry"));
             continue;
         };
-        let Some(upstream) = loopback_upstream(&entry.upstream) else {
-            problems.push(format!("{id}: its upstream must be http:// to a loopback address and port, such as http://127.0.0.1:8025"));
+        let upstream = if entry.upstream == "static" {
+            entry.upstream
+        } else if let Some(origin) = loopback_upstream(&entry.upstream) {
+            origin
+        } else {
+            problems.push(format!("{id}: its upstream must be static or a loopback address such as http://127.0.0.1:8025"));
             continue;
         };
         let title: String = entry.title.chars().filter(|c| !c.is_control()).take(MAX_TITLE_CHARS).collect();
@@ -561,6 +566,11 @@ pub async fn tailnet_proxy(State(st): State<Shared>, peer: Option<Extension<axum
 /// Passes the call on to the app with the path unchanged (`/<castle>/apps/<app>/...`), and
 /// its answer back, streamed.
 async fn forward(door: &Door, app: &App, person: &str, name: &str, from: &str, req: Request) -> Response {
+    // Both routes have already authenticated and authorized this visitor.
+    if app.upstream == "static" {
+        let prefix = format!("/{}/apps/{}", door.config.name, app.id);
+        return archive(std::path::Path::new("/opt/castle/archives").join(&app.id), &prefix, req).await;
+    }
     if let Some(len) = req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok()) {
         if len > MAX_APP_BODY {
             return refuse(StatusCode::PAYLOAD_TOO_LARGE, "requests through the public door are limited to 100 MB");
@@ -598,6 +608,41 @@ async fn forward(door: &Door, app: &App, person: &str, name: &str, from: &str, r
     *answer.status_mut() = status;
     *answer.headers_mut() = headers;
     answer
+}
+
+/// Only trusted, administrator-installed files. The registry cannot supply a filesystem path.
+async fn archive(root: PathBuf, prefix: &str, req: Request) -> Response {
+    use tower::ServiceExt;
+    use tower_http::services::ServeFile;
+    if !wants_page(req.method()) {
+        return refuse(StatusCode::METHOD_NOT_ALLOWED, "read-only archive");
+    }
+    let Some(path) = req.uri().path().strip_prefix(prefix) else {
+        return refuse(StatusCode::NOT_FOUND, "not found");
+    };
+    let mut file = root.clone();
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        if part.starts_with('.') || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
+            return refuse(StatusCode::NOT_FOUND, "not found");
+        }
+        file.push(part);
+    }
+    if path.is_empty() || path.ends_with('/') {
+        file.push("index.html");
+    }
+    let Ok(meta) = tokio::fs::symlink_metadata(&file).await else {
+        return refuse(StatusCode::NOT_FOUND, "not found");
+    };
+    if !meta.is_file() || !tokio::fs::canonicalize(&file).await.is_ok_and(|p| p.starts_with(&root)) {
+        return refuse(StatusCode::NOT_FOUND, "not found");
+    }
+    let Ok(res) = ServeFile::new(file).oneshot(req).await;
+    let mut res = res.map(Body::new);
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    res.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    res.headers_mut().insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'"));
+    res.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    res
 }
 
 /// Whether `name` is one of Castle's own cookies (never forwarded to or set by an upstream app).
@@ -732,6 +777,23 @@ pub fn cookie_for(raw: &str, castle: &str, app: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn static_archive_is_read_only_and_supports_media_ranges() {
+        let (apps, errors) = super::parse(r#"{"blog":{"upstream":"static","ownerOnly":true}}"#);
+        assert!(errors.is_empty() && apps[0].owner_only);
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!("castle-archive-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("index.html"), "archive").unwrap();
+        let prefix = "/dogs/apps/blog";
+        for (method, path, status) in [("GET", "/", 206), ("POST", "/", 405), ("GET", "/../index.html", 404), ("GET", "/%2e%2e/x", 404), ("GET", "/missing", 404)] {
+            let req = axum::http::Request::builder().method(method).uri(format!("{prefix}{path}"))
+                .header("range", "bytes=0-2").body(axum::body::Body::empty()).unwrap();
+            assert_eq!(super::archive(root.clone(), prefix, req).await.status(), status);
+        }
+        std::fs::remove_file(root.join("index.html")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
     use super::*;
 
     fn who(person: &str, apps: &[&str]) -> Who {
