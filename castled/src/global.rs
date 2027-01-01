@@ -52,6 +52,9 @@ use crate::{
     security::{Entry, Security, Verdict},
 };
 
+mod pages;
+pub use pages::GlobalQuery;
+
 const LOG_FILE: &str = "global.log";
 const STATE_FILE: &str = "global-state.json";
 /// How far back the first look reads the journal.

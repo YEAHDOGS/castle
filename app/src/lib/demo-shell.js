@@ -1,3 +1,4 @@
+import { localLogPage } from './global-log.js';
 // Sample data for everything outside Storage on /demo: people, AI models, the arcade
 // library and clones. Like demo.js, it is the same on every visit and nothing is saved.
 // Real boxes replace each of these with a call to the box; where a section has no box
@@ -1486,9 +1487,8 @@ export class DemoSecurity {
   }
 
   /** A pretend night on the box: a network test, a power cut, the box back up. */
-  async globalLog({ limit = 1000, group = '' } = {}) {
-    const entries = demoGlobal().filter((e) => !group || e.group === group).slice(0, limit);
-    return { entries, boot: 'demo', bootedAt: Date.now() - 52 * MINUTE, castleStartedAt: Date.now() - 52 * MINUTE + 17_000 };
+  async globalLog({ limit = 1000, ...filters } = {}) {
+    return { ...localLogPage(demoGlobal(), { limit, ...filters }), boot: 'demo', bootedAt: Date.now() - 52 * MINUTE, castleStartedAt: Date.now() - 52 * MINUTE + 17_000 };
   }
 
   async globalVerify() {

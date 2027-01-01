@@ -1,3 +1,4 @@
+import { localLogPage } from './global-log.js';
 // Box connection: the adapter that talks to a real Castle box (the castled daemon) over
 // its HTTP API, plus where the connection is remembered.
 //
@@ -1554,10 +1555,16 @@ export class HttpAdapter extends StorageAdapter {
   }
 
   /** Security > Global log: the box's own story (starts, shutdowns, power cuts, network, updates, sign-ins). */
-  async globalLog({ limit = 1000, group = '' } = {}) {
+  async globalLog({ limit = 1000, group = '', ...filters } = {}) {
     const query = new URLSearchParams({ limit: String(limit) });
     if (group) query.set('group', group);
-    return (await this.call(`/security/global?${query}`)).json();
+    for (const [key, value] of Object.entries(filters)) {
+      if (value != null && value !== '') query.set(key, String(value));
+    }
+    const result = await (await this.call(`/security/global?${query}`)).json();
+    if (result.total != null || filters.offset == null) return result;
+    const legacy = await (await this.call('/security/global?limit=5000')).json();
+    return { ...legacy, ...localLogPage(legacy.entries, { limit, group, ...filters }), legacy: true };
   }
 
   /** Security > Lockdown (castled/src/lockdown.rs): { available, on, since, why }. */

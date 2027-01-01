@@ -7,6 +7,7 @@
      (Money24) did in their own accounts. Newest first,
      with the time the box was off shown between its last record and its next start. -->
 <script>
+  import { logFilters } from '../../lib/global-log.js';
   import { every } from '../../lib/poll.svelte.js';
   import { untrack } from 'svelte';
   import { fly } from 'svelte/transition';
@@ -22,7 +23,20 @@
   let { source } = $props();
 
   const REFRESH_MS = 15_000;
-  const LIMIT = 1000;
+  const LIMIT = 25;
+  let search = $state('');
+  let query = $state('');
+  let date = $state('');
+  let page = $state(1);
+  let collapsed = $state([]);
+  let controls;
+  let requestId = 0;
+  const pages = $derived(Math.max(1, Math.ceil((data?.total || 0) / LIMIT)));
+  $effect(() => {
+    const next = search;
+    const timer = setTimeout(() => { query = next; }, 300);
+    return () => clearTimeout(timer);
+  });
   const MONTH_MS = 30 * 86_400_000;
   const GROUPS = [
     { id: '', label: 'Everything' },
@@ -183,11 +197,11 @@
   }
 
   // The most recent ending of the box, and how often it lost power or its network lately.
-  const ended = $derived(entries.find((e) => e.action === 'box.power-lost' || e.action === 'box.shutdown'));
-  const restarted = $derived(ended ? entries.find((e) => e.action === 'box.started' && e.at > ended.at) : null);
+  const ended = $derived(data?.summary?.ended ?? entries.find((e) => e.action === 'box.power-lost' || e.action === 'box.shutdown'));
+  const restarted = $derived(data?.summary?.restarted != null ? { at: data.summary.restarted } : ended ? entries.find((e) => e.action === 'box.started' && e.at > ended.at) : null);
   const recent = $derived(entries.filter((e) => Date.now() - e.at < MONTH_MS));
-  const powerCuts = $derived(recent.filter((e) => e.action === 'box.power-lost').length);
-  const drops = $derived(recent.filter((e) => e.action === 'network.lost').length);
+  const powerCuts = $derived(data?.summary?.powerCuts ?? recent.filter((e) => e.action === 'box.power-lost').length);
+  const drops = $derived(data?.summary?.drops ?? recent.filter((e) => e.action === 'network.lost').length);
 
   /** The timeline: days, and between a box's end and its next start, how long it was off. */
   const rows = $derived.by(() => {
@@ -199,6 +213,7 @@
         out.push({ kind: 'day', key: `day-${d}`, text: d });
         lastDay = d;
       }
+      if (collapsed.includes(d)) return;
       out.push({ kind: 'entry', key: `e-${e.seq}`, e });
       const older = entries[i + 1];
       if (e.action === 'box.started' && older && (older.action === 'box.power-lost' || older.action === 'box.shutdown')) {
@@ -208,16 +223,28 @@
     return out;
   });
 
-  async function load(from, which) {
-    if (!from?.globalLog) return;
+  async function load(target = 1, scroll = false) {
+    if (!source?.globalLog) return;
+    const id = ++requestId;
     loading = true;
     try {
-      data = await from.globalLog({ limit: LIMIT, group: which });
+      const result = await source.globalLog({
+        limit: LIMIT, offset: (target - 1) * LIMIT, group,
+        snapshot: scroll ? data?.snapshot : undefined,
+        ...logFilters(date, query, LABELS),
+      });
+      if (id !== requestId) return;
+      data = result;
+      page = target;
       problem = '';
+      if (scroll) {
+        openSeq = 0;
+        controls?.scrollIntoView({ block: 'start' });
+      }
     } catch (err) {
-      problem = err?.message || 'The global log could not be read';
+      if (id === requestId) problem = err?.message || 'The global log could not be read';
     } finally {
-      loading = false;
+      if (id === requestId) loading = false;
     }
   }
   async function verifyNow() {
@@ -233,15 +260,21 @@
   }
   $effect(() => {
     const from = source;
-    const which = group;
+    // Filters start a fresh snapshot. Keep historical pages still during polling.
+    void group; void query; void date;
     untrack(() => {
-      load(from, which);
+      data = null;
+      page = 1;
+      openSeq = 0;
+      problem = '';
+      load();
       if (from?.lockdown) readLock(from);
     });
-    return every('security.global', () => {
-      load(from, which);
+    const stop = every('security.global', () => {
+      if (page === 1 && !loading && !date && !query && !openSeq) load();
       if (from?.lockdown) readLock(from);
     }, REFRESH_MS);
+    return () => { requestId++; stop(); };
   });
 </script>
 
@@ -296,7 +329,24 @@
   </div>
 {/if}
 
-<div class="glass mt-3 p-4">
+{#snippet pager()}
+  <nav aria-label="Global log pages" class="flex flex-wrap items-center gap-2 py-3 text-[13px]">
+    <span aria-live="polite" class="mr-auto tabular-nums text-text-dim">{(page - 1) * LIMIT + 1}–{Math.min(page * LIMIT, data.total)} of {data.total.toLocaleString()}</span>
+    {#each [['First', 1], ['Previous', page - 1], ['Next', page + 1], ['Last', pages]] as [name, target]}
+      {#if name === 'Next'}<span class="tabular-nums">Page {page} of {pages}</span>{/if}
+      <button class="h-10 border border-hairline px-3 hover:border-chiral disabled:opacity-40" disabled={loading || target < 1 || target > pages || target === page} onclick={() => load(target, true)}>{name}</button>
+    {/each}
+  </nav>
+{/snippet}
+
+<div bind:this={controls} class="glass mt-3 scroll-mt-4 p-4">
+  <div class="mb-3 flex flex-wrap items-center gap-2">
+    <input type="search" aria-label="Search global log" placeholder="Search events, users, files…" maxlength="160" bind:value={search} class="h-10 min-w-0 flex-1 basis-56 border border-hairline bg-transparent px-3 text-sm" />
+    <input type="date" aria-label="Filter by date" bind:value={date} class="h-10 border border-hairline bg-transparent px-3 text-sm [color-scheme:dark]" />
+    {#if search || date || group}
+      <button class="micro h-10 px-3 text-chiral" onclick={() => { search = query = date = group = ''; }}>CLEAR FILTERS</button>
+    {/if}
+  </div>
   <div class="flex flex-wrap items-center gap-2">
     {#each GROUPS as g (g.id)}
       <button
@@ -306,7 +356,7 @@
       >
     {/each}
     <span class="flex-1"></span>
-    <button class="expo t-hover micro flex h-9 items-center gap-2 border border-hairline px-3 text-text-dim hover:text-white" onclick={() => load(source, group)} disabled={loading}>
+    <button class="expo t-hover micro flex h-9 items-center gap-2 border border-hairline px-3 text-text-dim hover:text-white" onclick={() => load()} disabled={loading}>
       <RefreshCw class="h-3.5 w-3.5 {loading ? 'animate-spin' : ''}" />REFRESH
     </button>
     <button class="expo t-hover micro flex h-9 items-center gap-2 border border-hairline px-3 text-text-dim hover:text-white" onclick={verifyNow} disabled={verifying}>
@@ -321,17 +371,27 @@
   {/if}
 </div>
 
-{#if problem && !data}
+{#if data?.legacy}<p class="mt-3 text-sm text-chiral">Update the Castle Host to search beyond the newest 5,000 records.</p>{/if}
+{#if problem}
   <p class="glass mt-3 p-4 text-[13px] text-chiral">{problem}</p>
-{:else if !data}
+{/if}
+{#if !data && !problem}
   <p class="glass mt-3 p-4 text-[13px] text-text-dim">Reading.</p>
-{:else if !entries.length}
-  <p class="glass mt-3 p-4 text-[13px] text-text-dim">Nothing yet. The box reads its journal a few seconds after Castle starts, then every minute.</p>
-{:else}
+{:else if data && !entries.length}
+  <p class="glass mt-3 p-4 text-[13px] text-text-dim">{query || date || group ? 'No matching events. Try another search or clear the filters.' : 'No events recorded yet.'}</p>
+{:else if data}
+  {@render pager()}
   <ol data-selectable class="glass mt-3 p-2 sm:p-4" in:fly={viewIn()}>
     {#each rows as row (row.key)}
       {#if row.kind === 'day'}
-        <li class="micro px-2 pb-1 pt-4 text-text-faint first:pt-1">{row.text.toUpperCase()}</li>
+        {@const folded = collapsed.includes(row.text)}
+        <li>
+          <button class="micro flex min-h-11 w-full items-center gap-2 px-2 text-left text-text-dim hover:text-white" aria-expanded={!folded}
+            onclick={() => { collapsed = folded ? collapsed.filter((d) => d !== row.text) : [...collapsed, row.text]; }}>
+            {#if folded}<ChevronRight size={16} />{:else}<ChevronDown size={16} />{/if}
+            {row.text.toUpperCase()}
+          </button>
+        </li>
       {:else if row.kind === 'off'}
         <li class="my-1 flex items-center gap-3 border-y border-dashed border-hairline px-2 py-2">
           <span class="micro {row.cut ? 'text-red-400' : 'text-text-faint'}">OFF {span(row.ms).toUpperCase()}</span>
@@ -388,6 +448,7 @@
       {/if}
     {/each}
   </ol>
+  {#if pages > 1}{@render pager()}{/if}
 {/if}
 
 {#if fullPage}

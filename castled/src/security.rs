@@ -264,6 +264,16 @@ impl Security {
         self.started
     }
 
+    /// Freeze the end of an append-only record while holding the writer lock briefly.
+    pub fn record_len(&self) -> std::io::Result<u64> {
+        let _guard = self.chain.lock();
+        match self.file.metadata() {
+            Ok(meta) => Ok(meta.len()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The newest `limit` entries, newest first.
     pub fn entries(&self, limit: usize) -> Vec<Entry> {
         let _guard = self.chain.lock();

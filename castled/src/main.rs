@@ -5069,21 +5069,9 @@ async fn security_verify(State(st): State<Shared>) -> ApiResult<Json<security::V
     security_call(st, |st| Ok(st.security.verify())).await
 }
 
-#[derive(Deserialize, Default)]
-struct GlobalQuery {
-    limit: Option<usize>,
-    /// box, castle, network, update or signin.
-    group: Option<String>,
-}
-
 /// Security > Global log: the box's own story, newest first.
-async fn global_list(State(st): State<Shared>, Query(q): Query<GlobalQuery>) -> ApiResult<Json<serde_json::Value>> {
-    let limit = q.limit.unwrap_or(500).clamp(1, 5000);
-    security_call(st, move |st| {
-        let hello = st.global.hello();
-        Ok(serde_json::json!({ "entries": st.global.entries(limit, q.group.as_deref()), "boot": hello.boot, "bootedAt": hello.booted_at, "castleStartedAt": hello.castle_started_at }))
-    })
-    .await
+async fn global_list(State(st): State<Shared>, Query(q): Query<global::GlobalQuery>) -> ApiResult<Json<serde_json::Value>> {
+    security_call(st, move |st| st.global.page(q).map_err(|_| "The global log could not be read".to_string())).await
 }
 
 /// `GET /security/lockdown`: whether the box is locked down (lockdown.rs).
